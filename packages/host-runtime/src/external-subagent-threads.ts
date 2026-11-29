@@ -249,7 +249,11 @@ export async function projectExternalSnapshot(
       cwd: record.cwd,
       snapshot: { ...turn, input: withoutInjectedText(turn.input, injected), items },
     });
-    turns.push(mapping.realtimeInline ? presentExternalVoiceTurn(projected) : projected);
+    turns.push(
+      mapping.realtimeInline || mapping.realtimeDelegation
+        ? presentExternalVoiceTurn(projected, mapping.realtimeDelegation)
+        : projected,
+    );
   }
   return turns;
 }

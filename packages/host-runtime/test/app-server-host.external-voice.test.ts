@@ -388,20 +388,84 @@ describe("external native voice routing", () => {
           ]),
         }),
       );
-      const startedBefore = fixture.collector.messages.filter(
-        (message) => message.method === "turn/started",
-      ).length;
+      const startedBefore = new Set(
+        fixture.collector.messages
+          .filter((message) => message.method === "turn/started")
+          .map((message) => ((message.params as JsonObject).turn as JsonObject).id),
+      );
+      call.event({ type: "input_transcript.added", item: { text: "What files did you find?" } });
+      await fixture.collector.waitFor(
+        (message) =>
+          message.method === "thread/realtime/transcript/delta" &&
+          (message.params as JsonObject)?.role === "user",
+      );
+      call.event({ type: "output_transcript.added", item: { text: "Checking the files." } });
       call.event({
         type: "turn.done",
-        turn: { role: "user", transcript: "你啱啱搵到咩檔案" },
+        turn: { role: "user", transcript: "What files did you find?" },
       });
-      await fixture.collector.waitFor(
+      const started = await fixture.collector.waitFor(
         (message) =>
           message.method === "turn/started" &&
           (message.params as JsonObject)?.threadId === threadId &&
-          fixture.collector.messages.filter((entry) => entry.method === "turn/started").length >
-            startedBefore,
+          !startedBefore.has(((message.params as JsonObject).turn as JsonObject).id),
       );
+      const turnId = ((started.params as JsonObject).turn as JsonObject).id;
+      await fixture.collector.waitFor(
+        (message) =>
+          message.method === "item/completed" &&
+          (message.params as JsonObject)?.turnId === turnId &&
+          ((message.params as JsonObject).item as JsonObject)?.type === "userMessage",
+      );
+      const userItems = fixture.collector.messages
+        .filter(
+          (message) =>
+            message.method === "item/completed" &&
+            (message.params as JsonObject)?.turnId === turnId,
+        )
+        .map((message) => (message.params as JsonObject).item as JsonObject)
+        .filter((item) => item.type === "userMessage");
+      expect(userItems).toEqual([
+        expect.objectContaining({
+          content: [
+            expect.objectContaining({
+              type: "text",
+              text: "<realtime_delegation>\n  <input>What files did you find?</input>\n</realtime_delegation>",
+            }),
+          ],
+        }),
+      ]);
+      call.event({
+        type: "turn.done",
+        turn: { role: "assistant", transcript: "Checking the files." },
+      });
+      await fixture.collector.waitFor(
+        (message) =>
+          message.method === "thread/realtime/transcript/done" &&
+          (message.params as JsonObject)?.role === "assistant",
+      );
+      expect(
+        fixture.collector.messages
+          .filter((message) => message.method?.startsWith("thread/realtime/transcript/"))
+          .map(({ method, params }) => ({ method, params })),
+      ).toEqual([
+        {
+          method: "thread/realtime/transcript/delta",
+          params: { threadId, role: "user", delta: "What files did you find?" },
+        },
+        {
+          method: "thread/realtime/transcript/delta",
+          params: { threadId, role: "assistant", delta: "Checking the files." },
+        },
+        {
+          method: "thread/realtime/transcript/done",
+          params: { threadId, role: "user", text: "What files did you find?" },
+        },
+        {
+          method: "thread/realtime/transcript/done",
+          params: { threadId, role: "assistant", text: "Checking the files." },
+        },
+      ]);
       const second = adapter.sessions[0];
       if (!second) throw new Error("Expected follow-up Harness session");
       second.appendText("The workspace still has only empty outputs/ and work/.");
@@ -409,6 +473,24 @@ describe("external native voice routing", () => {
       await vi.waitFor(() =>
         expect(call.sent.some((event) => event.type === "session.context.append")).toBe(true),
       );
+      await fixture.collector.waitFor(
+        (message) =>
+          message.method === "turn/completed" &&
+          ((message.params as JsonObject)?.turn as JsonObject)?.id === turnId,
+      );
+      writeRequest(fixture.desktopInput, {
+        id: 4,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      const reloaded = await fixture.collector.waitFor((message) => requestId(message, 4));
+      const turns = ((reloaded.result as JsonObject).thread as JsonObject).turns as JsonObject[];
+      expect(
+        (turns.at(-1)?.items as JsonObject[]).filter((item) => item.type === "userMessage"),
+      ).toEqual(userItems);
+      expect(
+        (turns[0]?.items as JsonObject[]).find((item) => item.type === "userMessage"),
+      ).toMatchObject({ content: [expect.objectContaining({ text: "list files" })] });
     } finally {
       await stopFixture(fixture);
     }

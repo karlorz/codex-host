@@ -4,6 +4,13 @@ CodexHost keeps native Chat Instant Connect and Work gateway voice on the offici
 
 Historical export mappings and older incidents: [cpa-live-voice-desktop-hook-history.md](cpa-live-voice-desktop-hook-history.md).
 
+External voice projects user and assistant transcripts through native realtime notifications.
+Voice-originated Harness input uses Desktop's `<realtime_delegation>` presentation so
+the transcript owns the user bubble. The Turn mapping retains `realtimeDelegation`
+through history reloads and Host restarts. Harness input and native history keep the
+original text; Web input, editing, and speech context also receive the original text.
+Typed and steered input keep their normal presentation.
+
 ## Current procedure
 
 1. Confirm the launched Desktop **product version**, **platform**, **native build**, **asar digest**, and **app path**. Managed launch writes those from the discovered installation (`apply_managed_desktop_identity`). Inherited `CODEXHOST_DESKTOP_*` values cannot impersonate a different install. An owned isolated Controller is not the Desktop child: LaunchServices+Shim strip `CODEXHOST_*` from that Desktop, so the Node Controller spawn must set `CODEXHOST_DESKTOP_VERSION`, `CODEXHOST_DESKTOP_BUILD`, `CODEXHOST_DESKTOP_ASAR_DIGEST`, and `CODEXHOST_DESKTOP_APP_PATH` from the launched scratch bundle. That app path must not be `/Applications/ChatGPT.app`. Hashes name assets; they do not prove export meaning or a connected call.

@@ -1,5 +1,8 @@
 import type { JsonObject } from "@codexhost/protocol-core";
-import { externalVoiceContentText } from "./external-voice-presentation.js";
+import {
+  externalVoiceContentText,
+  externalVoiceUserInputText,
+} from "./external-voice-presentation.js";
 
 const MAX_MESSAGES = 32;
 const MAX_MESSAGE_CHARS = 2_000;
@@ -13,7 +16,11 @@ function userMessageText(item: Record<string, unknown>): string {
   if (!Array.isArray(item.content)) return "";
   return item.content
     .filter(isRecord)
-    .map((part) => (part.type === "text" && typeof part.text === "string" ? part.text.trim() : ""))
+    .map((part) =>
+      part.type === "text" && typeof part.text === "string"
+        ? externalVoiceUserInputText(part.text).trim()
+        : "",
+    )
     .filter((text) => text.length > 0)
     .join("\n");
 }

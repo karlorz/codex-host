@@ -31,6 +31,8 @@ export const storedTurnMappingV1Schema = z
     nativeCheckpointRef: nativeCheckpointRefSchema.optional(),
     /** Desktop presentation for work completed during an external voice call. */
     realtimeInline: z.literal(true).optional(),
+    /** Voice-originated input uses Desktop's native delegation presentation. */
+    realtimeDelegation: z.literal(true).optional(),
   })
   .strict();
 

@@ -252,6 +252,10 @@ describe("mapping-store package", () => {
     const first = new MappingStore({ directory, instanceId: "first" });
     await first.initialize();
     await createReady(first);
+    await first.upsertTurnMappings(threadId, [
+      { ...mapping(1), realtimeInline: true, realtimeDelegation: true },
+    ]);
+    await first.upsertTurnMappings(threadId, [mapping(1)]);
     await first.close();
 
     const second = new MappingStore({ directory, instanceId: "second" });
@@ -264,7 +268,7 @@ describe("mapping-store package", () => {
       ephemeral: false,
       historyMode: "legacy",
       transportModelId: "codexhost/pi-native",
-      turnMappings: [mapping(1)],
+      turnMappings: [{ ...mapping(1), realtimeInline: true, realtimeDelegation: true }],
     });
     await second.close();
   });

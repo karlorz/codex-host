@@ -76,7 +76,10 @@ export interface ExternalThread {
   /** Host metering for the current Session only; replaced with it. */
   usageMeter: UsageMeter;
   usageTurnId: HostTurnId | null;
-  projectedTurns: Map<HostTurnId, { projector: CodexTurnProjector; realtimeInline?: true }>;
+  projectedTurns: Map<
+    HostTurnId,
+    { projector: CodexTurnProjector; realtimeInline?: true; realtimeDelegation?: true }
+  >;
   responseGates: Map<HostTurnId, TurnProjectionGate>;
   pendingSteerProjections: Set<Promise<void>>;
   ephemeralTurnIds: Set<HostTurnId>;
@@ -891,6 +894,7 @@ export class ExternalThreadRuntime {
         event.nativeTurnRef,
         event.outcome.checkpoint,
         thread.projectedTurns.get(event.turnId)?.realtimeInline,
+        thread.projectedTurns.get(event.turnId)?.realtimeDelegation,
       );
       thread.persistenceError = null;
       await this.persistUsageMeasurements(thread);

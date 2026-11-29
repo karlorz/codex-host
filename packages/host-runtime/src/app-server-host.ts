@@ -521,7 +521,7 @@ interface TurnProjectionGate {
   resolve(): void;
 }
 
-type HostProjectedTurn = ProjectedTurn & { realtimeInline?: true };
+type HostProjectedTurn = ProjectedTurn & { realtimeInline?: true; realtimeDelegation?: true };
 
 /** One Harness command Desktop asked an External Thread to run. */
 interface ExternalCommandRequest {
@@ -1192,10 +1192,21 @@ export class AppServerHost {
         if (
           isRecord(value) &&
           isRecord(value.params) &&
-          typeof value.params.threadId === "string" &&
-          this.#externalVoice.has(value.params.threadId)
+          typeof value.params.threadId === "string"
         ) {
-          return this.#writer.json(presentExternalVoiceMessage(value as JsonObject));
+          const threadId = value.params.threadId;
+          const thread = this.#externalRuntime.get(threadId);
+          const turnId = isRecord(value.params.turn) ? value.params.turn.id : value.params.turnId;
+          const realtimeDelegation =
+            typeof turnId === "string" &&
+            (thread?.projectedTurns.get(turnId as HostTurnId)?.realtimeDelegation === true ||
+              thread?.record.turnMappings.some(
+                (mapping) => mapping.hostTurnId === turnId && mapping.realtimeDelegation,
+              ) === true);
+          if (realtimeDelegation || this.#externalVoice.has(threadId))
+            return this.#writer.json(
+              presentExternalVoiceMessage(value as JsonObject, realtimeDelegation),
+            );
         }
         return this.#writer.json(value);
       },
@@ -5423,9 +5434,9 @@ export class AppServerHost {
     if (!thread.activeTurnId || (forClient && thread.ephemeralTurnIds.has(thread.activeTurnId)))
       return turns;
     const active = thread.projectedTurns.get(thread.activeTurnId);
-    return active
-      ? [...turns, forClient ? active.projector.snapshotTurn() : active.projector.pendingTurn()]
-      : turns;
+    if (!active) return turns;
+    const turn = forClient ? active.projector.snapshotTurn() : active.projector.pendingTurn();
+    return [...turns, active.realtimeDelegation ? presentExternalVoiceTurn(turn, true) : turn];
   }
 
   /**
@@ -5568,7 +5579,8 @@ export class AppServerHost {
       if (signal.aborted) throw new Error("Voice session ended");
       const thread = this.#externalRuntime.get(threadId);
       if (!thread || this.#closeRequested) throw new Error("External chat is unavailable");
-      const started = await this.#beginExternalInputTurn(thread, text);
+      const started = await this.#beginExternalInputTurn(thread, text, undefined, undefined, true);
+      (projectedTurn(thread, started.turnId) as HostProjectedTurn).realtimeDelegation = true;
       answer = this.#externalVoiceResults.watch(threadId, started.turnId, signal);
       // Attach rejection handling before admitting output; the caller awaits after queue release.
       void answer.catch(() => undefined);
@@ -6689,11 +6701,16 @@ export class AppServerHost {
     const ephemeralTurn =
       event.type === "turn.completed" &&
       (event.ephemeral === true || thread.ephemeralTurnIds.has(event.turnId));
+    const realtimeDelegation = thread.projectedTurns.get(event.turnId)?.realtimeDelegation;
     await this.#turnProjection.project(thread, event);
-    if (event.type === "turn.completed" && this.#externalVoice.has(thread.id) && !ephemeralTurn) {
+    if (
+      event.type === "turn.completed" &&
+      (realtimeDelegation || this.#externalVoice.has(thread.id)) &&
+      !ephemeralTurn
+    ) {
       const last = thread.turns.at(-1);
       if (last && isRecord(last)) {
-        thread.turns[thread.turns.length - 1] = presentExternalVoiceTurn(last);
+        thread.turns[thread.turns.length - 1] = presentExternalVoiceTurn(last, realtimeDelegation);
       }
     }
     this.#externalVoiceResults.observe(
