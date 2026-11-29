@@ -140,6 +140,7 @@ pub fn default_descriptor_path() -> io::Result<PathBuf> {
     ))
 }
 
+#[cfg(test)]
 pub fn default_guard_path() -> io::Result<PathBuf> {
     default_descriptor_path().map(|path| path.with_file_name(LAUNCHER_GUARD_FILE))
 }
@@ -151,11 +152,7 @@ pub fn resolved_descriptor_path() -> io::Result<PathBuf> {
 }
 
 pub fn resolved_guard_path() -> io::Result<PathBuf> {
-    match env::var_os(RUNTIME_DESCRIPTOR_PATH_ENV) {
-        Some(value) => override_descriptor_path(PathBuf::from(value))
-            .map(|path| path.with_file_name(LAUNCHER_GUARD_FILE)),
-        None => default_guard_path(),
-    }
+    resolved_descriptor_path().map(|path| path.with_file_name(LAUNCHER_GUARD_FILE))
 }
 
 fn resolved_descriptor_path_from(override_path: Option<std::ffi::OsString>) -> io::Result<PathBuf> {

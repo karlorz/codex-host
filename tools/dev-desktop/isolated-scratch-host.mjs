@@ -21,6 +21,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  DISCOVERY_APPS,
   isScratchMainCommand,
   launchScratch,
   layoutForBundle,
@@ -72,15 +73,7 @@ export function assertIsolatedPaths({ data, bundle, launcher, runtimeDescriptor 
   if (launcher && within(launcher, "/Applications/codexhost.app")) {
     throw new Error(`refusing production launcher: ${PRODUCTION_LAUNCHER}`);
   }
-  if (
-    bundle &&
-    [
-      "/Applications/ChatGPT.app",
-      "/Applications/Codex.app",
-      path.join(os.homedir(), "Applications/ChatGPT.app"),
-      path.join(os.homedir(), "Applications/Codex.app"),
-    ].some((app) => canonical(bundle) === canonical(app))
-  ) {
+  if (bundle && DISCOVERY_APPS.some((app) => canonical(bundle) === canonical(app))) {
     throw new Error("refusing production Desktop bundle");
   }
 }
@@ -230,7 +223,7 @@ export function asarDigestFromInfo(info) {
   throw new Error("scratch Desktop ElectronAsarIntegrity is missing");
 }
 
-export async function desktopIdentity(bundle) {
+export function desktopIdentity(bundle) {
   const result = spawnSync(
     "/usr/bin/plutil",
     ["-convert", "json", "-o", "-", path.join(bundle, "Contents/Info.plist")],
@@ -419,8 +412,10 @@ export async function main(args = process.argv.slice(2)) {
   for (const key of ["controller", "renderer", "shim"])
     if (!existsSync(plan[key]) || !statSync(plan[key]).isFile())
       throw new Error(`missing checkout artifact: ${plan[key]}; build this checkout first`);
-  const copies = ensureConsoleAssets(plan.hostRuntime, consoleAssetSource(), { print: true });
-  const identity = await desktopIdentity(bundle.app);
+  const copies = ensureConsoleAssets(plan.hostRuntime, consoleAssetSource(), {
+    print: options.mode === "print",
+  });
+  const identity = desktopIdentity(bundle.app);
   if (options.mode === "print") {
     console.log(
       JSON.stringify(
@@ -438,7 +433,6 @@ export async function main(args = process.argv.slice(2)) {
   }
   if (process.platform !== "darwin") throw new Error("scratch Host attach is macOS-only");
   const before = productionDesktopPids(processList);
-  ensureConsoleAssets(plan.hostRuntime, consoleAssetSource());
   await stopScratch(options, bundle);
   verifyProduction(before);
   mkdirSync(plan.data, { recursive: true });

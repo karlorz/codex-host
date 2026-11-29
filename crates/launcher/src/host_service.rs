@@ -263,7 +263,7 @@ fn serve(mut options: Options) -> Result<(), Box<dyn Error>> {
         .env("CODEXHOST_LAUNCHER_EXECUTABLE", env::current_exe()?)
         .env("CODEXHOST_LAUNCHER_PID", std::process::id().to_string())
         .env(
-            "CODEXHOST_RUNTIME_DESCRIPTOR_PATH",
+            crate::runtime_instance::RUNTIME_DESCRIPTOR_PATH_ENV,
             crate::runtime_instance::resolved_descriptor_path()?,
         )
         .env("CODEXHOST_UPDATE_SERVICE", "1")
