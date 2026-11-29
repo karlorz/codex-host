@@ -393,8 +393,10 @@ export async function main(args = process.argv.slice(2)) {
     host = findIsolatedHost(options.data, processList());
   } catch (error) {
     const quoted = `'${options.data.replaceAll("'", "'\\''")}'`;
+    const detail = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `${error.message}\nStart this checkout's isolated Web Host first:\nCODEXHOST_DATA_DIR=${quoted} npm start web -- --port 4401 --ch-data ${quoted}`,
+      `${detail}\nStart this checkout's isolated Web Host first:\nCODEXHOST_DATA_DIR=${quoted} npm start web -- --port 4401 --ch-data ${quoted}`,
+      { cause: error },
     );
   }
   const plan = {

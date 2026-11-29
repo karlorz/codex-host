@@ -6,10 +6,10 @@ const delegationInput =
   /^<realtime_delegation>\n  <input>([\s\S]*)<\/input>\n<\/realtime_delegation>$/u;
 
 export function externalVoiceUserInputText(text: string): string {
-  const match = delegationInput.exec(text);
-  return match
-    ? match[1]!.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&")
-    : text;
+  const captured = delegationInput.exec(text)?.[1];
+  return captured === undefined
+    ? text
+    : captured.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 
 function presentUserInput(text: string): string {

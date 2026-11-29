@@ -47,7 +47,7 @@ describe("isolated scratch Host", () => {
     expect(parseArguments([])).toMatchObject({ mode: "print", data: "/tmp/codexhost-try" });
     expect(parseArguments(["--attach", "--data", "/tmp/another-host"])).toMatchObject({
       mode: "attach",
-      data: "/tmp/another-host",
+      data: path.resolve("/tmp/another-host"),
     });
     expect(() => parseArguments(["--attach", "--stop"])).toThrow("choose one");
     expect(() => parseArguments(["--data"])).toThrow("requires a path");
