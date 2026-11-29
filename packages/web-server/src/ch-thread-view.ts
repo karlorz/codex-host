@@ -184,8 +184,13 @@ function itemOf(item: ChItem, reasoningPreviewIds: ReadonlySet<string>): HostIte
       return undefined;
   }
 }
+function userMessageContent(item: ChItem): unknown[] {
+  const content = item.codexhostNativeInput ?? item.content;
+  return Array.isArray(content) ? content : [];
+}
+
 function userMessageIdentity(item: ChItem): string {
-  return JSON.stringify([item.content, item.clientId ?? null]);
+  return JSON.stringify([userMessageContent(item), item.clientId ?? null]);
 }
 
 function nativeTime(seconds: number | null | undefined): number | undefined {
@@ -301,7 +306,7 @@ export class ChThreadView {
     for (const event of this.log.events) {
       if (event.type === "turn/start") currentTurn = (event.data as { turn: number }).turn;
       if (currentTurn === view.projector.turn && event.type === "user/message")
-        return { seq: event.seq, turnId: turn.id, input: messages[0].content };
+        return { seq: event.seq, turnId: turn.id, input: userMessageContent(messages[0]) };
     }
   }
 
@@ -489,7 +494,7 @@ export class ChThreadView {
         const opening = items[0]?.type === "userMessage" ? items[0] : undefined;
         if (opening) {
           projector.begin(
-            this.projectInput(Array.isArray(opening.content) ? opening.content : []),
+            this.projectInput(userMessageContent(opening)),
             typeof opening.clientId === "string" ? opening.clientId : undefined,
           );
         } else projector.beginAutonomous([]);
@@ -512,7 +517,7 @@ export class ChThreadView {
         if (item.type === "userMessage") {
           if (!view.userMessages.has(item.id)) {
             view.projector.steer(
-              this.projectInput(Array.isArray(item.content) ? item.content : []),
+              this.projectInput(userMessageContent(item)),
               typeof item.clientId === "string" ? item.clientId : undefined,
             );
             view.userMessages.set(item.id, userMessageIdentity(item));

@@ -97,9 +97,11 @@ describe("ExternalThreadRepository", () => {
         turn.nativeTurnRef,
         undefined,
         true,
+        true,
       );
       const aligned = await repository.alignSnapshot(persisted, { turns: [turn] });
       expect(aligned.record.turnMappings[0]?.realtimeInline).toBe(true);
+      expect(aligned.record.turnMappings[0]?.realtimeDelegation).toBe(true);
       await repository.close();
       repository = new ExternalThreadRepository(new MappingStore({ directory }));
       await repository.initialize();
@@ -113,6 +115,17 @@ describe("ExternalThreadRepository", () => {
         }),
       );
       expect(turn.items[0]?.item).toMatchObject({ text });
+      expect(reloaded.turns[0]?.items).toContainEqual(
+        expect.objectContaining({
+          type: "userMessage",
+          content: [
+            expect.objectContaining({
+              text: "<realtime_delegation>\n  <input>prompt voice</input>\n</realtime_delegation>",
+            }),
+          ],
+        }),
+      );
+      expect(turn.input).toEqual([{ type: "text", text: "prompt voice" }]);
     } finally {
       await repository.close();
     }

@@ -144,6 +144,7 @@ These do not require quitting `/Applications/ChatGPT.app`:
 - Static ASAR / export / CSP inspection of that exact build
 - Read-only or live-hook attach to the running daily driver
 - Staging Renderer assets into `/Applications/codexhost.app`
+- Isolated scratch Desktop (`npm run scratch:candidate`) with `CODEXHOST_RUNTIME_DESCRIPTOR_PATH` pointing at a non-production descriptor so the native launcher lock is not the daily-driver `desktop-runtime-v1.json`. Unset keeps production ownership. A Host-chain JSON still needs a live isolated launcher PID and owned Controller; `--custom-install` remains Windows-only.
 
 Do not place an unaudited latest bundle on a Desktop discovery candidate:
 

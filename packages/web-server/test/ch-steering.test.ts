@@ -150,6 +150,29 @@ it("keeps identical text submissions separate by identity", () => {
   assert.deepEqual(order(value), ["same text", "same text"]);
 });
 
+it("keeps Desktop voice delegation presentation out of Web input and editing", () => {
+  const original = [{ type: "text", text: "Show <src> & tests" }];
+  const row = thread(
+    [
+      {
+        ...user(
+          "opening",
+          "<realtime_delegation>\n  <input>Show &lt;src&gt; &amp; tests</input>\n</realtime_delegation>",
+        ),
+        codexhostNativeInput: original,
+      },
+    ],
+    "completed",
+  );
+  row.historyMode = "paginated";
+  const value = view(row);
+  assert.deepEqual(
+    users(value).map((entry) => entry.content),
+    [original],
+  );
+  assert.deepEqual(value.editableMessage()?.input, original);
+});
+
 it("keeps autonomous output before later input without a synthetic empty user bubble", () => {
   const row = thread([command("tool")]);
   const value = view(row);

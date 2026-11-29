@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use codexhost_platform::process_executable_path;
 
 use crate::runtime_instance::{
-    RuntimeDescriptor, default_descriptor_path, default_guard_path, read_descriptor,
+    RuntimeDescriptor, read_descriptor, resolved_descriptor_path, resolved_guard_path,
     try_acquire_launcher_guard,
 };
 
@@ -47,8 +47,8 @@ fn request_stop(descriptor: &RuntimeDescriptor) -> Result<(), Box<dyn Error>> {
 
 pub(super) fn stop_managed_runtime() -> Result<(), Box<dyn Error>> {
     stop_managed_runtime_at(
-        &default_descriptor_path()?,
-        &default_guard_path()?,
+        &resolved_descriptor_path()?,
+        &resolved_guard_path()?,
         &std::env::current_exe()?.canonicalize()?,
         Duration::from_secs(45),
     )

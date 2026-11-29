@@ -1179,6 +1179,7 @@ export class MappingStore {
           hostMatch.nativeCheckpointRef = update.nativeCheckpointRef;
         }
         if (update.realtimeInline) hostMatch.realtimeInline = true;
+        if (update.realtimeDelegation) hostMatch.realtimeDelegation = true;
         continue;
       }
       const added = { ...update };

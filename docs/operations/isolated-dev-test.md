@@ -1,0 +1,31 @@
+# Isolated dev test
+
+Keep production `/Applications/ChatGPT.app` running. Run these commands from the checkout containing the patch.
+
+1. Start an isolated Web Host in a separate terminal and leave it running:
+
+   ```bash
+   CODEXHOST_DATA_DIR=/tmp/codexhost-try npm start web -- --port 4401 --ch-data /tmp/codexhost-try
+   ```
+
+2. Attach this checkout's Controller, Renderer and Shim to the scratch Desktop:
+
+   ```bash
+   npm run scratch:host -- --attach
+   ```
+
+   The default bundle is `/Users/karlchow/Desktop/code/codex-host/.codexhost/update-impact/26.1106.51428/bundle/ChatGPT.app` when present. Use `--bundle /absolute/path/to/.codexhost/update-impact/<version>/bundle/ChatGPT.app` for another scratch candidate and `--data /tmp/another-isolated-host` for another isolated Host. `--print` shows the plan without copying assets or launching processes.
+
+   The command requires a live isolated `host serve` and its retained `host-builds/<hash>` payload. It copies missing console assets from this checkout's `build/npm/<version>/<platform>/package/app/`, passes the scratch Desktop version, build and ASAR digest for voice qualification, and writes the isolated runtime descriptor and `host-chain.json` inside the data directory. If console assets are unavailable, prepare them with `npm run release:npm`. The Controller detaches after publishing readiness, records `scratch-controller.pid`, and logs to `scratch-controller.log` in that directory. Only the scratch Desktop is relaunched; production PIDs are checked throughout.
+
+3. Use the **new ChatGPT window**. Select Reload Voice if needed. To retest duplicate user bubbles, open a **Grok or Claude External Thread in the scratch window** and speak one line. A scratch window launched with `scratch:candidate` without a Host chain runs stock Codex and does not exercise the patch.
+
+4. Stop the scratch Desktop and its isolated Controller:
+
+   ```bash
+   npm run scratch:host -- --stop
+   ```
+
+   Pass the same `--data` and `--bundle` overrides if used during attachment. The command checks each recorded PID's ownership before stopping it. The isolated Web Host stays running; end that terminal's Web process when finished.
+
+Do not run `npm start` without `web`, `npm run install:local`, or `npm stop` for this flow. Do not quit production ChatGPT, use `~/.codexhost` as test data, or use the production runtime descriptor or launcher. Never stop ChatGPT by application or process name.

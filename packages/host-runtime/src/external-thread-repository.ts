@@ -322,6 +322,7 @@ export class ExternalThreadRepository {
     nativeTurnRef: NativeTurnRef,
     nativeCheckpointRef?: NativeCheckpointRef,
     realtimeInline?: true,
+    realtimeDelegation?: true,
   ): Promise<StoredThreadRecordV1> {
     if (
       record.state !== "ready" ||
@@ -340,6 +341,7 @@ export class ExternalThreadRepository {
         nativeTurnRef,
         ...(nativeCheckpointRef ? { nativeCheckpointRef } : {}),
         ...(realtimeInline ? { realtimeInline } : {}),
+        ...(realtimeDelegation ? { realtimeDelegation } : {}),
       },
     ]);
   }
@@ -428,6 +430,7 @@ export class ExternalThreadRepository {
       return {
         hostTurnId: previous.hostTurnId,
         ...(previous.realtimeInline ? { realtimeInline: true as const } : {}),
+        ...(previous.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
         nativeTurnRef: turn.nativeTurnRef,
         ...(turn.checkpoint ? { nativeCheckpointRef: turn.checkpoint } : {}),
       };
@@ -487,6 +490,7 @@ export class ExternalThreadRepository {
       return {
         hostTurnId: previous.hostTurnId,
         ...(previous.realtimeInline ? { realtimeInline: true as const } : {}),
+        ...(previous.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
         nativeTurnRef: turn.nativeTurnRef,
         ...(turn.checkpoint ? { nativeCheckpointRef: turn.checkpoint } : {}),
       };
@@ -562,6 +566,7 @@ export class ExternalThreadRepository {
         mapping: {
           hostTurnId: mapping.hostTurnId,
           ...(mapping.realtimeInline ? { realtimeInline: true as const } : {}),
+          ...(mapping.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
           nativeTurnRef: turn.nativeTurnRef,
           ...(turn.checkpoint ? { nativeCheckpointRef: turn.checkpoint } : {}),
         },
