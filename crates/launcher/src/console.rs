@@ -20,7 +20,7 @@ use codexhost_platform::{DesktopIdentity, DesktopInstallation, node_entrypoint_p
 use serde_json::{Value, json};
 
 use crate::desktop_attachment::endpoint_ready;
-use crate::runtime_instance::{default_descriptor_path, read_descriptor};
+use crate::runtime_instance::{read_descriptor, resolved_descriptor_path};
 
 /// `0` disables starting, opening, and announcing the console during launch.
 pub const CONSOLE_ENV: &str = "CODEXHOST_CONSOLE";
@@ -355,7 +355,7 @@ fn desktop_json(installation: &DesktopInstallation, process_ids: &[u32]) -> Valu
 }
 
 fn runtime_json() -> Value {
-    let Ok(descriptor_path) = default_descriptor_path() else {
+    let Ok(descriptor_path) = resolved_descriptor_path() else {
         return json!({ "descriptorPath": null, "running": false, "launcherPid": null });
     };
     let descriptor = read_descriptor(&descriptor_path).ok().flatten();

@@ -264,7 +264,7 @@ fn serve(mut options: Options) -> Result<(), Box<dyn Error>> {
         .env("CODEXHOST_LAUNCHER_PID", std::process::id().to_string())
         .env(
             "CODEXHOST_RUNTIME_DESCRIPTOR_PATH",
-            crate::runtime_instance::default_descriptor_path()?,
+            crate::runtime_instance::resolved_descriptor_path()?,
         )
         .env("CODEXHOST_UPDATE_SERVICE", "1")
         // Host-side fetch (for example voice transcription) follows the system proxy.

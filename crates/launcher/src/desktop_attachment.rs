@@ -20,8 +20,8 @@ use codexhost_platform::{process_executable_path, process_exists, terminate_proc
 
 use crate::ResolvedLaunchOptions;
 use crate::runtime_instance::{
-    LauncherGuard, RuntimeDescriptor, RuntimeDescriptorGuard, default_descriptor_path,
-    default_guard_path, random_nonce, read_descriptor, remove_matching_descriptor,
+    LauncherGuard, RuntimeDescriptor, RuntimeDescriptorGuard, random_nonce, read_descriptor,
+    remove_matching_descriptor, resolved_descriptor_path, resolved_guard_path,
     try_acquire_launcher_guard,
 };
 
@@ -68,12 +68,12 @@ pub(super) fn acquire_launcher_ownership(
     installation: &DesktopInstallation,
     timeout: Duration,
 ) -> Result<LauncherOwnership, Box<dyn Error>> {
-    let guard_path = default_guard_path()?;
+    let guard_path = resolved_guard_path()?;
     if let Some(guard) = try_acquire_launcher_guard(&guard_path)? {
         return Ok(LauncherOwnership::Acquired(guard));
     }
 
-    let descriptor_path = default_descriptor_path()?;
+    let descriptor_path = resolved_descriptor_path()?;
     let started = Instant::now();
     let mut retry_delay = ATTACHMENT_RETRY_INITIAL_DELAY;
     while started.elapsed() < timeout {
@@ -642,7 +642,7 @@ pub(super) fn managed_processes(
     )>,
     Box<dyn Error>,
 > {
-    let Some(descriptor) = read_descriptor(&default_descriptor_path()?)? else {
+    let Some(descriptor) = read_descriptor(&resolved_descriptor_path()?)? else {
         return Ok(None);
     };
     if !endpoint_ready(descriptor.control_port, Duration::from_millis(300)) {

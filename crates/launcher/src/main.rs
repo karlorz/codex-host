@@ -66,7 +66,7 @@ use native_harness_broker::run_native_harness_broker_cli;
 #[cfg(target_os = "windows")]
 use runtime_instance::remove_matching_descriptor;
 use runtime_instance::{
-    StartupObservation, StartupState, classify_startup, default_descriptor_path, read_descriptor,
+    StartupObservation, StartupState, classify_startup, read_descriptor, resolved_descriptor_path,
 };
 use startup_record::StartupOutcome;
 
@@ -1293,7 +1293,7 @@ fn launch_gui(
 
     loop {
         let roots = desktop_root_process_ids_for_installation(&installation)?;
-        let descriptor_path = default_descriptor_path()?;
+        let descriptor_path = resolved_descriptor_path()?;
         let descriptor = read_descriptor(&descriptor_path).ok().flatten();
         let descriptor_present = descriptor_path.exists();
         let control_endpoint_ready = descriptor.as_ref().is_some_and(|descriptor| {
@@ -1440,7 +1440,7 @@ fn launch_gui(
     if !roots.is_empty() {
         return Err(Box::new(UnmanagedDesktopConflict));
     }
-    let descriptor_path = default_descriptor_path()?;
+    let descriptor_path = resolved_descriptor_path()?;
     let descriptor = read_descriptor(&descriptor_path).ok().flatten();
     let descriptor_present = descriptor_path.exists();
     let control_endpoint_ready = descriptor.as_ref().is_some_and(|descriptor| {

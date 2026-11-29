@@ -1,4 +1,3 @@
-#[cfg(not(target_os = "linux"))]
 use std::env;
 #[cfg(not(target_os = "linux"))]
 use std::fs::OpenOptions;
@@ -21,6 +20,7 @@ use serde::{Deserialize, Serialize};
 const RUNTIME_DESCRIPTOR_VERSION: u8 = 1;
 const RUNTIME_DESCRIPTOR_FILE: &str = "desktop-runtime-v1.json";
 const LAUNCHER_GUARD_FILE: &str = "launcher-v1.lock";
+pub const RUNTIME_DESCRIPTOR_PATH_ENV: &str = "CODEXHOST_RUNTIME_DESCRIPTOR_PATH";
 #[cfg(target_os = "linux")]
 const MAX_RUNTIME_DESCRIPTOR_BYTES: usize = 4 * 1024;
 
@@ -142,6 +142,49 @@ pub fn default_descriptor_path() -> io::Result<PathBuf> {
 
 pub fn default_guard_path() -> io::Result<PathBuf> {
     default_descriptor_path().map(|path| path.with_file_name(LAUNCHER_GUARD_FILE))
+}
+
+/// Isolated scratch Host/Controller sets this to a non-production descriptor file.
+/// Unset keeps the platform default next to the daily-driver runtime.
+pub fn resolved_descriptor_path() -> io::Result<PathBuf> {
+    resolved_descriptor_path_from(env::var_os(RUNTIME_DESCRIPTOR_PATH_ENV))
+}
+
+pub fn resolved_guard_path() -> io::Result<PathBuf> {
+    match env::var_os(RUNTIME_DESCRIPTOR_PATH_ENV) {
+        Some(value) => override_descriptor_path(PathBuf::from(value))
+            .map(|path| path.with_file_name(LAUNCHER_GUARD_FILE)),
+        None => default_guard_path(),
+    }
+}
+
+fn resolved_descriptor_path_from(override_path: Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+    match override_path {
+        Some(value) => override_descriptor_path(PathBuf::from(value)),
+        None => default_descriptor_path(),
+    }
+}
+
+fn override_descriptor_path(path: PathBuf) -> io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CODEXHOST_RUNTIME_DESCRIPTOR_PATH is empty",
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CODEXHOST_RUNTIME_DESCRIPTOR_PATH must be an absolute file path",
+        ));
+    }
+    if path.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CODEXHOST_RUNTIME_DESCRIPTOR_PATH must be a file path",
+        ));
+    }
+    Ok(path)
 }
 
 pub struct LauncherGuard {
@@ -443,6 +486,40 @@ mod tests {
         }
         assert!(!path.exists());
         fs::remove_dir_all(path.parent().expect("fixture parent")).expect("remove fixture");
+    }
+
+    #[test]
+    fn resolved_descriptor_uses_platform_default_when_unset() {
+        let default = default_descriptor_path().expect("default descriptor");
+        assert_eq!(
+            resolved_descriptor_path_from(None).expect("resolved default"),
+            default
+        );
+        assert_eq!(
+            default_guard_path().expect("default guard"),
+            default.with_file_name(LAUNCHER_GUARD_FILE)
+        );
+    }
+
+    #[test]
+    fn resolved_descriptor_honors_absolute_override_and_sibling_guard() {
+        let path = fixture_path("isolated-descriptor");
+        let resolved =
+            resolved_descriptor_path_from(Some(path.clone().into())).expect("resolved override");
+        assert_eq!(resolved, path);
+        assert_eq!(
+            resolved.with_file_name(LAUNCHER_GUARD_FILE),
+            path.with_file_name(LAUNCHER_GUARD_FILE)
+        );
+    }
+
+    #[test]
+    fn resolved_descriptor_rejects_relative_and_empty_overrides() {
+        let relative = resolved_descriptor_path_from(Some("desktop-runtime-v1.json".into()))
+            .expect_err("relative override");
+        assert_eq!(relative.kind(), io::ErrorKind::InvalidInput);
+        let empty = resolved_descriptor_path_from(Some("".into())).expect_err("empty override");
+        assert_eq!(empty.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[cfg(target_os = "linux")]

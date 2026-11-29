@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::runtime_instance::default_descriptor_path;
+use crate::runtime_instance::resolved_descriptor_path;
 
 const ACTIVE_UPDATE_LOCK_FILE: &str = "active-update-v1.lock";
 const STATUS_FILE: &str = "status-v1.json";
@@ -186,7 +186,7 @@ fn waiting_for_launcher_exit_at(
 }
 
 pub(super) fn update_state_directory() -> io::Result<PathBuf> {
-    let descriptor = default_descriptor_path()?;
+    let descriptor = resolved_descriptor_path()?;
     descriptor
         .parent()
         .ok_or_else(|| invalid("runtime descriptor has no state directory"))
