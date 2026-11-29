@@ -446,7 +446,11 @@ describe("external native voice routing", () => {
       );
       expect(
         fixture.collector.messages
-          .filter((message) => message.method?.startsWith("thread/realtime/transcript/"))
+          .filter(
+            (message) =>
+              typeof message.method === "string" &&
+              message.method.startsWith("thread/realtime/transcript/"),
+          )
           .map(({ method, params }) => ({ method, params })),
       ).toEqual([
         {
