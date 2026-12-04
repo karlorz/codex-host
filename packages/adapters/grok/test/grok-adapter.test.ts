@@ -467,6 +467,65 @@ describe("Grok native goal commands", () => {
     expect(await session.readSnapshot()).toMatchObject({ ok: true, value: { turns: [] } });
     await adapter.close();
   });
+
+  it("runs native /goal status through a normal Turn with its actual output", async () => {
+    const transport = new FakeGrokTransport();
+    const goalControl = vi.fn(async () => ({ stopReason: "end_turn" as const }));
+    Object.assign(transport, { goalControl, observeBackground: vi.fn() });
+    const { adapter, session } = await openedSession(transport);
+    const iterator = session.outputs[Symbol.asyncIterator]();
+    try {
+      expect(session.goals).toBeDefined();
+      const turnId = hostTurnIdSchema.parse("goal-status-native");
+      await expect(
+        session.commands?.execute({
+          turnId,
+          commandId: "grok.goal",
+          arguments: { text: "status" },
+        }),
+      ).resolves.toEqual({ ok: true, value: { turnId } });
+      expect(await nextEvent(iterator)).toEqual({ type: "turn.started", turnId });
+      expect(transport.lastPromptText).toBe("/goal status");
+      await expect(
+        session.commands?.execute({
+          turnId: hostTurnIdSchema.parse("goal-status-busy"),
+          commandId: "grok.goal",
+          arguments: { text: "status" },
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "sessionBusy" } });
+
+      const nativeText =
+        "Goal: ship the status fix\nStatus: active\nGoal tokens used: 1200\nElapsed seconds: 90";
+      transport.event({ type: "agent.text", text: nativeText });
+      transport.finish();
+
+      const events: HostEvent[] = [];
+      for (;;) {
+        const event = await nextEvent(iterator);
+        events.push(event);
+        if (event.type === "turn.completed") {
+          expect(event).toMatchObject({
+            outcome: { status: "succeeded" },
+            nativeTurnRef: { nativeTurnKey: "grok-prompt-1" },
+          });
+          break;
+        }
+      }
+      const messages = events.flatMap((event) =>
+        event.type === "item.completed" && event.snapshot.item.type === "agentMessage"
+          ? [event.snapshot.item.text]
+          : [],
+      );
+      expect(messages).toEqual([nativeText]);
+      expect(goalControl).not.toHaveBeenCalled();
+      expect(await session.readSnapshot()).toMatchObject({
+        ok: true,
+        value: { turns: [{ input: [{ type: "text", text: "/goal status" }] }] },
+      });
+    } finally {
+      await adapter.close();
+    }
+  });
 });
 
 describe("Grok Adapter steering", () => {

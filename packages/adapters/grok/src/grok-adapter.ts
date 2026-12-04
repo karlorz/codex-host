@@ -1320,6 +1320,17 @@ class GrokHarnessSession implements HarnessSession {
     if (command.commandId === "grok.goal" || command.commandId === "grok.desktop-goal") {
       const prompt = grokGoalPrompt(command.arguments);
       if (!prompt.ok) return prompt;
+      if (prompt.value === "/goal status") {
+        // Preserve the native status response through the ordinary prompt path.
+        return this.#startTurn(
+          {
+            type: "turn.start",
+            turnId: command.turnId,
+            input: [{ type: "text", text: prompt.value }],
+          },
+          true,
+        );
+      }
       const goals = this.goals;
       const goalControl = this.#transport.goalControl?.bind(this.#transport);
       if (goals && goalControl) {
