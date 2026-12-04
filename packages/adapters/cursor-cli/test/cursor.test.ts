@@ -102,6 +102,7 @@ class FakeTransport extends CursorTransport {
   }
   override async setMode(modeId: string) {
     void modeId;
+    return {};
   }
 }
 function session(executionPolicy?: "unattended-full-access") {
@@ -797,7 +798,7 @@ describe("Cursor execution policy", () => {
           nativeSessionId: persisted,
           formatVersion: 1,
         }),
-        permissionModeId: "default",
+        permissionModeId: harnessPermissionModeIdSchema.parse("default"),
       });
       if (!resumed.ok) throw Error(resumed.error.message);
       expect(open.mock.calls.every((call) => call[0] === undefined)).toBe(true);
@@ -814,7 +815,7 @@ describe("Cursor execution policy", () => {
     native.storeExists = false;
     const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
     const configure = vi.spyOn(CursorTransport.prototype, "configure");
-    const setMode = vi.spyOn(CursorTransport.prototype, "setMode").mockResolvedValue();
+    const setMode = vi.spyOn(CursorTransport.prototype, "setMode").mockResolvedValue({});
     vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
       this: CursorTransport,
     ) {
@@ -832,7 +833,7 @@ describe("Cursor execution policy", () => {
           nativeSessionId: persisted,
           formatVersion: 1,
         }),
-        permissionModeId: "default",
+        permissionModeId: harnessPermissionModeIdSchema.parse("default"),
       });
       if (!resumed.ok) throw Error(resumed.error.message);
       expect(configure).not.toHaveBeenCalled();
