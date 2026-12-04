@@ -25,6 +25,9 @@ vi.mock("../src/native-history.js", () => ({
     revision: JSON.stringify(history.turns),
     turns: structuredClone(history.turns),
   }),
+  cursorNativeStoreExists: () => true,
+  readCursorAcpOnlyTurns: () => [],
+  writeCursorAcpOnlyTurns: () => {},
 }));
 const select = (
   id: string,

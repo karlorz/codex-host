@@ -9,6 +9,9 @@ import { CursorTransport } from "../src/transport.js";
 const native = vi.hoisted(() => ({ turns: [] as Array<{ id: string; text: string }> }));
 vi.mock("../src/native-history.js", () => ({
   readCursorNativeTurns: () => structuredClone(native.turns),
+  cursorNativeStoreExists: () => true,
+  readCursorAcpOnlyTurns: () => [],
+  writeCursorAcpOnlyTurns: () => {},
 }));
 const parent = nativeSessionRefSchema.parse({
   harnessId: "cursor-cli",

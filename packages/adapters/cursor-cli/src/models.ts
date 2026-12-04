@@ -1,8 +1,13 @@
 import {
   harnessModelRefSchema,
   harnessPermissionModeCatalogSchema,
+  harnessPermissionModeIdSchema,
 } from "@codexhost/shared-contracts";
-import type { HarnessModelCatalog, HarnessSessionCapabilities } from "@codexhost/harness-adapter";
+import type {
+  HarnessModelCatalog,
+  HarnessPermissionModeCatalog,
+  HarnessSessionCapabilities,
+} from "@codexhost/harness-adapter";
 import type { CursorSessionInfo, CursorNativeModel } from "./transport.js";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk";
 import { cursorThinking, cursorThinkingState, isCursorThinkingOption } from "./thinking.js";
@@ -51,6 +56,71 @@ export const CURSOR_MODES = harnessPermissionModeCatalogSchema.parse({
     },
   ],
 });
+
+const GROK_ACP_MODES = harnessPermissionModeCatalogSchema.parse({
+  defaultModeId: "default",
+  modes: [
+    {
+      id: "default",
+      label: "Default",
+      description: "Native ACP default session mode",
+    },
+    {
+      id: "plan",
+      label: "Plan",
+      description: "Native ACP plan session mode",
+    },
+  ],
+});
+
+function parsedPermissionModeId(value: string) {
+  const parsed = harnessPermissionModeIdSchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** True when this ACP session uses native session modes, not Cursor CLI `agent`/`ask`. */
+export function cursorUsesNativeSessionModes(info: CursorSessionInfo): boolean {
+  return cursorModes(info) !== CURSOR_MODES;
+}
+
+/** Live catalog: ACP `modes`, else Grok default/plan, else Cursor CLI. */
+export function cursorModes(info: CursorSessionInfo): HarnessPermissionModeCatalog {
+  const available = (info.modes?.availableModes ?? []).flatMap((mode) => {
+    const id = parsedPermissionModeId(mode.id);
+    return id
+      ? [
+          {
+            id,
+            label: mode.name,
+            ...(mode.description ? { description: mode.description } : {}),
+          },
+        ]
+      : [];
+  });
+  const currentMode = info.modes?.currentModeId;
+  if (available.length) {
+    const current = available.some((mode) => mode.id === currentMode)
+      ? currentMode
+      : available[0]?.id;
+    if (current)
+      return harnessPermissionModeCatalogSchema.parse({ modes: available, defaultModeId: current });
+  }
+  if (GROK_ACP_MODES.modes.some((mode) => mode.id === currentMode) && currentMode)
+    return harnessPermissionModeCatalogSchema.parse({
+      ...GROK_ACP_MODES,
+      defaultModeId: currentMode,
+    });
+  return CURSOR_MODES;
+}
+
+export function cursorCurrentPermissionModeId(info: CursorSessionInfo) {
+  return harnessPermissionModeIdSchema.parse(
+    info.configOptions?.find((option) => option.id === "mode")?.currentValue ??
+      info.modes?.currentModeId ??
+      CURSOR_MODES.defaultModeId,
+  );
+}
+
 export const cursorModelRef = (nativeId: string) =>
   harnessModelRefSchema.parse({ id: `cursor.${Buffer.from(nativeId).toString("base64url")}` });
 export function cursorModels(info: CursorSessionInfo) {

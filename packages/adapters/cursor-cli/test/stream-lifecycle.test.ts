@@ -7,13 +7,30 @@ import { hostTurnIdSchema } from "@codexhost/shared-contracts";
 import { CursorSession } from "../src/adapter.js";
 import { CursorTransport } from "../src/transport.js";
 
-const native = vi.hoisted(() => ({ turns: [] as Array<{ id: string; text: string }> }));
+const native = vi.hoisted(() => ({
+  turns: [] as Array<{ id: string; text: string }>,
+  storeExists: true,
+  acpOnly: new Map<
+    string,
+    Array<{ id: string; text: string; assistantText?: string; itemId?: string }>
+  >(),
+}));
 vi.mock("../src/native-history.js", () => ({
   readCursorNativeTurns: () => structuredClone(native.turns),
   readCursorNativeHistory: () => ({
     revision: JSON.stringify(native.turns),
     turns: structuredClone(native.turns),
   }),
+  cursorNativeStoreExists: () => native.storeExists,
+  readCursorAcpOnlyTurns: (sessionId: string) =>
+    structuredClone(native.acpOnly.get(sessionId) ?? []),
+  writeCursorAcpOnlyTurns: (
+    sessionId: string,
+    _environment: NodeJS.ProcessEnv,
+    turns: Array<{ id: string; text: string; assistantText?: string; itemId?: string }>,
+  ) => {
+    native.acpOnly.set(sessionId, structuredClone(turns));
+  },
 }));
 const error = "\n\nError: RetriableError: WritableIterable is closed";
 const sessions: CursorSession[] = [];
@@ -85,6 +102,8 @@ afterEach(async () => {
   await Promise.all(drains.splice(0));
   vi.restoreAllMocks();
   native.turns = [];
+  native.storeExists = true;
+  native.acpOnly.clear();
 });
 
 describe("Cursor streamed teardown lifecycle", () => {
@@ -210,5 +229,50 @@ describe("Cursor streamed teardown lifecycle", () => {
     });
     await f.session.execute(start());
     expect(await terminal(f)).toMatchObject({ event: { outcome: { status: "failed" } } });
+  });
+
+  it("accepts ACP success when the Cursor native store is absent", async () => {
+    native.storeExists = false;
+    const f = fixture();
+    vi.spyOn(f.transport, "prompt").mockImplementation(async (_text, callbacks) => {
+      callbacks.update(f.message("PONG"));
+      callbacks.update(f.message(error));
+      return { stopReason: "end_turn" };
+    });
+    await f.session.execute(start());
+    expect(await terminal(f)).toMatchObject({
+      event: {
+        outcome: { status: "succeeded" },
+        nativeTurnRef: {
+          harnessId: "cursor-cli",
+          nativeSessionId: f.transport.sessionId,
+          nativeTurnKey: start().turnId,
+        },
+      },
+    });
+    expect(JSON.stringify(f.output)).not.toContain("WritableIterable");
+    expect(native.acpOnly.get(f.transport.sessionId)).toEqual([
+      expect.objectContaining({
+        id: start().turnId,
+        text: "hello",
+        assistantText: "PONG",
+      }),
+    ]);
+    expect(await f.session.readSnapshot()).toMatchObject({
+      ok: true,
+      value: {
+        turns: [
+          {
+            nativeTurnRef: {
+              harnessId: "cursor-cli",
+              nativeSessionId: f.transport.sessionId,
+              nativeTurnKey: start().turnId,
+            },
+            items: [{ item: { type: "agentMessage", text: "PONG" } }],
+            outcome: { status: "succeeded" },
+          },
+        ],
+      },
+    });
   });
 });

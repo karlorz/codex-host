@@ -20,6 +20,7 @@ import {
   type HarnessSessionState,
   type HostCommand,
   type HostThreadSnapshot,
+  type HostTurnSnapshot,
   type InspectHarnessInput,
   type OpenSessionInput,
   type ForkSessionInput,
@@ -43,15 +44,17 @@ import {
 import {
   harnessIdSchema,
   harnessPermissionModeIdSchema,
-  nativeTurnRefSchema,
+  hostItemIdSchema,
 } from "@codexhost/shared-contracts";
 import {
   cursorCapabilities,
-  CURSOR_MODES,
   cursorCatalog,
   cursorConfiguredModelRef,
+  cursorCurrentPermissionModeId,
+  cursorModes,
   cursorModelSelection,
   cursorModels,
+  cursorUsesNativeSessionModes,
 } from "./models.js";
 import {
   CursorTransport,
@@ -59,9 +62,13 @@ import {
   type CursorTransportOptions,
 } from "./transport.js";
 import {
+  cursorNativeStoreExists,
   cursorSameWorkspace,
+  readCursorAcpOnlyTurns,
   readCursorNativeTurns,
   readCursorNativeHistory,
+  writeCursorAcpOnlyTurns,
+  type CursorAcpOnlyTurn,
   type CursorNativeTurn,
 } from "./native-history.js";
 import { CursorTurnOutput, cursorSnapshot } from "./projection.js";
@@ -73,7 +80,11 @@ import {
   cursorSessionCatalog,
 } from "./slash-commands.js";
 import { CursorInteractions } from "./interactions.js";
-import { cursorExecutionPolicy, cursorNativeSessionRef } from "./session-ref.js";
+import {
+  cursorExecutionPolicy,
+  cursorNativeSessionRef,
+  cursorNativeTurnRef,
+} from "./session-ref.js";
 import { cursorTurnsStartWith, forkCursorSession, validateCursorFork } from "./fork.js";
 import { cursorForkAvailable, cursorCheckpoint } from "./fork-support.js";
 import { type CursorSubagents, cursorTaskAddress } from "./subagents.js";
@@ -153,7 +164,37 @@ export class CursorAdapter implements HarnessAdapter {
     string,
     { pending: boolean; result: Promise<HarnessInspection> }
   >();
+  /** Grok 2.0.7 holds GROK_HOME for one stdio child. Inspect and open must not overlap. */
+  #stdioBusy = false;
+  #liveStdioSession: CursorSession | undefined;
   #closed = false;
+  #tryAcquireStdio(): boolean {
+    if (this.#stdioBusy) return false;
+    this.#stdioBusy = true;
+    return true;
+  }
+  #releaseStdio() {
+    this.#stdioBusy = false;
+  }
+  #stdioBusyError() {
+    const id = this.#liveStdioSession?.initialState.nativeRef?.nativeSessionId;
+    return rejected(
+      "sessionBusy",
+      id
+        ? `Grok ACP is busy with session ${id}; close that cursor-cli thread or continue there`
+        : "Grok ACP is already starting a session; close that cursor-cli thread or retry",
+    );
+  }
+  #busyInspection(): HarnessInspection {
+    return {
+      status: "unavailable",
+      error: {
+        code: "unavailable",
+        message: "Grok ACP is busy; retry inspect after the live session is ready",
+        retryable: true,
+      },
+    };
+  }
   readonly sessionImport: CursorSessionImport;
   constructor(readonly options: CursorAdapterOptions = {}) {
     this.sessionImport = new CursorSessionImport(options.environment ?? process.env);
@@ -170,6 +211,19 @@ export class CursorAdapter implements HarnessAdapter {
       ...(this.options.timeoutMs ? { timeoutMs: this.options.timeoutMs } : {}),
     };
   }
+  #inspectionFromLiveSession(cwd: string): HarnessInspection | undefined {
+    const sessions = [...this.#sessions];
+    const match =
+      sessions.find((session) => path.resolve(session.transport.options.cwd) === cwd) ??
+      sessions[0];
+    if (!match) return;
+    return {
+      status: "ready",
+      catalog: cursorCatalog(match.info),
+      capabilities: cursorCapabilities(match.info),
+      permissionModes: cursorModes(match.info),
+    };
+  }
   async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
     if (this.#closed)
       return {
@@ -177,26 +231,41 @@ export class CursorAdapter implements HarnessAdapter {
         error: { code: "unavailable", message: "Cursor adapter is closed", retryable: false },
       };
     const cwd = path.resolve(input.cwd ?? process.cwd());
+    // A live ACP session already holds the catalog. A second inspect transport
+    // (Desktop picker / availability refresh, often without the Thread cwd)
+    // starts another `cursor-agent acp` and Grok 2.0.7 fails that lock, which
+    // the Composer then shows as "Models unavailable".
+    const live = this.#inspectionFromLiveSession(cwd);
+    if (live) return live;
+    if (this.#stdioBusy) return this.#busyInspection();
     const cached = this.#inspections.get(cwd);
     if (cached && (cached.pending || !input.refresh)) return cached.result;
     const result = (async (): Promise<HarnessInspection> => {
-      const transport = new CursorTransport(this.transportOptions(cwd));
+      if (!this.#tryAcquireStdio()) {
+        this.#inspections.delete(cwd);
+        return this.#busyInspection();
+      }
       try {
-        const info = await transport.open();
-        return {
-          status: "ready",
-          catalog: cursorCatalog(info),
-          capabilities: cursorCapabilities(info),
-          permissionModes: CURSOR_MODES,
-        };
-      } catch (error) {
-        const failure = cursorError(error);
-        return {
-          status: failure.code === "notInstalled" ? "notInstalled" : "unavailable",
-          error: failure,
-        };
+        const transport = new CursorTransport(this.transportOptions(cwd));
+        try {
+          const info = await transport.open();
+          return {
+            status: "ready",
+            catalog: cursorCatalog(info),
+            capabilities: cursorCapabilities(info),
+            permissionModes: cursorModes(info),
+          };
+        } catch (error) {
+          const failure = cursorError(error);
+          return {
+            status: failure.code === "notInstalled" ? "notInstalled" : "unavailable",
+            error: failure,
+          };
+        } finally {
+          await transport.close();
+        }
       } finally {
-        await transport.close();
+        this.#releaseStdio();
       }
     })();
     // Keep results, including failures, until explicit refresh or Adapter shutdown.
@@ -253,76 +322,126 @@ export class CursorAdapter implements HarnessAdapter {
       ...this.transportOptions(input.cwd, input.environment),
       executionPolicy,
     };
-    const transport = prepared ?? new CursorTransport(options);
-    try {
-      const before =
-        input.kind === "resume"
-          ? readCursorNativeHistory(
-              input.nativeRef.nativeSessionId,
-              options.cwd,
-              options.environment,
+    let transport = prepared ?? new CursorTransport(options);
+    let session: CursorSession | undefined;
+    const held = !prepared;
+    const run = async (): Promise<HarnessResult<HarnessSession>> => {
+      let acquired = false;
+      if (held) {
+        const live = this.#liveStdioSession;
+        if (live) {
+          const liveId = live.initialState.nativeRef?.nativeSessionId;
+          if (input.kind === "resume" && liveId && input.nativeRef.nativeSessionId === liveId)
+            return { ok: true, value: live };
+          // An idle cursor-cli thread still held GROK_HOME, so Desktop New chat
+          // stayed on "Could not start this chat". Close the idle child first.
+          if (!live.stdioIdle()) return this.#stdioBusyError();
+          await live.close();
+        }
+        if (!this.#tryAcquireStdio()) return this.#stdioBusyError();
+        acquired = true;
+      }
+      try {
+        const acpOnlyResume =
+          input.kind === "resume" &&
+          !cursorNativeStoreExists(input.nativeRef.nativeSessionId, options.environment);
+        const before =
+          input.kind === "resume" && !acpOnlyResume
+            ? readCursorNativeHistory(
+                input.nativeRef.nativeSessionId,
+                options.cwd,
+                options.environment,
+              )
+            : undefined;
+        let info: CursorSessionInfo;
+        if (acpOnlyResume) {
+          // Grok 2.0.7 ACP cannot load a Cursor session UUID. A load attempt
+          // starts a stdio child and then fails, and a second newSession hits
+          // the GROK_HOME lock. Always create a fresh ACP session.
+          info = await transport.open();
+        } else {
+          info = await transport.open(
+            input.kind === "resume" ? input.nativeRef.nativeSessionId : undefined,
+          );
+        }
+        let loadedSnapshot: CursorLoadedSnapshot | undefined;
+        if (input.kind === "resume" && !acpOnlyResume) {
+          const native = readCursorNativeHistory(
+            transport.sessionId,
+            options.cwd,
+            options.environment,
+          );
+          const snapshot = cursorSnapshot(transport.sessionId, native.turns, transport.replay);
+          if (
+            input.knownTurnRefs?.some(
+              (ref) =>
+                ref.harnessId !== this.harnessId ||
+                ref.nativeSessionId !== transport.sessionId ||
+                !native.turns.some((turn) => turn.id === ref.nativeTurnKey),
             )
-          : undefined;
-      const info = await transport.open(
-        input.kind === "resume" ? input.nativeRef.nativeSessionId : undefined,
-      );
-      let loadedSnapshot: CursorLoadedSnapshot | undefined;
-      if (input.kind === "resume") {
-        const native = readCursorNativeHistory(
-          transport.sessionId,
-          options.cwd,
-          options.environment,
-        );
-        const snapshot = cursorSnapshot(transport.sessionId, native.turns, transport.replay);
-        if (
-          input.knownTurnRefs?.some(
-            (ref) =>
-              ref.harnessId !== this.harnessId ||
-              ref.nativeSessionId !== transport.sessionId ||
-              !native.turns.some((turn) => turn.id === ref.nativeTurnKey),
           )
+            throw new Error("Saved Cursor turn identity no longer exists in native history");
+          if (native.revision && before?.revision === native.revision)
+            loadedSnapshot = { revision: native.revision, snapshot };
+        }
+        session = new CursorSession(
+          transport,
+          info,
+          () => {
+            this.#sessions.delete(session!);
+            if (this.#liveStdioSession === session) {
+              this.#liveStdioSession = undefined;
+              this.#releaseStdio();
+            }
+          },
+          input.kind === "create" || acpOnlyResume,
+          loadedSnapshot,
+          input.kind === "resume" ? input.nativeRef.nativeSessionId : undefined,
+        );
+        this.#sessions.add(session);
+        const restoreOrThrow = async (
+          selected: { ok: true } | { ok: false; error: { message: string } },
+        ) => {
+          if (!selected.ok && !acpOnlyResume) throw new Error(selected.error.message);
+        };
+        if (input.model)
+          await restoreOrThrow(await session.execute({ type: "model.select", model: input.model }));
+        if (input.thinkingOptionId)
+          await restoreOrThrow(
+            await session.execute({
+              type: "thinking.select",
+              thinkingOptionId: input.thinkingOptionId,
+            }),
+          );
+        if (
+          input.permissionModeId &&
+          cursorModes(info).modes.some((mode) => mode.id === input.permissionModeId)
         )
-          throw new Error("Saved Cursor turn identity no longer exists in native history");
-        if (native.revision && before?.revision === native.revision)
-          loadedSnapshot = { revision: native.revision, snapshot };
+          await restoreOrThrow(
+            await session.execute({
+              type: "permissionMode.select",
+              permissionModeId: input.permissionModeId,
+            }),
+          );
+        if (this.#closed) {
+          await session.close();
+          return rejected("invalidState", "Cursor adapter closed during session startup");
+        }
+        const acpOnly =
+          acpOnlyResume || !cursorNativeStoreExists(transport.sessionId, options.environment);
+        if (held && acpOnly) this.#liveStdioSession = session;
+        return { ok: true, value: session };
+      } catch (error) {
+        await session?.close();
+        if (!session) await transport.close();
+        return { ok: false, error: cursorError(error) };
+      } finally {
+        // Do not compare live === session: both are undefined on a failed open,
+        // which would skip release and leave GROK_HOME locked forever.
+        if (acquired && !this.#liveStdioSession) this.#releaseStdio();
       }
-      const session = new CursorSession(
-        transport,
-        info,
-        () => {
-          this.#sessions.delete(session);
-        },
-        input.kind === "create",
-        loadedSnapshot,
-      );
-      if (input.model) {
-        const selected = await session.execute({ type: "model.select", model: input.model });
-        if (!selected.ok) throw new Error(selected.error.message);
-      }
-      if (input.thinkingOptionId) {
-        const selected = await session.execute({
-          type: "thinking.select",
-          thinkingOptionId: input.thinkingOptionId,
-        });
-        if (!selected.ok) throw new Error(selected.error.message);
-      }
-      if (input.permissionModeId) {
-        const selected = await session.execute({
-          type: "permissionMode.select",
-          permissionModeId: input.permissionModeId,
-        });
-        if (!selected.ok) throw new Error(selected.error.message);
-      }
-      if (this.#closed) {
-        await session.close();
-        return rejected("invalidState", "Cursor adapter closed during session startup");
-      }
-      this.#sessions.add(session);
-      return { ok: true, value: session };
-    } catch (error) {
-      await transport.close();
-      return { ok: false, error: cursorError(error) };
-    }
+    };
+    return run();
   }
   async #fork(
     input: ForkSessionInput | RollbackLastTurnSessionInput,
@@ -471,6 +590,8 @@ export class CursorAdapter implements HarnessAdapter {
     for (const controller of this.#forks.keys()) controller.abort();
     await Promise.allSettled([importing, ...this.#forks.values()]);
     await Promise.allSettled([...this.#sessions].map((session) => session.close()));
+    this.#liveStdioSession = undefined;
+    this.#stdioBusy = false;
     await Promise.allSettled(
       [...this.#inspections.values()].map((inspection) => inspection.result),
     );
@@ -518,11 +639,16 @@ export class CursorSession implements HarnessSession {
   #configuring = false;
   #closed = false;
   #fresh: boolean;
+  #nativeSessionId: string;
+  #acpOnlyTurns: CursorAcpOnlyTurn[];
   #snapshot: CursorLoadedSnapshot | undefined;
   #subagentOutput: CursorSubagents | undefined;
   /** A Turn is running and no configuration change is in flight. */
   turnRunningForFork(): boolean {
     return !this.#closed && !this.#configuring && this.#active !== undefined;
+  }
+  stdioIdle(): boolean {
+    return this.#closed || (!this.#active && !this.#configuring);
   }
   lockForFork(): (() => void) | undefined {
     if (this.#closed || this.#active || this.#configuring) return;
@@ -544,9 +670,15 @@ export class CursorSession implements HarnessSession {
     readonly onClose: () => void,
     created = true,
     loadedSnapshot?: CursorLoadedSnapshot,
+    persistedSessionId?: string,
   ) {
     this.info = structuredClone(info);
     this.#fresh = created;
+    this.#nativeSessionId = persistedSessionId ?? transport.sessionId;
+    this.#acpOnlyTurns = readCursorAcpOnlyTurns(
+      this.#nativeSessionId,
+      transport.options.environment,
+    );
     this.#snapshot = loadedSnapshot;
     this.#executionPolicy = transport.options.executionPolicy ?? "default";
     this.#interactions = new CursorInteractions(
@@ -556,23 +688,72 @@ export class CursorSession implements HarnessSession {
         : undefined,
     );
     this.initialState = {
-      nativeRef: cursorNativeSessionRef(transport.sessionId, this.#executionPolicy),
+      nativeRef: cursorNativeSessionRef(this.#nativeSessionId, this.#executionPolicy),
       effectiveModel: cursorConfiguredModelRef(cursorModels(info).current, info.configOptions),
       ...cursorThinkingState(info),
-      effectivePermissionModeId: harnessPermissionModeIdSchema.parse(
-        info.configOptions?.find((option) => option.id === "mode")?.currentValue ??
-          info.modes?.currentModeId ??
-          "agent",
-      ),
+      effectivePermissionModeId: cursorCurrentPermissionModeId(info),
     };
   }
   #native(allowMissing = false) {
-    return readCursorNativeTurns(
+    const missing = !cursorNativeStoreExists(
       this.transport.sessionId,
-      this.transport.options.cwd,
       this.transport.options.environment,
-      allowMissing,
     );
+    try {
+      return readCursorNativeTurns(
+        this.transport.sessionId,
+        this.transport.options.cwd,
+        this.transport.options.environment,
+        allowMissing || missing,
+      );
+    } catch (error) {
+      if (allowMissing || missing) return [];
+      throw error;
+    }
+  }
+  #acpOnlyNativeStore() {
+    return !cursorNativeStoreExists(this.transport.sessionId, this.transport.options.environment);
+  }
+  #acpOnlySnapshotTurns(): HostTurnSnapshot[] {
+    return this.#acpOnlyTurns.map((turn) => ({
+      nativeTurnRef: cursorNativeTurnRef(this.#nativeSessionId, turn.id),
+      input: [{ type: "text", text: turn.text }],
+      items: turn.assistantText
+        ? [
+            {
+              item: {
+                type: "agentMessage",
+                itemId: hostItemIdSchema.parse(turn.itemId ?? `cursor-${turn.id}-1`),
+                text: turn.assistantText,
+              },
+              outcome: { status: "succeeded" },
+            },
+          ]
+        : [],
+      outcome: turn.assistantText
+        ? { status: "succeeded" }
+        : {
+            status: "unknown",
+            reason: "ACP-only history does not expose the terminal stop reason",
+          },
+    }));
+  }
+  #recordAcpOnlyTurn(command: TurnStartCommand, output: CursorTurnOutput) {
+    const assistant = output.visibleAgentMessage();
+    this.#acpOnlyTurns.push({
+      id: command.turnId,
+      text: command.input.map((part) => part.text).join("\n"),
+      ...(assistant ? { assistantText: assistant.text, itemId: assistant.itemId } : {}),
+    });
+    try {
+      writeCursorAcpOnlyTurns(
+        this.#nativeSessionId,
+        this.transport.options.environment,
+        this.#acpOnlyTurns,
+      );
+    } catch {
+      // Live identity still holds in memory; resume may lose it if disk write failed.
+    }
   }
   /** Bound to unattended full access only; Cursor itself keeps enforcing its team policy. */
   #refuseUnattendedApproval(): Promise<void> {
@@ -603,15 +784,25 @@ export class CursorSession implements HarnessSession {
     this.#configuring = true;
     let replay: CursorTransport | undefined;
     try {
+      const acpOnly = this.#acpOnlyNativeStore();
+      if (acpOnly)
+        return {
+          ok: true,
+          value: {
+            turns: this.#acpOnlySnapshotTurns(),
+            state: structuredClone(this.initialState),
+          },
+        };
+      const allowMissing = this.#fresh;
       const history = () =>
         readCursorNativeHistory(
           this.transport.sessionId,
           this.transport.options.cwd,
           this.transport.options.environment,
-          this.#fresh,
+          allowMissing,
         );
       const before = history();
-      if (before.turns.length === 0 && this.#fresh)
+      if (before.turns.length === 0 && allowMissing)
         return { ok: true, value: { turns: [], state: structuredClone(this.initialState) } };
       if (!this.#snapshot || !before.revision || this.#snapshot.revision !== before.revision) {
         replay = new CursorTransport({
@@ -701,7 +892,7 @@ export class CursorSession implements HarnessSession {
         return rejected("invalidRequest", "Cursor requires nonempty text input");
       let before: CursorNativeTurn[];
       try {
-        before = this.#native(this.#fresh);
+        before = this.#acpOnlyNativeStore() ? [] : this.#native(this.#fresh);
       } catch (error) {
         return { ok: false, error: cursorError(error) };
       }
@@ -725,8 +916,26 @@ export class CursorSession implements HarnessSession {
       } else if (command.type === "model.select") {
         selections = cursorModelSelection(this.info, command.model.id);
       } else {
-        if (!CURSOR_MODES.modes.some((mode) => mode.id === command.permissionModeId))
+        const catalog = cursorModes(this.info);
+        if (!catalog.modes.some((mode) => mode.id === command.permissionModeId))
           return rejected("invalidRequest", "Unknown Cursor execution mode");
+        if (cursorCurrentPermissionModeId(this.info) === command.permissionModeId) {
+          this.initialState.effectivePermissionModeId = command.permissionModeId;
+          return { ok: true, value: { completed: true } };
+        }
+        if (cursorUsesNativeSessionModes(this.info)) {
+          await this.transport.setMode(command.permissionModeId);
+          this.info.modes = {
+            currentModeId: command.permissionModeId,
+            availableModes: this.info.modes?.availableModes ?? [],
+          };
+          this.initialState.effectivePermissionModeId = command.permissionModeId;
+          this.#channel.emit({
+            kind: "event",
+            event: { type: "session.state.changed", state: structuredClone(this.initialState) },
+          });
+          return { ok: true, value: { completed: true } };
+        }
         selections = [["mode", command.permissionModeId]];
       }
       for (const [configId, value] of selections) {
@@ -789,7 +998,7 @@ export class CursorSession implements HarnessSession {
       status: "failed",
       error: { code: "nativeFailure", message: "Cursor turn failed", retryable: false },
     };
-    let nativeTurnRef: ReturnType<typeof nativeTurnRefSchema.parse> | undefined;
+    let nativeTurnRef: ReturnType<typeof cursorNativeTurnRef> | undefined;
     try {
       const result = await this.transport.prompt(
         command.input.map((part) => part.text).join("\n"),
@@ -850,7 +1059,8 @@ export class CursorSession implements HarnessSession {
         },
       };
     try {
-      const after = this.#native(this.#fresh);
+      const acpOnly = this.#acpOnlyNativeStore();
+      const after = acpOnly ? [] : this.#native(this.#fresh);
       const added = after.filter((turn) => !before.some((old) => old.id === turn.id));
       const administrative =
         command.input
@@ -860,6 +1070,12 @@ export class CursorSession implements HarnessSession {
           .toLowerCase() === "/copy-request-id";
       if (administrative && JSON.stringify(before) === JSON.stringify(after)) {
         // This native command returns a local message without persisting a user Turn.
+      } else if (acpOnly && outcome.status === "succeeded" && output.hasVisibleAssistantText()) {
+        // Grok 2.0.7 ACP and Cursor CLI without Cursor.app never write store.db.
+        // Live success still requires visible assistant text; Fork/rewind stay off.
+        nativeTurnRef = cursorNativeTurnRef(this.#nativeSessionId, command.turnId);
+        this.#recordAcpOnlyTurn(command, output);
+        this.#fresh = false;
       } else {
         // Cursor appends its own user records when a background task finishes; those are not
         // the echo of this prompt and must not make the prompt's identity ambiguous.
@@ -873,12 +1089,7 @@ export class CursorSession implements HarnessSession {
           own.text !== command.input.map((part) => part.text).join("\n")
         )
           throw new Error("Cursor terminal has no unique, verified native turn identity");
-        nativeTurnRef = nativeTurnRefSchema.parse({
-          harnessId: "cursor-cli",
-          nativeSessionId: this.transport.sessionId,
-          nativeTurnKey: own.id,
-          formatVersion: 1,
-        });
+        nativeTurnRef = cursorNativeTurnRef(this.#nativeSessionId, own.id);
         this.#fresh = false;
         const ownIndex = after.findIndex((turn) => turn.id === own.id);
         if (

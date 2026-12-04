@@ -234,6 +234,11 @@ export class CursorTransport {
     );
   }
 
+  async setMode(modeId: string) {
+    if (!this.#connection) throw new Error("Cursor session is not open");
+    return this.#bounded(this.#connection.setSessionMode({ sessionId: this.sessionId, modeId }));
+  }
+
   async prompt(text: string, callbacks: CursorCallbacks) {
     if (!this.#connection || this.#closed || this.#callbacks)
       throw new Error("Cursor session is closed or busy");

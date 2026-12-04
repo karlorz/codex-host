@@ -23,6 +23,7 @@ vi.mock("../src/native-history.js", async (original) => ({
   }),
   readCursorNativeTurns: (sessionId: string) =>
     structuredClone(sessionId === targetId ? (native.target ?? native.turns) : native.turns),
+  cursorNativeStoreExists: () => true,
 }));
 vi.mock("../src/fork.js", async (original) => ({
   ...(await original<typeof Fork>()),

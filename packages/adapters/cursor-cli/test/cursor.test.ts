@@ -10,13 +10,18 @@ import {
 import type { HarnessOutput } from "@codexhost/harness-adapter";
 import { CursorAdapter, CursorSession } from "../src/adapter.js";
 import { CursorTransport, type CursorCallbacks } from "../src/transport.js";
-import { cursorModelRef, cursorCatalog, cursorNativeModel } from "../src/models.js";
+import { cursorModelRef, cursorCatalog, cursorModes, cursorNativeModel } from "../src/models.js";
 import { CursorInteractions } from "../src/interactions.js";
 import { cursorSnapshot } from "../src/projection.js";
 import * as forkSupport from "../src/fork-support.js";
 
 const native = vi.hoisted(() => ({
   turns: [] as Array<{ id: string; text: string; notification?: true; rewindRoot?: string }>,
+  storeExists: true,
+  acpOnly: new Map<
+    string,
+    Array<{ id: string; text: string; assistantText?: string; itemId?: string }>
+  >(),
 }));
 vi.mock("../src/native-history.js", () => ({
   readCursorNativeTurns: () => structuredClone(native.turns),
@@ -24,6 +29,16 @@ vi.mock("../src/native-history.js", () => ({
     revision: JSON.stringify(native.turns),
     turns: structuredClone(native.turns),
   }),
+  cursorNativeStoreExists: () => native.storeExists,
+  readCursorAcpOnlyTurns: (sessionId: string) =>
+    structuredClone(native.acpOnly.get(sessionId) ?? []),
+  writeCursorAcpOnlyTurns: (
+    sessionId: string,
+    _environment: NodeJS.ProcessEnv,
+    turns: Array<{ id: string; text: string; assistantText?: string; itemId?: string }>,
+  ) => {
+    native.acpOnly.set(sessionId, structuredClone(turns));
+  },
 }));
 const info = {
   sessionId: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
@@ -36,6 +51,16 @@ const info = {
       options: [{ value: "model[effort=high]", name: "Model" }],
     },
   ],
+};
+const grokInfo = {
+  ...info,
+  modes: {
+    currentModeId: "default",
+    availableModes: [
+      { id: "default", name: "Default" },
+      { id: "plan", name: "Plan" },
+    ],
+  },
 };
 const turnId = hostTurnIdSchema.parse("turn-one");
 const start = {
@@ -75,6 +100,7 @@ class FakeTransport extends CursorTransport {
       ],
     };
   }
+  override async setMode(_modeId: string) {}
 }
 function session(executionPolicy?: "unattended-full-access") {
   const transport = new FakeTransport({
@@ -92,6 +118,8 @@ function session(executionPolicy?: "unattended-full-access") {
 afterEach(() => {
   vi.restoreAllMocks();
   native.turns = [];
+  native.storeExists = true;
+  native.acpOnly.clear();
 });
 
 describe("Cursor native configuration", () => {
@@ -189,6 +217,169 @@ describe("Cursor native configuration", () => {
     expect(() => cursorNativeModel(info, "unknown")).toThrow();
     expect(cursorCatalog(info).thinkingOptions).toEqual([]);
   });
+  it("reuses a live session catalog instead of opening a second ACP inspect", async () => {
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = info.sessionId;
+      return info;
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const opened = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      expect(opened.ok).toBe(true);
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(await adapter.inspect({ cwd: "/tmp/host-process-cwd" })).toMatchObject({
+        status: "ready",
+      });
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(await adapter.inspect({ cwd: "/tmp/host-process-cwd", refresh: true })).toMatchObject({
+        status: "ready",
+      });
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("does not start a second ACP inspect while a session is opening", async () => {
+    native.storeExists = false;
+    let release = () => {};
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let firstOpen = true;
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      if (firstOpen) {
+        firstOpen = false;
+        await blocked;
+      }
+      this.sessionId = info.sessionId;
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const created = adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      await vi.waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+      const second = await adapter.open({ kind: "create", cwd: "/tmp/cursor-second-session" });
+      expect(second).toMatchObject({ ok: false, error: { code: "sessionBusy" } });
+      const inspected = await adapter.inspect({ cwd: "/tmp/host-process-cwd" });
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(inspected).toMatchObject({
+        status: "unavailable",
+        error: { retryable: true },
+      });
+      release();
+      expect((await created).ok).toBe(true);
+      expect(await adapter.inspect({ cwd: "/tmp/host-process-cwd" })).toMatchObject({
+        status: "ready",
+      });
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("releases stdio after a failed ACP open so the next create can run", async () => {
+    native.storeExists = false;
+    const open = vi
+      .spyOn(CursorTransport.prototype, "open")
+      .mockRejectedValueOnce(new Error("ACP child failed"));
+    open.mockImplementation(async function (this: CursorTransport) {
+      this.sessionId = info.sessionId;
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const first = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      expect(first).toMatchObject({ ok: false });
+      const second = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      expect(second.ok).toBe(true);
+      expect(open).toHaveBeenCalledTimes(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("closes an idle ACP session so a second create can start", async () => {
+    native.storeExists = false;
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = info.sessionId;
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const first = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      expect(first.ok).toBe(true);
+      const second = await adapter.open({ kind: "create", cwd: "/tmp/cursor-second-session" });
+      expect(second.ok).toBe(true);
+      expect(open).toHaveBeenCalledTimes(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("rejects a second ACP create while a Grok stdio turn is running", async () => {
+    native.storeExists = false;
+    const gate = Promise.withResolvers<{ stopReason: "end_turn" }>();
+    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = info.sessionId;
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "prompt").mockImplementation(() => gate.promise);
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const first = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      expect(first.ok).toBe(true);
+      if (!first.ok) throw new Error(first.error.message);
+      expect(await first.value.execute(start)).toMatchObject({ ok: true });
+      const second = await adapter.open({ kind: "create", cwd: "/tmp/cursor-second-session" });
+      expect(second).toMatchObject({
+        ok: false,
+        error: { code: "sessionBusy" },
+      });
+      if (!second.ok) expect(second.error.message).toContain(info.sessionId);
+    } finally {
+      gate.resolve({ stopReason: "end_turn" });
+      await adapter.close();
+    }
+  });
+  it("reuses the live ACP-only session instead of opening a second stdio child", async () => {
+    native.storeExists = false;
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = info.sessionId;
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const first = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
+      expect(first.ok).toBe(true);
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-live-session",
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "cursor-cli",
+          nativeSessionId: info.sessionId,
+          formatVersion: 1,
+        }),
+      });
+      expect(resumed.ok).toBe(true);
+      if (first.ok && resumed.ok) expect(resumed.value).toBe(first.value);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+    }
+  });
   it("caches failed inspection without expiry and retries only on explicit refresh", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(0);
     const open = vi
@@ -204,6 +395,102 @@ describe("Cursor native configuration", () => {
     await adapter.inspect({ refresh: true });
     expect(open).toHaveBeenCalledTimes(2);
     await adapter.close();
+  });
+  it("falls back to Cursor CLI modes when ACP does not advertise session modes", () => {
+    expect(cursorModes(info).defaultModeId).toBe("agent");
+    expect(cursorModes(info).modes.map((mode) => mode.id)).toEqual(["agent", "plan", "ask"]);
+    expect(
+      cursorModes({
+        ...info,
+        modes: { currentModeId: "default", availableModes: [] },
+      }).defaultModeId,
+    ).toBe("default");
+  });
+  it("inspect advertises native ACP default when the session reports it", async () => {
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = grokInfo.sessionId;
+      return structuredClone(grokInfo);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      expect(await adapter.inspect({ cwd: "/tmp/cursor-grok-modes", refresh: true })).toMatchObject(
+        {
+          status: "ready",
+          permissionModes: {
+            defaultModeId: "default",
+            modes: [{ id: "default" }, { id: "plan" }],
+          },
+        },
+      );
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("live inspect reuses native ACP default instead of Cursor agent/ask", async () => {
+    native.storeExists = false;
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = grokInfo.sessionId;
+      return structuredClone(grokInfo);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const created = await adapter.open({ kind: "create", cwd: "/tmp/cursor-grok-live" });
+      expect(created.ok).toBe(true);
+      expect(await adapter.inspect({ cwd: "/tmp/host-process-cwd" })).toMatchObject({
+        status: "ready",
+        permissionModes: { defaultModeId: "default" },
+      });
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("treats current native ACP default as a no-op and uses session/set_mode for plan", async () => {
+    const transport = new FakeTransport({ cwd: process.cwd(), environment: {} });
+    const session = new CursorSession(transport, grokInfo, () => {});
+    const done = (async () => {
+      for await (const _item of session.outputs) {
+        /* drain */
+      }
+    })();
+    const configure = vi.spyOn(transport, "configure");
+    const setMode = vi.spyOn(transport, "setMode");
+    try {
+      expect(session.initialState.effectivePermissionModeId).toBe("default");
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: harnessPermissionModeIdSchema.parse("default"),
+        }),
+      ).toMatchObject({ ok: true });
+      expect(configure).not.toHaveBeenCalled();
+      expect(setMode).not.toHaveBeenCalled();
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: harnessPermissionModeIdSchema.parse("plan"),
+        }),
+      ).toMatchObject({ ok: true });
+      expect(setMode).toHaveBeenCalledWith("plan");
+      expect(configure).not.toHaveBeenCalled();
+      expect(session.initialState.effectivePermissionModeId).toBe("plan");
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: harnessPermissionModeIdSchema.parse("agent"),
+        }),
+      ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+    } finally {
+      await session.close();
+      await done;
+    }
   });
   it("does not claim unconfirmed mode selection", async () => {
     const f = session();
@@ -483,6 +770,175 @@ describe("Cursor execution policy", () => {
       if (!resumed.ok) throw Error(resumed.error.message);
       if (!(resumed.value instanceof CursorSession)) throw Error("Unexpected Session");
       expect(resumed.value.transport.options.executionPolicy).toBe("default");
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("resumes ACP-only threads without store.db and keeps the Host session id", async () => {
+    native.storeExists = false;
+    const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const live = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+      sessionId?: string,
+    ) {
+      if (sessionId) throw new Error("ACP session is gone");
+      this.sessionId = live;
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "cursor-cli",
+          nativeSessionId: persisted,
+          formatVersion: 1,
+        }),
+        permissionModeId: "default",
+      });
+      if (!resumed.ok) throw Error(resumed.error.message);
+      expect(open.mock.calls.every((call) => call[0] === undefined)).toBe(true);
+      expect(resumed.value.initialState.nativeRef?.nativeSessionId).toBe(persisted);
+      expect(await resumed.value.readSnapshot()).toMatchObject({
+        ok: true,
+        value: { turns: [] },
+      });
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("resumes Host default against native ACP modes without rewriting agent", async () => {
+    native.storeExists = false;
+    const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const configure = vi.spyOn(CursorTransport.prototype, "configure");
+    const setMode = vi.spyOn(CursorTransport.prototype, "setMode").mockResolvedValue();
+    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+      return structuredClone(grokInfo);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "cursor-cli",
+          nativeSessionId: persisted,
+          formatVersion: 1,
+        }),
+        permissionModeId: "default",
+      });
+      if (!resumed.ok) throw Error(resumed.error.message);
+      expect(configure).not.toHaveBeenCalled();
+      expect(setMode).not.toHaveBeenCalled();
+      expect(resumed.value.initialState.effectivePermissionModeId).toBe("default");
+      expect(cursorModes(grokInfo).modes.some((mode) => mode.id === "default")).toBe(true);
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("resumes ACP-only snapshot turns so Host refresh cannot wipe mappings", async () => {
+    native.storeExists = false;
+    const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    native.acpOnly.set(persisted, [{ id: "turn-one", text: "pong" }]);
+    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "cursor-cli",
+          nativeSessionId: persisted,
+          formatVersion: 1,
+        }),
+      });
+      if (!resumed.ok) throw Error(resumed.error.message);
+      expect(await resumed.value.readSnapshot()).toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            {
+              nativeTurnRef: {
+                nativeSessionId: persisted,
+                nativeTurnKey: "turn-one",
+              },
+              input: [{ type: "text", text: "pong" }],
+            },
+          ],
+        },
+      });
+    } finally {
+      await adapter.close();
+    }
+  });
+  it("restores ACP-only assistant items from the sidecar", async () => {
+    native.storeExists = false;
+    const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    native.acpOnly.set(persisted, [
+      {
+        id: "turn-one",
+        text: "test from home, reply pong",
+        assistantText: "pong",
+        itemId: "cursor-turn-one-1",
+      },
+    ]);
+    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+      return structuredClone(info);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "cursor-cli",
+          nativeSessionId: persisted,
+          formatVersion: 1,
+        }),
+      });
+      if (!resumed.ok) throw Error(resumed.error.message);
+      expect(await resumed.value.readSnapshot()).toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            {
+              nativeTurnRef: {
+                nativeSessionId: persisted,
+                nativeTurnKey: "turn-one",
+              },
+              input: [{ type: "text", text: "test from home, reply pong" }],
+              items: [
+                {
+                  item: {
+                    type: "agentMessage",
+                    itemId: "cursor-turn-one-1",
+                    text: "pong",
+                  },
+                  outcome: { status: "succeeded" },
+                },
+              ],
+              outcome: { status: "succeeded" },
+            },
+          ],
+        },
+      });
     } finally {
       await adapter.close();
     }

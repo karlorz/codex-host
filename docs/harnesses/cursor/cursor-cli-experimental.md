@@ -107,6 +107,25 @@ are not established by this compatibility rule.
 Missing/ambiguous history is an error; generated UUIDs, array positions and text
 hashes are never used as native turn keys. The adapter keeps no shadow transcript.
 
+When Cursor never wrote `store.db` (no Cursor.app, empty `acp-sessions`, or
+`cursor-agent acp` mapped to Grok 2.0.7 `agent stdio`), a live Turn may still
+succeed from ACP: nonempty visible assistant text and `end_turn`. The Host Turn
+id is recorded as the native turn key so the terminal is not `unavailable`.
+Those keys are also written under `~/.cursor/codexhost-acp-only/` so a later
+empty `readSnapshot` cannot make Host `alignSnapshot` wipe `turnMappings`.
+Fork and rewind stay off until a real Cursor store exists. A Cursor store that
+is present but unmatched still fails closed.
+Inspect and Desktop catalog refresh reuse a live ACP session instead of
+opening a second `cursor-agent acp`. Grok 2.0.7 holds GROK_HOME for that child
+until that Session has an active Turn. A second create while a Turn is running
+fails immediately with `sessionBusy`. An idle ACP session is closed so Desktop
+New chat can start. Inspect
+during an in-flight open does not start another child. A second Grok stdio
+lock is what the Composer reports as Models unavailable after a successful Turn.
+Resume without `store.db` starts a new ACP session (Grok cannot `loadSession` a
+Cursor UUID) and keeps the Host `nativeSessionId`, so follow-up Turns persist
+after Desktop/Host restart.
+
 The real Windows restart smoke demonstrates that completed turn IDs remain equal
 after the adapter process is replaced, and a follow-up retains earlier context.
 This does not establish compatibility with other Cursor versions, compacted

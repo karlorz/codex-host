@@ -69,6 +69,7 @@ export class CursorTurnOutput {
   #hold = "";
   #writableIterableClosed = false;
   #visibleAssistantText = false;
+  #agentMessage: { itemId: string; text: string } | undefined;
   constructor(
     readonly turnId: HostTurnId,
     readonly emit: (event: HostEvent) => void,
@@ -95,6 +96,12 @@ export class CursorTurnOutput {
       this.#visibleAssistantText ||
       takeCursorWritableIterableClosed(this.#hold).visible.trim().length > 0
     );
+  }
+  visibleAgentMessage(): { itemId: string; text: string } | undefined {
+    if (this.#agentMessage) return this.#agentMessage;
+    if (this.#text?.type === "agentMessage" && this.#text.text.trim())
+      return { itemId: this.#text.itemId, text: this.#text.text };
+    return undefined;
   }
   #flushHold(): void {
     if (!this.#hold) return;
@@ -125,6 +132,8 @@ export class CursorTurnOutput {
     });
   }
   #finishText(outcome: HostItemOutcome = { status: "succeeded" }) {
+    if (this.#text?.type === "agentMessage" && this.#text.text.trim())
+      this.#agentMessage = { itemId: this.#text.itemId, text: this.#text.text };
     if (this.#text)
       this.emit({
         type: "item.completed",

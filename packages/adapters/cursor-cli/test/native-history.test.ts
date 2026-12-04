@@ -6,8 +6,11 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cursorCliApprovalModeIsUnrestricted,
+  cursorNativeStoreExists,
   protobufBytes,
+  readCursorAcpOnlyTurns,
   readCursorNativeTurns,
+  writeCursorAcpOnlyTurns,
 } from "../src/native-history.js";
 
 const temporary: string[] = [];
@@ -129,6 +132,39 @@ describe("Cursor read-only native identity", () => {
     const f = fixture();
     expect(() => readCursorNativeTurns(randomUUID(), f.home, { HOME: f.home })).toThrow();
     expect(readCursorNativeTurns(randomUUID(), f.home, { HOME: f.home }, true)).toEqual([]);
+  });
+  it("reports whether Cursor wrote a native store.db", () => {
+    const f = fixture();
+    expect(cursorNativeStoreExists(f.sessionId, { HOME: f.home })).toBe(true);
+    expect(cursorNativeStoreExists(randomUUID(), { HOME: f.home })).toBe(false);
+    expect(cursorNativeStoreExists("../../outside", { HOME: f.home })).toBe(false);
+  });
+  it("round-trips ACP-only turns next to the Cursor config directory", () => {
+    const f = fixture();
+    expect(readCursorAcpOnlyTurns(f.sessionId, { HOME: f.home })).toEqual([]);
+    writeCursorAcpOnlyTurns(f.sessionId, { HOME: f.home }, [{ id: "turn-one", text: "pong" }]);
+    expect(readCursorAcpOnlyTurns(f.sessionId, { HOME: f.home })).toEqual([
+      { id: "turn-one", text: "pong" },
+    ]);
+    writeCursorAcpOnlyTurns(f.sessionId, { HOME: f.home }, [
+      {
+        id: "turn-two",
+        text: "test from home, reply pong",
+        assistantText: "pong",
+        itemId: "cursor-turn-two-1",
+      },
+    ]);
+    expect(readCursorAcpOnlyTurns(f.sessionId, { HOME: f.home })).toEqual([
+      {
+        id: "turn-two",
+        text: "test from home, reply pong",
+        assistantText: "pong",
+        itemId: "cursor-turn-two-1",
+      },
+    ]);
+    expect(
+      existsSync(path.join(f.home, ".cursor", "codexhost-acp-only", `${f.sessionId}.json`)),
+    ).toBe(true);
   });
   it.each([{ bytes: [0x80] }, { bytes: [0x0a, 20, 1] }, { bytes: [0x0b, 0] }, { bytes: [0] }])(
     "rejects malformed protobuf $bytes",

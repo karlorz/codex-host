@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -56,6 +56,19 @@ export function cursorSessionDirectory(sessionId: string, environment: NodeJS.Pr
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(sessionId))
     throw new Error("Unsupported Cursor native session ID");
   return path.join(cursorConfigDirectory(environment), "acp-sessions", sessionId);
+}
+
+/** True when Cursor CLI wrote a native `store.db` for this ACP session.
+ * Grok 2.0.7 `agent stdio` (via `cursor-agent acp`) and machines without Cursor.app have none. */
+export function cursorNativeStoreExists(
+  sessionId: string,
+  environment: NodeJS.ProcessEnv,
+): boolean {
+  try {
+    return existsSync(path.join(cursorSessionDirectory(sessionId, environment), "store.db"));
+  } catch {
+    return false;
+  }
 }
 
 /** The interactive CLI records process.cwd(), which carries the on-disk case of every path
@@ -181,6 +194,65 @@ export function readCursorNativeHistory(
   } finally {
     db.close();
   }
+}
+
+export interface CursorAcpOnlyTurn {
+  id: string;
+  text: string;
+  assistantText?: string;
+  itemId?: string;
+}
+
+function acpOnlyHistoryFile(sessionId: string, environment: NodeJS.ProcessEnv): string {
+  return path.join(cursorConfigDirectory(environment), "codexhost-acp-only", `${sessionId}.json`);
+}
+
+/** Durable ACP-only turn keys so Host alignSnapshot does not wipe mappings on empty read. */
+export function readCursorAcpOnlyTurns(
+  sessionId: string,
+  environment: NodeJS.ProcessEnv,
+): CursorAcpOnlyTurn[] {
+  try {
+    cursorSessionDirectory(sessionId, environment);
+    const filename = acpOnlyHistoryFile(sessionId, environment);
+    if (!existsSync(filename)) return [];
+    const raw: unknown = JSON.parse(readFileSync(filename, "utf8"));
+    if (!raw || typeof raw !== "object" || !Array.isArray((raw as { turns?: unknown }).turns))
+      return [];
+    const turns: CursorAcpOnlyTurn[] = [];
+    for (const item of (raw as { turns: unknown[] }).turns) {
+      if (!item || typeof item !== "object") continue;
+      const id = (item as { id?: unknown }).id;
+      const text = (item as { text?: unknown }).text;
+      if (typeof id !== "string" || !id.trim() || typeof text !== "string") continue;
+      const assistantText = (item as { assistantText?: unknown }).assistantText;
+      const itemId = (item as { itemId?: unknown }).itemId;
+      turns.push({
+        id,
+        text,
+        ...(typeof assistantText === "string" && assistantText.trim() ? { assistantText } : {}),
+        ...(typeof itemId === "string" && itemId.trim() ? { itemId } : {}),
+      });
+    }
+    return turns;
+  } catch {
+    return [];
+  }
+}
+
+export function writeCursorAcpOnlyTurns(
+  sessionId: string,
+  environment: NodeJS.ProcessEnv,
+  turns: readonly CursorAcpOnlyTurn[],
+): void {
+  cursorSessionDirectory(sessionId, environment);
+  const filename = acpOnlyHistoryFile(sessionId, environment);
+  mkdirSync(path.dirname(filename), { recursive: true });
+  writeFileSync(
+    filename,
+    `${JSON.stringify({ version: 1, nativeSessionId: sessionId, turns })}\n`,
+    "utf8",
+  );
 }
 
 /** Keep turn-only callers independent of snapshot cache revisions. */
