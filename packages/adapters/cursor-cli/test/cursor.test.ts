@@ -1042,6 +1042,7 @@ describe("Cursor execution policy", () => {
         permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
       });
       if (!resumed.ok) throw Error(resumed.error.message);
+      if (!(resumed.value instanceof CursorSession)) throw Error("Unexpected Session");
       expect(configure).not.toHaveBeenCalled();
       expect(setMode).not.toHaveBeenCalled();
       expect(resumed.value.initialState.effectivePermissionModeId).toBe("always-approve");
