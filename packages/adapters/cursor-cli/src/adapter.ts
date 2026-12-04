@@ -322,7 +322,7 @@ export class CursorAdapter implements HarnessAdapter {
       ...this.transportOptions(input.cwd, input.environment),
       executionPolicy,
     };
-    let transport = prepared ?? new CursorTransport(options);
+    const transport = prepared ?? new CursorTransport(options);
     let session: CursorSession | undefined;
     const held = !prepared;
     const run = async (): Promise<HarnessResult<HarnessSession>> => {
@@ -388,8 +388,10 @@ export class CursorAdapter implements HarnessAdapter {
           transport,
           info,
           () => {
-            this.#sessions.delete(session!);
-            if (this.#liveStdioSession === session) {
+            const opened = session;
+            if (!opened) return;
+            this.#sessions.delete(opened);
+            if (this.#liveStdioSession === opened) {
               this.#liveStdioSession = undefined;
               this.#releaseStdio();
             }

@@ -100,7 +100,9 @@ class FakeTransport extends CursorTransport {
       ],
     };
   }
-  override async setMode(_modeId: string) {}
+  override async setMode(modeId: string) {
+    void modeId;
+  }
 }
 function session(executionPolicy?: "unattended-full-access") {
   const transport = new FakeTransport({
@@ -456,9 +458,7 @@ describe("Cursor native configuration", () => {
     const transport = new FakeTransport({ cwd: process.cwd(), environment: {} });
     const session = new CursorSession(transport, grokInfo, () => {});
     const done = (async () => {
-      for await (const _item of session.outputs) {
-        /* drain */
-      }
+      for await (const item of session.outputs) void item;
     })();
     const configure = vi.spyOn(transport, "configure");
     const setMode = vi.spyOn(transport, "setMode");
