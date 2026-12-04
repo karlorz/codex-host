@@ -10,7 +10,17 @@ import {
 import type { HarnessOutput } from "@codexhost/harness-adapter";
 import { CursorAdapter, CursorSession } from "../src/adapter.js";
 import { CursorTransport, type CursorCallbacks } from "../src/transport.js";
-import { cursorModelRef, cursorCatalog, cursorModes, cursorNativeModel } from "../src/models.js";
+import {
+  cursorModelRef,
+  cursorCatalog,
+  cursorModes,
+  cursorNativeModel,
+  cursorHostPermissionModes,
+  cursorCurrentPermissionModeId,
+  cursorUsesNativeSessionModes,
+  CURSOR_MODES,
+  HOST_RUN_EVERYTHING_MODE_ID,
+} from "../src/models.js";
 import { CursorInteractions } from "../src/interactions.js";
 import { cursorSnapshot } from "../src/projection.js";
 import * as forkSupport from "../src/fork-support.js";
@@ -18,6 +28,7 @@ import * as forkSupport from "../src/fork-support.js";
 const native = vi.hoisted(() => ({
   turns: [] as Array<{ id: string; text: string; notification?: true; rewindRoot?: string }>,
   storeExists: true,
+  unrestricted: false,
   acpOnly: new Map<
     string,
     Array<{ id: string; text: string; assistantText?: string; itemId?: string }>
@@ -30,6 +41,7 @@ vi.mock("../src/native-history.js", () => ({
     turns: structuredClone(native.turns),
   }),
   cursorNativeStoreExists: () => native.storeExists,
+  cursorCliApprovalModeIsUnrestricted: () => native.unrestricted,
   readCursorAcpOnlyTurns: (sessionId: string) =>
     structuredClone(native.acpOnly.get(sessionId) ?? []),
   writeCursorAcpOnlyTurns: (
@@ -105,11 +117,15 @@ class FakeTransport extends CursorTransport {
     return {};
   }
 }
-function session(executionPolicy?: "unattended-full-access") {
+function session(
+  executionPolicy?: "unattended-full-access",
+  options?: { hostRunEverything?: boolean },
+) {
   const transport = new FakeTransport({
     cwd: process.cwd(),
     environment: {},
     ...(executionPolicy ? { executionPolicy } : {}),
+    ...(options?.hostRunEverything ? { hostRunEverything: true } : {}),
   });
   const session = new CursorSession(transport, info, () => {});
   const output: HarnessOutput[] = [];
@@ -122,6 +138,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   native.turns = [];
   native.storeExists = true;
+  native.unrestricted = false;
   native.acpOnly.clear();
 });
 
@@ -400,14 +417,38 @@ describe("Cursor native configuration", () => {
     await adapter.close();
   });
   it("falls back to Cursor CLI modes when ACP does not advertise session modes", () => {
+    expect(cursorModes(info)).toBe(CURSOR_MODES);
+    expect(cursorUsesNativeSessionModes(info)).toBe(false);
     expect(cursorModes(info).defaultModeId).toBe("agent");
     expect(cursorModes(info).modes.map((mode) => mode.id)).toEqual(["agent", "plan", "ask"]);
+    expect(cursorHostPermissionModes(info).modes.map((mode) => mode.id)).toEqual([
+      "agent",
+      "plan",
+      "ask",
+      "always-approve",
+    ]);
     expect(
       cursorModes({
         ...info,
         modes: { currentModeId: "default", availableModes: [] },
       }).defaultModeId,
     ).toBe("default");
+    expect(cursorUsesNativeSessionModes(grokInfo)).toBe(true);
+    expect(cursorHostPermissionModes(grokInfo, { unrestricted: true }).defaultModeId).toBe(
+      "always-approve",
+    );
+    expect(
+      cursorHostPermissionModes(grokInfo, {
+        unrestricted: true,
+        effectiveHostModeId: harnessPermissionModeIdSchema.parse("plan"),
+      }).defaultModeId,
+    ).toBe("plan");
+    expect(
+      cursorHostPermissionModes(
+        { ...grokInfo, modes: { ...grokInfo.modes, currentModeId: "plan" } },
+        { unrestricted: true, effectiveHostModeId: HOST_RUN_EVERYTHING_MODE_ID },
+      ).defaultModeId,
+    ).toBe("plan");
   });
   it("inspect advertises native ACP default when the session reports it", async () => {
     const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
@@ -424,7 +465,7 @@ describe("Cursor native configuration", () => {
           status: "ready",
           permissionModes: {
             defaultModeId: "default",
-            modes: [{ id: "default" }, { id: "plan" }],
+            modes: [{ id: "default" }, { id: "plan" }, { id: "always-approve", dangerous: true }],
           },
         },
       );
@@ -446,10 +487,17 @@ describe("Cursor native configuration", () => {
     try {
       const created = await adapter.open({ kind: "create", cwd: "/tmp/cursor-grok-live" });
       expect(created.ok).toBe(true);
-      expect(await adapter.inspect({ cwd: "/tmp/host-process-cwd" })).toMatchObject({
+      const inspected = await adapter.inspect({ cwd: "/tmp/host-process-cwd" });
+      expect(inspected).toMatchObject({
         status: "ready",
         permissionModes: { defaultModeId: "default" },
       });
+      if (inspected.status === "ready")
+        expect(inspected.permissionModes?.modes.map((mode) => mode.id)).toEqual([
+          "default",
+          "plan",
+          "always-approve",
+        ]);
       expect(open).toHaveBeenCalledTimes(1);
     } finally {
       await adapter.close();
@@ -488,6 +536,131 @@ describe("Cursor native configuration", () => {
           permissionModeId: harnessPermissionModeIdSchema.parse("agent"),
         }),
       ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+    } finally {
+      await session.close();
+      await done;
+    }
+  });
+  it("selects Host Run everything without setMode and emits Host state", async () => {
+    const transport = new FakeTransport({ cwd: process.cwd(), environment: {} });
+    const session = new CursorSession(transport, structuredClone(grokInfo), () => {});
+    const output: HarnessOutput[] = [];
+    const done = (async () => {
+      for await (const item of session.outputs) output.push(item);
+    })();
+    const setMode = vi.spyOn(transport, "setMode");
+    const configure = vi.spyOn(transport, "configure");
+    try {
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(setMode).not.toHaveBeenCalled();
+      expect(configure).not.toHaveBeenCalled();
+      expect(session.initialState.effectivePermissionModeId).toBe("always-approve");
+      expect(output).toContainEqual(
+        expect.objectContaining({
+          event: expect.objectContaining({
+            type: "session.state.changed",
+            state: expect.objectContaining({ effectivePermissionModeId: "always-approve" }),
+          }),
+        }),
+      );
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: harnessPermissionModeIdSchema.parse("default"),
+        }),
+      ).toMatchObject({ ok: true });
+      expect(setMode).not.toHaveBeenCalled();
+      expect(session.initialState.effectivePermissionModeId).toBe("default");
+    } finally {
+      await session.close();
+      await done;
+    }
+  });
+  it("moves native plan to default before Host Run everything", async () => {
+    const transport = new FakeTransport({ cwd: process.cwd(), environment: {} });
+    const session = new CursorSession(
+      transport,
+      {
+        ...structuredClone(grokInfo),
+        modes: { ...grokInfo.modes, currentModeId: "plan" },
+      },
+      () => {},
+    );
+    const done = (async () => {
+      for await (const item of session.outputs) void item;
+    })();
+    const setMode = vi.spyOn(transport, "setMode");
+    try {
+      expect(session.initialState.effectivePermissionModeId).toBe("plan");
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(setMode).toHaveBeenCalledWith("default");
+      expect(session.initialState.effectivePermissionModeId).toBe("always-approve");
+      expect(cursorCurrentPermissionModeId(session.info)).toBe("default");
+    } finally {
+      await session.close();
+      await done;
+    }
+  });
+  it("keeps the previous Host selection when leaving plan for Run everything fails", async () => {
+    const transport = new FakeTransport({ cwd: process.cwd(), environment: {} });
+    const session = new CursorSession(
+      transport,
+      {
+        ...structuredClone(grokInfo),
+        modes: { ...grokInfo.modes, currentModeId: "plan" },
+      },
+      () => {},
+    );
+    const done = (async () => {
+      for await (const item of session.outputs) void item;
+    })();
+    vi.spyOn(transport, "setMode").mockRejectedValue(new Error("ACP set_mode failed"));
+    try {
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+        }),
+      ).toMatchObject({ ok: false });
+      expect(session.initialState.effectivePermissionModeId).toBe("plan");
+    } finally {
+      await session.close();
+      await done;
+    }
+  });
+  it("preserves Host Run everything across model selection", async () => {
+    const transport = new FakeTransport({ cwd: process.cwd(), environment: {} });
+    const session = new CursorSession(transport, structuredClone(info), () => {});
+    const done = (async () => {
+      for await (const item of session.outputs) void item;
+    })();
+    const currentModel = session.info.configOptions?.find((option) => option.id === "model");
+    if (!currentModel) throw new Error("Missing model");
+    currentModel.currentValue = "model[effort=low]";
+    try {
+      expect(
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+        }),
+      ).toMatchObject({ ok: true });
+      expect(
+        await session.execute({
+          type: "model.select",
+          model: cursorModelRef("model[effort=high]"),
+        }),
+      ).toMatchObject({ ok: true });
+      expect(session.initialState.effectivePermissionModeId).toBe("always-approve");
     } finally {
       await session.close();
       await done;
@@ -844,6 +1017,39 @@ describe("Cursor execution policy", () => {
       await adapter.close();
     }
   });
+  it("restores persisted Host Run everything without setMode", async () => {
+    native.storeExists = false;
+    const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const configure = vi.spyOn(CursorTransport.prototype, "configure");
+    const setMode = vi.spyOn(CursorTransport.prototype, "setMode").mockResolvedValue({});
+    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+      this: CursorTransport,
+    ) {
+      this.sessionId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+      return structuredClone(grokInfo);
+    });
+    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const adapter = new CursorAdapter();
+    try {
+      const resumed = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "cursor-cli",
+          nativeSessionId: persisted,
+          formatVersion: 1,
+        }),
+        permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+      });
+      if (!resumed.ok) throw Error(resumed.error.message);
+      expect(configure).not.toHaveBeenCalled();
+      expect(setMode).not.toHaveBeenCalled();
+      expect(resumed.value.initialState.effectivePermissionModeId).toBe("always-approve");
+      expect(resumed.value.transport.options.hostRunEverything).toBe(true);
+    } finally {
+      await adapter.close();
+    }
+  });
   it("resumes ACP-only snapshot turns so Host refresh cannot wipe mappings", async () => {
     native.storeExists = false;
     const persisted = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
@@ -1109,6 +1315,128 @@ describe("Cursor execution policy", () => {
     await f.session.close();
     await f.done;
   });
+  it("auto-selects allow_always without a Host approval card when Run everything is selected", async () => {
+    const f = session();
+    expect(
+      await f.session.execute({
+        type: "permissionMode.select",
+        permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+      }),
+    ).toMatchObject({ ok: true });
+    const answers: unknown[] = [];
+    f.transport.action = async (text, callbacks) => {
+      answers.push(
+        await callbacks.permission({
+          sessionId: info.sessionId,
+          toolCall: { toolCallId: "shell-1", title: "Synthetic shell" },
+          options: [
+            { kind: "allow_always", optionId: "allow-always", name: "Always" },
+            { kind: "allow_once", optionId: "allow", name: "Allow" },
+          ],
+        }),
+      );
+      native.turns.push({ id: randomUUID(), text });
+      return { stopReason: "end_turn" };
+    };
+    await f.session.execute(start);
+    await vi.waitFor(() =>
+      expect(f.output.some((x) => x.kind === "event" && x.event.type === "turn.completed")).toBe(
+        true,
+      ),
+    );
+    expect(answers).toEqual([{ outcome: { outcome: "selected", optionId: "allow-always" } }]);
+    expect(f.output.some((x) => x.kind === "interaction")).toBe(false);
+    await f.session.close();
+    await f.done;
+  });
+  it("fails a Run everything Turn that offers no allow option", async () => {
+    const f = session();
+    const cancel = vi.spyOn(f.transport, "cancel");
+    expect(
+      await f.session.execute({
+        type: "permissionMode.select",
+        permissionModeId: HOST_RUN_EVERYTHING_MODE_ID,
+      }),
+    ).toMatchObject({ ok: true });
+    const answers: unknown[] = [];
+    f.transport.action = async (text, callbacks) => {
+      answers.push(
+        await callbacks.permission({
+          sessionId: info.sessionId,
+          toolCall: { toolCallId: "shell-1", title: "Synthetic shell" },
+          options: [{ kind: "reject_once", optionId: "reject-once", name: "Reject" }],
+        }),
+      );
+      native.turns.push({ id: randomUUID(), text });
+      return { stopReason: "end_turn" };
+    };
+    await f.session.execute(start);
+    await vi.waitFor(() =>
+      expect(f.output.some((x) => x.kind === "event" && x.event.type === "turn.completed")).toBe(
+        true,
+      ),
+    );
+    expect(answers).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(cancel).toHaveBeenCalled();
+    expect(f.output.some((x) => x.kind === "interaction")).toBe(false);
+    expect(f.output).toContainEqual(
+      expect.objectContaining({
+        event: expect.objectContaining({
+          type: "turn.completed",
+          outcome: {
+            status: "failed",
+            error: {
+              code: "nativeFailure",
+              message: "Cursor requested approval without an allow option during Run everything",
+              retryable: false,
+            },
+          },
+        }),
+      }),
+    );
+    await f.session.close();
+    await f.done;
+  });
+  it("keeps unattended refusal ahead of Host Run everything auto-allow", async () => {
+    const f = session("unattended-full-access", { hostRunEverything: true });
+    const answers: unknown[] = [];
+    f.transport.action = async (text, callbacks) => {
+      answers.push(
+        await callbacks.permission({
+          sessionId: info.sessionId,
+          toolCall: { toolCallId: "shell-1", title: "Synthetic shell" },
+          options: [{ kind: "allow_once", optionId: "allow", name: "Allow" }],
+        }),
+      );
+      native.turns.push({ id: randomUUID(), text });
+      return { stopReason: "end_turn" };
+    };
+    await f.session.execute(start);
+    await vi.waitFor(() =>
+      expect(f.output.some((x) => x.kind === "event" && x.event.type === "turn.completed")).toBe(
+        true,
+      ),
+    );
+    expect(answers).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(f.output.some((x) => x.kind === "interaction")).toBe(false);
+    expect(f.output).toContainEqual(
+      expect.objectContaining({
+        event: expect.objectContaining({
+          type: "turn.completed",
+          outcome: {
+            status: "failed",
+            error: {
+              code: "nativeFailure",
+              message: "Cursor requested approval during unattended full access",
+              retryable: false,
+            },
+          },
+        }),
+      }),
+    );
+    await f.session.close();
+    await f.done;
+  });
 });
 
 describe("Cursor interactions", () => {
@@ -1137,6 +1465,37 @@ describe("Cursor interactions", () => {
     expect(interactions.respond(command).ok).toBe(true);
     expect(interactions.respond(command).ok).toBe(false);
     expect(await waiting).toEqual({ outcome: { outcome: "selected", optionId: "reject-once" } });
+  });
+  it("auto-selects allow_once when allow_always is absent and emits no Host card", async () => {
+    const outputs: HarnessOutput[] = [];
+    const interactions = new CursorInteractions(
+      (x) => outputs.push(x),
+      undefined,
+      () => true,
+    );
+    await expect(
+      interactions.permission(turnId, {
+        sessionId: info.sessionId,
+        toolCall: { toolCallId: "p", title: "shell" },
+        options: [
+          { kind: "reject_once", optionId: "reject-once", name: "Reject" },
+          { kind: "allow_once", optionId: "allow", name: "Allow" },
+        ],
+      }),
+    ).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+    expect(outputs).toEqual([]);
+  });
+  it("does not auto-answer plans under Host Run everything", async () => {
+    const outputs: HarnessOutput[] = [];
+    const interactions = new CursorInteractions(
+      (x) => outputs.push(x),
+      undefined,
+      () => true,
+    );
+    const plan = interactions.extension(turnId, "cursor/create_plan", { plan: "Do a thing" });
+    expect(outputs.filter((x) => x.kind === "interaction")).toHaveLength(1);
+    interactions.cancel();
+    expect(await plan).toEqual({ outcome: { outcome: "cancelled" } });
   });
   it("requires an explicit response for plans and questions, and cancels both on close", async () => {
     const outputs: HarnessOutput[] = [];

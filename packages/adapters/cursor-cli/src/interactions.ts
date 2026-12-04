@@ -24,6 +24,10 @@ export class CursorInteractions {
     /** Unattended full access has no approval channel, so approvals are cancelled and the Turn fails
      * instead of waiting for a decision, choosing an option, or reporting success. */
     readonly refuseUnattendedApproval?: () => Promise<void>,
+    /** Host Run everything: auto-select an offered allow option without a Host approval card. */
+    readonly autoAllowNativeToolApprovals?: () => boolean,
+    /** Auto-allow had no allow_always/allow_once option; cancel and fail the Turn. */
+    readonly refuseMissingAllowOption?: () => Promise<void>,
   ) {}
   #ask(interaction: HostInteraction): Promise<HostInteractionResponse | undefined> {
     return new Promise((resolve) => {
@@ -38,6 +42,16 @@ export class CursorInteractions {
     if (this.refuseUnattendedApproval) {
       await this.refuseUnattendedApproval();
       return { outcome: { outcome: "cancelled" } };
+    }
+    if (this.autoAllowNativeToolApprovals?.()) {
+      const selected =
+        request.options.find((option) => option.kind === "allow_always") ??
+        request.options.find((option) => option.kind === "allow_once");
+      if (!selected) {
+        await this.refuseMissingAllowOption?.();
+        return { outcome: { outcome: "cancelled" } };
+      }
+      return { outcome: { outcome: "selected", optionId: selected.optionId } };
     }
     const response = await this.#ask({
       type: "approval",

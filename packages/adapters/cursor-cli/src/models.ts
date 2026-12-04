@@ -2,6 +2,7 @@ import {
   harnessModelRefSchema,
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
+  harnessPermissionModeSchema,
 } from "@codexhost/shared-contracts";
 import type {
   HarnessModelCatalog,
@@ -73,6 +74,16 @@ const GROK_ACP_MODES = harnessPermissionModeCatalogSchema.parse({
   ],
 });
 
+/** Host-owned interactive tool-approval choice. Never an ACP session mode. */
+export const HOST_RUN_EVERYTHING_MODE_ID = harnessPermissionModeIdSchema.parse("always-approve");
+export const HOST_RUN_EVERYTHING_MODE = harnessPermissionModeSchema.parse({
+  id: HOST_RUN_EVERYTHING_MODE_ID,
+  label: "Run everything",
+  description:
+    "Auto-allow native tool approvals in this Host session. Does not change ACP session mode.",
+  dangerous: true,
+});
+
 function parsedPermissionModeId(value: string) {
   const parsed = harnessPermissionModeIdSchema.safeParse(value);
   return parsed.success ? parsed.data : undefined;
@@ -81,6 +92,47 @@ function parsedPermissionModeId(value: string) {
 /** True when this ACP session uses native session modes, not Cursor CLI `agent`/`ask`. */
 export function cursorUsesNativeSessionModes(info: CursorSessionInfo): boolean {
   return cursorModes(info) !== CURSOR_MODES;
+}
+
+export function cursorNativeModeIsWritable(modeId: string): boolean {
+  return modeId !== "plan" && modeId !== "ask";
+}
+
+/** Native mode to enter before Host Run everything: ACP `default`, else Cursor `agent`. */
+export function cursorRunnableNativeModeId(info: CursorSessionInfo): string {
+  const native = cursorModes(info);
+  if (cursorUsesNativeSessionModes(info) && native.modes.some((mode) => mode.id === "default"))
+    return "default";
+  if (native.modes.some((mode) => mode.id === "agent")) return "agent";
+  return (
+    native.modes.find((mode) => cursorNativeModeIsWritable(mode.id))?.id ?? native.defaultModeId
+  );
+}
+
+/**
+ * Host Permissions catalog. Native `cursorModes` identity stays untouched so routing
+ * still detects Cursor CLI vs ACP. Host `always-approve` is appended once unless native
+ * already owns that id.
+ */
+export function cursorHostPermissionModes(
+  info: CursorSessionInfo,
+  options: { effectiveHostModeId?: string; unrestricted?: boolean } = {},
+): HarnessPermissionModeCatalog {
+  const native = cursorModes(info);
+  const nativeOwnsHostId = native.modes.some((mode) => mode.id === HOST_RUN_EVERYTHING_MODE_ID);
+  const modes = nativeOwnsHostId ? native.modes : [...native.modes, HOST_RUN_EVERYTHING_MODE];
+  const nativeCurrent = cursorCurrentPermissionModeId(info);
+  const writable = cursorNativeModeIsWritable(nativeCurrent);
+  const preferred = options.effectiveHostModeId;
+  const defaultModeId =
+    preferred &&
+    modes.some((mode) => mode.id === preferred) &&
+    !(preferred === HOST_RUN_EVERYTHING_MODE_ID && !writable)
+      ? preferred
+      : !nativeOwnsHostId && options.unrestricted && writable
+        ? HOST_RUN_EVERYTHING_MODE_ID
+        : native.defaultModeId;
+  return harnessPermissionModeCatalogSchema.parse({ modes, defaultModeId });
 }
 
 /** Live catalog: ACP `modes`, else Grok default/plan, else Cursor CLI. */

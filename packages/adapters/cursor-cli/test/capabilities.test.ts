@@ -26,6 +26,7 @@ vi.mock("../src/native-history.js", () => ({
     turns: structuredClone(history.turns),
   }),
   cursorNativeStoreExists: () => true,
+  cursorCliApprovalModeIsUnrestricted: () => false,
   readCursorAcpOnlyTurns: () => [],
   writeCursorAcpOnlyTurns: () => {},
 }));

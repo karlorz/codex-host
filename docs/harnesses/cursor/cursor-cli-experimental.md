@@ -48,16 +48,23 @@ integration. [CLI ACP](https://cursor.com/docs/cli/acp) is the selected interfac
   and CLI from Cursor's native shell, using the Host-provided environment.
 - Native Agent, Plan and Ask configuration, confirmed by the ACP response before
   changing Host state. These are execution modes, not fabricated approval levels.
+  Host Permissions also offers adapter-owned **Run everything** (`always-approve`,
+  `dangerous: true`). That id is never sent to ACP `session/set_mode` or Cursor
+  `configure(mode)`. Saved explicit native choices win over a new catalog default;
+  unrestricted `cli-config.json` is only an initial fallback while native mode is
+  writable (`default`/`agent`, not `plan`/`ask`).
 - Delegated `unattended-full-access` through the native `--force` Run Everything
   request, recorded in the Native Session Ref locator and reused by resume and by
   derived Fork/rollback Sessions. ACP still confirms no effective policy, so a Turn
   that receives a native approval or plan request is cancelled and failed instead.
-- Interactive Sessions also request native `--force` when the user's own Cursor CLI
-  config already sets `approvalMode` to `unrestricted` (Run Everything / bypass) in
-  `cli-config.json` under the configured Cursor config directory. This respects the
-  local CLI bypass; it does not invent an ACP approval mode, does not rewrite the
-  Host `executionPolicy`, and does not enable the unattended cancel-and-fail path.
-  Missing or non-unrestricted config keeps the existing Host approval UI. Cursor
+- Interactive Sessions also request native `--force` when Host Permissions is Run
+  everything or the user's own Cursor CLI config already sets `approvalMode` to
+  `unrestricted` (Run Everything / bypass) in `cli-config.json` under the configured
+  Cursor config directory. `--force` is a spawn-time argument (including resume and
+  derived Fork/rollback). A live Host selection auto-allows `session/request_permission`
+  immediately but cannot add `--force` to the already-running child; the next spawn
+  receives it. This does not invent an ACP approval mode, does not rewrite the Host
+  `executionPolicy`, and does not enable the unattended cancel-and-fail path. Cursor
   team policy may still silently degrade Run Everything back to an allowlist.
 - Native tool approvals and Cursor's blocking question/plan extensions, with
   exact interaction correlation, response validation and cancellation cleanup.
@@ -334,20 +341,26 @@ A Host `unattended-full-access` request is carried into the
 native ACP process as Cursor's own Run Everything request (`--force` before the
 `acp` subcommand), persisted in the Native Session Ref locator, and reused by resume
 and by derived Fork/rollback Sessions. An interactive Session with Host
-`executionPolicy: default` makes the same native `--force` request when the user's
-`cli-config.json` already sets `approvalMode` to `unrestricted`; that is a spawn-time
-respect for the local CLI bypass, not a Host policy change and not a fabricated ACP
-approval level. If native approvals still arrive (for example after team policy
-degrades Run Everything), interactive Sessions keep the existing Host approval UI;
-only `unattended-full-access` cancels and fails those Turns. The native `--force`
-path still checks team policy and silently falls back to an allowlist when Run
-Everything is disabled; ACP reports only Agent/Plan/Ask and provides no confirmation
-of the effective approval policy. The adapter therefore claims no confirmation for
-unattended full access: a Turn that nevertheless receives a native approval or plan
-request is cancelled and reported as `nativeFailure`, never approved, and native
-denies, admin allowlists and Cursor's team policy continue to apply. Question
-extensions remain interactive and are never answered on the user's behalf. Refs
-persisted without a locator remain `default`.
+`executionPolicy: default` makes the same native `--force` request when Host
+Permissions is Run everything or the user's `cli-config.json` already sets
+`approvalMode` to `unrestricted`; that is a spawn-time request, not a Host
+`executionPolicy` change and not a fabricated ACP approval level. Interactive Run
+everything auto-selects an offered `allow_always` else `allow_once` on
+`session/request_permission` without a Host approval card; if no allow option is
+offered the Turn is cancelled and failed. Selecting Agent/Plan/Ask clears that
+auto-allow even when native mode did not change. Live Host selection cannot mutate
+argv on an already-running child or undo the user's native unrestricted CLI config.
+`cursor/ask_question` and `cursor/create_plan` stay on their current interactive
+handlers; unattended plan requests remain cancel-and-fail. Only
+`unattended-full-access` refuses native approvals before auto-allow. The native
+`--force` path still checks team policy and silently falls back to an allowlist when
+Run Everything is disabled; ACP reports only Agent/Plan/Ask (or default/plan) and
+provides no confirmation of the effective approval policy. The adapter therefore
+claims no confirmation for unattended full access: a Turn that nevertheless receives
+a native approval or plan request is cancelled and reported as `nativeFailure`, never
+approved, and native denies, admin allowlists and Cursor's team policy continue to
+apply. Question extensions remain interactive and are never answered on the user's
+behalf. Refs persisted without a locator remain `default`.
 The installed `2026.09.18-9a7762b` bundle makes this fallback in
 `src/acp/cursor-acp-agent.ts`: `teamSettingsService.getAutoRunControls()` degrades to
 an allowlist with a debug log and no client-visible result.

@@ -23,6 +23,8 @@ export interface CursorTransportOptions {
   timeoutMs?: number;
   /** Native `--force` is requested for delegated unattended full access, and for interactive sessions when the user's Cursor CLI config already asks for Run Everything. */
   executionPolicy?: HarnessExecutionPolicy;
+  /** Host Permissions is Run everything; request `--force` on this spawn. Live selection cannot add this to an already running child. */
+  hostRunEverything?: boolean;
   /** History replay needs session/load, not the account model catalog. */
   loadModelCatalog?: boolean;
 }
@@ -92,11 +94,13 @@ export class CursorTransport {
 
   async #prepare(): Promise<void> {
     // Program options must precede the `acp` subcommand; --force also trusts the workspace.
-    // Unattended full access always requests Run Everything. Interactive sessions only do so
-    // when the user's own CLI config already set approvalMode to unrestricted; that does not
-    // change Host executionPolicy or the unattended cancel-and-fail approval path.
+    // Unattended full access always requests Run Everything. Interactive sessions do so when
+    // Host Permissions is Run everything or the user's CLI config already set approvalMode to
+    // unrestricted. That does not change Host executionPolicy or the unattended cancel-and-fail
+    // approval path. A live Host selection cannot mutate argv on this already-running child.
     const useForce =
       this.options.executionPolicy === "unattended-full-access" ||
+      this.options.hostRunEverything === true ||
       cursorCliApprovalModeIsUnrestricted(this.options.environment, this.options.cwd);
     const invocation = cursorInvocation(
       this.options.environment,

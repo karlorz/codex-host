@@ -42,6 +42,7 @@ function transport(
   executionPolicy?: "unattended-full-access",
   environment: NodeJS.ProcessEnv = isolatedEnvironment(),
   cwd = process.cwd(),
+  hostRunEverything = false,
 ) {
   const result = new CursorTransport({
     cwd,
@@ -49,6 +50,7 @@ function transport(
     timeoutMs,
     loadModelCatalog,
     ...(executionPolicy ? { executionPolicy } : {}),
+    ...(hostRunEverything ? { hostRunEverything: true } : {}),
   });
   transports.push(result);
   return result;
@@ -212,8 +214,20 @@ it("requests native Run Everything for unattended full access and for unrestrict
   await unrestricted.open();
   expect(state.arguments.at(-1)).toEqual(["--force", "acp"]);
 
-  // Interactive unrestricted still uses Host approval UI if native approvals arrive;
-  // only unattended-full-access refuses them. Spawn --force must not change that policy.
+  const hostRunEverything = transport(
+    2_000,
+    true,
+    undefined,
+    isolatedEnvironment("allowlist"),
+    process.cwd(),
+    true,
+  );
+  await hostRunEverything.open();
+  expect(state.arguments.at(-1)).toEqual(["--force", "acp"]);
+
+  // Interactive Host Run everything auto-allows native tool ACP callbacks; spawn --force
+  // still does not change unattended cancel-and-fail. Live Host selection cannot add --force
+  // to an already running child.
   const unattendedWithUnrestricted = transport(
     2_000,
     true,

@@ -51,10 +51,14 @@ import {
   cursorCatalog,
   cursorConfiguredModelRef,
   cursorCurrentPermissionModeId,
+  cursorHostPermissionModes,
   cursorModes,
   cursorModelSelection,
   cursorModels,
+  cursorNativeModeIsWritable,
+  cursorRunnableNativeModeId,
   cursorUsesNativeSessionModes,
+  HOST_RUN_EVERYTHING_MODE_ID,
 } from "./models.js";
 import {
   CursorTransport,
@@ -62,6 +66,7 @@ import {
   type CursorTransportOptions,
 } from "./transport.js";
 import {
+  cursorCliApprovalModeIsUnrestricted,
   cursorNativeStoreExists,
   cursorSameWorkspace,
   readCursorAcpOnlyTurns,
@@ -221,7 +226,15 @@ export class CursorAdapter implements HarnessAdapter {
       status: "ready",
       catalog: cursorCatalog(match.info),
       capabilities: cursorCapabilities(match.info),
-      permissionModes: cursorModes(match.info),
+      permissionModes: cursorHostPermissionModes(match.info, {
+        ...(match.initialState.effectivePermissionModeId
+          ? { effectiveHostModeId: match.initialState.effectivePermissionModeId }
+          : {}),
+        unrestricted: cursorCliApprovalModeIsUnrestricted(
+          match.transport.options.environment,
+          match.transport.options.cwd,
+        ),
+      }),
     };
   }
   async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
@@ -253,7 +266,12 @@ export class CursorAdapter implements HarnessAdapter {
             status: "ready",
             catalog: cursorCatalog(info),
             capabilities: cursorCapabilities(info),
-            permissionModes: cursorModes(info),
+            permissionModes: cursorHostPermissionModes(info, {
+              unrestricted: cursorCliApprovalModeIsUnrestricted(
+                transport.options.environment,
+                transport.options.cwd,
+              ),
+            }),
           };
         } catch (error) {
           const failure = cursorError(error);
@@ -321,6 +339,9 @@ export class CursorAdapter implements HarnessAdapter {
     const options = {
       ...this.transportOptions(input.cwd, input.environment),
       executionPolicy,
+      ...(input.permissionModeId === HOST_RUN_EVERYTHING_MODE_ID
+        ? { hostRunEverything: true }
+        : {}),
     };
     const transport = prepared ?? new CursorTransport(options);
     let session: CursorSession | undefined;
@@ -417,7 +438,7 @@ export class CursorAdapter implements HarnessAdapter {
           );
         if (
           input.permissionModeId &&
-          cursorModes(info).modes.some((mode) => mode.id === input.permissionModeId)
+          cursorHostPermissionModes(info).modes.some((mode) => mode.id === input.permissionModeId)
         )
           await restoreOrThrow(
             await session.execute({
@@ -506,8 +527,16 @@ export class CursorAdapter implements HarnessAdapter {
         [
           ...new Set([...Object.keys(sourceEnvironment), ...Object.keys(options.environment)]),
         ].every((key) => sourceEnvironment[key] === options.environment[key]);
+      const mode =
+        input.kind === "rollbackLastTurn"
+          ? (input.permissionModeId ?? source?.initialState.effectivePermissionModeId)
+          : source?.initialState.effectivePermissionModeId;
       transport = new CursorTransport(
-        { ...options, executionPolicy },
+        {
+          ...options,
+          executionPolicy,
+          hostRunEverything: mode === HOST_RUN_EVERYTHING_MODE_ID,
+        },
         sameEnvironment ? source?.info.nativeModels : undefined,
       );
       // Authentication needs no target ID; overlap it with the native CLI transaction.
@@ -539,10 +568,6 @@ export class CursorAdapter implements HarnessAdapter {
         input.kind === "rollbackLastTurn"
           ? (input.thinkingOptionId ?? source?.initialState.effectiveThinkingOptionId)
           : source?.initialState.effectiveThinkingOptionId;
-      const mode =
-        input.kind === "rollbackLastTurn"
-          ? (input.permissionModeId ?? source?.initialState.effectivePermissionModeId)
-          : source?.initialState.effectivePermissionModeId;
       const opened = await this.#openSession(
         {
           kind: "resume",
@@ -638,6 +663,8 @@ export class CursorSession implements HarnessSession {
   readonly #submitted = new Set<string>();
   #active: { command: TurnStartCommand; cancelled: boolean; task: Promise<void> } | undefined;
   #unattendedApproval = false;
+  #missingAllowOption = false;
+  #autoAllowNativeToolApprovals = false;
   #configuring = false;
   #closed = false;
   #fresh: boolean;
@@ -683,18 +710,64 @@ export class CursorSession implements HarnessSession {
     );
     this.#snapshot = loadedSnapshot;
     this.#executionPolicy = transport.options.executionPolicy ?? "default";
+    const nativeCurrent = cursorCurrentPermissionModeId(info);
+    const unrestricted = cursorCliApprovalModeIsUnrestricted(
+      transport.options.environment,
+      transport.options.cwd,
+    );
+    this.#autoAllowNativeToolApprovals =
+      this.#executionPolicy !== "unattended-full-access" &&
+      cursorNativeModeIsWritable(nativeCurrent) &&
+      (transport.options.hostRunEverything === true || unrestricted);
     this.#interactions = new CursorInteractions(
       (output) => this.#channel.emit(output),
       this.#executionPolicy === "unattended-full-access"
         ? () => this.#refuseUnattendedApproval()
         : undefined,
+      () => this.#autoAllowNativeToolApprovals,
+      () => this.#refuseMissingAllowOption(),
     );
     this.initialState = {
       nativeRef: cursorNativeSessionRef(this.#nativeSessionId, this.#executionPolicy),
       effectiveModel: cursorConfiguredModelRef(cursorModels(info).current, info.configOptions),
       ...cursorThinkingState(info),
-      effectivePermissionModeId: cursorCurrentPermissionModeId(info),
+      effectivePermissionModeId: this.#autoAllowNativeToolApprovals
+        ? HOST_RUN_EVERYTHING_MODE_ID
+        : nativeCurrent,
     };
+  }
+  #emitState() {
+    this.#channel.emit({
+      kind: "event",
+      event: { type: "session.state.changed", state: structuredClone(this.initialState) },
+    });
+  }
+  async #applyNativeMode(modeId: string): Promise<HarnessResult<{ completed: true }>> {
+    if (cursorCurrentPermissionModeId(this.info) === modeId)
+      return { ok: true, value: { completed: true } };
+    if (!cursorModes(this.info).modes.some((mode) => mode.id === modeId))
+      return rejected("invalidRequest", "Unknown Cursor execution mode");
+    try {
+      if (cursorUsesNativeSessionModes(this.info)) {
+        await this.transport.setMode(modeId);
+        this.info.modes = {
+          currentModeId: modeId,
+          availableModes: this.info.modes?.availableModes ?? [],
+        };
+        return { ok: true, value: { completed: true } };
+      }
+      const result = await this.transport.configure("mode", modeId);
+      const confirmed = result.configOptions.find(
+        (option) => option.id === "mode" && option.currentValue === modeId,
+      );
+      if (!confirmed) throw new Error("Cursor did not confirm configuration selection");
+      this.info.configOptions = result.configOptions.some((option) => option.id === "model")
+        ? result.configOptions
+        : [...(this.info.configOptions ?? []).filter((option) => option.id !== "mode"), confirmed];
+      return { ok: true, value: { completed: true } };
+    } catch (error) {
+      return { ok: false, error: cursorError(error) };
+    }
   }
   #native(allowMissing = false) {
     const missing = !cursorNativeStoreExists(
@@ -760,6 +833,10 @@ export class CursorSession implements HarnessSession {
   /** Bound to unattended full access only; Cursor itself keeps enforcing its team policy. */
   #refuseUnattendedApproval(): Promise<void> {
     this.#unattendedApproval = true;
+    return this.transport.cancel();
+  }
+  #refuseMissingAllowOption(): Promise<void> {
+    this.#missingAllowOption = true;
     return this.transport.cancel();
   }
   #subagentConfiguration(): SubagentConfiguration {
@@ -918,24 +995,45 @@ export class CursorSession implements HarnessSession {
       } else if (command.type === "model.select") {
         selections = cursorModelSelection(this.info, command.model.id);
       } else {
-        const catalog = cursorModes(this.info);
+        const catalog = cursorHostPermissionModes(this.info, {
+          ...(this.initialState.effectivePermissionModeId
+            ? { effectiveHostModeId: this.initialState.effectivePermissionModeId }
+            : {}),
+        });
         if (!catalog.modes.some((mode) => mode.id === command.permissionModeId))
           return rejected("invalidRequest", "Unknown Cursor execution mode");
+        const nativeOwnsHostId = cursorModes(this.info).modes.some(
+          (mode) => mode.id === HOST_RUN_EVERYTHING_MODE_ID,
+        );
+        if (command.permissionModeId === HOST_RUN_EVERYTHING_MODE_ID && !nativeOwnsHostId) {
+          if (!cursorNativeModeIsWritable(cursorCurrentPermissionModeId(this.info))) {
+            const moved = await this.#applyNativeMode(cursorRunnableNativeModeId(this.info));
+            if (!moved.ok) return moved;
+          }
+          this.#autoAllowNativeToolApprovals = this.#executionPolicy !== "unattended-full-access";
+          this.initialState.effectivePermissionModeId = HOST_RUN_EVERYTHING_MODE_ID;
+          this.#emitState();
+          return { ok: true, value: { completed: true } };
+        }
         if (cursorCurrentPermissionModeId(this.info) === command.permissionModeId) {
+          this.#autoAllowNativeToolApprovals = false;
           this.initialState.effectivePermissionModeId = command.permissionModeId;
+          this.#emitState();
           return { ok: true, value: { completed: true } };
         }
         if (cursorUsesNativeSessionModes(this.info)) {
-          await this.transport.setMode(command.permissionModeId);
+          try {
+            await this.transport.setMode(command.permissionModeId);
+          } catch (error) {
+            return { ok: false, error: cursorError(error) };
+          }
           this.info.modes = {
             currentModeId: command.permissionModeId,
             availableModes: this.info.modes?.availableModes ?? [],
           };
+          this.#autoAllowNativeToolApprovals = false;
           this.initialState.effectivePermissionModeId = command.permissionModeId;
-          this.#channel.emit({
-            kind: "event",
-            event: { type: "session.state.changed", state: structuredClone(this.initialState) },
-          });
+          this.#emitState();
           return { ok: true, value: { completed: true } };
         }
         selections = [["mode", command.permissionModeId]];
@@ -964,16 +1062,20 @@ export class CursorSession implements HarnessSession {
             result.configOptions,
           );
         const mode = result.configOptions.find((option) => option.id === "mode");
-        if (mode)
-          this.initialState.effectivePermissionModeId = harnessPermissionModeIdSchema.parse(
-            mode.currentValue,
-          );
+        if (mode) {
+          const nativeId = harnessPermissionModeIdSchema.parse(mode.currentValue);
+          if (command.type === "permissionMode.select" || !cursorNativeModeIsWritable(nativeId)) {
+            this.#autoAllowNativeToolApprovals = false;
+            this.initialState.effectivePermissionModeId = nativeId;
+          } else if (this.#autoAllowNativeToolApprovals) {
+            this.initialState.effectivePermissionModeId = HOST_RUN_EVERYTHING_MODE_ID;
+          } else {
+            this.initialState.effectivePermissionModeId = nativeId;
+          }
+        }
         delete this.initialState.effectiveThinkingOptionId;
         Object.assign(this.initialState, cursorThinkingState(this.info));
-        this.#channel.emit({
-          kind: "event",
-          event: { type: "session.state.changed", state: structuredClone(this.initialState) },
-        });
+        this.#emitState();
       }
       return { ok: true, value: { completed: true } };
     } catch (error) {
@@ -995,6 +1097,7 @@ export class CursorSession implements HarnessSession {
     );
     this.#subagentOutput = output.subagents;
     this.#unattendedApproval = false;
+    this.#missingAllowOption = false;
     this.#channel.emit({ kind: "event", event: { type: "turn.started", turnId: command.turnId } });
     let outcome: TurnOutcome = {
       status: "failed",
@@ -1057,6 +1160,15 @@ export class CursorSession implements HarnessSession {
         error: {
           code: "nativeFailure",
           message: "Cursor requested approval during unattended full access",
+          retryable: false,
+        },
+      };
+    else if (!this.#active?.cancelled && this.#missingAllowOption)
+      outcome = {
+        status: "failed",
+        error: {
+          code: "nativeFailure",
+          message: "Cursor requested approval without an allow option during Run everything",
           retryable: false,
         },
       };

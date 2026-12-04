@@ -10,6 +10,7 @@ const native = vi.hoisted(() => ({ turns: [] as Array<{ id: string; text: string
 vi.mock("../src/native-history.js", () => ({
   readCursorNativeTurns: () => structuredClone(native.turns),
   cursorNativeStoreExists: () => true,
+  cursorCliApprovalModeIsUnrestricted: () => false,
   readCursorAcpOnlyTurns: () => [],
   writeCursorAcpOnlyTurns: () => {},
 }));
