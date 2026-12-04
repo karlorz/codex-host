@@ -34,7 +34,8 @@ export function attachRemoteAppServerSession(options: {
     input.destroy();
     if (closing || finished) return;
     closing = true;
-    socket.terminate();
+    if (socket.readyState === socket.OPEN) socket.close(1000);
+    else socket.terminate();
     try {
       session.close();
     } catch (error) {
@@ -92,6 +93,7 @@ export function attachRemoteAppServerSession(options: {
         socket.close(1011, "Host Runtime exited");
     })
     .catch((error: unknown) => {
+      if (closing) return;
       diagnosticOutput.write(`codexhost app-server: ${String(error)}\n`);
       if (socket.readyState === socket.OPEN)
         socket.close(

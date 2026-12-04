@@ -264,7 +264,7 @@ export class CdpClient {
       };
       const onError = (): void => {
         cleanup();
-        reject(new Error("CDP WebSocket connection failed"));
+        reject(new CdpConnectionClosedError("CDP WebSocket connection failed"));
       };
       const cleanup = (): void => {
         clearTimeout(timeout);

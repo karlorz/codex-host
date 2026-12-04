@@ -105,6 +105,32 @@ async function setup(
   return { root, owner, adapter, host, server, web, store, gui, stop };
 }
 
+it("exits 0 when the Independent Host closes the Desktop socket on planned shutdown", async () => {
+  const f = await setup();
+  const stdin = vi.spyOn(process.stdin, "pipe").mockImplementation((destination) => destination);
+  const pause = vi.spyOn(process.stdin, "pause");
+  try {
+    const result = runLocalDesktopBridge(
+      {
+        CODEXHOST_LAUNCHER_EXECUTABLE: path.join(f.root, "unused-launcher"),
+        CODEXHOST_DATA_DIR: f.root,
+      },
+      path.join(f.root, "unused-runtime.mjs"),
+      path.join(f.root, "codex.exe"),
+      ["app-server"],
+    );
+    await vi.waitFor(() => {
+      expect(stdin).toHaveBeenCalled();
+    });
+    await f.server.close();
+    await expect(result).resolves.toBe(0);
+    expect(pause).toHaveBeenCalled();
+  } finally {
+    stdin.mockRestore();
+    pause.mockRestore();
+  }
+});
+
 it("returns an actionable failure when authenticated Desktop admission finds a removed runtime", async () => {
   const register = vi.fn();
   const connected = new Set<AppServerHost>();

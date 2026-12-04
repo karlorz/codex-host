@@ -84,6 +84,25 @@ class FakeSocket {
 }
 
 describe("CDP client", () => {
+  it("treats a connect-time socket error as a closed CDP connection", async () => {
+    class FailingSocket {
+      addEventListener(type: string, listener: SocketListener): void {
+        if (type === "error") queueMicrotask(() => listener({}));
+      }
+      removeEventListener(): void {}
+      send(): void {}
+      close(): void {}
+    }
+    await expect(
+      CdpClient.connect("ws://127.0.0.1:9222/devtools/page/page-1", {
+        socketFactory: () => new FailingSocket(),
+      }),
+    ).rejects.toMatchObject({
+      name: "CdpConnectionClosedError",
+      message: "CDP WebSocket connection failed",
+    });
+  });
+
   it("closes a timed-out session and rejects further commands without sending them", async () => {
     const socket = new FakeSocket();
     socket.unanswered.add("Runtime.enable");

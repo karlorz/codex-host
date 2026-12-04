@@ -15,7 +15,7 @@ import {
 } from "@codexhost/shared-contracts";
 import type { ClientChannelEvents } from "./client-channel-events.js";
 import { ClientChannelRequestError } from "./client-channel-error.js";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import { attachRemoteAppServerSession } from "./remote-app-server-session.js";
 import type { RemoteAppServerSessionStreams, RemoteAppServerSession } from "./remote-app-server.js";
 
@@ -207,7 +207,11 @@ export async function startClientChannelServer(options: {
     close(): Promise<void> {
       return (closing ??= (async () => {
         for (const session of desktopSessions) session.close();
-        for (const client of desktop.clients) client.terminate();
+        // Planned shutdown must finish the Desktop handshake (1000). terminate()
+        // becomes 1006 and ChatGPT treats the stdio Host as a fatal crash.
+        for (const client of desktop.clients) {
+          if (client.readyState === WebSocket.OPEN) client.close(1000);
+        }
         desktop.close();
         const closed = new Promise<void>((resolve) => {
           server.close(() => resolve());

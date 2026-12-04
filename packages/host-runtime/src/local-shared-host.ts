@@ -89,7 +89,12 @@ async function connectStream(
   });
   const stream = createWebSocketStream(socket);
   socket.once("close", (code, reason) => {
-    if (code === 1000 || code === 1005) return;
+    if (code === 1000 || code === 1005) {
+      // Planned Independent Host stop: end stdio without an error so Desktop
+      // respawns the Shim as an expected exit, not "ChatGPT hit a snag".
+      stream.destroy();
+      return;
+    }
     // Only this fixed authenticated recovery reason is exposed to the Desktop.
     const error =
       code === 1011 && reason.toString() === CODEX_RUNTIME_REMOVED_MESSAGE

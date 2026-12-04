@@ -433,6 +433,7 @@ describe("production Desktop Controller", () => {
   it.each([
     new Error("Promise was collected"),
     new CdpConnectionClosedError("CDP WebSocket closed"),
+    new CdpConnectionClosedError("CDP WebSocket connection failed"),
   ])("retries a transient Renderer startup failure: %s", async (secondFailure) => {
     const abort = new AbortController();
     abort.abort();
