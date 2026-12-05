@@ -1,6 +1,6 @@
 # Local macOS app backups
 
-Full app copies made during local build/install or repair work have count-based retention: keep the two newest receipt-confirmed rollback bundles. Agents must invoke cleanup as the final installation step under `AGENTS.md`; there is no background collector or automatic hook in `install:local`. The native updater separately removes its temporary swap backup on success; `npm run install:local` installs npm packages and does not create these app copies.
+Full app copies made during operator-owned or non-production local build/install or repair work have count-based retention: keep the two newest receipt-confirmed rollback bundles. Agents do not install over production; when a verified local installation has already occurred, cleanup is its final procedure step under `AGENTS.md`. There is no background collector or automatic hook in `install:local`. The native updater separately removes its temporary swap backup on success; `npm run install:local` installs npm packages and does not create these app copies.
 
 Store new app backups in `~/Library/Application Support/codexhost/app-backups/local-app-build-YYYYMMDDTHHMMSSZ/codexhost.app`. After the replacement is installed and its signature verifies, write the adjacent `install-receipt.json` with absolute `app` and `backup` paths and `full_local_build: true`. The target `app` must be `/Applications/codexhost.app`. Do not mark failed/unverified installations complete. Serialize local installations and their cleanup.
 

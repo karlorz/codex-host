@@ -13,6 +13,8 @@ Renderer/bridge diagnosis after an *installed* update stays in
 
 ## Policy
 
+Production codexhost updates use a tagged GitHub Release and the operator's Console in-app upgrade. Agents must not install local builds over `/Applications/codexhost.app`, copy development assets into either production app bundle, initiate production updates, or stop/restart production. Use [isolated development and test instances](isolated-dev-test.md). A release or successful build is not permission to deploy it.
+
 Prefer qualifying toward the public Sparkle latest so Work/Chat pins can catch
 up. Do not interrupt the daily driver or in-progress production chats to do
 that. A pin-behind public-feed alert does not authorize replacing
@@ -143,7 +145,7 @@ These do not require quitting `/Applications/ChatGPT.app`:
 - Downloading the public Sparkle package into a scratch directory
 - Static ASAR / export / CSP inspection of that exact build
 - Read-only or live-hook attach to the running daily driver
-- Staging Renderer assets into `/Applications/codexhost.app`
+- Staging Renderer assets into an isolated development payload
 - Isolated scratch Desktop (`npm run scratch:candidate`) with `CODEXHOST_RUNTIME_DESCRIPTOR_PATH` pointing at a non-production descriptor so the native launcher lock is not the daily-driver `desktop-runtime-v1.json`. Unset keeps production ownership. A Host-chain JSON still needs a live isolated launcher PID and owned Controller; `--custom-install` remains Windows-only.
 
 Do not place an unaudited latest bundle on a Desktop discovery candidate:

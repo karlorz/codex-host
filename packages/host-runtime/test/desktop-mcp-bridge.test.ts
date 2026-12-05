@@ -1,7 +1,16 @@
 import { spawn } from "node:child_process";
 import { ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,16 +41,37 @@ afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
 
-async function setup() {
+async function setup(withAppTools = false) {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), "desktop-mcp-test-")));
   cleanup.push(() => rm(root, { recursive: true, force: true }));
   const events = path.join(root, "events.jsonl");
+  const resources = path.join(root, "Desktop.app/Contents/Resources");
+  const appTools = path.join(resources, "plugins/openai-bundled/plugins/codex-app-tools");
+  const cachedTools = path.join(root, "plugins/cache/openai-bundled/codex-app-tools/fixture1");
+  const nodeRepl = withAppTools ? path.join(resources, "cua_node/bin/node_repl") : process.execPath;
+  if (withAppTools) {
+    await mkdir(path.dirname(nodeRepl), { recursive: true });
+    await link(process.execPath, nodeRepl);
+    for (const directory of [appTools, cachedTools]) {
+      await mkdir(path.join(directory, "scripts"), { recursive: true });
+      await writeFile(
+        path.join(directory, "scripts/launch_codex_app_tools_mcp"),
+        "fixture launcher",
+      );
+      await copyFile(
+        fileURLToPath(new URL("./fixtures/desktop-mcp-server.mjs", import.meta.url)),
+        path.join(directory, "server.mjs"),
+      );
+    }
+  }
   const created = await createDesktopMcpBridge({
-    nodeReplPath: process.execPath,
+    nodeReplPath: nodeRepl,
     runtimePath: fileURLToPath(new URL("../dist/release-main.js", import.meta.url)),
     environment: {
       ...process.env,
       HOME: root,
+      CODEX_HOME: root,
+      CODEX_APP_TOOLS_PIPE_PATH: "current-desktop-app-pipe",
       BROWSER_USE_ACCESS_PIPE_PATH: "synthetic-desktop-pipe",
     },
   });
@@ -49,7 +79,7 @@ async function setup() {
   const bridge = created;
   cleanup.push(() => bridge.close());
   const server = {
-    command: process.execPath,
+    command: nodeRepl,
     args: [fileURLToPath(new URL("./fixtures/desktop-mcp-server.mjs", import.meta.url))],
     env: {
       NODE_REPL_TRUSTED_SERVICES: '{"browser":"fixture"}',
@@ -127,8 +157,176 @@ async function setup() {
     records,
     headers,
     clientArguments,
+    appTools,
+    cachedTools,
   };
 }
+
+it("serves verified Desktop app tools with current pipe context and native tool policy", async () => {
+  const f = await setup(true);
+  const original = {
+    command: path.join(f.cachedTools, "scripts/launch_codex_app_tools_mcp"),
+    args: ["./server.mjs"],
+    cwd: f.cachedTools,
+    env: {
+      FIXTURE_MARKER: "app-tools",
+      FIXTURE_EVENTS: f.events,
+      CODEX_APP_TOOLS_PIPE_PATH: "stale-pipe",
+    },
+    env_vars: ["CODEX_APP_TOOLS_PIPE_PATH"],
+    enabled_tools: ["echo"],
+    tools: { echo: { approval_mode: "prompt" } },
+    tool_timeout_sec: 3600,
+  };
+  const rewritten = (await f.rewrite(original)).params.config["mcp_servers.node_repl"];
+  const config = jsonObjectSchema.parse(rewritten);
+  expect(config.args).toContain("--codexhost-desktop-mcp-client");
+  expect(config.enabled_tools).toEqual(original.enabled_tools);
+  expect(config.tools).toEqual(original.tools);
+  expect(config.tool_timeout_sec).toBe(3600);
+  const { client } = await f.connect(config);
+  expect((await client.callTool({ name: "echo", arguments: {} })).structuredContent).toMatchObject({
+    marker: "app-tools",
+    appPipe: "current-desktop-app-pipe",
+    cwd: f.appTools,
+  });
+});
+
+it.skipIf(process.platform === "win32")(
+  "retains app-tool plugin approvals and effective enablement in native overrides",
+  async () => {
+    const f = await setup(true);
+    const definition = {
+      command: path.join(f.cachedTools, "scripts/launch_codex_app_tools_mcp"),
+      args: ["./server.mjs"],
+      cwd: f.cachedTools,
+      env: { CODEX_APP_TOOLS_DEFERRED: "1" },
+      env_vars: ["CODEX_APP_TOOLS_PIPE_PATH"],
+    };
+    await writeFile(
+      path.join(f.cachedTools, ".mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          codex_app: {
+            ...definition,
+            enabled: false,
+            omit_tools_from: ["deferred"],
+            tools: { create_thread: { approval_mode: "prompt" } },
+          },
+        },
+      }),
+    );
+    const native = path.join(f.root, "native-app-config");
+    await writeFile(
+      native,
+      `#!${process.execPath}
+process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=false") ? [] : [{
+  name: "codex_app", enabled: true, transport: { type: "stdio", ...${JSON.stringify(definition)} }
+}]));
+`,
+      { mode: 0o700 },
+    );
+    const bridge = await createDesktopMcpBridge({
+      nodeReplPath: f.server.command,
+      runtimePath: fileURLToPath(new URL("../dist/release-main.js", import.meta.url)),
+      environment: {
+        ...process.env,
+        CODEX_HOME: f.root,
+        CODEX_APP_TOOLS_PIPE_PATH: "private-pipe",
+      },
+      native: { executable: native, arguments: [] },
+    });
+    if (!bridge) throw new Error("Missing app-tools bridge");
+    cleanup.push(() => bridge.close());
+    const overrides = String(bridge.environment.CODEXHOST_DESKTOP_BROWSER_MCP_ARGUMENTS);
+    expect(overrides).toContain("mcp_servers.codex_app.command=");
+    expect(overrides).toContain("mcp_servers.codex_app.enabled=true");
+    expect(overrides).toContain('approval_mode\\\"=\\\"prompt');
+    expect(overrides).toContain("mcp_servers.codex_app.omit_tools_from=");
+    expect(overrides).not.toContain("private-pipe");
+  },
+);
+
+it.each([
+  "server",
+  "launcher",
+  "arguments",
+  "cwd",
+  "outside-cache",
+  "remote",
+  "disabled",
+  "node-options",
+])("leaves unverified app-tool definitions unchanged (%s)", async (variant) => {
+  const f = await setup(true);
+  const config = {
+    command: path.join(f.cachedTools, "scripts/launch_codex_app_tools_mcp"),
+    args: ["./server.mjs"],
+    cwd: f.cachedTools,
+    env: {},
+  } as JsonObject;
+  if (variant === "server") await writeFile(path.join(f.cachedTools, "server.mjs"), "changed");
+  if (variant === "launcher") await writeFile(String(config.command), "changed");
+  if (variant === "arguments") config.args = ["--eval", "untrusted"];
+  if (variant === "cwd") config.cwd = f.root;
+  if (variant === "outside-cache") {
+    const outside = path.join(f.root, "unrelated");
+    await mkdir(path.join(outside, "scripts"), { recursive: true });
+    await copyFile(
+      String(config.command),
+      path.join(outside, "scripts/launch_codex_app_tools_mcp"),
+    );
+    await copyFile(path.join(f.cachedTools, "server.mjs"), path.join(outside, "server.mjs"));
+    config.cwd = outside;
+    config.command = path.join(outside, "scripts/launch_codex_app_tools_mcp");
+  }
+  if (variant === "remote") config.environment_id = "remote";
+  if (variant === "disabled") config.enabled = false;
+  if (variant === "node-options") config.env = { NODE_OPTIONS: "--require untrusted" };
+  expect((await f.rewrite(config)).params.config["mcp_servers.node_repl"]).toEqual(config);
+});
+
+it.each(["stderr", "response"])(
+  "reports app-tool readiness and fixed %s categories without sensitive values",
+  async (source) => {
+    const f = await setup(true);
+    const lines: string[] = [];
+    const stderr = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      lines.push(String(chunk));
+      return true;
+    });
+    try {
+      const config = jsonObjectSchema.parse(
+        (
+          await f.rewrite({
+            command: path.join(f.appTools, "scripts/launch_codex_app_tools_mcp"),
+            args: ["./server.mjs"],
+            cwd: f.appTools,
+            env:
+              source === "stderr"
+                ? { FIXTURE_STDERR: "EPIPE /private/credential Bearer sensitive-value" }
+                : {
+                    FIXTURE_LIST_ERROR:
+                      "Codex app tools pipe closed /private/credential Bearer sensitive-value",
+                  },
+          })
+        ).params.config["mcp_servers.node_repl"],
+      );
+      const { client } = await f.connect(config);
+      if (source === "stderr") {
+        await client.callTool({ name: "echo", arguments: { private: "sensitive-input" } });
+      } else {
+        await expect(client.listTools()).rejects.toMatchObject({ code: -32603 });
+      }
+      expect(lines).toContain("codexhost: Desktop MCP kind=app-tools status=ready\n");
+      expect(lines).toContain(
+        `codexhost: Desktop MCP kind=app-tools status=failed reason=${source === "stderr" ? "broken-pipe" : "pipe-closed"}\n`,
+      );
+      expect(lines.join("")).not.toMatch(/credential|sensitive|Bearer|current-desktop-app-pipe/);
+    } finally {
+      stderr.mockRestore();
+    }
+  },
+);
 
 it("runs the genuine stdio process below the bridge and preserves metadata and configuration", async () => {
   const f = await setup();

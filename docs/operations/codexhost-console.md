@@ -155,6 +155,8 @@ Launcher 启动的本地 Host Runtime 在 `127.0.0.1` 的随机端口开放控�
 
 ## 更新
 
+Production rollout policy: publish a tagged GitHub Release on `karlorz/codex-host`, then let the operator initiate the in-app upgrade from this Console. Agents do not start production updates, install local builds over production bundles, copy development assets into them, stop production or restart it. The user-initiated updater performs any required stop/install/restart at the operator's chosen time. Development and testing use [isolated profiles and instances](isolated-dev-test.md); release publication and update discovery do not authorize installation. See [fork update channels](fork-versioning.md#npm-and-in-app-updates).
+
 更新页面展示当前服务实例启动或从活动更新锁恢复的任务状态。重新启动后，恢复最近一次更新在过去 24 小时内结束的结果；存在 `serviceStopOutput` 时，以纯文本显示 Host 停止时报告的被中断任务数。超过 24 小时的历史任务不恢复；没有停止输出的失败结果仍保留，避免部分停止失败后重连丢失结果。恢复的结果每次读取均检查时限，不无限期缓存；当前实例启动或从活动锁接管的任务仍可保留本次结果。页面刷新可继续查看同一任务；重试切换到新任务。历史状态文件按原有保留策略清理。
 
 共享 Host 为 Web、Desktop 和 Console 提供同一份更新协调器。后台检查和下载不停止服务；原生 Host 监管进程接管同一份已准备请求，在受监管的 Node 子进程树外启动 Updater。Updater 校验所有者身份并确认全局更新锁已转移给自身后，通过当前安装的旧 Launcher `stop-for-update` 依次停止受管理 GUI、Web 和 Host，再安装。安装阶段其他客户端不能重新拉起服务；Updater 的恢复进程可以启动目标服务。请求使用明确的数据目录，停止和恢复都拒绝接管另一安装的运行服务。

@@ -124,7 +124,7 @@ export async function connectLocalSharedExternalHost(
   return peer;
 }
 
-/** Desktop owns its browser MCP children while the shared Host owns task execution. */
+/** Desktop owns its first-party MCP children while the shared Host owns task execution. */
 export async function runLocalDesktopBridge(
   environment: NodeJS.ProcessEnv,
   runtime: string,

@@ -4,6 +4,7 @@ import { createInterface } from "node:readline";
 const waiting = new Map();
 const questions = new Map();
 let calls = 0;
+if (process.env.FIXTURE_STDERR) process.stderr.write(process.env.FIXTURE_STDERR);
 function record(value) {
   if (process.env.FIXTURE_EVENTS)
     appendFileSync(process.env.FIXTURE_EVENTS, JSON.stringify(value) + "\n");
@@ -29,6 +30,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       },
     });
   } else if (message.method === "tools/list") {
+    if (process.env.FIXTURE_LIST_ERROR) {
+      send({ id: message.id, error: { code: -32603, message: process.env.FIXTURE_LIST_ERROR } });
+      continue;
+    }
     send({
       id: message.id,
       result: {
@@ -73,6 +78,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         cwd: process.cwd(),
         marker: process.env.FIXTURE_MARKER,
         browserPipe: process.env.BROWSER_USE_ACCESS_PIPE_PATH,
+        appPipe: process.env.CODEX_APP_TOOLS_PIPE_PATH,
         calls: ++calls,
       };
       if (message.params._meta?.progressToken !== undefined) {

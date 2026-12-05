@@ -1,6 +1,10 @@
 # Isolated dev test
 
-Keep production `/Applications/ChatGPT.app` running. Run these commands from the checkout containing the patch.
+Keep production `/Applications/ChatGPT.app` and codexhost running, and leave their installed bundles unchanged. Run these commands from the checkout containing the patch.
+
+Production delivery uses a tagged GitHub Release on `karlorz/codex-host`, followed by an operator-initiated in-app upgrade from Console. Agents do not install local builds over production, copy development assets into its bundles, start its update, stop it or restart it. Preparing a local build does not deploy it or authorize publication. Follow [fork release and update policy](fork-versioning.md#npm-and-in-app-updates) and the [Console update procedure](codexhost-console.md#更新).
+
+Development and test instances use separate Host data, Mapping Store, plugins, Controller, runtime descriptor and Electron user data. The scratch flow shares the normal native Codex home for profile parity, including its authentication, configuration, sessions and writer locks; this is not full native-home isolation. Use distinct test conversations and do not copy credentials or delete native session state.
 
 1. Start an isolated Web Host in a separate terminal and leave it running:
 

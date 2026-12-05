@@ -22,7 +22,9 @@ import {
 } from "./desktop-mcp-config.js";
 import { jsonBody } from "./delegation-control-server.js";
 import { OfficialProcessLifecycle } from "./official-process-lifecycle.js";
+import { desktopAppToolsDiagnostic, desktopAppToolsResolver } from "./desktop-app-tools.js";
 import {
+  DESKTOP_APP_TOOLS_PIPE_ENV,
   DESKTOP_BROWSER_ACCESS_ENV,
   DESKTOP_BROWSER_MCP_ARGUMENTS_ENV,
 } from "./desktop-context-environment.js";
@@ -30,6 +32,7 @@ import {
 const MAX_MCP_REQUEST_BYTES = 16 * 1024 * 1024;
 
 interface Profile {
+  kind: "browser" | "app-tools";
   id: string;
   token: string;
   runtimePath: string;
@@ -53,6 +56,26 @@ class DesktopMcpSession {
   #starting?: Promise<void>;
 
   constructor(profile: Profile, remove: () => void) {
+    const report = (
+      status: Parameters<typeof desktopAppToolsDiagnostic>[0],
+      reason?: Parameters<typeof desktopAppToolsDiagnostic>[1],
+    ) => {
+      if (profile.kind === "app-tools") desktopAppToolsDiagnostic(status, reason);
+    };
+    const reported = new Set<string>();
+    const reportFailure = (text: string) => {
+      if (profile.kind !== "app-tools") return;
+      for (const [pattern, reason] of [
+        ["Codex app tools pipe closed", "pipe-closed"],
+        ["EPIPE", "broken-pipe"],
+      ] as const) {
+        if (text.includes(pattern) && !reported.has(reason)) {
+          reported.add(reason);
+          report("failed", reason);
+        }
+      }
+    };
+    let initialization: RequestId | undefined;
     this.#stdio = new StdioClientTransport({
       command: process.execPath,
       args: [
@@ -74,6 +97,10 @@ class DesktopMcpSession {
       onsessionclosed: () => this.close(),
     });
     this.http.onmessage = (message) => {
+      if ("method" in message && message.method === "initialize" && "id" in message) {
+        initialization = message.id;
+        report("starting");
+      }
       if ("method" in message && "id" in message) this.#pending.add(message.id);
       if ("method" in message && message.method === "notifications/cancelled") {
         const id = message.params?.requestId;
@@ -84,11 +111,20 @@ class DesktopMcpSession {
         .catch(() => this.close().catch(() => undefined));
     };
     this.#stdio.onmessage = (message) => {
+      if ("error" in message) reportFailure(message.error.message);
+      if (!("method" in message) && message.id === initialization && initialization !== undefined) {
+        report(
+          "error" in message ? "failed" : "ready",
+          "error" in message ? "initialize" : undefined,
+        );
+        initialization = undefined;
+      }
       this.#outgoing = this.#outgoing
         .then(() => this.#forward(message))
         .catch(() => this.close().catch(() => undefined));
     };
     this.#stdio.onclose = () => {
+      report("closed");
       this.#closed.resolve(undefined);
       if (this.http.sessionId) profile.sessions.delete(this.http.sessionId);
       remove();
@@ -97,8 +133,15 @@ class DesktopMcpSession {
     this.http.onclose = () => {
       void this.close().catch(() => undefined);
     };
-    this.#stdio.stderr?.on("data", () => {});
+    let stderrTail = "";
+    this.#stdio.stderr?.on("data", (chunk: Buffer) => {
+      if (profile.kind !== "app-tools") return;
+      const text = stderrTail + chunk.toString();
+      reportFailure(text);
+      stderrTail = text.slice(-64);
+    });
     this.#stdio.onerror = () => {
+      report("failed", "transport");
       void this.close().catch(() => undefined);
     };
   }
@@ -187,7 +230,7 @@ export interface DesktopMcpBridge {
   close(): Promise<void>;
 }
 
-/** Hosts only Desktop-selected first-party browser MCP processes inside its tree. */
+/** Hosts verified Desktop-selected browser and app-tool MCP processes inside its tree. */
 export async function createDesktopMcpBridge(options: {
   nodeReplPath: string;
   runtimePath: string;
@@ -203,6 +246,7 @@ export async function createDesktopMcpBridge(options: {
   const profiles = new Map<string, Profile>();
   const configurations = new Map<string, Profile>();
   const sessions = new Set<DesktopMcpSession>();
+  const appTools = desktopAppToolsResolver(executable, options.environment);
   let closing: Promise<void> | undefined;
   let address = "";
 
@@ -210,6 +254,11 @@ export async function createDesktopMcpBridge(options: {
     const parsed = desktopStdioConfig.safeParse(config);
     if (!parsed.success) return;
     const definition = parsed.data;
+    const appLaunch = appTools?.(definition, threadCwd);
+    if (appLaunch && !options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]) {
+      desktopAppToolsDiagnostic("unavailable", "pipe-unavailable");
+      return;
+    }
     try {
       const wrapper =
         definition.command === "/bin/sh" &&
@@ -219,7 +268,11 @@ export async function createDesktopMcpBridge(options: {
           'export BROWSER_USE_ACCESS_EXECUTOR_ID="${BROWSER_USE_ACCESS_EXECUTOR_ID-}"; exec "$@"' &&
         definition.args[2] === "cua-repl";
       const target = wrapper ? definition.args[3] : definition.command;
-      if (target === undefined || realpathSync(target) !== executable) return;
+      if (!appLaunch && (target === undefined || realpathSync(target) !== executable)) {
+        if (definition.command.endsWith("/launch_codex_app_tools_mcp"))
+          desktopAppToolsDiagnostic("unavailable", "definition-mismatch");
+        return;
+      }
     } catch {
       return;
     }
@@ -230,7 +283,11 @@ export async function createDesktopMcpBridge(options: {
     } catch {
       return;
     }
-    if (typeof services !== "object" || services === null || !("browser" in services)) return;
+    if (
+      !appLaunch &&
+      (typeof services !== "object" || services === null || !("browser" in services))
+    )
+      return;
     const env = { ...getDefaultEnvironment() };
     for (const key of Object.keys(env)) {
       const value = options.environment[key];
@@ -241,24 +298,33 @@ export async function createDesktopMcpBridge(options: {
       if (value !== undefined) env[name] = value;
     }
     const childEnv = { ...env, ...overrides };
-    const cwd = definition.cwd ?? threadCwd;
+    if (appLaunch) {
+      childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]!;
+      delete childEnv.NODE_OPTIONS;
+      delete childEnv.NODE_PATH;
+    }
+    const cwd = appLaunch?.cwd ?? definition.cwd ?? threadCwd;
+    const command = appLaunch?.command ?? definition.command;
+    const launchArgs = appLaunch?.args ?? args;
     const signature = createHash("sha256")
-      .update(JSON.stringify([config.command, args, childEnv, cwd]))
+      .update(JSON.stringify([command, launchArgs, childEnv, cwd]))
       .digest("hex");
     let profile = configurations.get(signature);
     if (!profile) {
       profile = {
+        kind: appLaunch ? "app-tools" : "browser",
         id: randomUUID(),
         token: randomBytes(32).toString("base64url"),
         runtimePath: options.runtimePath,
-        command: definition.command,
-        args,
+        command,
+        args: launchArgs,
         env: childEnv,
         ...(cwd === undefined ? {} : { cwd }),
         sessions: new Map(),
       };
       profiles.set(profile.id, profile);
       configurations.set(signature, profile);
+      if (appLaunch) desktopAppToolsDiagnostic("registered");
     }
     return {
       ...config,

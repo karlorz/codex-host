@@ -59,6 +59,16 @@ Web 的排队提交通过 `thread/read {includeTurns: false}` 读取运行态，
 
 官方停止使用 `turn/interrupt`，不等价于终止该 Thread 的后台终端。原生后台命令可以在 Turn 中断后继续运行，与显式启动的下一 Turn 重叠；终端清理属于独立的原生操作，Host 不在停止 Turn 时追加全量清理或进程强杀。
 
+### Desktop-owned app tools on macOS
+
+The Desktop stdio bridge owns the first-party browser MCP and `codex_app` tool processes while the shared Host owns native task execution. Desktop's app-tools pipe verifies the connecting process ancestry. Passing its pipe environment to a tool launched under the shared Host is insufficient: Desktop can reject it with `dynamic_app_tools_peer_rejected reason=untrusted-process-ancestry`, followed by `write EPIPE` or `Codex app tools pipe closed`.
+
+The bridge recognizes the current Desktop's bundled `codex-app-tools` launcher and server, or byte-identical copies in the native OpenAI-bundled plugin cache. It validates the resolved command, server argument and working directory, then runs the bundled server directly with the Desktop runtime. Different cache contents, arbitrary launchers, remote definitions and disabled definitions remain on their original transport. The current Desktop app-tools pipe overrides stale definition values in memory; neither pipe values nor other environment values enter native CLI configuration overrides. The native tool allowlist, approval policy and timeouts remain intact. Desktop still authorizes the connection and executes each tool. The connecting process must descend from Desktop, and the peer, parent and grandparent must retain trusted OpenAI signing identities; a shell-launched probe outside that tree cannot qualify the bridge.
+
+Sanitized bridge diagnostics use `Desktop MCP kind=app-tools status=registered|starting|ready|failed|closed|unavailable`. Failure reasons are fixed categories (`definition-mismatch`, `pipe-unavailable`, `pipe-closed`, `broken-pipe`, `transport`, `initialize`); raw stderr, connection addresses, credentials and tool arguments are not copied into these diagnostics. `ready` means MCP initialization succeeded, not that a screen capture succeeded.
+
+Voice screen context uses the deferred `codex_app.capture_screen_context` tool on the native task thread. Its presence additionally depends on Desktop's voice and Appshot registration gates. Manual Appshots do not establish that this MCP server is available. Verify native MCP readiness first, then test one attended voice capture against the active snapshot locator's conversation identity. A realtime session ID is not a conversation ID. External Harness threads do not acquire native app tools from this bridge.
+
 ## 应用更新
 
 共享 Host 持有同一更新协调器，Desktop 协议前端和 Web 客户端通道使用现有 `codexhost/update/check`、`start`、`status` 接口；Console 对同一安装复用这些接口。更新不要求 Desktop 在线。安装上下文来自原生服务监管进程，下载、校验、状态和互斥由 update-manager 管理。原生监管进程接管已准备请求并将锁交给独立 Updater，由它停止 GUI、Web、Host，安装并按请求恢复界面。安装期间其他客户端不能自动重拉服务。跨安装入口拒绝操作，不通过 PATH 猜测更新对象；源码构建不支持安装更新。具体恢复和失败语义见[控制台更新](../operations/codexhost-console.md#更新)。

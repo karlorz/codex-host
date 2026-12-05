@@ -153,14 +153,23 @@ async function bundledServerPolicy(
 ): Promise<JsonObject> {
   const selected = desktopStdioConfig.safeParse(definition);
   if (!selected.success) return {};
-  const version = selected.data.env.BROWSER_USE_CODEX_APP_VERSION;
-  if (!version || !/^[a-zA-Z0-9._-]+$/u.test(version)) return {};
   const cache = path.join(
     environment.CODEX_HOME ?? path.join(environment.HOME ?? homedir(), ".codex"),
     "plugins",
     "cache",
     "openai-bundled",
   );
+  const appTools = path.join(cache, "codex-app-tools");
+  const cwd = selected.data.cwd;
+  const appVersion =
+    name === "codex_app" &&
+    cwd !== undefined &&
+    path.dirname(cwd) === appTools &&
+    selected.data.command === path.join(cwd, "scripts/launch_codex_app_tools_mcp")
+      ? path.basename(cwd)
+      : undefined;
+  const version = selected.data.env.BROWSER_USE_CODEX_APP_VERSION ?? appVersion;
+  if (!version || !/^[a-zA-Z0-9._-]+$/u.test(version)) return {};
   const fingerprint = (value: z.infer<typeof desktopStdioConfig>) => [
     value.command,
     value.args,
@@ -260,6 +269,7 @@ export async function desktopNativeMcpOverrides(
         if (!adapted) continue;
         const fields = {
           ...policy,
+          ...(policy.enabled === undefined ? {} : { enabled: server.enabled }),
           startup_timeout_sec: server.startup_timeout_sec ?? policy.startup_timeout_sec,
           tool_timeout_sec: server.tool_timeout_sec ?? policy.tool_timeout_sec,
           command: adapted.command,
@@ -277,7 +287,7 @@ export async function desktopNativeMcpOverrides(
       }
     }
   } catch {
-    process.stderr.write("codexhost: Desktop browser MCP configuration could not be read\n");
+    process.stderr.write("codexhost: Desktop MCP configuration could not be read\n");
   }
   return overrides;
 }
