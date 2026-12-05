@@ -233,6 +233,83 @@ afterEach(async () => {
 });
 
 describe("console server", () => {
+  it("exports the same sanitized voice bridge observation as the read-only API", async () => {
+    const { base } = await start();
+    const endpoint = `${base}/api/voice/diagnostics`;
+    expect(await (await fetch(endpoint)).json()).toEqual({
+      availability: "missing",
+      observation: null,
+      lastFailure: null,
+    });
+    const directoryPath = path.join(directory, "diagnostics");
+    await mkdir(directoryPath, { recursive: true });
+    const observation = { status: "ready", reason: null, observedAt: Date.now() };
+    const lastFailure = { status: "failed", reason: "pipe-closed", observedAt: Date.now() - 500 };
+    const file = path.join(directoryPath, "desktop-app-tools-v1.json");
+    await writeFile(
+      file,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: process.pid,
+        updatedAt: Date.now(),
+        bridgeOpen: true,
+        observation,
+        lastFailure,
+      }),
+    );
+    const expected = { availability: "available", observation, lastFailure };
+    expect(await (await fetch(endpoint)).json()).toEqual(expected);
+    const viaSettings = await fetch(`${base}/api/voice-settings`, {
+      method: "POST",
+      headers: { ...CHANGE, "content-type": "application/json" },
+      body: JSON.stringify({ operation: "diagnostics" }),
+    });
+    expect(await viaSettings.json()).toEqual(expected);
+    const report = await (await fetch(`${base}/api/diagnostics/export`)).json();
+    expect(report.voiceAppTools).toEqual(expected);
+    expect(JSON.stringify(report.voiceAppTools)).not.toContain(String(process.pid));
+    await writeFile(
+      file,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: process.pid,
+        updatedAt: Date.now(),
+        bridgeOpen: false,
+        observation,
+        lastFailure,
+      }),
+    );
+    expect((await (await fetch(endpoint)).json()).availability).toBe("stale");
+    await writeFile(
+      file,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: process.pid,
+        updatedAt: 1,
+        bridgeOpen: true,
+        observation,
+        lastFailure,
+      }),
+    );
+    expect((await (await fetch(endpoint)).json()).availability).toBe("stale");
+    await writeFile(
+      file,
+      JSON.stringify({
+        schemaVersion: 1,
+        pid: process.pid,
+        updatedAt: Date.now(),
+        bridgeOpen: true,
+        observation,
+        lastFailure,
+        credential: "never-expose",
+      }),
+    );
+    expect(await (await fetch(endpoint)).json()).toEqual({
+      availability: "unavailable",
+      observation: null,
+      lastFailure: null,
+    });
+  });
   it("identifies itself and rejects foreign Host headers", async () => {
     const { base, port } = await start();
     const health = (await (await fetch(`${base}/api/health`)).json()) as Record<string, unknown>;

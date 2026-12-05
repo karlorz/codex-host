@@ -56,6 +56,13 @@ installer/npm staging reject an artifact that drops any of the three accepted
 macOS 26.1106.51428 paths. Carry compatible records forward with their original
 provenance and fix demonstrated regressions without resetting other paths.
 
+On 2026-12-06, Karl reported a successful native Work voice screen capture. The
+native chat record shows `codex_app.capture_screen_context` completing and the
+assistant identifying the visible dashboard. This is a single attended capture;
+the exact running Host build was not independently identified, and it does not
+qualify later candidate changes or replace the separate Chat and Work acceptance
+records above.
+
 ## Reviewed macOS activation
 
 On 2026-11-17 Karl reported the installed full build passed after a normal

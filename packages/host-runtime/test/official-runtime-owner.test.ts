@@ -130,11 +130,15 @@ function fixture() {
     diagnosticOutput: new PassThrough(),
     gate,
   });
-  const attach = () => {
+  const attach = (appTools?: { template: JsonObject; enabledOverride?: boolean }) => {
     const output: JsonObject[] = [];
-    const client = owner.attach(async ({ value }) => {
-      output.push(value as JsonObject);
-    });
+    const client = owner.attach(
+      async ({ value }) => {
+        output.push(value as JsonObject);
+      },
+      undefined,
+      appTools,
+    );
     return { client, output };
   };
   const native = (generation = 0) => {
@@ -153,6 +157,193 @@ const initialization = {
   clientInfo: { name: "synthetic", version: "1" },
   capabilities: { experimentalApi: true },
 };
+
+it("binds each Desktop's app tools using the native policy for the thread workspace", async () => {
+  const f = fixture();
+  const left = f.attach({ template: { command: "/node", args: ["left"], enabled: true } });
+  const right = f.attach({ template: { command: "/node", args: ["right"], enabled: true } });
+  const respond = (request: JsonObject): JsonObject => {
+    const params = request.params as JsonObject;
+    if (request.method === "initialize") return { id: request.id ?? null, result: {} };
+    if (request.method === "config/read")
+      return {
+        id: request.id ?? null,
+        result: {
+          config: {
+            plugins: {
+              "codex-app-tools@openai-bundled": {
+                enabled: true,
+                mcp_servers: { codex_app: { enabled_tools: [String(params.cwd)] } },
+              },
+            },
+          },
+          layers: [],
+        },
+      };
+    return { id: request.id ?? null, result: { thread: { id: "thread-one", cwd: "/left" } } };
+  };
+  try {
+    await f.owner.start();
+    f.connection(0, 0).setResponse(respond);
+    f.connection(0, 1).setResponse(respond);
+    await left.client.initialize(initialization);
+    await right.client.initialize(initialization);
+    f.gate.initialized();
+    await left.client.request("thread/start", { cwd: "/left" });
+    await right.client.request("thread/start", { cwd: "/right" });
+    expect(f.connection(0, 0).requests.at(-1)?.params).toMatchObject({
+      config: {
+        "mcp_servers.codex_app": { args: ["left"], enabled_tools: ["/left"] },
+      },
+    });
+    expect(f.connection(0, 1).requests.at(-1)?.params).toMatchObject({
+      config: {
+        "mcp_servers.codex_app": { args: ["right"], enabled_tools: ["/right"] },
+      },
+    });
+  } finally {
+    await f.owner.stop();
+    left.client.close();
+    right.client.close();
+  }
+});
+
+it("resolves a resumed thread's workspace and rereads policy after backend replacement", async () => {
+  const f = fixture();
+  const { client } = f.attach({ template: { command: "/node", args: ["bridge"], enabled: true } });
+  const respond =
+    (allowed: string) =>
+    (request: JsonObject): JsonObject => {
+      if (request.method === "initialize") return { id: request.id ?? null, result: {} };
+      if (request.method === "thread/read")
+        return { id: request.id ?? null, result: { thread: { id: "source", cwd: "/workspace" } } };
+      if (request.method === "config/read")
+        return {
+          id: request.id ?? null,
+          result: {
+            config: {
+              plugins: {
+                "codex-app-tools@openai-bundled": {
+                  enabled: true,
+                  mcp_servers: { codex_app: { enabled_tools: [allowed] } },
+                },
+              },
+            },
+            layers: [],
+          },
+        };
+      if (request.method === "thread/resume")
+        return { id: request.id ?? null, result: { thread: { id: "source" } } };
+      return { id: request.id ?? null, result: {} };
+    };
+  try {
+    await f.owner.start();
+    f.connection().setResponse(respond("first"));
+    await client.initialize(initialization);
+    f.gate.initialized();
+    await client.request("thread/resume", { threadId: "source" });
+    expect(f.connection().requests.at(-1)?.params).toMatchObject({
+      threadId: "source",
+      config: {
+        "mcp_servers.codex_app": { enabled_tools: ["first"] },
+      },
+    });
+    await f.owner.stop();
+    await f.owner.start();
+    f.connection(1).setResponse(respond("second"));
+    await client.initialize(initialization);
+    f.gate.initialized();
+    await client.request("turn/start", { threadId: "source" });
+    expect(
+      f.connection(1).requests.find((request) => request.method === "thread/resume")?.params,
+    ).toMatchObject({
+      threadId: "source",
+      config: { "mcp_servers.codex_app": { enabled_tools: ["second"] } },
+    });
+  } finally {
+    await f.owner.stop();
+    client.close();
+  }
+});
+
+it("keeps a realtime call active when its Desktop client disconnects", async () => {
+  const f = fixture();
+  const a = f.attach();
+  try {
+    await f.owner.start();
+    await a.client.initialize(initialization);
+    f.gate.initialized();
+    f.connection().emit({ method: "thread/realtime/started", params: { threadId: "voice" } });
+    await vi.waitFor(() => expect(f.owner.hasActiveWork).toBe(true));
+    a.client.close();
+    expect(f.owner.hasActiveWork).toBe(true);
+    await f.owner.stop();
+    expect(f.owner.hasActiveWork).toBe(false);
+  } finally {
+    await f.owner.stop();
+  }
+});
+
+it("keeps unanswered native requests active until answered or the backend exits", async () => {
+  const f = fixture();
+  const a = f.attach();
+  try {
+    await f.owner.start();
+    await a.client.initialize(initialization);
+    f.gate.initialized();
+    f.connection().emit({
+      id: 7,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "one" },
+    });
+    await vi.waitFor(() => expect(a.output).toHaveLength(1));
+    expect(f.owner.hasActiveWork).toBe(true);
+    await a.client.send({ id: a.output[0]?.id ?? null, result: {} });
+    expect(f.owner.hasActiveWork).toBe(false);
+    f.connection().emit({
+      id: 8,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "one" },
+    });
+    await vi.waitFor(() => expect(a.output).toHaveLength(2));
+    a.client.close();
+    expect(f.owner.hasActiveWork).toBe(true);
+    await f.owner.stop();
+    expect(f.owner.hasActiveWork).toBe(false);
+  } finally {
+    await f.owner.stop();
+  }
+});
+
+it("clears a detached client's pending approval when native confirms it resolved", async () => {
+  const f = fixture();
+  const a = f.attach();
+  const b = f.attach();
+  try {
+    await f.owner.start();
+    await a.client.initialize(initialization);
+    await b.client.initialize(initialization);
+    f.gate.initialized();
+    for (const connection of [f.connection(0, 0), f.connection(0, 1)])
+      connection.emit({
+        id: 7,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "one" },
+      });
+    await vi.waitFor(() => expect(a.output).toHaveLength(1));
+    await vi.waitFor(() => expect(b.output).toHaveLength(1));
+    a.client.close();
+    expect(f.owner.hasActiveWork).toBe(true);
+    f.connection(0, 1).emit({
+      method: "serverRequest/resolved",
+      params: { requestId: 7, threadId: "one" },
+    });
+    await vi.waitFor(() => expect(f.owner.hasActiveWork).toBe(false));
+  } finally {
+    await f.owner.stop();
+    b.client.close();
+  }
+});
 
 it.each(["request", "send"] as const)(
   "inherits confirmed source Model settings when a native Fork omits them through %s",

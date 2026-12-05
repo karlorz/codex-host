@@ -34,6 +34,7 @@ import { ConsoleUpdateError, type ConsoleUpdates } from "./updates.js";
 import { readLiveVoiceInjectState } from "./live-voice-inject.js";
 import { runServiceCommand, serviceCommand } from "./services.js";
 import { VoiceSettingsStore, VoiceSettingsConflict } from "./voice-settings.js";
+import { readVoiceAppToolsDiagnostics } from "./voice-diagnostics.js";
 import { webConnectionRequest, WEB_CONNECTION_METHODS } from "./web-client.js";
 
 export const CONSOLE_SERVICE = "codexhost-console";
@@ -305,6 +306,7 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
         controller: collected.controller,
         controllerAlive: collected.controllerAlive,
         logs: withLogs ? await listLogFiles(options.paths.logsDirectory) : [],
+        voiceAppTools: await readVoiceAppToolsDiagnostics(options.paths.dataDirectory),
       },
       (name, maxBytes) => readLogTail(options.paths.logsDirectory, name, maxBytes),
     );
@@ -416,6 +418,10 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
         return;
       }
       const input = parsed.data;
+      if (input.operation === "diagnostics") {
+        sendJson(response, 200, await readVoiceAppToolsDiagnostics(options.paths.dataDirectory));
+        return;
+      }
       if (input.operation === "restart") {
         if ((await voiceSettings.read()).activeCall) {
           sendJson(response, 409, { error: "End your voice call before restarting." });
@@ -608,6 +614,10 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
           },
         });
       }
+      return;
+    }
+    if (route === "GET /api/voice/diagnostics") {
+      sendJson(response, 200, await readVoiceAppToolsDiagnostics(options.paths.dataDirectory));
       return;
     }
     if (route === "GET /api/diagnostics/export") {

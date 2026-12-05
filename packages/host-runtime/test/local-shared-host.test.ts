@@ -261,6 +261,9 @@ it.each([true, false])("forwards current Desktop browser access (%s)", async (en
         CODEXHOST_LAUNCHER_EXECUTABLE: path.join(f.root, "unused-launcher"),
         CODEXHOST_DATA_DIR: f.root,
         CODEX_APP_TOOLS_PIPE_PATH: pipe,
+        CODEXHOST_DESKTOP_APP_TOOLS: JSON.stringify({
+          template: { command: "/node", args: ["private-token"] },
+        }),
         ...(enabled ? browserAccess : {}),
         BROWSER_USE_ACCESS_UNRELATED: "must-not-cross",
         NODE_OPTIONS: "must-not-cross",
@@ -279,6 +282,7 @@ it.each([true, false])("forwards current Desktop browser access (%s)", async (en
     expect(configured[0]).not.toHaveProperty("BROWSER_USE_ACCESS_UNRELATED");
     expect(configured[0]).not.toHaveProperty("NODE_OPTIONS");
     expect(configured[0]).not.toHaveProperty("UNRELATED_DESKTOP_SECRET");
+    expect(configured[0]).not.toHaveProperty("CODEXHOST_DESKTOP_APP_TOOLS");
   } finally {
     stdin.mockRestore();
     stderr.mockRestore();

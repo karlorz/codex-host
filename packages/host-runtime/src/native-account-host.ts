@@ -17,7 +17,6 @@ import { OfficialAdmissionError } from "./codex-runtime/official-work-gate.js";
 import { createOwnedLoopbackBackend } from "./codex-runtime/owned-official-backends.js";
 import { resolveOfficialCodexExecutable } from "./codex-runtime/command.js";
 import {
-  DESKTOP_APP_TOOLS_PIPE_ENV,
   DESKTOP_BROWSER_CONTEXT_ENV,
   desktopBrowserMcpArguments,
 } from "./desktop-context-environment.js";
@@ -229,9 +228,6 @@ export async function prepareLocalCodex(input: {
       const changed =
         current.stockCodexPath !== next.stockCodexPath ||
         JSON.stringify(current.arguments) !== JSON.stringify(next.arguments) ||
-        // A reopened Desktop serves its app tools on a new pipe; the old one is gone.
-        current.environment[DESKTOP_APP_TOOLS_PIPE_ENV] !==
-          next.environment[DESKTOP_APP_TOOLS_PIPE_ENV] ||
         DESKTOP_BROWSER_CONTEXT_ENV.some(
           (key) => current.environment[key] !== next.environment[key],
         );

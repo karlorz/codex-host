@@ -7,8 +7,9 @@ import { z } from "zod";
 import { Transform, type TransformCallback } from "node:stream";
 import type { JsonObject, JsonValue } from "@codexhost/protocol-core";
 import { parseJsonFrame } from "@codexhost/protocol-core";
+import { desktopAppToolsFlags } from "./desktop-app-tools-policy.js";
 
-type RegisterServer = (server: JsonObject, cwd?: string) => JsonObject | undefined;
+type RegisterServer = (server: JsonObject, cwd?: string, name?: string) => JsonObject | undefined;
 
 function object(value: JsonValue | undefined): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -23,14 +24,14 @@ export function rewriteDesktopMcpRequest(
   if (!object(params)) return message;
   const request = object(params.request) ? params.request : params;
   const cwd = typeof request.cwd === "string" ? request.cwd : undefined;
-  function server(value: JsonValue): JsonValue {
-    return object(value) ? (register(value, cwd) ?? value) : value;
+  function server(value: JsonValue, name?: string): JsonValue {
+    return object(value) ? (register(value, cwd, name) ?? value) : value;
   }
   function servers(value: JsonValue): JsonValue {
     if (!object(value)) return value;
     let changed = false;
     const entries = Object.entries(value).map(([key, current]) => {
-      const next = server(current);
+      const next = server(current, key);
       changed ||= next !== current;
       return [key, next];
     });
@@ -38,21 +39,20 @@ export function rewriteDesktopMcpRequest(
   }
   function entry(key: string, value: JsonValue): JsonValue {
     if (key === "mcp_servers") return servers(value);
-    if (/^mcp_servers\.[^.]+$/u.test(key)) return server(value);
+    if (/^mcp_servers\.[^.]+$/u.test(key)) return server(value, key.slice("mcp_servers.".length));
     return value;
   }
-  if (
-    ["thread/start", "thread/resume", "thread/fork"].includes(String(message.method)) &&
-    object(request.config)
-  ) {
+  if (["thread/start", "thread/resume", "thread/fork"].includes(String(message.method))) {
+    if (request.config !== undefined && request.config !== null && !object(request.config))
+      return message;
     let changed = false;
     const config = Object.fromEntries(
-      Object.entries(request.config).map(([key, value]) => {
+      Object.entries(request.config ?? {}).map(([key, value]) => {
         const next = entry(key, value);
         changed ||= next !== value;
         return [key, next];
       }),
-    );
+    ) as JsonObject;
     if (!changed) return message;
     return {
       ...message,
@@ -201,20 +201,32 @@ export async function desktopNativeMcpOverrides(
   native: { executable: string; arguments: readonly string[] } | undefined,
   environment: NodeJS.ProcessEnv,
   register: RegisterServer,
-): Promise<string[]> {
+  isAppTools: (adapted: JsonObject) => boolean,
+): Promise<{
+  arguments: string[];
+  appTools?: JsonObject;
+  appToolsFlags?: { enabledOverride?: boolean };
+}> {
   const overrides: string[] = [];
+  let appTools: JsonObject | undefined;
+  let appToolsFlags: { enabledOverride?: boolean } | undefined;
   try {
     if (native) {
       const configArguments: string[] = [];
       const flags = ["-c", "--config", "-p", "--profile", "--enable", "--disable"];
       for (let i = 0; i < native.arguments.length; i++) {
         const argument = native.arguments[i];
-        if (argument && flags.includes(argument) && native.arguments[i + 1] !== undefined) {
-          configArguments.push(argument, String(native.arguments[++i]));
+        if (argument && flags.includes(argument)) {
+          configArguments.push(argument);
+          if (native.arguments[i + 1] !== undefined)
+            configArguments.push(String(native.arguments[++i]));
         } else if (argument && flags.some((flag) => argument.startsWith(`${flag}=`))) {
+          configArguments.push(argument);
+        } else if (argument && (argument.startsWith("-c") || argument.startsWith("-p"))) {
           configArguments.push(argument);
         }
       }
+      appToolsFlags = desktopAppToolsFlags(configArguments);
       const invocation = { env: environment, timeout: 15_000, maxBuffer: Number.MAX_SAFE_INTEGER };
       const [result, globalResult] = await Promise.all([
         promisify(execFile)(
@@ -275,13 +287,19 @@ export async function desktopNativeMcpOverrides(
           command: adapted.command,
           args: adapted.args,
         };
-        for (const [key, value] of Object.entries(fields)) {
-          if (
-            value === undefined ||
-            value === null ||
-            ["env", "env_vars", "cwd", "environment_id"].includes(key)
-          )
-            continue;
+        const safeFields = Object.fromEntries(
+          Object.entries(fields).filter(
+            ([key, value]) =>
+              value !== undefined &&
+              value !== null &&
+              !["env", "env_vars", "cwd", "environment_id"].includes(key),
+          ),
+        ) as JsonObject;
+        if (server.name === "codex_app" && isAppTools(adapted)) {
+          appTools = { ...safeFields, enabled: true };
+          continue;
+        }
+        for (const [key, value] of Object.entries(safeFields)) {
           overrides.push("-c", `mcp_servers.${server.name}.${key}=${tomlValue(value)}`);
         }
       }
@@ -289,5 +307,9 @@ export async function desktopNativeMcpOverrides(
   } catch {
     process.stderr.write("codexhost: Desktop MCP configuration could not be read\n");
   }
-  return overrides;
+  return {
+    arguments: overrides,
+    ...(appTools ? { appTools } : {}),
+    ...(appToolsFlags ? { appToolsFlags } : {}),
+  };
 }

@@ -9,6 +9,10 @@ import type {
 } from "../official-app-server-connection.js";
 import { CodexRuntime, type CodexRuntimeOutput } from "./codex-runtime.js";
 import { OfficialAdmissionError, type OfficialWorkGate } from "./official-work-gate.js";
+import {
+  bindDesktopAppTools,
+  type DesktopAppToolsCapability,
+} from "../desktop-app-tools-policy.js";
 
 /** Created synchronously so a failed start never hides an owned, possibly live process. */
 export interface OwnedOfficialBackend {
@@ -36,6 +40,7 @@ interface Client {
   role: "task" | "management";
   output: CodexRuntimeOutput;
   onBackendStopped?: () => void;
+  appTools?: DesktopAppToolsCapability;
   runtime?: CodexRuntime;
   connecting?: Promise<CodexRuntime>;
   initializing?: Promise<JsonObject>;
@@ -77,6 +82,8 @@ export class OfficialRuntimeOwner {
   readonly #diagnosticOutput: Writable;
   readonly #clients = new Set<Client>();
   readonly #activeTurns = new Set<string>();
+  readonly #activeRealtime = new Set<string>();
+  readonly #pendingServerRequests = new Map<string, { id: string | number; threadId?: string }>();
   readonly #threadModelSettings = new Map<string, JsonObject & { model: string }>();
   #backend: OwnedOfficialBackend | undefined;
   #generation = 0;
@@ -94,7 +101,12 @@ export class OfficialRuntimeOwner {
   }
 
   get hasActiveWork(): boolean {
-    return this.gate.busy || this.#activeTurns.size > 0;
+    return (
+      this.gate.busy ||
+      this.#activeTurns.size > 0 ||
+      this.#activeRealtime.size > 0 ||
+      this.#pendingServerRequests.size > 0
+    );
   }
 
   get running(): boolean {
@@ -185,6 +197,8 @@ export class OfficialRuntimeOwner {
         }
         this.#backend = undefined;
         this.#activeTurns.clear();
+        this.#activeRealtime.clear();
+        this.#pendingServerRequests.clear();
         this.#phase = "stopped";
         retired = true;
       } catch {
@@ -214,8 +228,12 @@ export class OfficialRuntimeOwner {
     return stopping;
   }
 
-  attach(output: CodexRuntimeOutput, onBackendStopped?: () => void): OfficialClientSession {
-    return this.#attach("task", output, onBackendStopped);
+  attach(
+    output: CodexRuntimeOutput,
+    onBackendStopped?: () => void,
+    appTools?: DesktopAppToolsCapability,
+  ): OfficialClientSession {
+    return this.#attach("task", output, onBackendStopped, appTools);
   }
 
   attachManagement(output: CodexRuntimeOutput): OfficialClientSession {
@@ -226,12 +244,14 @@ export class OfficialRuntimeOwner {
     role: Client["role"],
     output: CodexRuntimeOutput,
     onBackendStopped?: () => void,
+    appTools?: DesktopAppToolsCapability,
   ): OfficialClientSession {
     const client: Client = {
       id: randomUUID(),
       role,
       output,
       ...(onBackendStopped ? { onBackendStopped } : {}),
+      ...(appTools ? { appTools } : {}),
       pending: new Map(),
       serverRequests: new Map(),
       threads: new Map(),
@@ -352,7 +372,12 @@ export class OfficialRuntimeOwner {
     try {
       const runtime = await this.#connection(client);
       await this.#restoreBeforeRequest(client, runtime, method, params);
-      const forwarded = method === "thread/fork" ? this.#forkParams(params) : params;
+      const forwarded = await this.#bindAppTools(
+        client,
+        runtime,
+        method,
+        method === "thread/fork" ? this.#forkParams(params) : params,
+      );
       response = await runtime.request(method, forwarded);
       if (
         client.runtime !== runtime ||
@@ -379,6 +404,7 @@ export class OfficialRuntimeOwner {
         throw new Error("Retired official server request");
       await client.runtime.send({ ...value, id: original });
       client.serverRequests.delete(String(value.id));
+      this.#pendingServerRequests.delete(String(value.id));
       return;
     }
     if (value.method === "initialized") return;
@@ -392,8 +418,13 @@ export class OfficialRuntimeOwner {
     try {
       const runtime = await this.#connection(client);
       await this.#restoreBeforeRequest(client, runtime, method, params);
-      if (method === "thread/fork" && object(value.params))
-        value = { ...value, params: this.#forkParams(params) };
+      const forwarded = await this.#bindAppTools(
+        client,
+        runtime,
+        method,
+        method === "thread/fork" ? this.#forkParams(params) : params,
+      );
+      if (object(value.params) && forwarded !== params) value = { ...value, params: forwarded };
       if (typeof value.id === "string" || typeof value.id === "number") {
         const key = requestKey(value.id);
         if (client.pending.has(key)) throw new Error("Duplicate official request ID");
@@ -420,6 +451,56 @@ export class OfficialRuntimeOwner {
     }
   }
 
+  async #bindAppTools(
+    client: Client,
+    runtime: CodexRuntime,
+    method: string,
+    params: JsonObject,
+  ): Promise<JsonObject> {
+    if (!client.appTools || !["thread/start", "thread/resume", "thread/fork"].includes(method))
+      return params;
+    const current = () =>
+      this.#clients.has(client) &&
+      client.runtime === runtime &&
+      runtime.generation === this.#generation &&
+      this.#phase === "running";
+    try {
+      let cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
+      if (
+        !cwd &&
+        method !== "thread/start" &&
+        typeof params.threadId === "string" &&
+        params.path == null &&
+        params.history == null
+      ) {
+        const response = await runtime.request("thread/read", {
+          threadId: params.threadId,
+          includeTurns: false,
+        });
+        if (!current()) throw new OfficialAdmissionError("unavailable");
+        if (
+          object(response.result) &&
+          object(response.result.thread) &&
+          typeof response.result.thread.cwd === "string"
+        )
+          cwd = response.result.thread.cwd;
+      }
+      if (!cwd) return params;
+      const response = await runtime.request("config/read", { cwd, includeLayers: true });
+      if (!current()) throw new OfficialAdmissionError("unavailable");
+      if (!object(response.result) || response.error) return params;
+      const bound = bindDesktopAppTools({ ...params, cwd }, response.result, client.appTools);
+      if (!Object.hasOwn(params, "cwd") && bound.config !== params.config) {
+        const { cwd: _cwd, ...withoutCwd } = bound;
+        return withoutCwd;
+      }
+      return bound.config === params.config ? params : bound;
+    } catch (error) {
+      if (!current()) throw new OfficialAdmissionError("unavailable", error);
+      return params;
+    }
+  }
+
   async #output(client: Client, event: Parameters<CodexRuntimeOutput>[0]): Promise<void> {
     if (
       !this.#clients.has(client) ||
@@ -433,7 +514,13 @@ export class OfficialRuntimeOwner {
       if (value.method === "turn/started") this.#activeTurns.add(value.params.threadId);
       if (value.method === "turn/completed" || value.method === "thread/closed")
         this.#activeTurns.delete(value.params.threadId);
+      if (value.method === "thread/realtime/started")
+        this.#activeRealtime.add(value.params.threadId);
+      if (value.method === "thread/realtime/closed" || value.method === "thread/closed")
+        this.#activeRealtime.delete(value.params.threadId);
       if (value.method === "thread/closed") {
+        for (const [id, pending] of this.#pendingServerRequests)
+          if (pending.threadId === value.params.threadId) this.#pendingServerRequests.delete(id);
         client.threads.delete(value.params.threadId);
         this.#threadModelSettings.delete(value.params.threadId);
       }
@@ -442,9 +529,15 @@ export class OfficialRuntimeOwner {
     }
     if (value.method === "serverRequest/resolved" && object(value.params)) {
       const nativeId = value.params.requestId;
+      if (typeof value.params.threadId === "string") {
+        for (const [id, pending] of this.#pendingServerRequests)
+          if (pending.id === nativeId && pending.threadId === value.params.threadId)
+            this.#pendingServerRequests.delete(id);
+      }
       const match = [...client.serverRequests].find(([, original]) => original === nativeId);
       if (match) {
         client.serverRequests.delete(match[0]);
+        this.#pendingServerRequests.delete(match[0]);
         const projected = { ...value, params: { ...value.params, requestId: match[0] } };
         return client.output({
           ...event,
@@ -459,6 +552,12 @@ export class OfficialRuntimeOwner {
       if (typeof value.method === "string") {
         const id = `codexhost:server:${client.id}:${event.generation}:${randomUUID()}`;
         client.serverRequests.set(id, value.id);
+        this.#pendingServerRequests.set(id, {
+          id: value.id,
+          ...(object(value.params) && typeof value.params.threadId === "string"
+            ? { threadId: value.params.threadId }
+            : {}),
+        });
         const projected = { ...value, id };
         return client.output({
           ...event,
@@ -479,6 +578,10 @@ export class OfficialRuntimeOwner {
   #remember(client: Client, method: string, params: JsonObject, response: JsonObject): void {
     if (response.error) return;
     if (object(response.result)) {
+      if (typeof params.threadId === "string" && method === "thread/realtime/start")
+        this.#activeRealtime.add(params.threadId);
+      if (typeof params.threadId === "string" && method === "thread/realtime/stop")
+        this.#activeRealtime.delete(params.threadId);
       if (
         method === "turn/start" &&
         typeof params.threadId === "string" &&
@@ -613,7 +716,8 @@ export class OfficialRuntimeOwner {
     if (subscription.restoring) return subscription.restoring;
     const restoring = (async () => {
       const resume = subscription.params;
-      const response = await runtime.request("thread/resume", resume);
+      const bound = await this.#bindAppTools(client, runtime, "thread/resume", resume);
+      const response = await runtime.request("thread/resume", bound);
       if (
         response.error ||
         !object(response.result) ||

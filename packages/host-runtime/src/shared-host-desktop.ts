@@ -19,6 +19,7 @@ import { RuntimeMaintenance } from "./runtime-maintenance.js";
 import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js";
 import { createHostWebOpener } from "./web-opener.js";
 import type { HostUpdateCoordinator } from "./update-coordinator.js";
+import { parseDesktopAppToolsCapability } from "./desktop-app-tools-policy.js";
 import {
   DESKTOP_BROWSER_CONTEXT_ENV,
   isDesktopContextVariable,
@@ -57,7 +58,10 @@ function desktopContext(
     arguments: envelope.arguments as string[],
     environment: {
       ...Object.fromEntries(
-        Object.entries(base).filter(([key]) => !DESKTOP_BROWSER_CONTEXT_ENV.includes(key)),
+        Object.entries(base).filter(
+          ([key]) =>
+            !DESKTOP_BROWSER_CONTEXT_ENV.includes(key) && key !== "CODEXHOST_DESKTOP_APP_TOOLS",
+        ),
       ),
       ...context,
       CODEXHOST_DATA_DIR: base.CODEXHOST_DATA_DIR,
@@ -90,7 +94,15 @@ export function sharedHostDesktop(
   streams: RemoteAppServerSessionStreams,
   request?: IncomingMessage,
 ): RemoteAppServerSession {
-  const { environment, arguments: nativeArguments } = desktopContext(options.environment, request);
+  const { environment: desktopEnvironment, arguments: nativeArguments } = desktopContext(
+    options.environment,
+    request,
+  );
+  const desktopAppTools = parseDesktopAppToolsCapability(
+    desktopEnvironment.CODEXHOST_DESKTOP_APP_TOOLS,
+  );
+  const environment = { ...desktopEnvironment };
+  delete environment.CODEXHOST_DESKTOP_APP_TOOLS;
   let startup: Promise<void> | undefined;
   if (nativeArguments) {
     const stockCodexPath = environment.CODEXHOST_STOCK_CODEX_PATH ?? options.stockCodex;
@@ -112,6 +124,7 @@ export function sharedHostDesktop(
       stockCodexPath: options.stockCodex,
       arguments: [],
       environment,
+      ...(desktopAppTools ? { desktopAppTools } : {}),
       desktopInput: streams.input,
       desktopOutput: streams.output,
       diagnosticOutput: streams.diagnosticOutput,

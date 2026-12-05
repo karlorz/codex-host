@@ -12,6 +12,7 @@ import {
   type OfficialRuntimeOwnerOptions,
 } from "./official-runtime-owner.js";
 import { OfficialAdmissionError, OfficialWorkGate } from "./official-work-gate.js";
+import type { DesktopAppToolsCapability } from "../desktop-app-tools-policy.js";
 
 /** Automatic replacement of a failed official generation for long-lived Host deployments. */
 export interface OfficialRuntimeRecoveryOptions {
@@ -126,8 +127,12 @@ export class OfficialRuntimeScope {
     return starting;
   }
 
-  attach(output: CodexRuntimeOutput, onBackendStopped?: () => void): OfficialClientSession {
-    return this.owner.attach(output, onBackendStopped);
+  attach(
+    output: CodexRuntimeOutput,
+    onBackendStopped?: () => void,
+    appTools?: DesktopAppToolsCapability,
+  ): OfficialClientSession {
+    return this.owner.attach(output, onBackendStopped, appTools);
   }
 
   /** Retire an idle generation without closing its clients or scheduling recovery. */
@@ -208,9 +213,10 @@ export class OfficialRuntimeClient {
     scope: OfficialRuntimeScope;
     output: CodexRuntimeOutput;
     onBackendStopped?: () => void;
+    appTools?: DesktopAppToolsCapability;
   }) {
     this.#scope = input.scope;
-    this.#session = input.scope.attach(input.output, input.onBackendStopped);
+    this.#session = input.scope.attach(input.output, input.onBackendStopped, input.appTools);
   }
 
   initialize(): Promise<void> {

@@ -23,6 +23,7 @@ import {
 import { jsonBody } from "./delegation-control-server.js";
 import { OfficialProcessLifecycle } from "./official-process-lifecycle.js";
 import { desktopAppToolsDiagnostic, desktopAppToolsResolver } from "./desktop-app-tools.js";
+import { createDesktopAppToolsDiagnostics } from "./desktop-app-tools-diagnostics.js";
 import {
   DESKTOP_APP_TOOLS_PIPE_ENV,
   DESKTOP_BROWSER_ACCESS_ENV,
@@ -55,12 +56,16 @@ class DesktopMcpSession {
   #closing?: Promise<void>;
   #starting?: Promise<void>;
 
-  constructor(profile: Profile, remove: () => void) {
+  constructor(
+    profile: Profile,
+    remove: () => void,
+    diagnostics: ReturnType<typeof createDesktopAppToolsDiagnostics>,
+  ) {
     const report = (
       status: Parameters<typeof desktopAppToolsDiagnostic>[0],
       reason?: Parameters<typeof desktopAppToolsDiagnostic>[1],
     ) => {
-      if (profile.kind === "app-tools") desktopAppToolsDiagnostic(status, reason);
+      if (profile.kind === "app-tools") diagnostics.record(status, reason);
     };
     const reported = new Set<string>();
     const reportFailure = (text: string) => {
@@ -246,7 +251,9 @@ export async function createDesktopMcpBridge(options: {
   const profiles = new Map<string, Profile>();
   const configurations = new Map<string, Profile>();
   const sessions = new Set<DesktopMcpSession>();
+  const appToolsConfigurations = new WeakSet<JsonObject>();
   const appTools = desktopAppToolsResolver(executable, options.environment);
+  const diagnostics = createDesktopAppToolsDiagnostics(options.environment);
   let closing: Promise<void> | undefined;
   let address = "";
 
@@ -257,7 +264,7 @@ export async function createDesktopMcpBridge(options: {
     const appLaunch = appTools?.(definition, threadCwd);
     const appToolsPipe = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV];
     if (appLaunch && !appToolsPipe) {
-      desktopAppToolsDiagnostic("unavailable", "pipe-unavailable");
+      diagnostics.record("unavailable", "pipe-unavailable");
       return;
     }
     try {
@@ -271,7 +278,7 @@ export async function createDesktopMcpBridge(options: {
       const target = wrapper ? definition.args[3] : definition.command;
       if (!appLaunch && (target === undefined || realpathSync(target) !== executable)) {
         if (definition.command.endsWith("/launch_codex_app_tools_mcp"))
-          desktopAppToolsDiagnostic("unavailable", "definition-mismatch");
+          diagnostics.record("unavailable", "definition-mismatch");
         return;
       }
     } catch {
@@ -325,9 +332,9 @@ export async function createDesktopMcpBridge(options: {
       };
       profiles.set(profile.id, profile);
       configurations.set(signature, profile);
-      if (appLaunch) desktopAppToolsDiagnostic("registered");
+      if (appLaunch) diagnostics.record("registered");
     }
-    return {
+    const adapted: JsonObject = {
       ...config,
       command: process.execPath,
       args: [
@@ -337,6 +344,8 @@ export async function createDesktopMcpBridge(options: {
         `Bearer ${profile.token}`,
       ],
     };
+    if (appLaunch) appToolsConfigurations.add(adapted);
+    return adapted;
   }
 
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -386,9 +395,13 @@ export async function createDesktopMcpBridge(options: {
         response.writeHead(id === undefined ? 400 : 404).end();
         return;
       }
-      const created = new DesktopMcpSession(profile, () => {
-        sessions.delete(created);
-      });
+      const created = new DesktopMcpSession(
+        profile,
+        () => {
+          sessions.delete(created);
+        },
+        diagnostics,
+      );
       sessions.add(created);
       session = created;
       await session.start();
@@ -439,12 +452,32 @@ export async function createDesktopMcpBridge(options: {
   if (bound === null || typeof bound === "string")
     throw new Error("Desktop MCP listener has no address");
   address = `http://127.0.0.1:${bound.port}`;
-  const overrides = await desktopNativeMcpOverrides(options.native, options.environment, register);
+  const overrides = await desktopNativeMcpOverrides(
+    options.native,
+    options.environment,
+    register,
+    (adapted) => appToolsConfigurations.has(adapted),
+  );
   return {
-    input: new DesktopMcpConfigTransform(register),
-    environment: overrides.length
-      ? { [DESKTOP_BROWSER_MCP_ARGUMENTS_ENV]: JSON.stringify(overrides) }
-      : {},
+    input: new DesktopMcpConfigTransform((config, cwd, name) => {
+      const definition = desktopStdioConfig.safeParse(config);
+      return name === "codex_app" && definition.success && appTools?.(definition.data, cwd)
+        ? undefined
+        : register(config, cwd);
+    }),
+    environment: {
+      ...(overrides.arguments.length
+        ? { [DESKTOP_BROWSER_MCP_ARGUMENTS_ENV]: JSON.stringify(overrides.arguments) }
+        : {}),
+      ...(overrides.appTools && overrides.appToolsFlags
+        ? {
+            CODEXHOST_DESKTOP_APP_TOOLS: JSON.stringify({
+              template: overrides.appTools,
+              ...overrides.appToolsFlags,
+            }),
+          }
+        : {}),
+    },
     close() {
       closing ??= Promise.resolve().then(async () => {
         const closed = new Promise<void>((resolve, reject) => {
@@ -456,6 +489,7 @@ export async function createDesktopMcpBridge(options: {
         server.closeAllConnections();
         await Promise.all([...sessions].map((session) => session.close()));
         await closed;
+        await diagnostics.close();
       });
       return closing;
     },

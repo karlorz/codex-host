@@ -71,6 +71,7 @@ async function setup(withAppTools = false) {
       ...process.env,
       HOME: root,
       CODEX_HOME: root,
+      CODEXHOST_DATA_DIR: root,
       CODEX_APP_TOOLS_PIPE_PATH: "current-desktop-app-pipe",
       BROWSER_USE_ACCESS_PIPE_PATH: "synthetic-desktop-pipe",
     },
@@ -190,10 +191,15 @@ it("serves verified Desktop app tools with current pipe context and native tool 
     appPipe: "current-desktop-app-pipe",
     cwd: f.appTools,
   });
+  await f.bridge.close();
+  const status = JSON.parse(
+    await readFile(path.join(f.root, "diagnostics", "desktop-app-tools-v1.json"), "utf8"),
+  );
+  expect(status.bridgeOpen).toBe(false);
 });
 
 it.skipIf(process.platform === "win32")(
-  "retains app-tool plugin approvals and effective enablement in native overrides",
+  "retains app-tool policy in an ephemeral per-Desktop capability",
   async () => {
     const f = await setup(true);
     const definition = {
@@ -232,6 +238,7 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
       environment: {
         ...process.env,
         CODEX_HOME: f.root,
+        CODEXHOST_DATA_DIR: f.root,
         CODEX_APP_TOOLS_PIPE_PATH: "private-pipe",
       },
       native: { executable: native, arguments: [] },
@@ -239,11 +246,47 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     if (!bridge) throw new Error("Missing app-tools bridge");
     cleanup.push(() => bridge.close());
     const overrides = String(bridge.environment.CODEXHOST_DESKTOP_BROWSER_MCP_ARGUMENTS);
-    expect(overrides).toContain("mcp_servers.codex_app.command=");
-    expect(overrides).toContain("mcp_servers.codex_app.enabled=true");
-    expect(overrides).toContain('approval_mode\\\"=\\\"prompt');
-    expect(overrides).toContain("mcp_servers.codex_app.omit_tools_from=");
-    expect(overrides).not.toContain("private-pipe");
+    expect(overrides).not.toContain("mcp_servers.codex_app");
+    const capability = JSON.parse(String(bridge.environment.CODEXHOST_DESKTOP_APP_TOOLS)) as {
+      template: JsonObject;
+    };
+    const appTools = jsonObjectSchema.parse(capability.template);
+    expect(appTools).toMatchObject({
+      enabled: true,
+      omit_tools_from: ["deferred"],
+      tools: { create_thread: { approval_mode: "prompt" } },
+    });
+    expect(JSON.stringify(appTools)).not.toContain("private-pipe");
+    const { client } = await f.connect(appTools);
+    expect(
+      (await client.callTool({ name: "echo", arguments: {} })).structuredContent,
+    ).toMatchObject({
+      appPipe: "private-pipe",
+      cwd: f.appTools,
+    });
+
+    const other = await createDesktopMcpBridge({
+      nodeReplPath: f.server.command,
+      runtimePath: fileURLToPath(new URL("../dist/release-main.js", import.meta.url)),
+      environment: {
+        ...process.env,
+        CODEX_HOME: f.root,
+        CODEXHOST_DATA_DIR: f.root,
+        CODEX_APP_TOOLS_PIPE_PATH: "other-desktop-pipe",
+      },
+      native: { executable: native, arguments: [] },
+    });
+    if (!other) throw new Error("Missing other app-tools bridge");
+    cleanup.push(() => other.close());
+    const otherCapability = JSON.parse(String(other.environment.CODEXHOST_DESKTOP_APP_TOOLS)) as {
+      template: JsonObject;
+    };
+    const otherTools = jsonObjectSchema.parse(otherCapability.template);
+    expect(otherTools.args).not.toEqual(appTools.args);
+    const { client: otherClient } = await f.connect(otherTools);
+    expect(
+      (await otherClient.callTool({ name: "echo", arguments: {} })).structuredContent,
+    ).toMatchObject({ appPipe: "other-desktop-pipe" });
   },
 );
 
@@ -322,6 +365,18 @@ it.each(["stderr", "response"])(
         `codexhost: Desktop MCP kind=app-tools status=failed reason=${source === "stderr" ? "broken-pipe" : "pipe-closed"}\n`,
       );
       expect(lines.join("")).not.toMatch(/credential|sensitive|Bearer|current-desktop-app-pipe/);
+      const file = path.join(f.root, "diagnostics", "desktop-app-tools-v1.json");
+      await vi.waitFor(async () => {
+        const document = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+        expect(document).toMatchObject({
+          lastFailure: {
+            reason: source === "stderr" ? "broken-pipe" : "pipe-closed",
+          },
+        });
+        expect(JSON.stringify(document)).not.toMatch(
+          /credential|sensitive|Bearer|current-desktop-app-pipe/,
+        );
+      });
     } finally {
       stderr.mockRestore();
     }

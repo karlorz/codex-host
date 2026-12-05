@@ -1,5 +1,7 @@
 import {
   voiceSettingsStateSchema,
+  voiceAppToolsDiagnosticsSchema,
+  type VoiceAppToolsDiagnostics,
   type VoiceSettings,
   type VoiceSettingsRequest,
   type VoiceSettingsState,
@@ -47,6 +49,9 @@ export function createVoiceSettingsPage(
       let disposed = false;
       let confirm = false;
       let advanced = false;
+      let diagnostics: VoiceAppToolsDiagnostics | null = null;
+      let diagnosticsBusy = false;
+      let diagnosticsCheckedAt = 0;
       let setup = false;
       let error: string | null = null;
       let availabilityKey = "";
@@ -59,6 +64,33 @@ export function createVoiceSettingsPage(
         return id;
       };
       const dirty = () => !!draft && JSON.stringify(draft) !== JSON.stringify(base?.settings);
+      const loadDiagnostics = async (force = false) => {
+        if (
+          !advanced ||
+          diagnosticsBusy ||
+          disposed ||
+          (!force && Date.now() - diagnosticsCheckedAt < 10_000)
+        )
+          return;
+        diagnosticsBusy = true;
+        diagnosticsCheckedAt = Date.now();
+        try {
+          const next = voiceAppToolsDiagnosticsSchema.parse(
+            await request({ operation: "diagnostics" }),
+          );
+          if (!disposed && JSON.stringify(next) !== JSON.stringify(diagnostics)) {
+            diagnostics = next;
+            render();
+          }
+        } catch {
+          if (!disposed) {
+            diagnostics = { availability: "unavailable", observation: null, lastFailure: null };
+            render();
+          }
+        } finally {
+          diagnosticsBusy = false;
+        }
+      };
       const isActiveCall = () =>
         state?.activeCall === true ||
         (options.desktop && !!doc.defaultView && desktopVoiceCallActive(doc.defaultView));
@@ -325,6 +357,7 @@ export function createVoiceSettingsPage(
         const expand = button(doc, advanced ? "⌃" : "›", () => {
           advanced = !advanced;
           render();
+          if (advanced) void loadDiagnostics(true);
         });
         expand.id = adv.item.querySelector("label")?.htmlFor ?? "";
         expand.setAttribute("aria-label", m.advanced);
@@ -353,6 +386,51 @@ export function createVoiceSettingsPage(
             config.card.append(
               h(doc, "p", { className: "settings-voice__details" }, m.environment),
             );
+          const details = h(doc, "div", { className: "settings-voice__details" });
+          details.append(h(doc, "strong", {}, m.appToolsTitle));
+          if (
+            !diagnostics ||
+            diagnostics.availability === "missing" ||
+            diagnostics.availability === "unavailable"
+          ) {
+            details.append(
+              h(
+                doc,
+                "p",
+                {},
+                !diagnostics
+                  ? m.loading
+                  : diagnostics.availability === "missing"
+                    ? m.appToolsMissing
+                    : m.appToolsUnavailable,
+              ),
+            );
+          } else if (diagnostics.observation) {
+            const event = diagnostics.observation;
+            details.append(
+              h(
+                doc,
+                "p",
+                {},
+                `${m.appToolsLastEvent}: ${event.status}${event.reason ? ` (${event.reason})` : ""} · ${new Date(event.observedAt).toLocaleString(locale)}`,
+              ),
+            );
+            if (diagnostics.availability === "stale")
+              details.append(h(doc, "p", {}, m.appToolsStale));
+            if (diagnostics.lastFailure) {
+              const failure = diagnostics.lastFailure;
+              details.append(
+                h(
+                  doc,
+                  "p",
+                  {},
+                  `${m.appToolsLastFailure}: ${failure.reason ?? failure.status} · ${new Date(failure.observedAt).toLocaleString(locale)}`,
+                ),
+              );
+            }
+          }
+          details.append(h(doc, "p", {}, m.appToolsHint));
+          config.card.append(details);
         }
         root.append(chat.group, work.group, config.group);
         const restarting = state.restart.phase === "restarting";
@@ -451,7 +529,10 @@ export function createVoiceSettingsPage(
       };
       render();
       void load();
-      const timer = doc.defaultView?.setInterval(() => void load(), 3_000);
+      const timer = doc.defaultView?.setInterval(() => {
+        void load();
+        void loadDiagnostics();
+      }, 3_000);
       return () => {
         disposed = true;
         if (timer !== undefined) doc.defaultView?.clearInterval(timer);

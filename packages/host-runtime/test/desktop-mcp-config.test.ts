@@ -7,6 +7,22 @@ const replacement = { url: "http://127.0.0.1:1/fixture", tool_timeout_sec: 45 };
 const register = (server: JsonObject) =>
   server.command === original.command ? replacement : undefined;
 
+it("passes server names to bridge selection without altering other configuration", () => {
+  const seen: Array<string | undefined> = [];
+  const message = {
+    method: "thread/start",
+    params: { config: { mcp_servers: { codex_app: original, other: original } } },
+  };
+  const result = rewriteDesktopMcpRequest(message, (server, _cwd, name) => {
+    seen.push(name);
+    return name === "codex_app" ? undefined : register(server);
+  });
+  expect(seen).toEqual(["codex_app", "other"]);
+  expect(result.params).toEqual({
+    config: { mcp_servers: { codex_app: original, other: replacement } },
+  });
+});
+
 it.each(["thread/start", "thread/resume", "thread/fork"])(
   "adapts %s MCP configuration and preserves native fields",
   (method) => {

@@ -2,6 +2,7 @@ import { z } from "zod";
 
 export const VOICE_SETTINGS_METHOD = "codexhost/voice/settings";
 export const VOICE_GATEWAY_STATUS_METHOD = "codexhost/voice/gateway-status";
+export const VOICE_APP_TOOLS_DIAGNOSTIC_FILE = "desktop-app-tools-v1.json";
 export const voiceRoutesSchema = z.strictObject({
   chatExperience: z.enum(["chatgpt", "codex"]),
   chatConnection: z.enum(["desktop", "gateway"]),
@@ -16,6 +17,7 @@ export const DEFAULT_VOICE_ROUTES: VoiceRoutes = Object.freeze({
 export const voiceSettingsSchema = voiceRoutesSchema.extend({ inject: z.boolean() });
 export type VoiceSettings = z.infer<typeof voiceSettingsSchema>;
 export const voiceSettingsRequestSchema = z.discriminatedUnion("operation", [
+  z.strictObject({ operation: z.literal("diagnostics") }),
   z.strictObject({
     operation: z.literal("get"),
     runtime: z
@@ -35,6 +37,26 @@ export const voiceSettingsRequestSchema = z.discriminatedUnion("operation", [
   z.strictObject({ operation: z.literal("restart"), confirm: z.literal(true) }),
 ]);
 export type VoiceSettingsRequest = z.infer<typeof voiceSettingsRequestSchema>;
+export const voiceAppToolsEventSchema = z.strictObject({
+  status: z.enum(["registered", "starting", "ready", "failed", "closed", "unavailable"]),
+  reason: z
+    .enum([
+      "definition-mismatch",
+      "pipe-unavailable",
+      "pipe-closed",
+      "broken-pipe",
+      "transport",
+      "initialize",
+    ])
+    .nullable(),
+  observedAt: z.number().int().nonnegative(),
+});
+export const voiceAppToolsDiagnosticsSchema = z.strictObject({
+  availability: z.enum(["available", "stale", "missing", "unavailable"]),
+  observation: voiceAppToolsEventSchema.nullable(),
+  lastFailure: voiceAppToolsEventSchema.nullable(),
+});
+export type VoiceAppToolsDiagnostics = z.infer<typeof voiceAppToolsDiagnosticsSchema>;
 export const voiceSettingsStateSchema = z.strictObject({
   settings: voiceSettingsSchema,
   initialized: z.boolean(),

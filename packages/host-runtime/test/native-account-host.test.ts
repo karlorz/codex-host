@@ -17,7 +17,6 @@ vi.mock("../src/codex-runtime/owned-official-backends.js", () => ({
 const prepared = new Set<PreparedLocalCodex>();
 const temporaryDirectories = new Set<string>();
 const desktopConnectionVariables = [
-  "CODEX_APP_TOOLS_PIPE_PATH",
   "BROWSER_USE_ACCESS_EXECUTOR_ID",
   "BROWSER_USE_ACCESS_PIPE_PATH",
   "BROWSER_USE_ACCESS_VERIFYING_IDENTITY",
@@ -567,6 +566,24 @@ describe("local Codex read-only identity startup", () => {
         }),
       }),
     );
+  });
+
+  it("keeps the shared backend when only the Desktop app-tools pipe changes", async () => {
+    const first = nativeFixture();
+    const local = await startLocal(true);
+    const configuration = {
+      stockCodexPath: "/synthetic/codex",
+      arguments: ["app-server"],
+      environment: { CODEX_APP_TOOLS_PIPE_PATH: "/synthetic/first" },
+    };
+    await local.configureStartup(configuration);
+    await local.officialRuntimeScope.start();
+    await local.configureStartup({
+      ...configuration,
+      environment: { CODEX_APP_TOOLS_PIPE_PATH: "/synthetic/second" },
+    });
+    expect(first.stop).not.toHaveBeenCalled();
+    expect(createOwnedLoopbackBackend).toHaveBeenCalledOnce();
   });
 
   it.each(desktopConnectionVariables)("keeps active Turn on %s change", async (key) => {

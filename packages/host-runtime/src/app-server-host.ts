@@ -322,6 +322,7 @@ import {
   OfficialRuntimeScope,
 } from "./codex-runtime/official-runtime-scope.js";
 import { OfficialAdmissionError } from "./codex-runtime/official-work-gate.js";
+import type { DesktopAppToolsCapability } from "./desktop-app-tools-policy.js";
 import type { HostUpdateCoordinator } from "./update-coordinator.js";
 import type { HostConsoleOpener } from "./console-opener.js";
 import type { HostWebOpener } from "./web-opener.js";
@@ -476,6 +477,8 @@ export interface AppServerHostOptions {
   stockCodexPath: string;
   arguments: string[];
   environment?: NodeJS.ProcessEnv;
+  /** Ephemeral capability from this authenticated Desktop connection. */
+  desktopAppTools?: DesktopAppToolsCapability;
   desktopInput?: Readable;
   desktopOutput?: Writable;
   diagnosticOutput?: Writable;
@@ -631,6 +634,7 @@ export function officialEnvironment(source: NodeJS.ProcessEnv): NodeJS.ProcessEn
     "CODEXHOST_NPM_CLI_PATH",
     "CODEXHOST_NPM_LAUNCHER_PATH",
     "CODEXHOST_NPM_PACKAGE_ROOT",
+    "CODEXHOST_DESKTOP_APP_TOOLS",
   ]);
   return Object.fromEntries(
     Object.entries(source).filter(([key]) => !internal.has(key) || allowed.has(key)),
@@ -1015,6 +1019,7 @@ export class AppServerHost {
       }));
     this.#officialRuntime = new OfficialRuntimeClient({
       scope: this.#officialRuntimeScope,
+      ...(options.desktopAppTools ? { appTools: options.desktopAppTools } : {}),
       onBackendStopped: () => {
         this.#pendingOfficialTurnStarts.clear();
         this.#activeOfficialTurns.clear();
