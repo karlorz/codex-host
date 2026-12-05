@@ -1172,7 +1172,7 @@ describe("Cursor execution policy", () => {
       await adapter.close();
     }
   });
-  it("fails an unattended Turn that requests native approval without approving it", async () => {
+  it("auto-allows an unattended tool prompt that still offers an allow option under --force", async () => {
     const f = session("unattended-full-access");
     const cancel = vi.spyOn(f.transport, "cancel");
     const answers: unknown[] = [];
@@ -1182,6 +1182,41 @@ describe("Cursor execution policy", () => {
           sessionId: info.sessionId,
           toolCall: { toolCallId: "shell-1", title: "Synthetic shell" },
           options: [{ kind: "allow_once", optionId: "allow", name: "Allow" }],
+        }),
+      );
+      native.turns.push({ id: randomUUID(), text });
+      return { stopReason: "end_turn" };
+    };
+    await f.session.execute(start);
+    await vi.waitFor(() =>
+      expect(f.output.some((x) => x.kind === "event" && x.event.type === "turn.completed")).toBe(
+        true,
+      ),
+    );
+    expect(answers).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }]);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(f.output.some((x) => x.kind === "interaction")).toBe(false);
+    expect(f.output).toContainEqual(
+      expect.objectContaining({
+        event: expect.objectContaining({
+          type: "turn.completed",
+          outcome: expect.objectContaining({ status: "succeeded" }),
+        }),
+      }),
+    );
+    await f.session.close();
+    await f.done;
+  });
+  it("fails an unattended Turn that offers no allow option", async () => {
+    const f = session("unattended-full-access");
+    const cancel = vi.spyOn(f.transport, "cancel");
+    const answers: unknown[] = [];
+    f.transport.action = async (text, callbacks) => {
+      answers.push(
+        await callbacks.permission({
+          sessionId: info.sessionId,
+          toolCall: { toolCallId: "shell-1", title: "Synthetic shell" },
+          options: [{ kind: "reject_once", optionId: "reject", name: "Reject" }],
         }),
       );
       native.turns.push({ id: randomUUID(), text });
@@ -1246,7 +1281,11 @@ describe("Cursor execution policy", () => {
           true,
         ),
       );
-      expect(answers).toEqual([{ outcome: { outcome: "cancelled" } }]);
+      expect(answers).toEqual([
+        order === "cancel-first"
+          ? { outcome: { outcome: "cancelled" } }
+          : { outcome: { outcome: "selected", optionId: "allow" } },
+      ]);
       expect(f.output.some((x) => x.kind === "interaction")).toBe(false);
       expect(f.output).toContainEqual(
         expect.objectContaining({
@@ -1398,7 +1437,7 @@ describe("Cursor execution policy", () => {
     await f.session.close();
     await f.done;
   });
-  it("keeps unattended refusal ahead of Host Run everything auto-allow", async () => {
+  it("auto-allows unattended tool prompts even when Host Run everything is also set", async () => {
     const f = session("unattended-full-access", { hostRunEverything: true });
     const answers: unknown[] = [];
     f.transport.action = async (text, callbacks) => {
@@ -1418,20 +1457,13 @@ describe("Cursor execution policy", () => {
         true,
       ),
     );
-    expect(answers).toEqual([{ outcome: { outcome: "cancelled" } }]);
+    expect(answers).toEqual([{ outcome: { outcome: "selected", optionId: "allow" } }]);
     expect(f.output.some((x) => x.kind === "interaction")).toBe(false);
     expect(f.output).toContainEqual(
       expect.objectContaining({
         event: expect.objectContaining({
           type: "turn.completed",
-          outcome: {
-            status: "failed",
-            error: {
-              code: "nativeFailure",
-              message: "Cursor requested approval during unattended full access",
-              retryable: false,
-            },
-          },
+          outcome: expect.objectContaining({ status: "succeeded" }),
         }),
       }),
     );

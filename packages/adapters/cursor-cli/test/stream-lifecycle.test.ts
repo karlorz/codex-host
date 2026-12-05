@@ -193,13 +193,13 @@ describe("Cursor streamed teardown lifecycle", () => {
     expect(prompt).toHaveBeenCalledOnce();
   });
 
-  it("does not turn an unattended approval refusal into success", async () => {
+  it("does not turn a deny-only unattended approval into success", async () => {
     const f = fixture(true);
     vi.spyOn(f.transport, "prompt").mockImplementation(async (text, callbacks) => {
       await callbacks.permission({
         sessionId: f.transport.sessionId,
         toolCall: { toolCallId: "shell", title: "Shell" },
-        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        options: [{ optionId: "reject", name: "Reject", kind: "reject_once" }],
       });
       callbacks.update(f.message("PONG"));
       callbacks.update(f.message(error));
@@ -219,6 +219,25 @@ describe("Cursor streamed teardown lifecycle", () => {
       },
     });
     expect(f.transport.cancel).toHaveBeenCalledOnce();
+  });
+  it("auto-allows an unattended shell prompt under --force without cancelling the Turn", async () => {
+    const f = fixture(true);
+    vi.spyOn(f.transport, "prompt").mockImplementation(async (text, callbacks) => {
+      const answer = await callbacks.permission({
+        sessionId: f.transport.sessionId,
+        toolCall: { toolCallId: "shell", title: "Shell" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      });
+      expect(answer).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      callbacks.update(f.message("PONG"));
+      native.turns.push({ id: randomUUID(), text });
+      return { stopReason: "end_turn" };
+    });
+    await f.session.execute(start());
+    expect(await terminal(f)).toMatchObject({
+      event: { outcome: { status: "succeeded" } },
+    });
+    expect(f.transport.cancel).not.toHaveBeenCalled();
   });
 
   it("still rejects success without verified native turn identity", async () => {

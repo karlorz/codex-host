@@ -726,6 +726,7 @@ export class CursorSession implements HarnessSession {
         : undefined,
       () => this.#autoAllowNativeToolApprovals,
       () => this.#refuseMissingAllowOption(),
+      () => this.#active?.cancelled === true,
     );
     this.initialState = {
       nativeRef: cursorNativeSessionRef(this.#nativeSessionId, this.#executionPolicy),
@@ -830,7 +831,7 @@ export class CursorSession implements HarnessSession {
       // Live identity still holds in memory; resume may lose it if disk write failed.
     }
   }
-  /** Bound to unattended full access only; Cursor itself keeps enforcing its team policy. */
+  /** Deny-only unattended tool prompts and unattended plans; Cursor team policy still applies. */
   #refuseUnattendedApproval(): Promise<void> {
     this.#unattendedApproval = true;
     return this.transport.cancel();
@@ -1151,9 +1152,10 @@ export class CursorSession implements HarnessSession {
         ? { status: "cancelled" }
         : { status: "failed", error: cursorError(error) };
     }
-    // A native approval request in unattended full access terminates the Turn as an explicit
-    // native failure; it is never answered with an approval the Host did not grant. An explicit
-    // user cancel keeps its terminal state, including the Adapter's own cancel that releases it.
+    // Deny-only unattended tool prompts terminate the Turn as an explicit native failure.
+    // Offered allow_always/allow_once options are auto-selected under --force so Cursor 2.2.x
+    // ACP permission requests do not abort delegated shells. An explicit user cancel keeps
+    // its terminal state, including the Adapter's own cancel that releases a deny-only prompt.
     if (!this.#active?.cancelled && this.#unattendedApproval)
       outcome = {
         status: "failed",

@@ -96,8 +96,9 @@ export class CursorTransport {
     // Program options must precede the `acp` subcommand; --force also trusts the workspace.
     // Unattended full access always requests Run Everything. Interactive sessions do so when
     // Host Permissions is Run everything or the user's CLI config already set approvalMode to
-    // unrestricted. That does not change Host executionPolicy or the unattended cancel-and-fail
-    // approval path. A live Host selection cannot mutate argv on this already-running child.
+    // unrestricted. Cursor 2.2.x may still emit request_permission under --force; the adapter
+    // auto-allows an offered allow option. A live Host selection cannot mutate argv on this
+    // already-running child.
     const useForce =
       this.options.executionPolicy === "unattended-full-access" ||
       this.options.hostRunEverything === true ||

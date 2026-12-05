@@ -351,15 +351,13 @@ offered the Turn is cancelled and failed. Selecting Agent/Plan/Ask clears that
 auto-allow even when native mode did not change. Live Host selection cannot mutate
 argv on an already-running child or undo the user's native unrestricted CLI config.
 `cursor/ask_question` and `cursor/create_plan` stay on their current interactive
-handlers; unattended plan requests remain cancel-and-fail. Only
-`unattended-full-access` refuses native approvals before auto-allow. The native
-`--force` path still checks team policy and silently falls back to an allowlist when
-Run Everything is disabled; ACP reports only Agent/Plan/Ask (or default/plan) and
-provides no confirmation of the effective approval policy. The adapter therefore
-claims no confirmation for unattended full access: a Turn that nevertheless receives
-a native approval or plan request is cancelled and reported as `nativeFailure`, never
-approved, and native denies, admin allowlists and Cursor's team policy continue to
-apply. Question extensions remain interactive and are never answered on the user's
+handlers; unattended plan requests remain cancel-and-fail. Cursor 2.2.x ACP still
+emits `session/request_permission` for shell under `--force`, so unattended full
+access auto-selects an offered `allow_always` else `allow_once` the same way
+interactive Run everything does. A deny-only prompt (no allow option) is cancelled
+and reported as `nativeFailure`; that is not a Host approval card. Native denies,
+admin allowlists and Cursor's team policy continue to apply when no allow option is
+offered. Question extensions remain interactive and are never answered on the user's
 behalf. Refs persisted without a locator remain `default`.
 The installed `2026.09.18-9a7762b` bundle makes this fallback in
 `src/acp/cursor-acp-agent.ts`: `teamSettingsService.getAutoRunControls()` degrades to
@@ -374,9 +372,9 @@ Model ref after account-wide preferences were changed; native Turn identities
 remained equal. Native model preferences modified for validation were restored.
 Automated tests additionally cover partial configuration failure and restoring non-Thinking parameters from saved Model refs. They also cover the native
 `--force` argument for unattended full access and for interactive Sessions whose
-CLI config is `unrestricted`, policy persistence through resume/Fork/rollback, and the
-cancel-and-fail path for a native approval request in unattended full access; a live
-unattended delegated Turn under Cursor team policy was not exercised. These are
+CLI config is `unrestricted`, policy persistence through resume/Fork/rollback,
+unattended auto-allow of offered tool allow options, and cancel-and-fail for
+deny-only unattended prompts and unattended plan requests. These are
 plugin/native checks, not a claim of visual Desktop acceptance or an end-to-end
 delegated task against another live Harness.
 

@@ -21,13 +21,14 @@ export class CursorInteractions {
   >();
   constructor(
     readonly emit: (output: HarnessOutput) => void,
-    /** Unattended full access has no approval channel, so approvals are cancelled and the Turn fails
-     * instead of waiting for a decision, choosing an option, or reporting success. */
+    /** Unattended plans and deny-only tool prompts cancel; tool allow options auto-select under --force. */
     readonly refuseUnattendedApproval?: () => Promise<void>,
     /** Host Run everything: auto-select an offered allow option without a Host approval card. */
     readonly autoAllowNativeToolApprovals?: () => boolean,
     /** Auto-allow had no allow_always/allow_once option; cancel and fail the Turn. */
     readonly refuseMissingAllowOption?: () => Promise<void>,
+    /** Explicit user cancel wins over an in-flight native permission request. */
+    readonly isCancelled?: () => boolean,
   ) {}
   #ask(interaction: HostInteraction): Promise<HostInteractionResponse | undefined> {
     return new Promise((resolve) => {
@@ -39,16 +40,18 @@ export class CursorInteractions {
     turnId: HostTurnId,
     request: RequestPermissionRequest,
   ): Promise<RequestPermissionResponse> {
-    if (this.refuseUnattendedApproval) {
-      await this.refuseUnattendedApproval();
-      return { outcome: { outcome: "cancelled" } };
-    }
-    if (this.autoAllowNativeToolApprovals?.()) {
+    if (this.isCancelled?.()) return { outcome: { outcome: "cancelled" } };
+    const unattended = Boolean(this.refuseUnattendedApproval);
+    const autoAllow = this.autoAllowNativeToolApprovals?.() === true || unattended;
+    if (autoAllow) {
+      // Cursor 2.2.x ACP still emits session/request_permission for shell under --force.
+      // Select an offered allow option so delegated unattended workers can run tools.
       const selected =
         request.options.find((option) => option.kind === "allow_always") ??
         request.options.find((option) => option.kind === "allow_once");
       if (!selected) {
-        await this.refuseMissingAllowOption?.();
+        if (unattended) await this.refuseUnattendedApproval?.();
+        else await this.refuseMissingAllowOption?.();
         return { outcome: { outcome: "cancelled" } };
       }
       return { outcome: { outcome: "selected", optionId: selected.optionId } };
@@ -81,6 +84,7 @@ export class CursorInteractions {
   ): Promise<Record<string, unknown>> {
     const interactionId = hostInteractionIdSchema.parse(randomUUID());
     if (method === "cursor/create_plan" && typeof params.plan === "string") {
+      if (this.isCancelled?.()) return { outcome: { outcome: "cancelled" } };
       if (this.refuseUnattendedApproval) {
         await this.refuseUnattendedApproval();
         return { outcome: { outcome: "cancelled" } };

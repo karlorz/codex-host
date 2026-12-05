@@ -225,9 +225,10 @@ it("requests native Run Everything for unattended full access and for unrestrict
   await hostRunEverything.open();
   expect(state.arguments.at(-1)).toEqual(["--force", "acp"]);
 
-  // Interactive Host Run everything auto-allows native tool ACP callbacks; spawn --force
-  // still does not change unattended cancel-and-fail. Live Host selection cannot add --force
-  // to an already running child.
+  // Interactive Host Run everything auto-allows native tool ACP callbacks. Unattended
+  // spawn also requests --force; Cursor 2.2.x may still emit request_permission, which
+  // the adapter auto-allows when an allow option is offered. Live Host selection cannot
+  // add --force to an already running child.
   const unattendedWithUnrestricted = transport(
     2_000,
     true,
