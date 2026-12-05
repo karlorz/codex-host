@@ -255,7 +255,8 @@ export async function createDesktopMcpBridge(options: {
     if (!parsed.success) return;
     const definition = parsed.data;
     const appLaunch = appTools?.(definition, threadCwd);
-    if (appLaunch && !options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]) {
+    const appToolsPipe = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV];
+    if (appLaunch && !appToolsPipe) {
       desktopAppToolsDiagnostic("unavailable", "pipe-unavailable");
       return;
     }
@@ -298,8 +299,8 @@ export async function createDesktopMcpBridge(options: {
       if (value !== undefined) env[name] = value;
     }
     const childEnv = { ...env, ...overrides };
-    if (appLaunch) {
-      childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]!;
+    if (appLaunch && appToolsPipe) {
+      childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = appToolsPipe;
       delete childEnv.NODE_OPTIONS;
       delete childEnv.NODE_PATH;
     }

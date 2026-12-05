@@ -1,12 +1,13 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import type * as ChildProcessModule from "node:child_process";
 import { once } from "node:events";
 import { closeSync, openSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { MappingStore } from "../src/index.js";
 
@@ -46,6 +47,21 @@ describe.skipIf(process.platform !== "win32")("Windows native Mapping Store lock
   let store: MappingStore;
   let processStartedAt: string;
   let queryPrelude: string;
+
+  beforeAll(async () => {
+    // Establish shell readiness separately from the identity query's five-second deadline.
+    const { stdout } = await promisify(execFile)(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$ErrorActionPreference = 'Stop'; $null = [Diagnostics.Process]::GetCurrentProcess().StartTime; [Console]::Out.Write('ready')",
+      ],
+      { windowsHide: true, timeout: 20_000 },
+    );
+    expect(stdout).toBe("ready");
+  });
 
   beforeEach(async () => {
     vi.mocked(execFileSync).mockReset();
