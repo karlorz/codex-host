@@ -491,7 +491,8 @@ export class OfficialRuntimeOwner {
       if (!object(response.result) || response.error) return params;
       const bound = bindDesktopAppTools({ ...params, cwd }, response.result, client.appTools);
       if (!Object.hasOwn(params, "cwd") && bound.config !== params.config) {
-        const { cwd: _cwd, ...withoutCwd } = bound;
+        const withoutCwd = { ...bound };
+        delete withoutCwd.cwd;
         return withoutCwd;
       }
       return bound.config === params.config ? params : bound;

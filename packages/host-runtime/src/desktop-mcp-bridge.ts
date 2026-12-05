@@ -22,7 +22,8 @@ import {
 } from "./desktop-mcp-config.js";
 import { jsonBody } from "./delegation-control-server.js";
 import { OfficialProcessLifecycle } from "./official-process-lifecycle.js";
-import { desktopAppToolsDiagnostic, desktopAppToolsResolver } from "./desktop-app-tools.js";
+import { desktopAppToolsResolver } from "./desktop-app-tools.js";
+import type { desktopAppToolsDiagnostic } from "./desktop-app-tools.js";
 import { createDesktopAppToolsDiagnostics } from "./desktop-app-tools-diagnostics.js";
 import {
   DESKTOP_APP_TOOLS_PIPE_ENV,
