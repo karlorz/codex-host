@@ -5,9 +5,12 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import {
   isConsoleHostMethod,
   grokComputerUseSetSchema,
+  macosPermissionsOpenSettingsRequestSchema,
   voiceSettingsRequestSchema,
   VOICE_GATEWAY_STATUS_METHOD,
   type ConsoleAnnouncement,
+  type MacosPermissionsSnapshot,
+  type MacosPrivacyPane,
 } from "@codexhost/shared-contracts";
 import { readAnnouncement } from "./announcement.js";
 import { allowedChange, allowedHost, CONSOLE_REQUEST_HEADER } from "./request-guard.js";
@@ -35,6 +38,11 @@ import { readLiveVoiceInjectState } from "./live-voice-inject.js";
 import { runServiceCommand, serviceCommand } from "./services.js";
 import { VoiceSettingsStore, VoiceSettingsConflict } from "./voice-settings.js";
 import { readVoiceAppToolsDiagnostics } from "./voice-diagnostics.js";
+import {
+  InvalidPrivacyPaneError,
+  openPrivacyPane,
+  readPermissionsSnapshot,
+} from "./macos-permissions.js";
 import { webConnectionRequest, WEB_CONNECTION_METHODS } from "./web-client.js";
 
 export const CONSOLE_SERVICE = "codexhost-console";
@@ -62,6 +70,8 @@ export interface ConsoleServerOptions {
   launch?(command: string, args: string[]): void;
   restart?(command: string, args: string[]): Promise<void>;
   service?(command: string, args: string[], environment: NodeJS.ProcessEnv): Promise<void>;
+  permissionsProbe?(): Promise<unknown>;
+  openPrivacyPane?(pane: MacosPrivacyPane): Promise<boolean>;
   onExit(): void;
 }
 
@@ -290,9 +300,17 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
     };
   }
 
+  async function permissionsSnapshot(): Promise<MacosPermissionsSnapshot> {
+    return readPermissionsSnapshot({
+      launcherExecutable: options.installation.launcherExecutable,
+      ...(options.permissionsProbe ? { probe: options.permissionsProbe } : {}),
+    });
+  }
+
   async function diagnosticReport(
     collected?: Awaited<ReturnType<typeof collect>>,
     withLogs = true,
+    withPermissions = false,
   ) {
     collected ??= await collect();
     return buildDiagnosticReport(
@@ -307,6 +325,7 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
         controllerAlive: collected.controllerAlive,
         logs: withLogs ? await listLogFiles(options.paths.logsDirectory) : [],
         voiceAppTools: await readVoiceAppToolsDiagnostics(options.paths.dataDirectory),
+        macosPermissions: withPermissions ? await permissionsSnapshot() : null,
       },
       (name, maxBytes) => readLogTail(options.paths.logsDirectory, name, maxBytes),
     );
@@ -620,8 +639,35 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
       sendJson(response, 200, await readVoiceAppToolsDiagnostics(options.paths.dataDirectory));
       return;
     }
+    if (route === "GET /api/permissions") {
+      sendJson(response, 200, await permissionsSnapshot());
+      return;
+    }
+    if (route === "POST /api/permissions/open-settings") {
+      const parsed = macosPermissionsOpenSettingsRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        sendJson(response, 400, { error: "Unsupported privacy pane" });
+        return;
+      }
+      try {
+        sendJson(
+          response,
+          200,
+          await openPrivacyPane({
+            launcherExecutable: options.installation.launcherExecutable,
+            pane: parsed.data.pane,
+            ...(options.openPrivacyPane ? { open: options.openPrivacyPane } : {}),
+          }),
+        );
+      } catch (error) {
+        sendJson(response, error instanceof InvalidPrivacyPaneError ? 400 : 500, {
+          error: error instanceof Error ? error.message : "Could not open System Settings",
+        });
+      }
+      return;
+    }
     if (route === "GET /api/diagnostics/export") {
-      const report = await diagnosticReport();
+      const report = await diagnosticReport(undefined, true, true);
       const stamp = report.generatedAt.replace(/[:.]/gu, "-");
       send(response, 200, "application/json; charset=utf-8", serializeDiagnosticReport(report), {
         "content-disposition": `attachment; filename="codexhost-diagnostics-${stamp}.json"`,

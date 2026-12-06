@@ -1,4 +1,4 @@
-import { hostRequestManager, consoleUpdateClient, consolePost } from "./api.js";
+import { hostRequestManager, consoleUpdateClient, consoleGet, consolePost } from "./api.js";
 import { mountConsoleAnnouncement } from "./announcement.js";
 import { startAgentGroupSync } from "../agent-group-sync.js";
 import { getSharedAgentGroupPreferenceStore } from "../agent-group-preference.js";
@@ -12,6 +12,7 @@ import { consoleMessages, type ConsoleMessages } from "./messages.js";
 import { createOfflineHarnessesPage } from "./pages/harnesses-offline.js";
 import { hostPage } from "./pages/host-required.js";
 import { createVoiceSettingsPage } from "../settings/voice-page.js";
+import { createMacosPermissionsPage } from "../settings/permissions-page.js";
 import { createOverviewPage } from "./pages/overview.js";
 import { ConsoleState } from "./state.js";
 import { createConsoleRemoteConnections } from "./remote-connections.js";
@@ -201,8 +202,13 @@ export function startConsoleApp(document: Document): void {
         createVoiceSettingsPage(
           locale,
           (input) => consolePost("/api/voice-settings", input, AbortSignal.timeout(10_000)),
-          { id: "live-voice" },
+          { id: "live-voice", permissionsPageId: "macos-permissions" },
         ),
+        createMacosPermissionsPage(locale, {
+          read: () => consoleGet("/api/permissions", AbortSignal.timeout(10_000)),
+          openSettings: (pane) =>
+            consolePost("/api/permissions/open-settings", { pane }, AbortSignal.timeout(10_000)),
+        }),
         required(settingsPages, "updates"),
       ],
     },

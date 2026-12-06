@@ -1,0 +1,71 @@
+# macOS permissions summary and setup
+
+Console → Settings → **macOS permissions** helps an operator identify which app
+macOS holds responsible for a feature, and open the matching System Settings
+pane. The page does not grant, reset, or request permission.
+
+## Apps
+
+System Settings lists the official desktop app as **ChatGPT**
+(`com.openai.codex`). Do not match on the word “Codex”.
+
+| App shown in System Settings | Bundle ID | Features that use it |
+| --- | --- | --- |
+| ChatGPT | `com.openai.codex` | Chat/Work voice microphone, voice Screen Context, optional notifications |
+| codexhost | `com.codexhost.app` | Web desktop screenshot, Host/Harness file access, Web LAN |
+| Codex Computer Use | the Computer Use / Sky app, typically under `~/.codex/computer-use/` | Official and Grok Computer Use (Accessibility, Screen Recording) |
+
+Installed vs scratch copies can share a bundle ID. A shared bundle ID is not
+proof that two copies share every grant after an ad-hoc resign.
+
+## What this page can observe
+
+A process can only preflight **its own** Screen Recording state, and only when
+the checking process is attributed to the packaged `com.codexhost.app` launched
+from launchd or from that app. `CGPreflightScreenCaptureAccess` does not
+prompt. `CGRequestScreenCaptureAccess` is used only by the explicit Web
+screenshot command, never by this summary.
+
+There is no supported public API to read another app’s TCC state or to learn
+the responsible process when Console was started from Terminal or Node. In
+those cases Screen Recording for codexhost is **unknown**, not granted or
+denied. ChatGPT and Computer Use rows are always **Check in System Settings**.
+
+A false preflight is **not granted**. Denied and never-asked look the same.
+Bridge `ready`, a successful handshake, or a microphone indicator is not a
+permission grant or a capture.
+
+Full Disk Access is optional and broad. It is never offered as a screen-capture
+fix.
+
+## Opening System Settings
+
+A button opens a pane only after a click. Known URLs:
+
+| Pane | URL | Documented in this repo |
+| --- | --- | --- |
+| Screen Recording | `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` | Yes, Web screenshot |
+| Accessibility, Microphone, Camera, Automation, Files and Folders, Full Disk Access | the same scheme with `Privacy_*` query values | Commonly used, not Apple-documented |
+
+Local Network has no verified deep link here. Use
+**System Settings → Privacy & Security → Local Network**.
+
+Opening a pane does not grant access and does not guarantee a new prompt. After
+a denial, change the toggle in System Settings. Screen Recording may apply only
+after the listed app is quit and reopened. This page never quits or relaunches
+anything.
+
+## Diagnostics export
+
+`GET /api/permissions` and the Console diagnostics export may include the same
+enums, bundle IDs, versions, and location classes. They do not include paths,
+credentials, pixels, window titles, transcripts, or session IDs. The GitHub
+issue URL is unchanged and still has no logs.
+
+## Out of scope
+
+- Reading `TCC.db`
+- Accessibility, Automation, Files & Folders, or Local Network preflights
+- Claiming ChatGPT or Computer Use permission from a Host/Console result
+- Desktop Settings Host method (later)
+- Production install, stop, restart, or in-app upgrade

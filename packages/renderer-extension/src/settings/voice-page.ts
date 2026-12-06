@@ -30,7 +30,7 @@ export type VoiceSettingsRequestClient = (input: VoiceSettingsRequest) => Promis
 export function createVoiceSettingsPage(
   locale: string,
   request: VoiceSettingsRequestClient,
-  options: { id?: string; desktop?: boolean } = {},
+  options: { id?: string; desktop?: boolean; permissionsPageId?: string } = {},
 ): RendererSettingsPageDefinition {
   const m = voiceMessages(locale);
   return Object.freeze({
@@ -430,6 +430,16 @@ export function createVoiceSettingsPage(
             }
           }
           details.append(h(doc, "p", {}, m.appToolsHint));
+          if (options.permissionsPageId) {
+            details.append(
+              h(
+                doc,
+                "p",
+                {},
+                h(doc, "a", { href: `#${options.permissionsPageId}` }, m.permissionsLink),
+              ),
+            );
+          }
           config.card.append(details);
         }
         root.append(chat.group, work.group, config.group);

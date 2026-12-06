@@ -218,6 +218,8 @@ fn help_prints_usage_to_stdout_and_succeeds() {
         for command in [
             "codexhost --version",
             "codexhost desktop-screenshot",
+            "codexhost permissions-probe",
+            "codexhost open-privacy-pane <pane>",
             "codexhost host info ...",
             "codexhost project list ...",
             "codexhost harness list|inspect ...",
@@ -241,6 +243,59 @@ fn desktop_screenshot_rejects_arguments_before_capturing() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("desktop-screenshot accepts no arguments")
     );
+}
+
+#[test]
+fn permissions_probe_prints_json_without_paths() {
+    let output = Command::new(launcher_path())
+        .arg("permissions-probe")
+        .output()
+        .expect("run launcher");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("permissions-probe JSON");
+    assert_eq!(value["schemaVersion"], 1);
+    let encoded = String::from_utf8_lossy(&output.stdout);
+    assert!(!encoded.contains("/Users/"));
+    assert!(!encoded.contains("denied"));
+}
+
+#[test]
+fn permissions_probe_rejects_arguments_before_querying() {
+    let output = Command::new(launcher_path())
+        .args(["permissions-probe", "--json"])
+        .output()
+        .expect("run launcher");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("permissions-probe accepts no arguments")
+    );
+}
+
+#[test]
+fn open_privacy_pane_rejects_unknown_panes_before_opening() {
+    let missing = Command::new(launcher_path())
+        .args(["open-privacy-pane"])
+        .output()
+        .expect("run launcher");
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("open-privacy-pane requires one pane name")
+    );
+    let unknown = Command::new(launcher_path())
+        .args(["open-privacy-pane", "javascript:alert(1)"])
+        .output()
+        .expect("run launcher");
+    assert!(!unknown.status.success());
+    assert!(unknown.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unsupported privacy pane"));
 }
 
 #[test]

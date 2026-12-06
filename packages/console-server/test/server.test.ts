@@ -5,6 +5,8 @@ import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { manualPermissionsSnapshot } from "@codexhost/shared-contracts";
+
 import type { ConsoleHarnesses } from "../src/harnesses.js";
 import { HostUnavailableError, type ConsoleHostClient } from "../src/host-client.js";
 import type { InspectDocument } from "../src/installation.js";
@@ -101,6 +103,8 @@ async function start(
     restart?: (command: string, args: string[]) => Promise<void>;
     inspect?: () => Promise<InspectDocument>;
     service?: (command: string, args: string[], environment: NodeJS.ProcessEnv) => Promise<void>;
+    permissionsProbe?: () => Promise<unknown>;
+    openPrivacyPane?: (pane: string) => Promise<boolean>;
   } = {},
 ) {
   const updates = fakeUpdates();
@@ -122,6 +126,12 @@ async function start(
     launch: options.launch ?? vi.fn(),
     ...(options.restart ? { restart: options.restart } : {}),
     service: options.service ?? vi.fn(async () => {}),
+    ...(options.permissionsProbe ? { permissionsProbe: options.permissionsProbe } : {}),
+    ...(options.openPrivacyPane
+      ? {
+          openPrivacyPane: async (pane) => options.openPrivacyPane!(pane),
+        }
+      : {}),
     onExit,
     environment: { CODEXHOST_DATA_DIR: directory, ...options.environment },
   });
@@ -571,6 +581,7 @@ describe("console server", () => {
     ]);
     expect(report.schemaVersion).toBe(1);
     expect(report.desktop.version).toBe("26.924.20706");
+    expect(JSON.stringify(report)).not.toContain("/Users/");
   });
 
   it("lists Harnesses and saves a launch path with a JSON body", async () => {
@@ -892,4 +903,46 @@ it("explicitly reports missing Console event transport for legacy fallback", asy
   expect(await (await fetch(`${base}/api/host/display-capabilities`)).json()).toEqual({
     events: false,
   });
+});
+
+it("summarizes macOS permissions without opening settings, and opens a pane only after a guarded click", async () => {
+  const snapshot = manualPermissionsSnapshot({ platform: "macos", checkedAt: 42 });
+  const probe = vi.fn(async () => snapshot);
+  const open = vi.fn(async () => true);
+  const { base } = await start({ permissionsProbe: probe, openPrivacyPane: open });
+  const body = await (await fetch(`${base}/api/permissions`)).json();
+  expect(body.probe.checkedAt).toBe(42);
+  expect(body.entries.every((entry: { state: string }) => entry.state === "unknown")).toBe(true);
+  expect(JSON.stringify(body)).not.toMatch(/Users|\/home\/|denied/u);
+  expect(open).not.toHaveBeenCalled();
+  expect(
+    (
+      await fetch(`${base}/api/permissions/open-settings`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ pane: "screen-recording" }),
+      })
+    ).status,
+  ).toBe(403);
+  expect(open).not.toHaveBeenCalled();
+  expect(
+    (
+      await fetch(`${base}/api/permissions/open-settings`, {
+        method: "POST",
+        headers: { ...CHANGE, "content-type": "application/json" },
+        body: JSON.stringify({ pane: "local-network" }),
+      })
+    ).status,
+  ).toBe(400);
+  const opened = await fetch(`${base}/api/permissions/open-settings`, {
+    method: "POST",
+    headers: { ...CHANGE, "content-type": "application/json" },
+    body: JSON.stringify({ pane: "screen-recording" }),
+  });
+  expect(opened.status).toBe(200);
+  expect(await opened.json()).toEqual({ pane: "screen-recording", opened: true });
+  expect(open).toHaveBeenCalledOnce();
+  const report = await (await fetch(`${base}/api/diagnostics/export`)).json();
+  expect(report.macosPermissions.probe.checkedAt).toBe(42);
+  expect(JSON.stringify(report.macosPermissions)).not.toMatch(/Users|\/opt\/codexhost/u);
 });

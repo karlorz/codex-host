@@ -46,6 +46,7 @@ async function report() {
 describe("diagnostic report", () => {
   it("includes the newest two log tails and redacts the home directory", async () => {
     const value = await report();
+    expect(value.macosPermissions).toBeNull();
     expect(value.logs.map((log) => log.name)).toEqual(["host-runtime-2.log", "host-runtime-1.log"]);
     const text = serializeDiagnosticReport(value, home);
     expect(text).not.toContain(home);

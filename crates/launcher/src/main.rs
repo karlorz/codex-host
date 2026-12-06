@@ -164,6 +164,8 @@ const USAGE: &str = "usage:
   codexhost restart
   codexhost launch [--shim <absolute-file>] [--node <absolute-file>] [--host-runtime <absolute-file>] [--desktop-controller <absolute-file>] [--renderer <absolute-file>] [--pi <absolute-file>] [--custom-install <absolute-directory>]
   codexhost desktop-screenshot
+  codexhost permissions-probe
+  codexhost open-privacy-pane <pane>
   codexhost broker install|status|stop|uninstall
   codexhost delegate --help
   codexhost host info ...
@@ -1632,6 +1634,17 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         Some("desktop-screenshot") => Err("desktop-screenshot accepts no arguments".into()),
+        Some("permissions-probe") if arguments.len() == 1 => {
+            let snapshot = codexhost_platform::permissions_snapshot();
+            serde_json::to_writer(std::io::stdout().lock(), &snapshot)?;
+            writeln!(std::io::stdout())?;
+            Ok(())
+        }
+        Some("permissions-probe") => Err("permissions-probe accepts no arguments".into()),
+        Some("open-privacy-pane") if arguments.len() == 2 => {
+            codexhost_platform::open_privacy_pane(&arguments[1]).map_err(Into::into)
+        }
+        Some("open-privacy-pane") => Err("open-privacy-pane requires one pane name".into()),
         Some("host") if arguments.get(1).is_some_and(|arg| arg == "info") => {
             run_delegation_cli(arguments)
         }
