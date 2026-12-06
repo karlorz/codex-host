@@ -9,8 +9,11 @@ import {
 import { EXTERNAL_GOAL_METHODS, executeExternalGoal } from "./external-thread-goals.js";
 import { projectCodexGoalChanged } from "@codexhost/protocol-core";
 import {
+  MACOS_OPEN_PRIVACY_PANE_METHOD,
+  MACOS_PERMISSIONS_METHOD,
   VOICE_SETTINGS_METHOD,
   VOICE_GATEWAY_STATUS_METHOD,
+  macosPermissionsOpenSettingsRequestSchema,
   voiceSettingsRequestSchema,
 } from "@codexhost/shared-contracts";
 import { readRealtimeGateway } from "./realtime-gateway-config.js";
@@ -2155,6 +2158,39 @@ export class AppServerHost {
         }
         try {
           const result = await service.voiceSettings(parsed.data);
+          await this.#writer.json(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
+        } catch (error) {
+          await this.#writer.json(rpcError(request, -32092, errorMessage(error).slice(0, 500)));
+        }
+      });
+      return;
+    }
+    if (
+      request.method === MACOS_PERMISSIONS_METHOD ||
+      request.method === MACOS_OPEN_PRIVACY_PANE_METHOD
+    ) {
+      this.#dispatchDesktopReply(request, async () => {
+        const service = this.#options.consoleOpener;
+        if (!service?.macosPermissions || !service.openPrivacyPane) {
+          await this.#writer.json(
+            rpcError(request, -32090, "macOS permissions are available on the local Host only"),
+          );
+          return;
+        }
+        try {
+          if (request.method === MACOS_PERMISSIONS_METHOD) {
+            const result = await service.macosPermissions();
+            await this.#writer.json(
+              rpcEnvelope(request, { result: jsonValueSchema.parse(result) }),
+            );
+            return;
+          }
+          const parsed = macosPermissionsOpenSettingsRequestSchema.safeParse(request.params);
+          if (!parsed.success) {
+            await this.#writer.json(rpcError(request, -32602, "Invalid privacy pane"));
+            return;
+          }
+          const result = await service.openPrivacyPane(parsed.data.pane);
           await this.#writer.json(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
         } catch (error) {
           await this.#writer.json(rpcError(request, -32092, errorMessage(error).slice(0, 500)));

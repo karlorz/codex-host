@@ -15,6 +15,8 @@ import {
   decodeHarnessPluginRoute,
   harnessIdSchema,
   permissionModeFixedAtCreate,
+  MACOS_OPEN_PRIVACY_PANE_METHOD,
+  MACOS_PERMISSIONS_METHOD,
   VOICE_GATEWAY_STATUS_METHOD,
   VOICE_SETTINGS_METHOD,
   type HarnessCommandDescriptor,
@@ -888,6 +890,10 @@ export function installRendererBindingProbe(
   });
   const settingsLifecycle = installRendererSettingsLifecycle(window, {
     requestVoiceSettings: (params) => requestLocalSettings("codexhost/voice/settings", params),
+    macosPermissions: {
+      read: () => requestLocalSettings(MACOS_PERMISSIONS_METHOD, {}),
+      openSettings: (pane) => requestLocalSettings(MACOS_OPEN_PRIVACY_PANE_METHOD, { pane }),
+    },
     harnessSchedules: {
       openSchedules: (signal) => openCodexSchedules(signal),
     },

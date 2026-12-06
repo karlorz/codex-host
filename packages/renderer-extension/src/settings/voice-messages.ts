@@ -52,6 +52,7 @@ export function voiceMessages(locale: string) {
     appToolsStale: "This report is historical; its bridge is no longer reporting.",
     appToolsHint:
       "This report covers one Desktop bridge and may not be from your current window. Bridge readiness does not confirm a screen capture. Check Screen context and Desktop permissions, then try a new voice call.",
+    permissionsLink: "macOS permissions and setup",
     loading: "Loading voice settings…",
     unavailable: "Voice settings are unavailable. Check the local Host connection.",
     retry: "Reload",
@@ -127,6 +128,7 @@ export function voiceMessages(locale: string) {
     appToolsStale: "这是历史报告，桥接进程已停止报告状态。",
     appToolsHint:
       "此报告只涵盖一个 Desktop 桥接，可能并非当前窗口的桥接。桥接就绪不代表已成功读取屏幕。请检查屏幕语境和 Desktop 权限，然后尝试新的语音通话。",
+    permissionsLink: "macOS 权限与设置",
     loading: "正在加载语音设置…",
     unavailable: "语音设置不可用，请检查本地 Host 连接。",
     retry: "重新加载",

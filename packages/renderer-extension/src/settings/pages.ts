@@ -1,4 +1,5 @@
 import { createVoiceSettingsPage, type VoiceSettingsRequestClient } from "./voice-page.js";
+import { createMacosPermissionsPage, type MacosPermissionsClient } from "./permissions-page.js";
 import {
   createUsageStatisticsPage,
   type RendererUsageStatisticsHostsProvider,
@@ -710,6 +711,7 @@ export function createDefaultRendererSettingsPages(
   harnessSchedules?: HarnessSchedulesPageOptions,
   getEnrollmentClient: () => RendererEnrollmentClient | null = () => null,
   getExternalClientsClient: () => RendererExternalClientsClient | null = () => null,
+  macosPermissions?: MacosPermissionsClient,
 ): readonly RendererSettingsPageDefinition[] {
   return Object.freeze([
     createConnectionsSettingsPage(messages, getDiagnostics, undefined, getRemoteConnections),
@@ -735,7 +737,11 @@ export function createDefaultRendererSettingsPages(
       usageStatisticsHosts,
     ),
     createAppearanceSettingsPage(messages, getLoadedSessionsClient),
-    createVoiceSettingsPage(messages.locale, requestVoiceSettings, { desktop: true }),
+    createVoiceSettingsPage(messages.locale, requestVoiceSettings, {
+      desktop: true,
+      ...(macosPermissions ? { permissionsPageId: "macos-permissions" } : {}),
+    }),
+    ...(macosPermissions ? [createMacosPermissionsPage(messages.locale, macosPermissions)] : []),
     updatesPage(messages, getUpdateClient),
     aboutPage(messages, getUpdateClient),
   ]);

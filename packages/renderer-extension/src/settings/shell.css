@@ -2072,6 +2072,19 @@
   flex-wrap: wrap;
 }
 
+/* Feature rows wrap the Settings action under the copy before titles collapse below a word. */
+.codexhost-permissions-feature-row {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 12px;
+}
+
+.codexhost-permissions-feature-row > :first-child {
+  flex: 1 1 12rem;
+  min-width: min(100%, 12rem);
+  overflow-wrap: break-word;
+}
+
 .settings-command-button,
 .settings-update-link {
   display: inline-flex;

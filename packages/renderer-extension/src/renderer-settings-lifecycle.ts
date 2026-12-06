@@ -1,4 +1,5 @@
 import type { VoiceSettingsRequestClient } from "./settings/voice-page.js";
+import type { MacosPermissionsClient } from "./settings/permissions-page.js";
 import type { RendererUsageStatisticsRequest } from "./console/pages/usage-statistics.js";
 import type { RendererUsageStatisticsHostsProvider } from "./console/usage/usage-hosts.js";
 import type { RemoteConnectionsControl } from "./remote-connections-control.js";
@@ -43,6 +44,7 @@ export interface RendererSettingsLifecycleOptions {
   getExternalClientsClient?(): RendererExternalClientsClient | null;
   requestUsageStatistics?: RendererUsageStatisticsRequest;
   requestVoiceSettings?: VoiceSettingsRequestClient;
+  macosPermissions?: MacosPermissionsClient;
   /** Machines the usage statistics page may read besides the local Host. */
   usageStatisticsHosts?: RendererUsageStatisticsHostsProvider;
   openImportedThread?: RendererImportedThreadOpener;
@@ -110,6 +112,7 @@ export function installRendererSettingsLifecycle(
         : undefined,
       options.getEnrollmentClient ?? (() => null),
       options.getExternalClientsClient ?? (() => null),
+      options.macosPermissions,
     );
     const nextShell = installRendererSettingsShell(definitions, messages, ownerWindow.document, {
       onOpenChange(open) {

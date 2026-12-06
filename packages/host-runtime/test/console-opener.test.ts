@@ -34,13 +34,23 @@ describe("Host console opener", () => {
     const server = createServer(async (request, response) => {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
+      const raw = Buffer.concat(chunks).toString();
       received.push({
         path: request.url,
+        method: request.method,
         header: request.headers["x-codexhost-console"],
-        body: JSON.parse(Buffer.concat(chunks).toString()),
+        body: raw ? JSON.parse(raw) : null,
       });
       response.setHeader("content-type", "application/json");
-      response.end(JSON.stringify({ settings: "fixture" }));
+      response.end(
+        JSON.stringify(
+          request.url === "/api/permissions"
+            ? { schemaVersion: 1 }
+            : request.url === "/api/permissions/open-settings"
+              ? { pane: "screen-recording", opened: true }
+              : { settings: "fixture" },
+        ),
+      );
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const address = server.address();
@@ -58,6 +68,11 @@ describe("Host console opener", () => {
         settings: "fixture",
       });
       await opener.voiceSettings?.({ operation: "migrate", routes: {} });
+      await expect(opener.macosPermissions?.()).resolves.toEqual({ schemaVersion: 1 });
+      await expect(opener.openPrivacyPane?.("screen-recording")).resolves.toEqual({
+        pane: "screen-recording",
+        opened: true,
+      });
       expect(spawnProcess).toHaveBeenCalledOnce();
       expect(spawnProcess.mock.calls[0]).toEqual([
         process.execPath,
@@ -65,8 +80,25 @@ describe("Host console opener", () => {
         expect.any(Object),
       ]);
       expect(received).toEqual([
-        { path: "/api/voice-settings", header: "1", body: { operation: "get" } },
-        { path: "/api/voice-settings", header: "1", body: { operation: "migrate", routes: {} } },
+        {
+          path: "/api/voice-settings",
+          method: "POST",
+          header: "1",
+          body: { operation: "get" },
+        },
+        {
+          path: "/api/voice-settings",
+          method: "POST",
+          header: "1",
+          body: { operation: "migrate", routes: {} },
+        },
+        { path: "/api/permissions", method: "GET", header: undefined, body: null },
+        {
+          path: "/api/permissions/open-settings",
+          method: "POST",
+          header: "1",
+          body: { pane: "screen-recording" },
+        },
       ]);
     } finally {
       await new Promise<void>((resolve, reject) =>
