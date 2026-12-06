@@ -2,11 +2,13 @@ import { spawn } from "node:child_process";
 
 import {
   isMacosPrivacyPane,
+  lastObservationFromVoiceAppTools,
   macosPermissionsSnapshotSchema,
   MACOS_PRIVACY_PANE_URLS,
   manualPermissionsSnapshot,
   type MacosPermissionsSnapshot,
   type MacosPrivacyPane,
+  type VoiceAppToolsDiagnostics,
 } from "@codexhost/shared-contracts";
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -26,20 +28,27 @@ export async function readPermissionsSnapshot(input: {
   launcherExecutable: string | null;
   probe?: () => Promise<unknown>;
   now?: () => number;
+  lastFailure?: VoiceAppToolsDiagnostics["lastFailure"];
 }): Promise<MacosPermissionsSnapshot> {
   const platform = platformName(input.platform);
   const checkedAt = input.now?.() ?? Date.now();
   const fallback = () => manualPermissionsSnapshot({ platform, checkedAt });
+  let snapshot: MacosPermissionsSnapshot;
   try {
     const raw = input.probe
       ? await input.probe()
       : input.launcherExecutable
         ? JSON.parse(await runLauncher(input.launcherExecutable, ["permissions-probe"]))
         : fallback();
-    return macosPermissionsSnapshotSchema.parse(raw);
+    snapshot = macosPermissionsSnapshotSchema.parse(raw);
   } catch {
-    return fallback();
+    snapshot = fallback();
   }
+  if (input.lastFailure === undefined) return snapshot;
+  return {
+    ...snapshot,
+    lastObservation: lastObservationFromVoiceAppTools(input.lastFailure),
+  };
 }
 
 export async function openPrivacyPane(input: {

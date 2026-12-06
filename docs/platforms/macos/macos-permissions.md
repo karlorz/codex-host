@@ -53,6 +53,9 @@ A button opens a pane only after a click. Known URLs:
 | Screen Recording | `x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture` | Yes, Web screenshot |
 | Accessibility, Microphone, Camera, Automation, Files and Folders, Full Disk Access | the same scheme with `Privacy_*` query values | Commonly used, not Apple-documented |
 
+Camera, Automation, and Files and Folders rows are manual. Their buttons
+use the same allowlisted URLs as the other panes.
+
 Local Network has no verified deep link here. Use
 **System Settings → Privacy & Security → Local Network**.
 
@@ -67,6 +70,11 @@ anything.
 enums, bundle IDs, versions, and location classes. They do not include paths,
 credentials, pixels, window titles, transcripts, or session IDs. The GitHub
 issue URL is unchanged and still has no logs.
+
+An optional `lastObservation` is the sanitized last voice-bridge failure from
+this Host data directory (`kind`, `status`, `reason`, `observedAt`). It is a
+historical observation, not proof of the current permission state. Native
+`permissions-probe` always reports `lastObservation: null`.
 
 ## Out of scope
 

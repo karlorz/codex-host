@@ -301,8 +301,10 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
   }
 
   async function permissionsSnapshot(): Promise<MacosPermissionsSnapshot> {
+    const voice = await readVoiceAppToolsDiagnostics(options.paths.dataDirectory);
     return readPermissionsSnapshot({
       launcherExecutable: options.installation.launcherExecutable,
+      lastFailure: voice.lastFailure,
       ...(options.permissionsProbe ? { probe: options.permissionsProbe } : {}),
     });
   }

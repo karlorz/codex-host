@@ -36,6 +36,9 @@ export function permissionsMessages(locale: string) {
     hostAccessibility: "codexhost Accessibility (this process)",
     webLan: "Web LAN / remote access",
     notifications: "Desktop notifications (optional)",
+    camera: "ChatGPT camera",
+    automation: "Automation (Apple Events)",
+    filesAndFolders: "Files and Folders",
     stateGranted: "Observed granted for this checking process",
     stateNotGranted: "Not granted for this checking process. Denied and never-asked look the same.",
     stateUnknown: "Check in System Settings",
@@ -69,6 +72,10 @@ export function permissionsMessages(locale: string) {
     unavailable: "Permission summary is unavailable. Check the local Host or Console connection.",
     retry: "Reload",
     refreshHint: "Reload only rereads observed state. It does not request permission.",
+    lastObservation:
+      "Last observed voice-bridge failure — a historical observation, not current permission state",
+    lastObservationNone:
+      "No sanitized last-observed voice-bridge failure is recorded in this Host data directory.",
   };
   if (locale !== "zh-CN") return en;
   return {
@@ -106,6 +113,9 @@ export function permissionsMessages(locale: string) {
     hostAccessibility: "codexhost 辅助功能（当前进程）",
     webLan: "Web 局域网 / 远程访问",
     notifications: "桌面通知（可选）",
+    camera: "ChatGPT 相机",
+    automation: "自动化（Apple Events）",
+    filesAndFolders: "文件与文件夹",
     stateGranted: "已观测到当前检查进程被授予",
     stateNotGranted: "当前检查进程未被授予。拒绝与从未询问看起来相同。",
     stateUnknown: "请在系统设置中核对",
@@ -138,5 +148,7 @@ export function permissionsMessages(locale: string) {
     unavailable: "权限摘要不可用。请检查本地 Host 或 Console 连接。",
     retry: "重新加载",
     refreshHint: "重新加载只读取已观测状态，不会申请权限。",
+    lastObservation: "最近一次观测到的语音桥接失败 — 这是历史观测，不是当前权限状态",
+    lastObservationNone: "此 Host 数据目录没有已记录的、经过脱敏的语音桥接失败观测。",
   };
 }

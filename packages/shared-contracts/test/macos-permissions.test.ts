@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   displayPermissionState,
+  lastObservationFromVoiceAppTools,
   macosPermissionsOpenSettingsRequestSchema,
   macosPermissionsSnapshotSchema,
   MACOS_PRIVACY_PANE_URLS,
@@ -36,6 +37,9 @@ describe("macos permissions contract", () => {
     expect(JSON.stringify(snapshot)).not.toMatch(/[/\\]|Users|home/u);
     expect(snapshot.entries.every((row) => row.state === "unknown")).toBe(true);
     expect(snapshot.entries.some((row) => row.service === "accessibility")).toBe(true);
+    expect(snapshot.entries.some((row) => row.service === "camera")).toBe(true);
+    expect(snapshot.entries.some((row) => row.service === "automation")).toBe(true);
+    expect(snapshot.entries.some((row) => row.service === "files-and-folders")).toBe(true);
     expect(snapshot.entries.some((row) => row.subject === "chatgpt")).toBe(true);
     expect(snapshot.entries.some((row) => row.subject === "computer-use")).toBe(true);
     expect(
@@ -45,6 +49,23 @@ describe("macos permissions contract", () => {
       macosPermissionsOpenSettingsRequestSchema.safeParse({ pane: "local-network" }).success,
     ).toBe(false);
     expect(MACOS_PRIVACY_PANE_URLS["screen-recording"]).toContain("Privacy_ScreenCapture");
+    expect(snapshot.lastObservation).toBeNull();
+  });
+
+  it("maps a voice last-failure as a historical observation, never as permission state", () => {
+    expect(lastObservationFromVoiceAppTools(null)).toBeNull();
+    const observation = lastObservationFromVoiceAppTools({
+      status: "failed",
+      reason: "pipe-closed",
+      observedAt: 9,
+    });
+    expect(observation).toEqual({
+      kind: "voice-app-tools",
+      status: "failed",
+      reason: "pipe-closed",
+      observedAt: 9,
+    });
+    expect(JSON.stringify(observation)).not.toMatch(/[/\\]|Users|home|transcript|session/u);
   });
 
   it("marks non-macOS rows not-applicable", () => {

@@ -20,6 +20,23 @@ describe("console macOS permissions helper", () => {
     expect(platformName("linux")).toBe("linux");
   });
 
+  it("overlays a sanitized voice last-failure without treating it as permission state", async () => {
+    const snapshot = await readPermissionsSnapshot({
+      platform: "darwin",
+      launcherExecutable: null,
+      now: () => 9,
+      lastFailure: { status: "failed", reason: "pipe-closed", observedAt: 3 },
+    });
+    expect(snapshot.lastObservation).toEqual({
+      kind: "voice-app-tools",
+      status: "failed",
+      reason: "pipe-closed",
+      observedAt: 3,
+    });
+    expect(snapshot.entries.every((row) => row.state === "unknown")).toBe(true);
+    expect(JSON.stringify(snapshot)).not.toMatch(/Users|transcript|session/u);
+  });
+
   it("rejects unknown panes before opening anything", async () => {
     const open = async () => true;
     await expect(

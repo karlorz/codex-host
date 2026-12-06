@@ -131,9 +131,14 @@ describe("macOS permissions page", () => {
     expect(rendered).toContain("Check in System Settings");
     expect(rendered).toContain("Not granted for this checking process");
     expect(rendered).not.toContain("denied");
+    expect(rendered).toContain("ChatGPT camera");
+    expect(rendered).toContain("Automation (Apple Events)");
+    expect(rendered).toContain("Files and Folders");
     expect(rendered).toContain("Full Disk Access is optional");
     expect(rendered).toContain("not a screen-capture fix");
     expect(rendered).not.toContain("System Settings was asked to open");
+    expect(rendered).toContain("No sanitized last-observed voice-bridge failure");
+    expect(rendered).not.toContain("pipe-closed");
     buttons(content)[0]?.click();
     await vi.waitFor(() => expect(openSettings).toHaveBeenCalled());
     expect(openSettings.mock.calls[0]?.[0]).toBe("microphone");
@@ -168,5 +173,36 @@ describe("macOS permissions page", () => {
     expect(pages.find((page) => page.id === "live-voice")).toBeUndefined();
     const voice = pages.find((page) => page.id === "voice");
     expect(voice).toBeDefined();
+  });
+
+  it("labels a recorded voice last-failure as historical, not permission state", async () => {
+    const snapshot: MacosPermissionsSnapshot = {
+      ...manualPermissionsSnapshot({ platform: "macos", checkedAt: 1 }),
+      lastObservation: {
+        kind: "voice-app-tools",
+        status: "failed",
+        reason: "pipe-closed",
+        observedAt: 1,
+      },
+    };
+    const page = createMacosPermissionsPage("en", {
+      read: async () => snapshot,
+      openSettings: async (pane) => ({ pane, opened: true }),
+    });
+    const document = new FakeDocument();
+    const content = new FakeElement("main", document);
+    Object.defineProperty(content, "ownerDocument", { value: document });
+    page.mount({
+      content: content as unknown as HTMLElement,
+      signal: new AbortController().signal,
+      runLatest: async (operation, handlers) => {
+        handlers.success(await operation(new AbortController().signal));
+      },
+    });
+    await vi.waitFor(() => expect(textOf(content)).toContain("pipe-closed"));
+    const rendered = textOf(content);
+    expect(rendered).toContain("historical observation, not current permission state");
+    expect(rendered).toContain("Check in System Settings");
+    expect(rendered).not.toContain("denied");
   });
 });

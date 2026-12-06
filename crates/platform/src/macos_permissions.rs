@@ -100,6 +100,8 @@ pub struct MacosPermissionsSnapshot {
     pub probe: MacosPermissionsProbe,
     pub subjects: Vec<MacosPermissionSubject>,
     pub entries: Vec<MacosPermissionEntry>,
+    /// Always JSON null. Console overlays a sanitized voice last-failure.
+    pub last_observation: (),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +231,7 @@ fn snapshot_from_parts(
         platform,
         probe,
         subjects,
+        last_observation: (),
         entries: vec![
             MacosPermissionEntry {
                 subject: "chatgpt",
@@ -255,6 +258,30 @@ fn snapshot_from_parts(
                 settings_pane: None,
             },
             MacosPermissionEntry {
+                subject: "chatgpt",
+                service: "camera",
+                state: unknown,
+                source: "manual",
+                features: &["camera"],
+                settings_pane: pane("camera"),
+            },
+            MacosPermissionEntry {
+                subject: "chatgpt",
+                service: "automation",
+                state: unknown,
+                source: "manual",
+                features: &["automation"],
+                settings_pane: pane("automation"),
+            },
+            MacosPermissionEntry {
+                subject: "chatgpt",
+                service: "files-and-folders",
+                state: unknown,
+                source: "manual",
+                features: &["files-and-folders"],
+                settings_pane: pane("files-and-folders"),
+            },
+            MacosPermissionEntry {
                 subject: "computer-use",
                 service: "screen-recording",
                 state: unknown,
@@ -269,6 +296,22 @@ fn snapshot_from_parts(
                 source: "manual",
                 features: &["computer-use"],
                 settings_pane: pane("accessibility"),
+            },
+            MacosPermissionEntry {
+                subject: "computer-use",
+                service: "automation",
+                state: unknown,
+                source: "manual",
+                features: &["automation"],
+                settings_pane: pane("automation"),
+            },
+            MacosPermissionEntry {
+                subject: "computer-use",
+                service: "files-and-folders",
+                state: unknown,
+                source: "manual",
+                features: &["files-and-folders"],
+                settings_pane: pane("files-and-folders"),
             },
             MacosPermissionEntry {
                 subject: "codexhost",
@@ -676,6 +719,7 @@ mod tests {
                 .all(|entry| entry.source == "manual" && entry.state == "unknown")
         );
         let encoded = serde_json::to_string(&snapshot).unwrap();
+        assert!(encoded.contains("\"lastObservation\":null"));
         assert!(!encoded.contains("Users"));
         assert!(!encoded.contains("/Applications"));
         assert!(!encoded.contains("denied"));

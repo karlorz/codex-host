@@ -912,6 +912,7 @@ it("summarizes macOS permissions without opening settings, and opens a pane only
   const { base } = await start({ permissionsProbe: probe, openPrivacyPane: open });
   const body = await (await fetch(`${base}/api/permissions`)).json();
   expect(body.probe.checkedAt).toBe(42);
+  expect(body.lastObservation).toBeNull();
   expect(body.entries.every((entry: { state: string }) => entry.state === "unknown")).toBe(true);
   expect(JSON.stringify(body)).not.toMatch(/Users|\/home\/|denied/u);
   expect(open).not.toHaveBeenCalled();
@@ -944,5 +945,27 @@ it("summarizes macOS permissions without opening settings, and opens a pane only
   expect(open).toHaveBeenCalledOnce();
   const report = await (await fetch(`${base}/api/diagnostics/export`)).json();
   expect(report.macosPermissions.probe.checkedAt).toBe(42);
+  expect(report.macosPermissions.lastObservation).toBeNull();
   expect(JSON.stringify(report.macosPermissions)).not.toMatch(/Users|\/opt\/codexhost/u);
+
+  const diagnosticsDirectory = path.join(directory, "diagnostics");
+  await mkdir(diagnosticsDirectory, { recursive: true });
+  const lastFailure = { status: "failed", reason: "pipe-closed", observedAt: 11 };
+  await writeFile(
+    path.join(diagnosticsDirectory, "desktop-app-tools-v1.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      pid: process.pid,
+      updatedAt: Date.now(),
+      bridgeOpen: true,
+      observation: { status: "ready", reason: null, observedAt: 12 },
+      lastFailure,
+    }),
+  );
+  const observed = await (await fetch(`${base}/api/permissions`)).json();
+  expect(observed.lastObservation).toEqual({
+    kind: "voice-app-tools",
+    ...lastFailure,
+  });
+  expect(JSON.stringify(observed.lastObservation)).not.toContain(String(process.pid));
 });

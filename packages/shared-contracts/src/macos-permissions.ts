@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { voiceAppToolsEventSchema } from "./voice-settings.js";
+
 /** Console / Host permission summary. Never includes paths, pixels, or transcripts. */
 export const MACOS_PERMISSIONS_SCHEMA_VERSION = 1 as const;
 export const MACOS_PERMISSIONS_METHOD = "codexhost/macos/permissions";
@@ -41,6 +43,9 @@ export const MACOS_PERMISSION_FEATURES = [
   "host-accessibility",
   "web-lan",
   "notifications",
+  "camera",
+  "automation",
+  "files-and-folders",
 ] as const;
 export type MacosPermissionFeature = (typeof MACOS_PERMISSION_FEATURES)[number];
 
@@ -115,12 +120,31 @@ export const macosPermissionsProbeSchema = z.strictObject({
 });
 export type MacosPermissionsProbe = z.infer<typeof macosPermissionsProbeSchema>;
 
+/** Historical voice-bridge failure. Never current permission state, paths, or pixels. */
+export const macosPermissionsLastObservationSchema = voiceAppToolsEventSchema.extend({
+  kind: z.literal("voice-app-tools"),
+});
+export type MacosPermissionsLastObservation = z.infer<typeof macosPermissionsLastObservationSchema>;
+
+export function lastObservationFromVoiceAppTools(
+  lastFailure: z.infer<typeof voiceAppToolsEventSchema> | null | undefined,
+): MacosPermissionsLastObservation | null {
+  if (!lastFailure) return null;
+  return {
+    kind: "voice-app-tools",
+    status: lastFailure.status,
+    reason: lastFailure.reason,
+    observedAt: lastFailure.observedAt,
+  };
+}
+
 export const macosPermissionsSnapshotSchema = z.strictObject({
   schemaVersion: z.literal(MACOS_PERMISSIONS_SCHEMA_VERSION),
   platform: z.enum(["macos", "windows", "linux", "unknown"]),
   probe: macosPermissionsProbeSchema,
   subjects: z.array(macosPermissionSubjectSchema).max(3),
   entries: z.array(macosPermissionEntrySchema).max(32),
+  lastObservation: macosPermissionsLastObservationSchema.nullable().default(null),
 });
 export type MacosPermissionsSnapshot = z.infer<typeof macosPermissionsSnapshotSchema>;
 
@@ -153,6 +177,27 @@ const MANUAL_ROWS: ReadonlyArray<{
     macosOnly: true,
   },
   {
+    subject: "chatgpt",
+    service: "camera",
+    features: ["camera"],
+    settingsPane: "camera",
+    macosOnly: true,
+  },
+  {
+    subject: "chatgpt",
+    service: "automation",
+    features: ["automation"],
+    settingsPane: "automation",
+    macosOnly: true,
+  },
+  {
+    subject: "chatgpt",
+    service: "files-and-folders",
+    features: ["files-and-folders"],
+    settingsPane: "files-and-folders",
+    macosOnly: true,
+  },
+  {
     subject: "computer-use",
     service: "screen-recording",
     features: ["computer-use"],
@@ -164,6 +209,20 @@ const MANUAL_ROWS: ReadonlyArray<{
     service: "accessibility",
     features: ["computer-use"],
     settingsPane: "accessibility",
+    macosOnly: true,
+  },
+  {
+    subject: "computer-use",
+    service: "automation",
+    features: ["automation"],
+    settingsPane: "automation",
+    macosOnly: true,
+  },
+  {
+    subject: "computer-use",
+    service: "files-and-folders",
+    features: ["files-and-folders"],
+    settingsPane: "files-and-folders",
     macosOnly: true,
   },
   {
@@ -224,6 +283,7 @@ export function manualPermissionsSnapshot(input: {
       checkedAt: input.checkedAt,
     },
     subjects: [emptySubject("chatgpt"), emptySubject("codexhost"), emptySubject("computer-use")],
+    lastObservation: null,
     entries: MANUAL_ROWS.map((row) => ({
       subject: row.subject,
       service: row.service,

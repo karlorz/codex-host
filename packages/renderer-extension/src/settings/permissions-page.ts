@@ -29,6 +29,9 @@ function featureTitle(
   if (feature === "host-accessibility") return m.hostAccessibility;
   if (feature === "web-lan") return m.webLan;
   if (feature === "notifications") return m.notifications;
+  if (feature === "camera") return m.camera;
+  if (feature === "automation") return m.automation;
+  if (feature === "files-and-folders") return m.filesAndFolders;
   return m.features;
 }
 
@@ -122,6 +125,14 @@ export function createMacosPermissionsPage(
         root.append(
           h(doc, "p", { className: "text-settings-muted mb-4" }, responsibleCopy(snapshot, m)),
         );
+        root.append(
+          h(
+            doc,
+            "p",
+            { className: "text-settings-muted mb-4" },
+            lastObservationCopy(snapshot, m, locale),
+          ),
+        );
         root.append(renderApps(doc, snapshot, m));
         root.append(renderFeatures(doc, snapshot, m, opening, opened, openFailed, open));
         root.append(h(doc, "p", { className: "text-settings-muted mt-4" }, m.bridgeHint));
@@ -160,6 +171,19 @@ function responsibleCopy(
   if (snapshot.probe.responsible === "codexhost") return m.responsibleCodexhost;
   if (snapshot.probe.responsible === "other") return m.responsibleOther;
   return m.responsibleUnknown;
+}
+
+function lastObservationCopy(
+  snapshot: MacosPermissionsSnapshot,
+  m: ReturnType<typeof permissionsMessages>,
+  locale: string,
+): string {
+  const observation = snapshot.lastObservation;
+  if (!observation) return m.lastObservationNone;
+  const detail = observation.reason
+    ? `${observation.status} (${observation.reason})`
+    : observation.status;
+  return `${m.lastObservation}: ${detail} · ${new Date(observation.observedAt).toLocaleString(locale)}`;
 }
 
 function renderApps(
