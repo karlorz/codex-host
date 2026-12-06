@@ -73,6 +73,10 @@ function buttons(root: FakeElement): FakeElement[] {
   ];
 }
 
+function classNames(root: FakeElement): string[] {
+  return [root.className, ...root.children.flatMap((child) => classNames(child))].filter(Boolean);
+}
+
 describe("macOS permissions page", () => {
   it("shows ChatGPT and Computer Use as manual and does not open settings on load", async () => {
     const snapshot: MacosPermissionsSnapshot = {
@@ -92,22 +96,17 @@ describe("macOS permissions page", () => {
               : entry,
       ),
     };
-    expect(
-      displayPermissionState(
-        snapshot.entries.find(
-          (entry) => entry.subject === "chatgpt" && entry.service === "screen-recording",
-        )!,
-        snapshot.probe,
-      ),
-    ).toBe("unknown");
-    expect(
-      displayPermissionState(
-        snapshot.entries.find(
-          (entry) => entry.subject === "codexhost" && entry.service === "screen-recording",
-        )!,
-        snapshot.probe,
-      ),
-    ).toBe("not-granted");
+    const chatgptScreen = snapshot.entries.find(
+      (entry) => entry.subject === "chatgpt" && entry.service === "screen-recording",
+    );
+    const hostScreen = snapshot.entries.find(
+      (entry) => entry.subject === "codexhost" && entry.service === "screen-recording",
+    );
+    if (!chatgptScreen || !hostScreen) {
+      throw new Error("screen-recording entries are missing from the fixture snapshot");
+    }
+    expect(displayPermissionState(chatgptScreen, snapshot.probe)).toBe("unknown");
+    expect(displayPermissionState(hostScreen, snapshot.probe)).toBe("not-granted");
 
     const read = vi.fn(async () => snapshot);
     const openSettings = vi.fn(async (pane: string) => ({ pane, opened: true }));
@@ -139,6 +138,9 @@ describe("macOS permissions page", () => {
     expect(rendered).not.toContain("System Settings was asked to open");
     expect(rendered).toContain("No sanitized last-observed voice-bridge failure");
     expect(rendered).not.toContain("pipe-closed");
+    expect(
+      classNames(content).some((value) => value.includes("codexhost-permissions-feature-row")),
+    ).toBe(true);
     buttons(content)[0]?.click();
     await vi.waitFor(() => expect(openSettings).toHaveBeenCalled());
     expect(openSettings.mock.calls[0]?.[0]).toBe("microphone");

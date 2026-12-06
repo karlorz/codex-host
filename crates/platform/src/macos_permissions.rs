@@ -1,5 +1,6 @@
 //! Passive macOS permission summary. A summary never requests access or opens Settings.
 
+#[cfg(any(test, target_os = "macos"))]
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -9,7 +10,9 @@ use serde::Serialize;
 
 use super::PlatformError;
 
+#[cfg(any(test, target_os = "macos"))]
 pub const CODEXHOST_BUNDLE_IDENTIFIER: &str = "com.codexhost.app";
+#[cfg(any(test, target_os = "macos"))]
 pub const CHATGPT_BUNDLE_IDENTIFIER: &str = "com.openai.codex";
 
 const PANE_URLS: &[(&str, &str)] = &[
@@ -104,6 +107,7 @@ pub struct MacosPermissionsSnapshot {
     pub last_observation: (),
 }
 
+#[cfg(any(test, target_os = "macos"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessAttribution<'a> {
     pub bundle_id: Option<&'a str>,
@@ -111,6 +115,7 @@ pub struct ProcessAttribution<'a> {
 }
 
 /// Maps observed identity to a TCC subject. Terminal-spawned helpers are never codexhost.
+#[cfg(any(test, target_os = "macos"))]
 pub fn responsible_subject(attribution: ProcessAttribution<'_>) -> MacosPermissionResponsible {
     match (attribution.bundle_id, attribution.parent_kind) {
         (Some(CODEXHOST_BUNDLE_IDENTIFIER), MacosPermissionParentKind::Launchd)
@@ -201,15 +206,13 @@ fn measured_state(
     if !macos {
         return ("not-applicable", "manual");
     }
-    if attributed {
-        if let Some(granted) = value {
-            return (
-                if granted { "granted" } else { "not-granted" },
-                "self-preflight",
-            );
-        }
+    match (attributed, value) {
+        (true, Some(granted)) => (
+            if granted { "granted" } else { "not-granted" },
+            "self-preflight",
+        ),
+        _ => ("unknown", "manual"),
     }
-    ("unknown", "manual")
 }
 
 fn snapshot_from_parts(
@@ -380,6 +383,7 @@ fn unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub fn classify_parent_kind(
     parent_id: u32,
     parent_path: Option<&Path>,
@@ -441,18 +445,18 @@ pub fn classify_parent_kind(
     }
 }
 
+#[cfg(any(test, target_os = "macos"))]
 pub fn location_class(path: &Path, home: Option<&Path>) -> &'static str {
     if path.starts_with("/Applications") {
         return "applications";
     }
-    if let Some(home) = home {
-        if path.starts_with(home.join("Applications")) {
-            return "applications";
-        }
+    if home.is_some_and(|home| path.starts_with(home.join("Applications"))) {
+        return "applications";
     }
     "other"
 }
 
+#[cfg(target_os = "macos")]
 fn enclosing_app_bundle(path: &Path) -> Option<&Path> {
     path.ancestors().find(|ancestor| {
         ancestor
@@ -462,10 +466,12 @@ fn enclosing_app_bundle(path: &Path) -> Option<&Path> {
     })
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn bundle_identifier(path: &Path) -> Option<String> {
     read_bundle_string(path, "CFBundleIdentifier")
 }
 
+#[cfg(any(test, target_os = "macos"))]
 fn read_bundle_string(path: &Path, key: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     {

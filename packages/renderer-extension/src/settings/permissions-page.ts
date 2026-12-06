@@ -258,6 +258,7 @@ function renderFeatures(
         .join(" · "),
       controlId: preferenceId(`permissions-feature-${entry.subject}-${entry.service}`),
     });
+    item.item.className = `${item.item.className} codexhost-permissions-feature-row`;
     if (entry.settingsPane && snapshot.platform === "macos") {
       const pane = entry.settingsPane;
       const control = button(doc, opening === pane ? m.opening : m.open, () => open(pane));

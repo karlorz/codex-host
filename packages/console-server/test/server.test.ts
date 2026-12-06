@@ -129,7 +129,7 @@ async function start(
     ...(options.permissionsProbe ? { permissionsProbe: options.permissionsProbe } : {}),
     ...(options.openPrivacyPane
       ? {
-          openPrivacyPane: async (pane) => options.openPrivacyPane!(pane),
+          openPrivacyPane: options.openPrivacyPane,
         }
       : {}),
     onExit,
