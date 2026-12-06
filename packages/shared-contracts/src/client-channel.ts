@@ -2,6 +2,7 @@ import { z } from "zod";
 import { harnessModelRefSchema, harnessThinkingOptionIdSchema } from "./harness-models.js";
 import { harnessPermissionModeIdSchema } from "./harness-permission-modes.js";
 import { REALTIME_CALL_METHOD } from "./realtime-call-core.js";
+import { MACOS_OPEN_PRIVACY_PANE_METHOD, MACOS_PERMISSIONS_METHOD } from "./macos-permissions.js";
 import { VOICE_GATEWAY_STATUS_METHOD, VOICE_SETTINGS_METHOD } from "./voice-settings.js";
 import { THREAD_ARCHIVE_CONFIRM_METHOD } from "./thread-archive-confirm.js";
 
@@ -16,6 +17,8 @@ export const CLIENT_CHANNEL_METHODS = [
   "codexhost/voice/transcribe",
   VOICE_SETTINGS_METHOD,
   VOICE_GATEWAY_STATUS_METHOD,
+  MACOS_PERMISSIONS_METHOD,
+  MACOS_OPEN_PRIVACY_PANE_METHOD,
   REALTIME_CALL_METHOD,
   "codexhost/harness/display-settings/get",
   "codexhost/harness/display-settings/set",

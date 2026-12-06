@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
+import type { MacosPrivacyPane } from "@codexhost/shared-contracts";
+
 const OPEN_TIMEOUT_MS = 30_000;
 const OUTPUT_LIMIT = 16 * 1024;
 const CONSOLE_URL_PREFIX = "codexhost console: ";
@@ -11,6 +13,8 @@ const CONSOLE_URL_PREFIX = "codexhost console: ";
 export interface HostConsoleOpener {
   open(): Promise<{ url: string }>;
   voiceSettings?(input: unknown): Promise<unknown>;
+  macosPermissions?(): Promise<unknown>;
+  openPrivacyPane?(pane: MacosPrivacyPane): Promise<unknown>;
 }
 
 /**
@@ -145,6 +149,42 @@ export function createHostConsoleOpener(
         });
         const body = (await response.json()) as { error?: string };
         if (!response.ok) throw new Error(body.error ?? "Voice settings request failed");
+        return body;
+      } catch (error) {
+        ready = null;
+        throw error;
+      }
+    },
+    async macosPermissions() {
+      ready ??= address("ensure");
+      try {
+        const { url } = await ready;
+        const response = await fetch(new URL("api/permissions", url), {
+          method: "GET",
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        });
+        const body = (await response.json()) as { error?: string };
+        if (!response.ok) throw new Error(body.error ?? "Permission summary request failed");
+        return body;
+      } catch (error) {
+        ready = null;
+        throw error;
+      }
+    },
+    async openPrivacyPane(pane) {
+      ready ??= address("ensure");
+      try {
+        const { url } = await ready;
+        const response = await fetch(new URL("api/permissions/open-settings", url), {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-codexhost-console": "1" },
+          body: JSON.stringify({ pane }),
+          redirect: "error",
+          signal: AbortSignal.timeout(10_000),
+        });
+        const body = (await response.json()) as { error?: string };
+        if (!response.ok) throw new Error(body.error ?? "Could not open System Settings");
         return body;
       } catch (error) {
         ready = null;

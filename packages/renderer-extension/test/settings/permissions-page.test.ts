@@ -5,6 +5,7 @@ import {
   manualPermissionsSnapshot,
   type MacosPermissionsSnapshot,
 } from "@codexhost/shared-contracts";
+import { createDefaultRendererSettingsPages } from "../../src/settings/pages.js";
 import { createMacosPermissionsPage } from "../../src/settings/permissions-page.js";
 
 class FakeElement {
@@ -132,8 +133,40 @@ describe("macOS permissions page", () => {
     expect(rendered).not.toContain("denied");
     expect(rendered).toContain("Full Disk Access is optional");
     expect(rendered).toContain("not a screen-capture fix");
+    expect(rendered).not.toContain("System Settings was asked to open");
     buttons(content)[0]?.click();
     await vi.waitFor(() => expect(openSettings).toHaveBeenCalled());
     expect(openSettings.mock.calls[0]?.[0]).toBe("microphone");
+  });
+
+  it("registers in Desktop Settings only when a Host client is supplied", () => {
+    const client = {
+      read: async () => manualPermissionsSnapshot({ platform: "macos", checkedAt: 1 }),
+      openSettings: async (pane: "screen-recording") => ({ pane, opened: true }),
+    };
+    expect(
+      createDefaultRendererSettingsPages().some((page) => page.id === "macos-permissions"),
+    ).toBe(false);
+    const pages = createDefaultRendererSettingsPages(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      client,
+    );
+    expect(pages.some((page) => page.id === "macos-permissions")).toBe(true);
+    expect(pages.find((page) => page.id === "live-voice")).toBeUndefined();
+    const voice = pages.find((page) => page.id === "voice");
+    expect(voice).toBeDefined();
   });
 });

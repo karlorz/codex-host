@@ -213,6 +213,21 @@ describe("Renderer Settings lifecycle", () => {
     expect(call?.[9]).toBe(usageStatisticsHosts);
     expect(call?.[12]).toBe(getEnrollmentClient);
     expect(typeof call?.[13]).toBe("function");
+    expect(call?.[14]).toBeUndefined();
+    lifecycle.dispose();
+  });
+
+  it("passes the macOS permissions Host client to Desktop Settings", () => {
+    const macosPermissions = { read: vi.fn(), openSettings: vi.fn() };
+    const ownerWindow = {
+      navigator: { languages: ["en"] },
+      document: {},
+      setTimeout,
+      clearTimeout,
+    } as unknown as Window;
+    const lifecycle = installRendererSettingsLifecycle(ownerWindow, { macosPermissions });
+    const call = vi.mocked(createDefaultRendererSettingsPages).mock.calls.at(-1);
+    expect(call?.[14]).toBe(macosPermissions);
     lifecycle.dispose();
   });
 

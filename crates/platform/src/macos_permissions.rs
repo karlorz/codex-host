@@ -179,27 +179,49 @@ fn unsupported_permissions_snapshot(checked_at: u64) -> MacosPermissionsSnapshot
             checked_at,
         },
         default_subjects(None, None, None),
-        None,
+        SelfPreflights {
+            screen_recording: None,
+            accessibility: None,
+        },
     )
+}
+
+struct SelfPreflights {
+    screen_recording: Option<bool>,
+    accessibility: Option<bool>,
+}
+
+fn measured_state(
+    macos: bool,
+    attributed: bool,
+    value: Option<bool>,
+) -> (&'static str, &'static str) {
+    if !macos {
+        return ("not-applicable", "manual");
+    }
+    if attributed {
+        if let Some(granted) = value {
+            return (
+                if granted { "granted" } else { "not-granted" },
+                "self-preflight",
+            );
+        }
+    }
+    ("unknown", "manual")
 }
 
 fn snapshot_from_parts(
     platform: &'static str,
     probe: MacosPermissionsProbe,
     subjects: Vec<MacosPermissionSubject>,
-    screen_recording: Option<bool>,
+    preflights: SelfPreflights,
 ) -> MacosPermissionsSnapshot {
     let macos = platform == "macos";
-    let measured = macos
-        && probe.responsible == MacosPermissionResponsible::Codexhost
-        && screen_recording.is_some();
-    let screen_state = match (macos, measured, screen_recording) {
-        (false, _, _) => "not-applicable",
-        (true, true, Some(true)) => "granted",
-        (true, true, Some(false)) => "not-granted",
-        _ => "unknown",
-    };
-    let screen_source = if measured { "self-preflight" } else { "manual" };
+    let attributed = macos && probe.responsible == MacosPermissionResponsible::Codexhost;
+    let (screen_state, screen_source) =
+        measured_state(macos, attributed, preflights.screen_recording);
+    let (accessibility_state, accessibility_source) =
+        measured_state(macos, attributed, preflights.accessibility);
     let unknown = if macos { "unknown" } else { "not-applicable" };
     let pane = |name: &'static str| macos.then_some(name);
     MacosPermissionsSnapshot {
@@ -255,6 +277,14 @@ fn snapshot_from_parts(
                 source: screen_source,
                 features: &["web-screenshot"],
                 settings_pane: pane("screen-recording"),
+            },
+            MacosPermissionEntry {
+                subject: "codexhost",
+                service: "accessibility",
+                state: accessibility_state,
+                source: accessibility_source,
+                features: &["host-accessibility"],
+                settings_pane: pane("accessibility"),
             },
             MacosPermissionEntry {
                 subject: "codexhost",
@@ -429,8 +459,10 @@ fn macos_permissions_snapshot() -> MacosPermissionsSnapshot {
         bundle_id: stored_bundle.as_deref(),
         parent_kind,
     });
-    let screen_recording = (responsible == MacosPermissionResponsible::Codexhost)
-        .then(|| objc2_core_graphics::CGPreflightScreenCaptureAccess());
+    let attributed = responsible == MacosPermissionResponsible::Codexhost;
+    let screen_recording =
+        attributed.then(|| objc2_core_graphics::CGPreflightScreenCaptureAccess());
+    let accessibility = attributed.then(ax_is_process_trusted);
     let chatgpt = discover_chatgpt_subject();
     let computer_use = discover_computer_use_subject();
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -455,8 +487,22 @@ fn macos_permissions_snapshot() -> MacosPermissionsSnapshot {
             checked_at: unix_millis(),
         },
         default_subjects(chatgpt, Some(codexhost), computer_use),
-        screen_recording,
+        SelfPreflights {
+            screen_recording,
+            accessibility,
+        },
     )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn ax_is_process_trusted() -> bool {
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+    // AXIsProcessTrusted does not prompt. AXIsProcessTrustedWithOptions can.
+    unsafe { AXIsProcessTrusted() != 0 }
 }
 
 #[cfg(target_os = "macos")]
@@ -603,7 +649,10 @@ mod tests {
                 checked_at: 1,
             },
             default_subjects(None, None, None),
-            Some(true),
+            SelfPreflights {
+                screen_recording: Some(true),
+                accessibility: Some(true),
+            },
         );
         let screen = snapshot
             .entries
@@ -612,6 +661,13 @@ mod tests {
             .unwrap();
         assert_eq!(screen.state, "unknown");
         assert_eq!(screen.source, "manual");
+        let accessibility = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.subject == "codexhost" && entry.service == "accessibility")
+            .unwrap();
+        assert_eq!(accessibility.state, "unknown");
+        assert_eq!(accessibility.source, "manual");
         assert!(
             snapshot
                 .entries
@@ -636,7 +692,10 @@ mod tests {
                 checked_at: 1,
             },
             default_subjects(None, None, None),
-            Some(false),
+            SelfPreflights {
+                screen_recording: Some(false),
+                accessibility: Some(false),
+            },
         );
         let screen = snapshot
             .entries
@@ -645,6 +704,13 @@ mod tests {
             .unwrap();
         assert_eq!(screen.state, "not-granted");
         assert_eq!(screen.source, "self-preflight");
+        let accessibility = snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.subject == "codexhost" && entry.service == "accessibility")
+            .unwrap();
+        assert_eq!(accessibility.state, "not-granted");
+        assert_eq!(accessibility.source, "self-preflight");
     }
 
     #[test]

@@ -26,6 +26,7 @@ function featureTitle(
   if (feature === "web-screenshot") return m.webScreenshot;
   if (feature === "computer-use") return m.computerUse;
   if (feature === "harness-files") return m.harnessFiles;
+  if (feature === "host-accessibility") return m.hostAccessibility;
   if (feature === "web-lan") return m.webLan;
   if (feature === "notifications") return m.notifications;
   return m.features;
@@ -221,9 +222,9 @@ function renderFeatures(
             : m.stateUnknown;
     const fallback = entry.settingsPane ? `${m.fallbackPrefix} ${m.panes[entry.settingsPane]}` : "";
     const notice =
-      opened === entry.settingsPane
+      opened != null && opened === entry.settingsPane
         ? m.opened
-        : openFailed === entry.settingsPane
+        : openFailed != null && openFailed === entry.settingsPane
           ? m.openFailed
           : "";
     const item = createPreferenceItem(doc, {

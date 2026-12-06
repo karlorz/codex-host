@@ -35,6 +35,7 @@ describe("macos permissions contract", () => {
     expect(macosPermissionsSnapshotSchema.parse(snapshot)).toEqual(snapshot);
     expect(JSON.stringify(snapshot)).not.toMatch(/[/\\]|Users|home/u);
     expect(snapshot.entries.every((row) => row.state === "unknown")).toBe(true);
+    expect(snapshot.entries.some((row) => row.service === "accessibility")).toBe(true);
     expect(snapshot.entries.some((row) => row.subject === "chatgpt")).toBe(true);
     expect(snapshot.entries.some((row) => row.subject === "computer-use")).toBe(true);
     expect(
@@ -100,7 +101,7 @@ describe("macos permissions contract", () => {
       displayPermissionState(
         entry({
           subject: "codexhost",
-          service: "screen-recording",
+          service: "accessibility",
           state: "not-granted",
           source: "self-preflight",
         }),

@@ -1,8 +1,10 @@
 # macOS permissions summary and setup
 
-Console → Settings → **macOS permissions** helps an operator identify which app
-macOS holds responsible for a feature, and open the matching System Settings
-pane. The page does not grant, reset, or request permission.
+Console → Settings → **macOS permissions**, and Desktop Settings when the local
+Host is connected, help an operator identify which app macOS holds responsible
+for a feature, and open the matching System Settings pane. The page does not
+grant, reset, or request permission. Phone and remote Web settings do not show
+this Mac's status.
 
 ## Apps
 
@@ -20,16 +22,20 @@ proof that two copies share every grant after an ad-hoc resign.
 
 ## What this page can observe
 
-A process can only preflight **its own** Screen Recording state, and only when
-the checking process is attributed to the packaged `com.codexhost.app` launched
-from launchd or from that app. `CGPreflightScreenCaptureAccess` does not
-prompt. `CGRequestScreenCaptureAccess` is used only by the explicit Web
-screenshot command, never by this summary.
+A process can only preflight **its own** Screen Recording and Accessibility
+state, and only when the checking process is attributed to the packaged
+`com.codexhost.app` launched from launchd or from that app.
+`CGPreflightScreenCaptureAccess` and `AXIsProcessTrusted` do not prompt.
+`CGRequestScreenCaptureAccess` and `AXIsProcessTrustedWithOptions` are never
+used by this summary.
 
 There is no supported public API to read another app’s TCC state or to learn
 the responsible process when Console was started from Terminal or Node. In
-those cases Screen Recording for codexhost is **unknown**, not granted or
-denied. ChatGPT and Computer Use rows are always **Check in System Settings**.
+those cases Screen Recording and Accessibility for codexhost are **unknown**,
+not granted or denied. ChatGPT and Computer Use rows are always **Check in
+System Settings**. Desktop Settings uses the local Host methods
+`codexhost/macos/permissions` and `codexhost/macos/open-privacy-pane`, which
+call the same Console endpoints.
 
 A false preflight is **not granted**. Denied and never-asked look the same.
 Bridge `ready`, a successful handshake, or a microphone indicator is not a
@@ -65,7 +71,6 @@ issue URL is unchanged and still has no logs.
 ## Out of scope
 
 - Reading `TCC.db`
-- Accessibility, Automation, Files & Folders, or Local Network preflights
+- Automation, Files & Folders, or Local Network preflights
 - Claiming ChatGPT or Computer Use permission from a Host/Console result
-- Desktop Settings Host method (later)
 - Production install, stop, restart, or in-app upgrade

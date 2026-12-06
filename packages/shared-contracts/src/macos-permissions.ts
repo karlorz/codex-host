@@ -2,6 +2,8 @@ import { z } from "zod";
 
 /** Console / Host permission summary. Never includes paths, pixels, or transcripts. */
 export const MACOS_PERMISSIONS_SCHEMA_VERSION = 1 as const;
+export const MACOS_PERMISSIONS_METHOD = "codexhost/macos/permissions";
+export const MACOS_OPEN_PRIVACY_PANE_METHOD = "codexhost/macos/open-privacy-pane";
 
 export const MACOS_PERMISSION_SUBJECT_IDS = ["chatgpt", "codexhost", "computer-use"] as const;
 export type MacosPermissionSubjectId = (typeof MACOS_PERMISSION_SUBJECT_IDS)[number];
@@ -36,6 +38,7 @@ export const MACOS_PERMISSION_FEATURES = [
   "web-screenshot",
   "computer-use",
   "harness-files",
+  "host-accessibility",
   "web-lan",
   "notifications",
 ] as const;
@@ -168,6 +171,13 @@ const MANUAL_ROWS: ReadonlyArray<{
     service: "screen-recording",
     features: ["web-screenshot"],
     settingsPane: "screen-recording",
+    macosOnly: true,
+  },
+  {
+    subject: "codexhost",
+    service: "accessibility",
+    features: ["host-accessibility"],
+    settingsPane: "accessibility",
     macosOnly: true,
   },
   {

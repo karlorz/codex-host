@@ -2,7 +2,7 @@ export function permissionsMessages(locale: string) {
   const en = {
     title: "macOS permissions",
     description:
-      "Status is for the Mac running this Console, not a phone or another computer. This page does not request access, capture the screen, or restart anything.",
+      "Status is for the Mac running this page, not a phone or another computer. This page does not request access, capture the screen, or restart anything.",
     hostHint:
       "System Settings lists the official desktop app as ChatGPT (com.openai.codex). Matching the word Codex is not enough.",
     noPrompt:
@@ -33,6 +33,7 @@ export function permissionsMessages(locale: string) {
     webScreenshot: "Web desktop screenshot",
     computerUse: "Computer Use",
     harnessFiles: "Harness file access",
+    hostAccessibility: "codexhost Accessibility (this process)",
     webLan: "Web LAN / remote access",
     notifications: "Desktop notifications (optional)",
     stateGranted: "Observed granted for this checking process",
@@ -41,7 +42,7 @@ export function permissionsMessages(locale: string) {
     stateNotApplicable: "Not applicable on this operating system",
     responsibleCodexhost: "This check is attributed to codexhost.",
     responsibleOther:
-      "This check is not attributed to the packaged codexhost app. Measured Screen Recording is hidden so another process's grant is not shown as codexhost.",
+      "This check is not attributed to the packaged codexhost app. Measured Screen Recording and Accessibility are hidden so another process's grant is not shown as codexhost.",
     responsibleUnknown: "The process macOS would charge for this check is unknown.",
     bridgeHint:
       "Voice screen-context bridge diagnostics stay on Voice → Advanced. A ready bridge is not a permission grant or a successful capture.",
@@ -65,7 +66,7 @@ export function permissionsMessages(locale: string) {
     opened: "System Settings was asked to open. Confirm the listed app, not a similarly named one.",
     openFailed: "Could not open System Settings. Use the manual path below.",
     loading: "Loading permission summary…",
-    unavailable: "Permission summary is unavailable. Check the local Console connection.",
+    unavailable: "Permission summary is unavailable. Check the local Host or Console connection.",
     retry: "Reload",
     refreshHint: "Reload only rereads observed state. It does not request permission.",
   };
@@ -74,7 +75,7 @@ export function permissionsMessages(locale: string) {
     ...en,
     title: "macOS 权限",
     description:
-      "下列状态属于运行此 Console 的这台 Mac，不是手机或其他电脑。本页不会申请权限、截取屏幕或重启任何进程。",
+      "下列状态属于运行此页面的这台 Mac，不是手机或其他电脑。本页不会申请权限、截取屏幕或重启任何进程。",
     hostHint:
       "系统设置中的官方桌面应用显示为 ChatGPT（com.openai.codex）。不要仅凭名称中的 Codex 判断。",
     noPrompt:
@@ -102,6 +103,7 @@ export function permissionsMessages(locale: string) {
     webScreenshot: "Web 桌面截图",
     computerUse: "Computer Use",
     harnessFiles: "Harness 文件访问",
+    hostAccessibility: "codexhost 辅助功能（当前进程）",
     webLan: "Web 局域网 / 远程访问",
     notifications: "桌面通知（可选）",
     stateGranted: "已观测到当前检查进程被授予",
@@ -110,7 +112,7 @@ export function permissionsMessages(locale: string) {
     stateNotApplicable: "当前操作系统不适用",
     responsibleCodexhost: "此次检查归属于 codexhost。",
     responsibleOther:
-      "此次检查不属于已打包的 codexhost 应用。因此不显示测到的屏幕录制结果，以免把其他进程的授权当成 codexhost。",
+      "此次检查不属于已打包的 codexhost 应用。因此不显示测到的屏幕录制和辅助功能结果，以免把其他进程的授权当成 codexhost。",
     responsibleUnknown: "无法确定系统会把此次检查记在哪个进程上。",
     bridgeHint:
       "语音屏幕上下文桥接诊断仍在「语音 → 高级」。桥接就绪不是权限授予，也不表示截取成功。",
@@ -133,7 +135,7 @@ export function permissionsMessages(locale: string) {
     opened: "已请求打开系统设置。请确认所列应用，而不是名称相近的其他应用。",
     openFailed: "无法打开系统设置。请使用下面的手动路径。",
     loading: "正在加载权限摘要…",
-    unavailable: "权限摘要不可用。请检查本地 Console 连接。",
+    unavailable: "权限摘要不可用。请检查本地 Host 或 Console 连接。",
     retry: "重新加载",
     refreshHint: "重新加载只读取已观测状态，不会申请权限。",
   };
