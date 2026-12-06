@@ -368,6 +368,12 @@ export interface RendererSettingsMessages {
     readonly confirmRevoke: string;
     readonly revoke: string;
     readonly revoking: string;
+    readonly editAccess: string;
+    readonly cancel: string;
+    readonly accessHint: string;
+    readonly workspaceRequired: string;
+    readonly accessStale: string;
+    readonly accessUnconfirmed: string;
     readonly save: string;
     readonly saving: string;
   };
@@ -758,8 +764,8 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
       "Trusted operational MCP clients. Add a client, choose Thread access, then connect OAuth. An OAuth app name is not Host authority. Muse uses the public relay, never loopback.",
     helpLabel: "About MCP clients",
     help: Object.freeze([
-      "Muse and Grok Bot share the same 11-tool Host catalog. Each client has its own identity, access, and revocation.",
-      "All Host Threads is the default. Selected workspaces limits reads, writes, listings, waits, events, watches, and new delegation destinations in those roots.",
+      "Each client has its own identity, access, and revocation. Public relay full dispatch is unavailable until it has a separate trusted credential.",
+      "All Host Threads is the default. Selected workspaces restricts Thread access and currently cannot start new tasks or use shared-owner Threads.",
       "Public relay is the default connector URL. Local is loopback :4398 on this Mac. Direct uses a path that already reaches this Mac; Host does not open a new public listener.",
       "Revoke immediately ends later API use, including established sessions. Already-started tasks keep running. Cancellation is separate.",
     ]),
@@ -796,6 +802,13 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     confirmRevoke: "Confirm revoke",
     revoke: "Revoke",
     revoking: "Revoking…",
+    editAccess: "Edit access",
+    cancel: "Cancel",
+    accessHint:
+      "Selected workspaces cannot currently start new tasks or use shared-owner Threads. This does not restrict the agent's Mac file permissions.",
+    workspaceRequired: "Enter at least one workspace root.",
+    accessStale: "Access changed while editing. Refresh and review it before saving.",
+    accessUnconfirmed: "Could not confirm the access change. Refresh before trying again.",
     save: "Save",
     saving: "Saving…",
   }),
@@ -1178,8 +1191,8 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
       "受信任的运营 MCP 客户端。先添加客户端、选择 Thread 访问范围，再连接 OAuth。仅有 OAuth 应用名称不能获得 Host 权限。Muse 使用公网中继，不得指向回环地址。",
     helpLabel: "关于 MCP 客户端",
     help: Object.freeze([
-      "Muse 与 Grok Bot 共用同一套 11 个 Host 工具。每个客户端有独立身份、访问范围和撤销。",
-      "默认可访问全部 Host Thread。选定工作区会限制这些根目录内的读写、列表、等待、事件、监视以及新的委派目标。",
+      "每个客户端有独立身份、访问范围和撤销。公网中继的完整调度需要独立可信凭据，目前不可用。",
+      "默认可访问全部 Host Thread。选定工作区限制 Thread 访问，目前不能启动新任务或使用共享所有者的 Thread。",
       "默认连接是公网中继。本机为回环 :4398。Direct 使用已经能到达本机的路径；Host 不会新开公网监听。",
       "撤销会立即禁止后续 API 使用，包括已建立的会话。已经开始的任务继续运行。取消任务是单独操作。",
     ]),
@@ -1214,6 +1227,13 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
     confirmRevoke: "确认撤销",
     revoke: "撤销",
     revoking: "正在撤销…",
+    editAccess: "编辑访问范围",
+    cancel: "取消",
+    accessHint:
+      "选定工作区目前不能启动新任务或使用共享所有者的 Thread。此设置不限制 Agent 的 Mac 文件权限。",
+    workspaceRequired: "请至少填写一个工作区根目录。",
+    accessStale: "编辑期间访问范围已更改。请刷新并确认后再保存。",
+    accessUnconfirmed: "无法确认访问范围是否已更改。请刷新后再试。",
     save: "保存",
     saving: "正在保存…",
   }),

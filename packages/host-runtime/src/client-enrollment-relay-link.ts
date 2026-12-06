@@ -4,7 +4,6 @@ import path from "node:path";
 import type { Writable } from "node:stream";
 
 import {
-  EXTERNAL_MCP_DISPATCH_ROUTES,
   RELAY_ALLOWED_ROUTES,
   RELAY_DEFAULT_HOP_IPV4,
   RELAY_DEFAULT_LINK_PORT,
@@ -37,7 +36,6 @@ import { ExternalClientRegistry, defaultExternalClientsPath } from "./external-c
 import { attachJsonl, writeJsonl } from "./relay-link-jsonl.js";
 
 const LEGACY_ALLOWED = new Set<string>(RELAY_ALLOWED_ROUTES);
-const DISPATCH_ALLOWED = new Set<string>(EXTERNAL_MCP_DISPATCH_ROUTES);
 
 function stampLegacyEnrollmentBody(
   callerThreadId: string,
@@ -102,13 +100,20 @@ export async function handleRelayLinkRequest(input: {
   now?: () => number;
 }): Promise<RelayLinkReply> {
   const now = input.now ?? Date.now;
-  const operationalClient = input.request.operationalClient;
   const hopGrant = input.request.dispatchGrant ?? "legacy-four";
-  const named =
-    operationalClient && input.clients ? await input.clients.record(operationalClient) : undefined;
-  const fullDispatch = hopGrant === "full-dispatch" && named?.dispatchGrant === "full-dispatch";
-  const allowed = fullDispatch ? DISPATCH_ALLOWED : LEGACY_ALLOWED;
-  if (!allowed.has(input.request.route)) {
+  if (hopGrant === "full-dispatch") {
+    return {
+      requestId: input.request.requestId,
+      status: 403,
+      body: {
+        error: {
+          code: "UNAUTHORIZED_TARGET",
+          message: "Full relay dispatch requires a separate trusted relay credential",
+        },
+      },
+    };
+  }
+  if (!LEGACY_ALLOWED.has(input.request.route)) {
     return {
       requestId: input.request.requestId,
       status: 403,
@@ -132,9 +137,11 @@ export async function handleRelayLinkRequest(input: {
       },
     };
   }
-  const body = fullDispatch
-    ? { ...input.request.body }
-    : stampLegacyEnrollmentBody(input.record.threadId, input.request.route, input.request.body);
+  const body = stampLegacyEnrollmentBody(
+    input.record.threadId,
+    input.request.route,
+    input.request.body,
+  );
   const remaining = input.request.deadlineMs - now();
   if (remaining <= 0) {
     return {
@@ -147,30 +154,16 @@ export async function handleRelayLinkRequest(input: {
   try {
     const upstream = await input.resolveUpstream();
     posted = true;
-    const result = await (input.fetchImpl ?? fetch)(
-      new URL(fullDispatch ? "/v1/external/dispatch" : input.request.route, upstream),
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${input.record.token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(
-          fullDispatch
-            ? {
-                client: operationalClient,
-                route: input.request.route,
-                body,
-                ...(input.request.oauthClientId
-                  ? { oauthClientId: input.request.oauthClientId }
-                  : {}),
-              }
-            : body,
-        ),
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
+    const result = await (input.fetchImpl ?? fetch)(new URL(input.request.route, upstream), {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${input.record.token}`,
+        "content-type": "application/json",
       },
-    );
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
     const text = await result.text();
     if (text.length > RELAY_MAX_BODY_BYTES) {
       return {

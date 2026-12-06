@@ -43,6 +43,18 @@ async function threadWorkspace(
   return cwd ? canonicalizeWorkspace(cwd) : undefined;
 }
 
+/** Unknown or unresolvable event workspaces must not pass a selected-workspace policy. */
+export async function eventWorkspace(
+  event: unknown,
+  workspaceOf: (threadId: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+  return threadWorkspace(threadIdOf(event), workspaceOf).catch(() => undefined);
+}
+
+export function canSeeEvent(record: ExternalClientRecord, workspace: string | undefined): boolean {
+  return record.access === "all-threads" || workspaceAllowed(record.workspaces, workspace);
+}
+
 async function enforceRequest(
   record: ExternalClientRecord,
   route: string,
@@ -50,7 +62,8 @@ async function enforceRequest(
   workspaceOf: (threadId: string) => Promise<string | undefined>,
 ): Promise<void> {
   if (record.access === "all-threads") return;
-  if (route === "/v1/harness/list" || route === "/v1/thread/watches") return;
+  if (route === "/v1/harness/list" || route === "/v1/thread/watches" || route === "/v1/events/poll")
+    return;
   if (route === "/v1/harness/inspect") {
     const cwd = await resolvedWorkspace(body.cwd);
     if (body.cwd !== undefined)
@@ -58,13 +71,9 @@ async function enforceRequest(
     return;
   }
   if (route === "/v1/delegate/start") {
-    const cwd = await resolvedWorkspace(body.cwd);
-    await assertWorkspace(record, cwd, "This client cannot start work in that workspace");
-    const parent = await parentWorkspace(body.parentThreadId, workspaceOf);
-    if (typeof body.parentThreadId === "string" && !originClientName(body.parentThreadId)) {
-      await assertWorkspace(record, parent, "This client cannot use that parent Thread");
-    }
-    return;
+    denied(
+      "Starting work is unavailable for selected-workspace clients until execution location can be verified",
+    );
   }
   if (route === "/v1/thread/list") {
     if (body.cwd !== undefined) {
@@ -85,17 +94,38 @@ async function enforceRequest(
   }
   if (
     route === "/v1/thread/read" ||
+    route === "/v1/thread/file" ||
+    route === "/v1/thread/export" ||
     route === "/v1/thread/wait" ||
     route === "/v1/thread/send" ||
     route === "/v1/thread/cancel" ||
+    route === "/v1/thread/answer" ||
     route === "/v1/thread/watch"
   ) {
+    if (body.hostId !== undefined && body.hostId !== "local") {
+      denied("Remote Host Threads are unavailable for selected-workspace clients");
+    }
+    if (route === "/v1/thread/export" && body.out !== undefined) {
+      denied("Custom export paths are unavailable for selected-workspace clients");
+    }
     await assertWorkspace(
       record,
       await threadWorkspace(body.threadId, workspaceOf),
       "This client cannot use that Thread",
     );
+    if (
+      (route === "/v1/thread/watch" || route === "/v1/thread/send") &&
+      body.notifyThreadId !== undefined
+    ) {
+      if (typeof body.notifyThreadId !== "string" || !body.notifyThreadId) {
+        denied("Notification target is unavailable");
+      }
+      if (originClientName(body.notifyThreadId) !== record.name)
+        denied("Selected-workspace clients can notify only their own client event log");
+    }
+    return;
   }
+  denied("This route is unavailable for selected-workspace clients");
 }
 
 function threadIdOf(value: unknown): string | undefined {
@@ -116,12 +146,7 @@ async function filterList(
   const page = value as { threads: unknown[]; nextCursor?: unknown };
   const kept: unknown[] = [];
   for (const thread of page.threads) {
-    const cwd =
-      typeof thread === "object" && thread !== null && "cwd" in thread
-        ? typeof (thread as { cwd?: unknown }).cwd === "string"
-          ? await canonicalizeWorkspace((thread as { cwd: string }).cwd).catch(() => undefined)
-          : undefined
-        : await threadWorkspace(threadIdOf(thread), workspaceOf);
+    const cwd = await eventWorkspace(thread, workspaceOf);
     if (workspaceAllowed(record.workspaces, cwd)) kept.push(thread);
   }
   return { ...page, threads: kept };
@@ -137,8 +162,21 @@ async function filterWatches(
   const page = value as { watches: unknown[] };
   const kept: unknown[] = [];
   for (const watch of page.watches) {
-    const cwd = await threadWorkspace(threadIdOf(watch), workspaceOf);
-    if (workspaceAllowed(record.workspaces, cwd)) kept.push(watch);
+    const cwd = await eventWorkspace(watch, workspaceOf);
+    if (!workspaceAllowed(record.workspaces, cwd)) continue;
+    const target =
+      typeof watch === "object" && watch !== null && "notifyThreadId" in watch
+        ? (watch as { notifyThreadId?: unknown }).notifyThreadId
+        : undefined;
+    if (typeof target !== "string" || !target) continue;
+    const client = originClientName(target);
+    if (client !== undefined) {
+      if (client === record.name) kept.push(watch);
+    } else if (
+      workspaceAllowed(record.workspaces, await eventWorkspace({ threadId: target }, workspaceOf))
+    ) {
+      kept.push(watch);
+    }
   }
   return { ...page, watches: kept };
 }
@@ -153,8 +191,8 @@ async function filterEvents(
   const page = value as { events: unknown[]; cursor?: unknown };
   const kept: unknown[] = [];
   for (const event of page.events) {
-    const cwd = await threadWorkspace(threadIdOf(event), workspaceOf);
-    if (workspaceAllowed(record.workspaces, cwd)) kept.push(event);
+    const cwd = await eventWorkspace(event, workspaceOf);
+    if (canSeeEvent(record, cwd)) kept.push(event);
   }
   return { ...page, events: kept };
 }

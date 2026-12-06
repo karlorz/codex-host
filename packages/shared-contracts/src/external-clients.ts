@@ -5,6 +5,8 @@ export const EXTERNAL_CLIENT_LIST_METHOD = "codexhost/external-clients/list";
 export const EXTERNAL_CLIENT_CREATE_METHOD = "codexhost/external-clients/create";
 export const EXTERNAL_CLIENT_UPDATE_METHOD = "codexhost/external-clients/update";
 export const EXTERNAL_CLIENT_REVOKE_METHOD = "codexhost/external-clients/revoke";
+export const EXTERNAL_CLIENT_ACCESS_SNAPSHOT_METHOD = "codexhost/external-clients/access-snapshot";
+export const EXTERNAL_CLIENT_UPDATE_ACCESS_METHOD = "codexhost/external-clients/update-access";
 
 export const EXTERNAL_CLIENT_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
 
@@ -113,6 +115,20 @@ export const externalClientUpdateParamsSchema = externalClientWriteFieldsSchema.
   clearOauthClientId: z.literal(true).optional(),
 });
 
+export const externalClientAccessSnapshotParamsSchema = z.strictObject({
+  name: externalClientNameSchema,
+});
+export const externalClientAccessSnapshotResultSchema = z.strictObject({
+  client: externalClientPublicViewSchema,
+  revision: z.string().regex(/^[0-9a-f]{64}$/u),
+});
+export const externalClientUpdateAccessParamsSchema = z.strictObject({
+  name: externalClientNameSchema,
+  expectedRevision: z.string().regex(/^[0-9a-f]{64}$/u),
+  access: externalClientAccessSchema,
+  workspaces: z.array(workspacePathSchema).max(64).optional(),
+});
+
 export const externalClientRevokeParamsSchema = z.strictObject({
   name: externalClientNameSchema,
 });
@@ -130,6 +146,12 @@ export type ExternalClientListResult = z.infer<typeof externalClientListResultSc
 export type ExternalClientCreateParams = z.infer<typeof externalClientCreateParamsSchema>;
 export type ExternalClientCreateResult = z.infer<typeof externalClientCreateResultSchema>;
 export type ExternalClientUpdateParams = z.infer<typeof externalClientUpdateParamsSchema>;
+export type ExternalClientAccessSnapshotResult = z.infer<
+  typeof externalClientAccessSnapshotResultSchema
+>;
+export type ExternalClientUpdateAccessParams = z.infer<
+  typeof externalClientUpdateAccessParamsSchema
+>;
 export type ExternalClientRevokeResult = z.infer<typeof externalClientRevokeResultSchema>;
 
 const stringProp = (description: string) => ({ type: "string" as const, description });

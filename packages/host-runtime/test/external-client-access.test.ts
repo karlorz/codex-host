@@ -44,11 +44,19 @@ describe("external client access enforcement", () => {
             threads: [
               { threadId: "in", cwd: allowed },
               { threadId: "out", cwd: other },
+              { threadId: "unknown-owner", cwd: allowed },
             ],
           };
         }
         if (dispatched === "/v1/thread/watches") {
-          return { watches: [{ threadId: "in" }, { threadId: "out" }] };
+          return {
+            watches: [
+              { threadId: "in", notifyThreadId: "client:limited-bot" },
+              { threadId: "in", notifyThreadId: "out" },
+              { threadId: "in", notifyThreadId: "client:other-bot" },
+              { threadId: "out", notifyThreadId: "client:limited-bot" },
+            ],
+          };
         }
         if (dispatched === "/v1/events/poll") {
           return { events: [{ threadId: "in" }, { threadId: "out" }] };
@@ -57,7 +65,12 @@ describe("external client access enforcement", () => {
       },
       {
         clients,
-        workspaceOf: async (threadId) => (threadId === "in" ? allowed : other),
+        workspaceOf: async (threadId) =>
+          threadId === "in" || threadId === "inside-notify"
+            ? allowed
+            : threadId === "out"
+              ? other
+              : undefined,
       },
     );
     const dummy = { request: undefined as never, response: undefined as never };
@@ -81,7 +94,14 @@ describe("external client access enforcement", () => {
         task: "x",
         cwd: allowed,
       }),
-    ).resolves.toEqual({ ok: true });
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    await expect(
+      route({ ...dummy, client: "limited-bot" }, "/v1/delegate/start", {
+        harnessId: "pi",
+        task: "x",
+        cwd: allowed,
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
     const listed = await route({ ...dummy, client: "limited-bot" }, "/v1/thread/list", {});
     expect(listed).toEqual({ threads: [{ threadId: "in", cwd: allowed }] });
     expect(calls.map((call) => call.client)).toContain("limited-bot");
@@ -95,6 +115,43 @@ describe("external client access enforcement", () => {
     ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
     await expect(
       route({ ...dummy, client: "limited-bot" }, "/v1/thread/read", { threadId: "out" }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    await expect(
+      route({ ...dummy, client: "limited-bot" }, "/v1/thread/read", {
+        threadId: "in",
+        hostId: "remote-fixture",
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    for (const target of ["/v1/thread/file", "/v1/thread/export", "/v1/thread/answer"]) {
+      await expect(
+        route({ ...dummy, client: "limited-bot" }, target, { threadId: "out" }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+      await expect(
+        route({ ...dummy, client: "limited-bot" }, target, { threadId: "in" }),
+      ).resolves.toEqual({ ok: true });
+    }
+    await expect(
+      route({ ...dummy, client: "limited-bot" }, "/v1/thread/export", {
+        threadId: "in",
+        out: path.join(other, "overwrite.json"),
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    await expect(
+      route({ ...dummy, client: "open-bot" }, "/v1/thread/export", {
+        threadId: "out",
+        out: path.join(other, "export.json"),
+      }),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      route({ ...dummy, client: "limited-bot" }, "/v1/delegate/start", {
+        harnessId: "codex",
+        task: "x",
+        cwd: allowed,
+        worktree: "synthetic-branch",
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    await expect(
+      route({ ...dummy, client: "limited-bot" }, "/v1/new-unknown-route", {}),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
     await expect(
       route({ ...dummy, client: "limited-bot" }, "/v1/thread/wait", { threadId: "out" }),
@@ -111,6 +168,32 @@ describe("external client access enforcement", () => {
     await expect(
       route({ ...dummy, client: "limited-bot" }, "/v1/thread/watch", { threadId: "out" }),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    for (const target of ["/v1/thread/watch", "/v1/thread/send"]) {
+      await expect(
+        route({ ...dummy, client: "limited-bot" }, target, {
+          threadId: "in",
+          notifyThreadId: "out",
+        }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+      await expect(
+        route({ ...dummy, client: "limited-bot" }, target, {
+          threadId: "in",
+          notifyThreadId: "inside-notify",
+        }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+      await expect(
+        route({ ...dummy, client: "limited-bot" }, target, {
+          threadId: "in",
+          notifyThreadId: "client:limited-bot",
+        }),
+      ).resolves.toEqual({ ok: true });
+      await expect(
+        route({ ...dummy, client: "limited-bot" }, target, {
+          threadId: "in",
+          notifyThreadId: "client:other-bot",
+        }),
+      ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
+    }
     await expect(
       route({ ...dummy, client: "limited-bot" }, "/v1/delegate/start", {
         harnessId: "codex",
@@ -119,7 +202,9 @@ describe("external client access enforcement", () => {
       }),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED_TARGET" });
     const watches = await route({ ...dummy, client: "limited-bot" }, "/v1/thread/watches", {});
-    expect(watches).toEqual({ watches: [{ threadId: "in" }] });
+    expect(watches).toEqual({
+      watches: [{ threadId: "in", notifyThreadId: "client:limited-bot" }],
+    });
     const events = await route({ ...dummy, client: "limited-bot" }, "/v1/events/poll", {});
     expect(events).toEqual({ events: [{ threadId: "in" }] });
   });

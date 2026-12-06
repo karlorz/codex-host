@@ -6,13 +6,14 @@ import {
   type DelegationWatchApi,
 } from "./delegation-types.js";
 import type { ClientEventLog } from "./external-client-events.js";
+import { canSeeEvent, eventWorkspace } from "./external-client-access.js";
 import { clientOrigin, originClientName } from "./external-client-origin.js";
 import type {
   ExternalClientCall,
   ExternalClientRouter,
   ExternalClientStreamHandler,
 } from "./external-client-server.js";
-import type { ExternalClientRegistry } from "./external-clients.js";
+import { bearerToken, type ExternalClientRegistry } from "./external-clients.js";
 import type { HostInventory } from "./host-inventory.js";
 
 const MAX_POLL_MS = 60_000;
@@ -130,6 +131,7 @@ function writeEvent(call: ExternalClientCall, id: number, event: string, data: u
 export function externalClientEventStream(
   events: ClientEventLog,
   clients: ExternalClientRegistry,
+  workspaceOf: (threadId: string) => Promise<string | undefined> = async () => undefined,
 ): ExternalClientStreamHandler {
   return async (call, url) => {
     if (call.request.method !== "GET")
@@ -140,6 +142,7 @@ export function externalClientEventStream(
     let cursor = /^[0-9]+$/u.test(raw) ? Number(raw) : Number.NaN;
     if (!Number.isSafeInteger(cursor))
       throw new DelegationControlError("INVALID_ARGUMENT", "Last-Event-ID must be an event id");
+    const token = bearerToken(call.request.headers.authorization);
     const closed = new AbortController();
     call.request.on("close", () => closed.abort());
     call.response.writeHead(200, {
@@ -148,7 +151,8 @@ export function externalClientEventStream(
       connection: "keep-alive",
     });
     call.response.write(": connected\n\n");
-    while (!closed.signal.aborted) {
+    stream: while (!closed.signal.aborted) {
+      if ((await clients.authenticate(token)) !== call.client) break;
       let page;
       try {
         page = await events.read(call.client, cursor, MAX_EVENTS_PER_READ);
@@ -163,12 +167,22 @@ export function externalClientEventStream(
         }
         throw error;
       }
-      for (const event of page.events) writeEvent(call, event.id, event.type, event);
+      let lastHidden = false;
+      for (const event of page.events) {
+        const workspace = await eventWorkspace(event, workspaceOf);
+        if ((await clients.authenticate(token)) !== call.client) break stream;
+        const current = await clients.record(call.client);
+        if (!current || closed.signal.aborted) break stream;
+        lastHidden = !canSeeEvent(current, workspace);
+        if (!lastHidden) writeEvent(call, event.id, event.type, event);
+      }
       cursor = page.cursor;
+      // An id-only SSE frame advances Last-Event-ID without disclosing event data.
+      if (lastHidden) call.response.write(`id: ${cursor}\n\n`);
       if (page.events.length === MAX_EVENTS_PER_READ) continue;
       await events.waitForEvent(call.client, HEARTBEAT_MS, closed.signal);
       if (closed.signal.aborted) break;
-      if (!(await clients.has(call.client))) break;
+      if ((await clients.authenticate(token)) !== call.client) break;
       call.response.write(": ping\n\n");
     }
     call.response.end();

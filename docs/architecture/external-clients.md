@@ -4,7 +4,13 @@
 
 共享工具集是现有的 11 个完整调度工具：`harness_list`、`harness_inspect`、`delegate_start`、`thread_read` / `wait` / `list` / `send` / `cancel` / `watch` / `watches`、`events_poll`。完成通知目前用 `thread_wait` 与 `events_poll`，没有自动 webhook。撤销立即禁止后续 API（包括已建立会话），已经开始的任务继续运行；取消任务是单独操作。
 
-每个客户端有独立身份、归属和撤销。默认访问全部 Host Thread。选定工作区会限制这些根目录内（含解析后的符号链接与外部 worktree）的读写、列表、等待、事件、监视，以及新的委派目标；无法解析的工作区对受限客户端失败关闭。这是 API 范围，不是原生 Harness 文件权限。
+Each client has its own identity and grant. By default it may access all Host Threads. Selected-workspace access checks the resolved Thread workspace for reads, result files, exports, waits, sends, answers, cancels and watches, checks notification targets, and filters lists and events. Unknown Thread workspaces and shared-owner Threads are denied. Selected-workspace clients cannot start new tasks until the execution location can be proved; custom export destinations, explicit remote Host reads, and unrecognized routes (including Host/project inventory) are also denied. All-Threads clients retain those operations. These checks limit this dispatch API; they do not sandbox a Harness or its Mac file access.
+
+New selected-workspace watches and sends with a watch may notify only the calling client's event log, not a native Thread. Watches registered before access was narrowed may already exist and can still deliver; changing access does not retroactively cancel them.
+
+Existing clients can use **Edit access** in MCP clients to change their Host Thread scope without recreating the client or changing its connection, dispatch grant or OAuth binding. The edit is saved only on **Save**; **Cancel** discards the draft. If a save cannot be confirmed, refresh the list before trying again. Selected workspaces include locally owned existing Threads in those roots; they do not sandbox Harness file access. When the named-client registry is configured, legacy enrollment requires a matching client and intersects its workspace scope with the enrollment's per-Thread allowlist. Status and revoke remain available without the named record.
+
+The editor uses a snapshot and a conditional update checked while the registry write lock is held. A stale edit fails, including if the setting was changed and then changed back. If an older Host does not support the snapshot and conditional methods, the editor fails without falling back to an unconditional update. Changes to access do not stop an already-started task or make the dispatch and all its side effects an atomic transaction. A shared-owner Thread is withheld even if the same path spelling happens to exist locally. Full public-relay dispatch is unavailable until a distinct trusted relay credential is designed; the existing enrollment credential cannot authorize a named full-dispatch call.
 
 连接按客户端选择：默认公网中继 `https://codexhost.karldigi.dev/mcp`；Local 是本机回环 `:4398`；Direct 使用已经能到达本机的网络路径，Host 不会因此新开公网监听或静默回退。Muse 不得指向回环。公网 OAuth bearer 不会被当作 Host 凭据；hop 把运营客户端身份带到 Host 调度。
 
@@ -85,7 +91,7 @@ Rarely needed: debugging only. Exports the full Thread to a JSON file and return
 ## 登记与认证
 
 - `codexhost client add <name>` 生成 `chc_` 开头的随机令牌并只输出一次；`client list` 列出名称与登记时间；`client remove` 立即吊销。
-- 登记保存在 `<数据目录>/external-clients.json`（默认 `~/.codexhost`，仅当前用户可读写），只存加盐 SHA-256 摘要。CLI 直接编辑该文件，因此 Runtime 未运行时也能登记；Runtime 按文件修改时间重读，删除在下一次请求生效。
+- The registry is stored at `<data directory>/external-clients.json` (default `~/.codexhost`); it stores salted token hashes, not tokens. CLI and Runtime re-read the file and cooperating writers serialize create/update/remove using an atomic sibling lock directory and atomic file replacement. If a writer crashes with the lock held, later writes time out and make no change; recovery requires an operator to verify no writer is running before removing that specific stale lock. Older binaries or other writers that do not take the lock can still race; use the same updated code for all writers. This is not protection against a hostile process with the same OS-user access.
 - 名称只允许小写字母、数字和连字符，同时用作事件日志的目录名；`local-cli` 保留给自动认证的本机 CLI。
 
 ## 监听与发现
@@ -120,6 +126,7 @@ Rarely needed: debugging only. Exports the full Thread to a JSON file and return
 - 整日超过保留期（默认 7 天，`CODEXHOST_CLIENT_EVENT_RETENTION_DAYS`）的文件被删除，删除范围记在 `pruned.json`；早于该范围的游标返回 `CURSOR_EXPIRED` 与当前最早事件标识，客户端用 `thread list --client` 对账。
 - 崩溃留下的半行被跳过，下一次追加先补换行，不会吞掉新事件。
 - 读取方式：`GET /v1/events`（SSE，按 `Last-Event-ID` 或 `?after=` 补发后推送，25 秒心跳；客户端被删除后在心跳时关闭）、`POST /v1/events/poll`（long-poll，最多等 60 秒）、`codexhost events [--after] [--follow]`。三者都不带游标时从保留的最早事件开始补发，客户端应保存最后一个事件标识，下次从它之后读取；事件标识也可用于去重。
+- For selected-workspace clients the SSE stream rechecks the token and current workspace policy for each event. Hidden events are skipped; an id-only SSE frame advances the cursor if the last event in a page was hidden. Cursor IDs still reveal sequence information, and checks are not an atomic barrier against a policy change racing an in-flight write.
 
 ## MCP
 

@@ -84,6 +84,12 @@ export function sharedDelegationRegistration(
     ...local,
     ownsThread: async (threadId) =>
       (await owner.ownership([threadId])).has(threadId) || local.ownsThread(threadId),
+    // A shared owner's path is not evidence that the local workspace policy applies.
+    threadWorkspace: async (threadId) => {
+      if (!(await local.ownsThread(threadId))) return undefined;
+      if ((await owner.ownership([threadId])).has(threadId)) return undefined;
+      return local.threadWorkspace?.(threadId);
+    },
     canHandleStart: async (input) =>
       (input.parentThreadId !== undefined &&
         (await owner.ownership([input.parentThreadId])).has(input.parentThreadId)) ||

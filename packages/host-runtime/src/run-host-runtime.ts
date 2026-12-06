@@ -270,6 +270,7 @@ export async function prepareDelegationRuntime(input: {
     enrollment,
     inventory,
     externalClients: clients,
+    externalWorkspaceOf: (threadId) => registry.threadWorkspace(threadId),
     externalDispatch: ({ client, route, body }) =>
       dispatchRoute(
         { client, request: undefined as never, response: undefined as never },
@@ -290,6 +291,7 @@ export async function prepareDelegationRuntime(input: {
     clients,
     dispatchRoute,
     cliToken,
+    (threadId) => registry.threadWorkspace(threadId),
   ).then(
     (started) => {
       if (started)
@@ -330,6 +332,7 @@ async function startExternalClients(
   clients: ExternalClientRegistry,
   route: ReturnType<typeof externalClientRouter>,
   cliToken: string,
+  workspaceOf: (threadId: string) => Promise<string | undefined>,
 ): Promise<ExternalClientServer | undefined> {
   const port = externalClientPort(environment);
   if (port === undefined) return undefined;
@@ -338,7 +341,7 @@ async function startExternalClients(
     clients,
     route,
     streams: {
-      "/v1/events": externalClientEventStream(events, clients),
+      "/v1/events": externalClientEventStream(events, clients, workspaceOf),
       "/mcp": externalClientMcp(route),
     },
     descriptorPath: externalClientDescriptorPath(environment),

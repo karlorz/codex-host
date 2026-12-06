@@ -160,7 +160,7 @@ describe("enroll relay-link Mac side", () => {
     expect(JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)).callerThreadId).toBe("muse-own");
   });
 
-  it("dispatches full-grant tools as the operational client without muse caller stamping", async () => {
+  it("does not use an enrollment credential for named full dispatch", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "codexhost-relay-dispatch-"));
     cleanup.push(() => rm(dir, { recursive: true, force: true }));
     const clients = new ExternalClientRegistry(path.join(dir, "external-clients.json"));
@@ -168,10 +168,7 @@ describe("enroll relay-link Mac side", () => {
       connectionMode: "public-relay",
       dispatchGrant: "full-dispatch",
     });
-    const fetchImpl = vi.fn<typeof fetch>(async (url) => {
-      expect(String(url)).toContain("/v1/external/dispatch");
-      return new Response(JSON.stringify({ threadId: "child" }), { status: 200 });
-    });
+    const fetchImpl = vi.fn<typeof fetch>();
     const issued = record();
     issued.allowlistDigest = allowlistDigest(issued.allowlist);
     const reply = await handleRelayLinkRequest({
@@ -188,13 +185,8 @@ describe("enroll relay-link Mac side", () => {
       resolveUpstream: async () => "http://127.0.0.1:9/",
       fetchImpl,
     });
-    expect(reply.status).toBe(200);
-    const posted = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
-      client?: string;
-      body?: { callerThreadId?: string };
-    };
-    expect(posted.client).toBe("grok-bot");
-    expect(posted.body?.callerThreadId).toBeUndefined();
+    expect(reply.status).toBe(403);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("keeps a hop full-grant from expanding until the Mac record is also full-dispatch", async () => {
@@ -228,7 +220,7 @@ describe("enroll relay-link Mac side", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("forwards the hop OAuth client id and does not send the public bearer to Host", async () => {
+  it("rejects full dispatch even when an OAuth client id is supplied", async () => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "codexhost-relay-oauth-id-"));
     cleanup.push(() => rm(dir, { recursive: true, force: true }));
     const clients = new ExternalClientRegistry(path.join(dir, "external-clients.json"));
@@ -237,14 +229,10 @@ describe("enroll relay-link Mac side", () => {
       dispatchGrant: "full-dispatch",
       oauthClientId: "oauth-grok",
     });
-    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
-      const headers = init?.headers as { authorization?: string };
-      expect(headers.authorization).toBe("Bearer muse-token");
-      return new Response(JSON.stringify({ threadId: "child" }), { status: 200 });
-    });
+    const fetchImpl = vi.fn<typeof fetch>();
     const issued = record();
     issued.allowlistDigest = allowlistDigest(issued.allowlist);
-    await handleRelayLinkRequest({
+    const reply = await handleRelayLinkRequest({
       record: issued,
       clients,
       request: {
@@ -259,10 +247,8 @@ describe("enroll relay-link Mac side", () => {
       resolveUpstream: async () => "http://127.0.0.1:9/",
       fetchImpl,
     });
-    const posted = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
-      oauthClientId?: string;
-    };
-    expect(posted.oauthClientId).toBe("oauth-grok");
+    expect(reply.status).toBe(403);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it("refuses a non-muse client without reading Host env", async () => {

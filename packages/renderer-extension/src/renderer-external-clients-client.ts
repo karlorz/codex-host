@@ -1,8 +1,10 @@
 import {
+  EXTERNAL_CLIENT_ACCESS_SNAPSHOT_METHOD,
   EXTERNAL_CLIENT_CREATE_METHOD,
   EXTERNAL_CLIENT_LIST_METHOD,
   EXTERNAL_CLIENT_REVOKE_METHOD,
   EXTERNAL_CLIENT_UPDATE_METHOD,
+  EXTERNAL_CLIENT_UPDATE_ACCESS_METHOD,
   externalClientCreateParamsSchema,
   externalClientCreateResultSchema,
   externalClientListResultSchema,
@@ -10,18 +12,25 @@ import {
   externalClientRevokeParamsSchema,
   externalClientRevokeResultSchema,
   externalClientUpdateParamsSchema,
+  externalClientAccessSnapshotParamsSchema,
+  externalClientAccessSnapshotResultSchema,
+  externalClientUpdateAccessParamsSchema,
   type ExternalClientCreateParams,
   type ExternalClientCreateResult,
   type ExternalClientListResult,
   type ExternalClientRevokeResult,
   type ExternalClientUpdateParams,
   type ExternalClientPublicView,
+  type ExternalClientAccessSnapshotResult,
+  type ExternalClientUpdateAccessParams,
 } from "@codexhost/shared-contracts";
 
 export interface RendererExternalClientsClient {
   listClients(): Promise<ExternalClientListResult>;
   createClient(input: ExternalClientCreateParams): Promise<ExternalClientCreateResult>;
   updateClient(input: ExternalClientUpdateParams): Promise<ExternalClientPublicView>;
+  snapshotAccess(name: string): Promise<ExternalClientAccessSnapshotResult>;
+  updateAccess(input: ExternalClientUpdateAccessParams): Promise<ExternalClientPublicView>;
   revokeClient(name: string): Promise<ExternalClientRevokeResult>;
 }
 
@@ -60,6 +69,18 @@ export function createRendererExternalClientsClient(
       const params = externalClientUpdateParamsSchema.parse(input);
       return externalClientPublicViewSchema.parse(
         await request(EXTERNAL_CLIENT_UPDATE_METHOD, params),
+      );
+    },
+    async snapshotAccess(name) {
+      const params = externalClientAccessSnapshotParamsSchema.parse({ name });
+      return externalClientAccessSnapshotResultSchema.parse(
+        await request(EXTERNAL_CLIENT_ACCESS_SNAPSHOT_METHOD, params),
+      );
+    },
+    async updateAccess(input) {
+      const params = externalClientUpdateAccessParamsSchema.parse(input);
+      return externalClientPublicViewSchema.parse(
+        await request(EXTERNAL_CLIENT_UPDATE_ACCESS_METHOD, params),
       );
     },
     async revokeClient(name) {

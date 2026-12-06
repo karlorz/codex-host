@@ -14,6 +14,8 @@ import { RendererExternalClientsUnavailableError } from "../renderer-external-cl
 
 export type { RendererExternalClientsClient } from "../renderer-external-clients-client.js";
 
+class StaleAccessEditError extends Error {}
+
 function errorMessage(error: unknown, fallback: string): string {
   if (error instanceof RendererExternalClientsUnavailableError) return fallback;
   return error instanceof Error && error.message ? error.message : fallback;
@@ -218,6 +220,14 @@ export function createMcpClientsSettingsPage(
       context.content.append(header, status, form, tableWrap);
 
       const client = getClient();
+      let savingAccess = false;
+      let pendingRowAction = false;
+      let needsRefresh = false;
+      const setRowActionPending = (pending: boolean): void => {
+        pendingRowAction = pending;
+        refresh.disabled = pending;
+        add.disabled = pending;
+      };
       const renderEmpty = (message: string): void => {
         tbody.replaceChildren();
         const row = document.createElement("tr");
@@ -230,7 +240,7 @@ export function createMcpClientsSettingsPage(
       };
 
       const copyUrl = async (url: string | undefined): Promise<void> => {
-        if (!url) return;
+        if (!url || savingAccess || needsRefresh) return;
         try {
           await navigator.clipboard.writeText(url);
           setStatus(copy.copied, "idle");
@@ -241,6 +251,7 @@ export function createMcpClientsSettingsPage(
 
       const renderRows = (clients: readonly ExternalClientPublicView[]): void => {
         tbody.replaceChildren();
+        let activeEditor: { row: HTMLTableRowElement; button: HTMLButtonElement } | undefined;
         if (clients.length === 0) {
           renderEmpty(copy.empty);
           return;
@@ -262,6 +273,158 @@ export function createMcpClientsSettingsPage(
           urlCell.textContent = view.mcpUrl ?? view.mcpUrlNote ?? "—";
           const actions = document.createElement("td");
           actions.className = "settings-enrollment-actions";
+          const editRow = document.createElement("tr");
+          editRow.className = "settings-mcp-clients-editor";
+          editRow.hidden = true;
+          const editCell = document.createElement("td");
+          editCell.setAttribute("colspan", String(copy.columns.length));
+          const editForm = document.createElement("form");
+          editForm.className = "settings-mcp-clients-form";
+          editForm.id = preferenceId("mcp-client-access-editor");
+          editForm.setAttribute("aria-label", `${copy.editAccess} ${view.name}`);
+          const editSelect = document.createElement("select");
+          editSelect.setAttribute("aria-label", copy.access);
+          editSelect.append(
+            option(document, copy.accessAll, "all-threads"),
+            option(document, copy.accessSelected, "selected-workspaces"),
+          );
+          const editWorkspaces = document.createElement("textarea");
+          editWorkspaces.rows = 3;
+          editWorkspaces.setAttribute("aria-label", copy.workspaces);
+          const editWorkspacesField = labeledField(document, {
+            label: copy.workspaces,
+            control: editWorkspaces,
+            hint: copy.workspacesHint,
+            wide: true,
+          });
+          const editHint = document.createElement("p");
+          editHint.className = "settings-mcp-clients-hint settings-mcp-clients-field--wide";
+          editHint.textContent = copy.accessHint;
+          const save = document.createElement("button");
+          save.type = "submit";
+          save.className = "settings-command-button";
+          save.textContent = copy.save;
+          const cancel = document.createElement("button");
+          cancel.type = "button";
+          cancel.className = "settings-command-button settings-command-button--secondary";
+          cancel.textContent = copy.cancel;
+          const editActions = document.createElement("div");
+          editActions.className = "settings-mcp-clients-actions";
+          editActions.append(save, cancel);
+          editForm.append(
+            labeledField(document, { label: copy.access, control: editSelect }),
+            editWorkspacesField,
+            editHint,
+            editActions,
+          );
+          editCell.append(editForm);
+          editRow.append(editCell);
+          const syncEditFields = (): void => {
+            editWorkspacesField.hidden = editSelect.value !== "selected-workspaces";
+          };
+          editSelect.addEventListener("change", syncEditFields);
+          cancel.addEventListener("click", () => {
+            if (savingAccess) return;
+            editRow.hidden = true;
+            edit.setAttribute("aria-expanded", "false");
+            if (!needsRefresh) setStatus("", "idle");
+          });
+          editForm.addEventListener("submit", (event) => {
+            event.preventDefault();
+            if (
+              !client ||
+              savingAccess ||
+              pendingRowAction ||
+              needsRefresh ||
+              save.disabled ||
+              add.disabled
+            )
+              return;
+            const access = editSelect.value as ExternalClientAccess;
+            const roots = editWorkspaces.value
+              .split("\n")
+              .map((line) => line.trim())
+              .filter(Boolean);
+            if (access === "selected-workspaces" && roots.length === 0) {
+              setStatus(copy.workspaceRequired, "error");
+              return;
+            }
+            savingAccess = true;
+            save.disabled = true;
+            cancel.disabled = true;
+            refresh.disabled = true;
+            add.disabled = true;
+            save.textContent = copy.saving;
+            void context.runLatest(
+              async () => {
+                const snapshot = await client.snapshotAccess(view.name);
+                const latest = snapshot.client;
+                if (
+                  !latest ||
+                  latest.name !== view.name ||
+                  latest.createdAt !== view.createdAt ||
+                  latest.access !== view.access ||
+                  latest.workspaces.length !== view.workspaces.length ||
+                  latest.workspaces.some((workspace, index) => workspace !== view.workspaces[index])
+                ) {
+                  throw new StaleAccessEditError();
+                }
+                await client.updateAccess({
+                  name: view.name,
+                  expectedRevision: snapshot.revision,
+                  access,
+                  ...(access === "selected-workspaces" ? { workspaces: roots } : {}),
+                });
+                return client.listClients();
+              },
+              {
+                success(result) {
+                  savingAccess = false;
+                  refresh.disabled = false;
+                  add.disabled = false;
+                  renderRows(result.clients);
+                  setStatus("", "idle");
+                },
+                failure(error) {
+                  savingAccess = false;
+                  needsRefresh = true;
+                  refresh.disabled = false;
+                  add.disabled = false;
+                  cancel.disabled = false;
+                  save.textContent = copy.save;
+                  setStatus(
+                    error instanceof StaleAccessEditError
+                      ? copy.accessStale
+                      : copy.accessUnconfirmed,
+                    "error",
+                  );
+                },
+              },
+            );
+          });
+          const edit = document.createElement("button");
+          edit.type = "button";
+          edit.className = "settings-command-button settings-command-button--secondary";
+          edit.textContent = copy.editAccess;
+          edit.setAttribute("aria-label", `${copy.editAccess} ${view.name}`);
+          edit.setAttribute("aria-controls", editForm.id);
+          edit.setAttribute("aria-expanded", "false");
+          edit.disabled = !client;
+          edit.addEventListener("click", () => {
+            if (savingAccess || needsRefresh || add.disabled) return;
+            if (activeEditor) {
+              activeEditor.row.hidden = true;
+              activeEditor.button.setAttribute("aria-expanded", "false");
+            }
+            editSelect.value = view.access;
+            editWorkspaces.value = view.workspaces.join("\n");
+            syncEditFields();
+            editRow.hidden = false;
+            edit.setAttribute("aria-expanded", "true");
+            activeEditor = { row: editRow, button: edit };
+            setStatus("", "idle");
+          });
+          actions.append(edit);
           if (view.mcpUrl) {
             const copyButton = document.createElement("button");
             copyButton.type = "button";
@@ -276,8 +439,9 @@ export function createMcpClientsSettingsPage(
           full.textContent = copy.grantFull;
           full.disabled = view.dispatchGrant === "full-dispatch" || !client;
           full.addEventListener("click", () => {
-            if (!client) return;
+            if (!client || savingAccess || pendingRowAction || needsRefresh || add.disabled) return;
             full.disabled = true;
+            setRowActionPending(true);
             void context.runLatest(
               () =>
                 client
@@ -285,10 +449,12 @@ export function createMcpClientsSettingsPage(
                   .then(() => client.listClients()),
               {
                 success(result) {
+                  setRowActionPending(false);
                   setStatus("", "idle");
                   renderRows(result.clients);
                 },
                 failure(error) {
+                  setRowActionPending(false);
                   full.disabled = false;
                   setStatus(errorMessage(error, copy.failed), "error");
                 },
@@ -303,22 +469,33 @@ export function createMcpClientsSettingsPage(
           revokeLabel.textContent = copy.revoke;
           revoke.append(createRendererSettingsIcon("trash", 14), revokeLabel);
           revoke.addEventListener("click", () => {
-            if (!client || revoke.disabled) return;
+            if (
+              !client ||
+              revoke.disabled ||
+              savingAccess ||
+              pendingRowAction ||
+              needsRefresh ||
+              add.disabled
+            )
+              return;
             if (revoke.dataset.armed !== "true") {
               revoke.dataset.armed = "true";
               revokeLabel.textContent = copy.confirmRevoke;
               return;
             }
             revoke.disabled = true;
+            setRowActionPending(true);
             revokeLabel.textContent = copy.revoking;
             void context.runLatest(
               () => client.revokeClient(view.name).then(() => client.listClients()),
               {
                 success(result) {
+                  setRowActionPending(false);
                   setStatus("", "idle");
                   renderRows(result.clients);
                 },
                 failure(error) {
+                  setRowActionPending(false);
                   revoke.disabled = false;
                   revoke.dataset.armed = "true";
                   revokeLabel.textContent = copy.confirmRevoke;
@@ -329,11 +506,12 @@ export function createMcpClientsSettingsPage(
           });
           actions.append(full, revoke);
           row.append(nameCell, accessCell, connectionCell, grantCell, urlCell, actions);
-          tbody.append(row);
+          tbody.append(row, editRow);
         }
       };
 
       const load = (): void => {
+        if (savingAccess || pendingRowAction) return;
         if (!client) {
           renderEmpty(copy.unavailable);
           return;
@@ -341,6 +519,7 @@ export function createMcpClientsSettingsPage(
         setStatus(copy.loading, "idle");
         void context.runLatest(() => client.listClients(), {
           success(result) {
+            needsRefresh = false;
             setStatus("", "idle");
             renderRows(result.clients);
           },
@@ -357,7 +536,7 @@ export function createMcpClientsSettingsPage(
 
       form.addEventListener("submit", (event) => {
         event.preventDefault();
-        if (!client || add.disabled) return;
+        if (!client || add.disabled || savingAccess || pendingRowAction || needsRefresh) return;
         const name = nameInput.value.trim();
         const access = accessSelect.value as ExternalClientAccess;
         const connectionMode = connectionSelect.value as ExternalClientConnectionMode;

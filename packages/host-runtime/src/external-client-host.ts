@@ -1,8 +1,10 @@
 import {
+  EXTERNAL_CLIENT_ACCESS_SNAPSHOT_METHOD,
   EXTERNAL_CLIENT_CREATE_METHOD,
   EXTERNAL_CLIENT_LIST_METHOD,
   EXTERNAL_CLIENT_REVOKE_METHOD,
   EXTERNAL_CLIENT_UPDATE_METHOD,
+  EXTERNAL_CLIENT_UPDATE_ACCESS_METHOD,
   RELAY_PUBLIC_RESOURCE,
   externalClientCreateParamsSchema,
   externalClientCreateResultSchema,
@@ -11,6 +13,9 @@ import {
   externalClientRevokeParamsSchema,
   externalClientRevokeResultSchema,
   externalClientUpdateParamsSchema,
+  externalClientAccessSnapshotParamsSchema,
+  externalClientAccessSnapshotResultSchema,
+  externalClientUpdateAccessParamsSchema,
   externalClientPublicViewSchema,
   isProtectedDirectMcpUrl,
 } from "@codexhost/shared-contracts";
@@ -30,6 +35,8 @@ export function isExternalClientHostMethod(method: string): boolean {
     method === EXTERNAL_CLIENT_LIST_METHOD ||
     method === EXTERNAL_CLIENT_CREATE_METHOD ||
     method === EXTERNAL_CLIENT_UPDATE_METHOD ||
+    method === EXTERNAL_CLIENT_ACCESS_SNAPSHOT_METHOD ||
+    method === EXTERNAL_CLIENT_UPDATE_ACCESS_METHOD ||
     method === EXTERNAL_CLIENT_REVOKE_METHOD
   );
 }
@@ -64,6 +71,32 @@ export async function handleExternalClientHostRequest(input: {
   const registry =
     input.registry ?? new ExternalClientRegistry(defaultExternalClientsPath(input.environment));
   try {
+    if (input.method === EXTERNAL_CLIENT_ACCESS_SNAPSHOT_METHOD) {
+      const parsed = externalClientAccessSnapshotParamsSchema.safeParse(input.params ?? {});
+      if (!parsed.success)
+        return { error: { code: -32602, message: "Invalid access snapshot request" } };
+      const snapshot = await registry.snapshot(parsed.data.name);
+      return {
+        result: externalClientAccessSnapshotResultSchema.parse({
+          client: view(snapshot.record, input.environment),
+          revision: snapshot.revision,
+        }),
+      };
+    }
+    if (input.method === EXTERNAL_CLIENT_UPDATE_ACCESS_METHOD) {
+      const parsed = externalClientUpdateAccessParamsSchema.safeParse(input.params ?? {});
+      if (!parsed.success)
+        return { error: { code: -32602, message: "Invalid access update request" } };
+      const record = await registry.update(
+        parsed.data.name,
+        {
+          access: parsed.data.access,
+          ...(parsed.data.workspaces ? { workspaces: parsed.data.workspaces } : {}),
+        },
+        parsed.data.expectedRevision,
+      );
+      return { result: view(record, input.environment) };
+    }
     if (input.method === EXTERNAL_CLIENT_LIST_METHOD) {
       const parsed = externalClientListParamsSchema.safeParse(input.params ?? {});
       if (!parsed.success) {
@@ -116,6 +149,9 @@ export async function handleExternalClientHostRequest(input: {
           : {}),
       });
       return { result: view(record, input.environment) };
+    }
+    if (input.method !== EXTERNAL_CLIENT_REVOKE_METHOD) {
+      return { error: { code: -32601, message: "Unknown external client method" } };
     }
     const parsed = externalClientRevokeParamsSchema.safeParse(input.params ?? {});
     if (!parsed.success) {

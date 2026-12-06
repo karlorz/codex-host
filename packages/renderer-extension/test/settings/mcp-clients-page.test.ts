@@ -7,6 +7,7 @@ vi.mock("../../src/settings/icons.js", () => ({
 
 import { RendererSettingsPageScope } from "../../src/settings/core.js";
 import { createMcpClientsSettingsPage } from "../../src/settings/mcp-clients-page.js";
+import { createRendererExternalClientsClient } from "../../src/renderer-external-clients-client.js";
 import { rendererSettingsMessages } from "../../src/settings/localization.js";
 import { createDefaultRendererSettingsPages } from "../../src/settings/pages.js";
 
@@ -24,19 +25,19 @@ class FakeElement {
   hidden = false;
   disabled = false;
   parent: FakeElement | undefined;
-  readonly #listeners = new Map<string, () => void>();
+  readonly #listeners = new Map<string, (event: { preventDefault(): void }) => void>();
 
   constructor(
     readonly tagName: string,
     readonly ownerDocument: FakeDocument,
   ) {}
 
-  addEventListener(name: string, listener: () => void): void {
+  addEventListener(name: string, listener: (event: { preventDefault(): void }) => void): void {
     this.#listeners.set(name, listener);
   }
 
   dispatch(name: string): void {
-    this.#listeners.get(name)?.();
+    this.#listeners.get(name)?.({ preventDefault() {} });
   }
 
   append(...children: unknown[]): void {
@@ -110,6 +111,8 @@ describe("MCP clients settings page", () => {
       listClients,
       createClient: vi.fn(),
       updateClient: vi.fn(),
+      snapshotAccess: vi.fn(),
+      updateAccess: vi.fn(),
       revokeClient,
     }));
     const document = new FakeDocument();
@@ -144,6 +147,8 @@ describe("MCP clients settings page", () => {
       listClients: vi.fn().mockResolvedValue({ clients: [] }),
       createClient: vi.fn(),
       updateClient: vi.fn(),
+      snapshotAccess: vi.fn(),
+      updateAccess: vi.fn(),
       revokeClient: vi.fn(),
     }));
     const document = new FakeDocument();
@@ -189,6 +194,295 @@ describe("MCP clients settings page", () => {
     connection.dispatch("change");
     expect(directUrl.parent.hidden).toBe(false);
     expect(visibleText(directUrl.parent)).toContain("Host does not open a listener.");
+    scope.dispose();
+  });
+
+  it("edits only the chosen client's access after an explicit save", async () => {
+    const view = {
+      name: "muse",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      access: "all-threads" as const,
+      workspaces: [],
+      connectionMode: "public-relay" as const,
+      dispatchGrant: "full-dispatch" as const,
+    };
+    const listClients = vi
+      .fn()
+      .mockResolvedValueOnce({ clients: [view] })
+      .mockResolvedValueOnce({
+        clients: [{ ...view, access: "selected-workspaces", workspaces: ["/fixtures/research"] }],
+      });
+    const updateAccess = vi.fn(async () => view);
+    const revokeClient = vi.fn();
+    const page = createMcpClientsSettingsPage(rendererSettingsMessages("en"), () => ({
+      listClients,
+      createClient: vi.fn(),
+      updateClient: vi.fn(),
+      snapshotAccess: vi.fn(async () => ({ client: view, revision: "a".repeat(64) })),
+      updateAccess,
+      revokeClient,
+    }));
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => expect(visibleText(content)).toContain("muse"));
+    const edit = descendants(content).find(
+      (element) =>
+        element.tagName === "button" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    const editor = descendants(content).find(
+      (element) =>
+        element.tagName === "form" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    assert(edit && editor && editor.parent?.parent);
+    expect(editor.parent.parent.hidden).toBe(true);
+    edit.dispatch("click");
+    expect(editor.parent.parent.hidden).toBe(false);
+    expect(visibleText(editor)).toContain("Selected workspaces cannot currently start new tasks");
+    const cancel = descendants(editor).find((element) => element.textContent === "Cancel");
+    assert(cancel);
+    cancel.dispatch("click");
+    expect(editor.parent.parent.hidden).toBe(true);
+    expect(updateAccess).not.toHaveBeenCalled();
+
+    edit.dispatch("click");
+    const access = descendants(editor).find((element) => element.tagName === "select");
+    const workspaces = descendants(editor).find((element) => element.tagName === "textarea");
+    assert(access && workspaces);
+    access.value = "selected-workspaces";
+    access.dispatch("change");
+    editor.dispatch("submit");
+    expect(updateAccess).not.toHaveBeenCalled();
+    expect(visibleText(content)).toContain("Enter at least one workspace root.");
+    workspaces.value = "  /fixtures/research  \n";
+    editor.dispatch("submit");
+    await vi.waitFor(() =>
+      expect(updateAccess).toHaveBeenCalledWith({
+        name: "muse",
+        expectedRevision: "a".repeat(64),
+        access: "selected-workspaces",
+        workspaces: ["/fixtures/research"],
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(visibleText(content)).toContain("Selected workspaces: /fixtures/research"),
+    );
+    expect(visibleText(content)).toContain("Public relay (default)");
+    expect(visibleText(content)).toContain("Full Host dispatch");
+    expect(revokeClient).not.toHaveBeenCalled();
+    scope.dispose();
+  });
+
+  it("refuses to overwrite an access setting that changed while the editor was open", async () => {
+    const view = {
+      name: "muse",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      access: "all-threads" as const,
+      workspaces: [],
+      connectionMode: "public-relay" as const,
+      dispatchGrant: "full-dispatch" as const,
+    };
+    const listClients = vi.fn().mockResolvedValue({ clients: [view] });
+    const updateAccess = vi.fn();
+    const page = createMcpClientsSettingsPage(rendererSettingsMessages("en"), () => ({
+      listClients,
+      createClient: vi.fn(),
+      updateClient: vi.fn(),
+      snapshotAccess: vi.fn(async () => ({
+        client: {
+          ...view,
+          access: "selected-workspaces" as const,
+          workspaces: ["/fixtures/changed"],
+        },
+        revision: "a".repeat(64),
+      })),
+      updateAccess,
+      revokeClient: vi.fn(),
+    }));
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => expect(visibleText(content)).toContain("muse"));
+    const edit = descendants(content).find(
+      (element) =>
+        element.tagName === "button" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    const editor = descendants(content).find(
+      (element) =>
+        element.tagName === "form" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    assert(edit && editor);
+    edit.dispatch("click");
+    editor.dispatch("submit");
+    await vi.waitFor(() => expect(visibleText(content)).toContain("Access changed while editing."));
+    expect(updateAccess).not.toHaveBeenCalled();
+    scope.dispose();
+  });
+
+  it("does not save access while another client change is still in flight", async () => {
+    const view = {
+      name: "muse",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      access: "all-threads" as const,
+      workspaces: [],
+      connectionMode: "public-relay" as const,
+      dispatchGrant: "legacy-four" as const,
+    };
+    let finishUpdate = (): void => {};
+    const pending = new Promise<void>((resolve) => {
+      finishUpdate = resolve;
+    });
+    const updateClient = vi.fn(async () => {
+      await pending;
+      return view;
+    });
+    const page = createMcpClientsSettingsPage(rendererSettingsMessages("en"), () => ({
+      listClients: vi.fn().mockResolvedValue({ clients: [view] }),
+      createClient: vi.fn(),
+      updateClient,
+      snapshotAccess: vi.fn(async () => ({ client: view, revision: "a".repeat(64) })),
+      updateAccess: vi.fn(),
+      revokeClient: vi.fn(),
+    }));
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => expect(visibleText(content)).toContain("muse"));
+    const edit = descendants(content).find(
+      (element) =>
+        element.tagName === "button" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    const editor = descendants(content).find(
+      (element) =>
+        element.tagName === "form" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    const grant = descendants(content).find(
+      (element) => element.tagName === "button" && element.textContent === "Full Host dispatch",
+    );
+    assert(edit && editor && grant);
+    edit.dispatch("click");
+    grant.dispatch("click");
+    editor.dispatch("submit");
+    expect(updateClient).toHaveBeenCalledExactlyOnceWith({
+      name: "muse",
+      dispatchGrant: "full-dispatch",
+    });
+    finishUpdate();
+    await vi.waitFor(() =>
+      expect(descendants(content).some((element) => element === grant)).toBe(false),
+    );
+    scope.dispose();
+  });
+
+  it("requires a fresh listing after an unconfirmed access update", async () => {
+    const view = {
+      name: "muse",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      access: "all-threads" as const,
+      workspaces: [],
+      connectionMode: "public-relay" as const,
+      dispatchGrant: "full-dispatch" as const,
+    };
+    const updateAccess = vi.fn(async () => {
+      throw new Error("lost response");
+    });
+    const page = createMcpClientsSettingsPage(rendererSettingsMessages("en"), () => ({
+      listClients: vi.fn().mockResolvedValue({ clients: [view] }),
+      createClient: vi.fn(),
+      updateClient: vi.fn(),
+      snapshotAccess: vi.fn(async () => ({ client: view, revision: "a".repeat(64) })),
+      updateAccess,
+      revokeClient: vi.fn(),
+    }));
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => expect(visibleText(content)).toContain("muse"));
+    const edit = descendants(content).find(
+      (element) =>
+        element.getAttribute("aria-label") === "Edit access muse" && element.tagName === "button",
+    );
+    const editor = descendants(content).find(
+      (element) =>
+        element.getAttribute("aria-label") === "Edit access muse" && element.tagName === "form",
+    );
+    assert(edit && editor);
+    edit.dispatch("click");
+    editor.dispatch("submit");
+    await vi.waitFor(() => expect(visibleText(content)).toContain("Refresh before trying again."));
+    editor.dispatch("submit");
+    expect(updateAccess).toHaveBeenCalledTimes(1);
+    const refresh = descendants(content).find(
+      (element) => element.getAttribute("aria-label") === "Refresh",
+    );
+    assert(refresh);
+    refresh.dispatch("click");
+    await vi.waitFor(() =>
+      expect(visibleText(content)).not.toContain("Refresh before trying again."),
+    );
+    scope.dispose();
+  });
+
+  it("does not fall back to an unsafe update when an older Host lacks snapshots", async () => {
+    const view = {
+      name: "muse",
+      createdAt: "2026-12-05T00:00:00.000Z",
+      access: "all-threads" as const,
+      workspaces: [],
+      connectionMode: "public-relay" as const,
+      dispatchGrant: "full-dispatch" as const,
+    };
+    const send = vi.fn(async (method: string) => {
+      if (method === "codexhost/external-clients/list") return { clients: [view] };
+      throw Object.assign(new Error("method not found"), { code: -32601 });
+    });
+    const client = createRendererExternalClientsClient(send);
+    const page = createMcpClientsSettingsPage(rendererSettingsMessages("en"), () => client);
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => expect(visibleText(content)).toContain("muse"));
+    const edit = descendants(content).find(
+      (element) =>
+        element.tagName === "button" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    const editor = descendants(content).find(
+      (element) =>
+        element.tagName === "form" && element.getAttribute("aria-label") === "Edit access muse",
+    );
+    assert(edit && editor);
+    edit.dispatch("click");
+    editor.dispatch("submit");
+    await vi.waitFor(() => expect(visibleText(content)).toContain("Refresh before trying again."));
+    expect(send.mock.calls.map(([method]) => method)).toEqual([
+      "codexhost/external-clients/list",
+      "codexhost/external-clients/access-snapshot",
+    ]);
     scope.dispose();
   });
 });

@@ -29,6 +29,7 @@ import { validateThreadExportInput, type ThreadExportInput } from "./delegation-
 import { readThreadResultFile } from "./thread-result-file.js";
 import { validateReadOptions } from "./delegation-snapshot.js";
 import { startWithDelegationWorktree } from "./delegation-worktree.js";
+import { withExternalClientAccess } from "./external-client-access.js";
 
 const MAX_REQUEST_BYTES = 2 * 1024 * 1024;
 
@@ -288,20 +289,24 @@ export async function routeDelegationRequest(
   }
 }
 
-export async function startDelegationControlServer(input: {
+interface DelegationControlServerInput {
   token: string;
   api: DelegationControlApi;
   watchApi?: DelegationWatchApi;
   enrollment?: EnrollmentAuthority;
   externalClients?: ExternalClientRegistry;
+  externalWorkspaceOf?: (threadId: string) => Promise<string | undefined>;
   externalDispatch?: (input: {
     client: string;
     route: string;
     body: Record<string, unknown>;
   }) => Promise<unknown>;
   inventory?: HostInventory;
-}): Promise<DelegationControlServer> {
-  const server = createServer((request, response) => {
+}
+
+/** Request handler is separate from the listener so authorization can be tested offline. */
+export function delegationControlHandler(input: DelegationControlServerInput) {
+  return (request: IncomingMessage, response: ServerResponse): void => {
     let principal: EnrollmentPrincipal | undefined;
     void (async () => {
       if (request.method !== "POST") {
@@ -356,6 +361,12 @@ export async function startDelegationControlServer(input: {
         if (!input.externalDispatch || !input.externalClients) {
           throw new DelegationControlError("INVALID_ARGUMENT", "Unknown Runtime control route");
         }
+        if (principal.kind !== "host") {
+          throw new DelegationControlError(
+            "UNAUTHORIZED_TARGET",
+            "Enrollment credentials cannot authorize named full dispatch",
+          );
+        }
         const client = String(body.client ?? "");
         const route = String(body.route ?? "");
         const payload =
@@ -383,13 +394,42 @@ export async function startDelegationControlServer(input: {
         writeJson(response, 200, input.enrollment.status(request.headers.authorization));
         return;
       }
+      let effectiveBody = body;
       if (principal.kind === "enrollment") {
         if (!input.enrollment) {
           throw new DelegationControlError("INVALID_ARGUMENT", "Unknown Runtime control route");
         }
+        if (body.hostId !== undefined) {
+          throw new DelegationControlError(
+            "UNAUTHORIZED_TARGET",
+            "Enrollment cannot select a remote Host",
+          );
+        }
+        if (["/v1/thread/read", "/v1/thread/wait", "/v1/thread/send"].includes(request.url ?? "")) {
+          effectiveBody = { ...body, callerThreadId: principal.record.threadId };
+        }
         input.enrollment.authorize(principal.record, enrollmentActionForRoute(request.url, body));
       }
-      const result = await routeDelegationRequest(input, request.url, body);
+      const named =
+        principal.kind === "enrollment" && input.externalClients
+          ? await input.externalClients.record(principal.record.clientId)
+          : undefined;
+      if (principal.kind === "enrollment" && input.externalClients && !named) {
+        throw new DelegationControlError(
+          "UNAUTHORIZED_TARGET",
+          "Enrolled client has no active matching Host client",
+        );
+      }
+      const result =
+        named && input.externalClients
+          ? await withExternalClientAccess(
+              async (_call, route, scopedBody) => routeDelegationRequest(input, route, scopedBody),
+              {
+                clients: input.externalClients,
+                ...(input.externalWorkspaceOf ? { workspaceOf: input.externalWorkspaceOf } : {}),
+              },
+            )({ client: named.name, request, response }, request.url ?? "", effectiveBody)
+          : await routeDelegationRequest(input, request.url, effectiveBody);
       if (request.url === "/v1/thread/watches") {
         writeJson(
           response,
@@ -415,7 +455,13 @@ export async function startDelegationControlServer(input: {
       const annotated = annotateEnrollmentBusy(error, principal);
       writeJson(response, enrollmentHttpStatus(annotated), errorBody(annotated));
     });
-  });
+  };
+}
+
+export async function startDelegationControlServer(
+  input: DelegationControlServerInput,
+): Promise<DelegationControlServer> {
+  const server = createServer(delegationControlHandler(input));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {

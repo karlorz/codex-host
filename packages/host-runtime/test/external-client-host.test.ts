@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -27,6 +27,104 @@ afterEach(async () => {
 });
 
 describe("external client Host console methods", () => {
+  it("makes scope changes conditional on a fresh snapshot without exposing credentials", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ext-host-snapshot-"));
+    cleanup.push(directory);
+    const workspace = path.join(directory, "workspace");
+    await mkdir(workspace);
+    const environment = { CODEXHOST_DATA_DIR: directory };
+    const registry = new ExternalClientRegistry(defaultExternalClientsPath(environment));
+    const created = await registry.create("muse", { oauthClientId: "fixture-oauth" });
+    const request = (method: string, params: unknown) =>
+      handleExternalClientHostRequest({ environment, registry, method, params });
+    const snapshot = await request("codexhost/external-clients/access-snapshot", { name: "muse" });
+    expect(snapshot).toMatchObject({
+      result: { client: { name: "muse" }, revision: expect.stringMatching(/^[0-9a-f]{64}$/u) },
+    });
+    expect(JSON.stringify(snapshot)).not.toContain(created.token);
+    const revision = (snapshot as { result: { revision: string } }).result.revision;
+    await registry.update("muse", { access: "selected-workspaces", workspaces: [workspace] });
+    await registry.update("muse", { access: "all-threads" });
+    const stale = await request("codexhost/external-clients/update-access", {
+      name: "muse",
+      expectedRevision: revision,
+      access: "selected-workspaces",
+      workspaces: [workspace],
+    });
+    expect(stale).toMatchObject({ error: { message: expect.stringContaining("changed") } });
+    expect((await registry.record("muse"))?.access).toBe("all-threads");
+    const fresh = await request("codexhost/external-clients/access-snapshot", { name: "muse" });
+    const nextRevision = (fresh as { result: { revision: string } }).result.revision;
+    expect(nextRevision).not.toBe(revision);
+    const updated = await request("codexhost/external-clients/update-access", {
+      name: "muse",
+      expectedRevision: nextRevision,
+      access: "selected-workspaces",
+      workspaces: [workspace],
+    });
+    expect(updated).toMatchObject({
+      result: { access: "selected-workspaces", oauthClientId: "fixture-oauth" },
+    });
+    expect(await registry.authenticate(created.token)).toBe("muse");
+  });
+
+  it("updates a client's scope without replacing its credential, grant, connection or OAuth binding", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "ext-host-access-"));
+    cleanup.push(directory);
+    const workspace = path.join(directory, "research");
+    await mkdir(workspace);
+    const environment = { CODEXHOST_DATA_DIR: directory };
+    const registry = new ExternalClientRegistry(defaultExternalClientsPath(environment));
+    const created = await registry.create("muse", {
+      access: "all-threads",
+      connectionMode: "public-relay",
+      dispatchGrant: "full-dispatch",
+      oauthClientId: "fixture-oauth",
+    });
+    const invalid = await handleExternalClientHostRequest({
+      environment,
+      registry,
+      method: EXTERNAL_CLIENT_UPDATE_METHOD,
+      params: { name: "muse", access: "selected-workspaces", workspaces: [] },
+    });
+    expect(invalid).toMatchObject({ error: { code: -32000 } });
+    await expect(registry.record("muse")).resolves.toMatchObject({ access: "all-threads" });
+    const updated = await handleExternalClientHostRequest({
+      environment,
+      registry,
+      method: EXTERNAL_CLIENT_UPDATE_METHOD,
+      params: { name: "muse", access: "selected-workspaces", workspaces: [workspace] },
+    });
+    expect(updated).toMatchObject({
+      result: {
+        name: "muse",
+        access: "selected-workspaces",
+        workspaces: [await realpath(workspace)],
+        connectionMode: "public-relay",
+        dispatchGrant: "full-dispatch",
+        oauthClientId: "fixture-oauth",
+      },
+    });
+    expect(JSON.stringify(updated)).not.toContain(created.token);
+    await expect(registry.authenticate(created.token)).resolves.toBe("muse");
+    const restored = await handleExternalClientHostRequest({
+      environment,
+      registry,
+      method: EXTERNAL_CLIENT_UPDATE_METHOD,
+      params: { name: "muse", access: "all-threads" },
+    });
+    expect(restored).toMatchObject({
+      result: {
+        access: "all-threads",
+        workspaces: [],
+        connectionMode: "public-relay",
+        dispatchGrant: "full-dispatch",
+        oauthClientId: "fixture-oauth",
+      },
+    });
+    await expect(registry.authenticate(created.token)).resolves.toBe("muse");
+  });
+
   it("lists, creates and revokes token-free operator views and migrates v1 records", async () => {
     const directory = await mkdtemp(path.join(os.tmpdir(), "ext-host-"));
     cleanup.push(directory);

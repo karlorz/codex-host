@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -45,6 +45,8 @@ interface StoredClient {
   salt: string;
   /** sha256(salt + token), hex. Tokens are 32 random bytes, so a fast hash is sufficient. */
   tokenHash: string;
+  /** Changes on every cooperating update, even when policy returns to its old value. */
+  revision?: string;
   access?: ExternalClientAccess;
   workspaces?: string[];
   connectionMode?: ExternalClientConnectionMode;
@@ -56,6 +58,10 @@ interface StoredClient {
 interface ClientsFile {
   formatVersion: 1 | 2;
   clients: StoredClient[];
+}
+
+function revisionOf(client: StoredClient): string {
+  return createHash("sha256").update(JSON.stringify(client)).digest("hex");
 }
 
 export const LOCAL_CLI_CLIENT_NAME = "local-cli";
@@ -165,7 +171,6 @@ function invalidNameError(): DelegationControlError {
 export class ExternalClientRegistry {
   readonly #filePath: string;
   readonly #cliTokenHash: string | undefined;
-  #cache: { mtimeMs: number; size: number; clients: StoredClient[] } | undefined;
 
   constructor(filePath: string, localCliToken?: string) {
     this.#filePath = filePath;
@@ -196,48 +201,72 @@ export class ExternalClientRegistry {
         "Client name 'local-cli' is reserved for the local CLI",
       );
     }
-    const clients = await this.#read();
-    if (clients.some((client) => client.name === name)) {
-      throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' already exists`);
-    }
-    const policy = await this.#policy(name, defaultsForName(name), options);
-    const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-    const salt = randomBytes(16).toString("hex");
-    const stored: StoredClient = {
-      name,
-      createdAt: now.toISOString(),
-      salt,
-      tokenHash: hashToken(salt, token),
-      ...policy,
-    };
-    await this.#write([...clients, stored]);
-    return { record: recordOf(stored), token };
+    return this.#withWriteLock(async () => {
+      const clients = await this.#read();
+      if (clients.some((client) => client.name === name)) {
+        throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' already exists`);
+      }
+      const policy = await this.#policy(name, defaultsForName(name), options);
+      const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
+      const salt = randomBytes(16).toString("hex");
+      const stored: StoredClient = {
+        name,
+        createdAt: now.toISOString(),
+        salt,
+        tokenHash: hashToken(salt, token),
+        revision: randomBytes(32).toString("hex"),
+        ...policy,
+      };
+      await this.#write([...clients, stored]);
+      return { record: recordOf(stored), token };
+    });
   }
 
-  async update(name: string, options: ExternalClientWriteOptions): Promise<ExternalClientRecord> {
+  async update(
+    name: string,
+    options: ExternalClientWriteOptions,
+    expectedRevision?: string,
+  ): Promise<ExternalClientRecord> {
     if (name === LOCAL_CLI_CLIENT_NAME) {
       throw new DelegationControlError(
         "INVALID_ARGUMENT",
         "The local CLI identity cannot be updated here",
       );
     }
-    const clients = await this.#read();
-    const index = clients.findIndex((client) => client.name === name);
-    if (index < 0) {
+    return this.#withWriteLock(async () => {
+      const clients = await this.#read();
+      const index = clients.findIndex((client) => client.name === name);
+      if (index < 0) {
+        throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' does not exist`);
+      }
+      const current = clients[index] as StoredClient;
+      if (expectedRevision !== undefined && revisionOf(current) !== expectedRevision) {
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "Client access changed; refresh before saving",
+        );
+      }
+      const policy = await this.#policy(name, recordOf(current), options);
+      const stored: StoredClient = {
+        ...current,
+        ...policy,
+        revision: randomBytes(32).toString("hex"),
+      };
+      if (options.oauthClientId === null) delete stored.oauthClientId;
+      if (options.directUrl === null || options.directUrl === "") delete stored.directUrl;
+      const next = [...clients];
+      next[index] = stored;
+      await this.#write(next);
+      return recordOf(stored);
+    });
+  }
+
+  /** A token-free view and opaque revision for a conditional update. */
+  async snapshot(name: string): Promise<{ record: ExternalClientRecord; revision: string }> {
+    const current = (await this.#read()).find((client) => client.name === name);
+    if (!current)
       throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' does not exist`);
-    }
-    const current = clients[index] as StoredClient;
-    const policy = await this.#policy(name, recordOf(current), options);
-    const stored: StoredClient = {
-      ...current,
-      ...policy,
-    };
-    if (options.oauthClientId === null) delete stored.oauthClientId;
-    if (options.directUrl === null || options.directUrl === "") delete stored.directUrl;
-    const next = [...clients];
-    next[index] = stored;
-    await this.#write(next);
-    return recordOf(stored);
+    return { record: recordOf(current), revision: revisionOf(current) };
   }
 
   async list(): Promise<ExternalClient[]> {
@@ -255,10 +284,12 @@ export class ExternalClientRegistry {
   }
 
   async remove(name: string): Promise<void> {
-    const clients = await this.#read();
-    if (!clients.some((client) => client.name === name))
-      throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' does not exist`);
-    await this.#write(clients.filter((client) => client.name !== name));
+    return this.#withWriteLock(async () => {
+      const clients = await this.#read();
+      if (!clients.some((client) => client.name === name))
+        throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' does not exist`);
+      await this.#write(clients.filter((client) => client.name !== name));
+    });
   }
 
   /** The client the token belongs to, or undefined. Every entry is compared, so timing reveals nothing. */
@@ -340,18 +371,32 @@ export class ExternalClientRegistry {
   }
 
   async #current(): Promise<StoredClient[]> {
-    let info: { mtimeMs: number; size: number };
-    try {
-      info = await stat(this.#filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
+    return this.#read();
+  }
+
+  /** Cooperating writers serialize by atomic mkdir. Never guess whether a lock is stale. */
+  async #withWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+    await mkdir(path.dirname(this.#filePath), { recursive: true, mode: 0o700 });
+    const parent = await realpath(path.dirname(this.#filePath));
+    const lock = path.join(parent, `${path.basename(this.#filePath)}.lock`);
+    const deadline = Date.now() + 3_000;
+    for (;;) {
+      try {
+        await mkdir(lock, { mode: 0o700 });
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        if (Date.now() >= deadline) {
+          throw new Error("External client registry is locked; no changes were made");
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
     }
-    if (this.#cache?.mtimeMs === info.mtimeMs && this.#cache.size === info.size)
-      return this.#cache.clients;
-    const clients = await this.#read();
-    this.#cache = { mtimeMs: info.mtimeMs, size: info.size, clients };
-    return clients;
+    try {
+      return await operation();
+    } finally {
+      await rmdir(lock);
+    }
   }
 
   async #read(): Promise<StoredClient[]> {
@@ -373,7 +418,6 @@ export class ExternalClientRegistry {
     } finally {
       await rm(temporary, { force: true });
     }
-    this.#cache = undefined;
   }
 }
 
