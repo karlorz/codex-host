@@ -41,6 +41,38 @@ describe("workflow and form contracts", () => {
     expect(workflow).toContain("name: Check Linux ARM64");
   });
 
+  it("exposes macos-15 as a manual-only Check lane without changing the default matrix", async () => {
+    const source = await read(".github/workflows/ci.yml");
+    const document = parseDocument(source, { uniqueKeys: true });
+    const platform = document.getIn(["on", "workflow_dispatch", "inputs", "platform"]);
+    expect(platform.get("default")).toBe("all");
+    expect(platform.get("options").toJSON()).toEqual([
+      "all",
+      "ubuntu-22.04",
+      "macos-26",
+      "windows-latest",
+      "macos-15",
+    ]);
+
+    const matrixOs = document.getIn(["jobs", "check", "strategy", "matrix", "os"]);
+    expect(matrixOs).toContain('["ubuntu-22.04","macos-26","windows-latest"]');
+    expect(matrixOs).not.toMatch(/macos-15/u);
+    expect(document.getIn(["jobs", "check", "name"])).toBe("Check ${{ matrix.os }}");
+    expect(document.getIn(["jobs", "check", "runs-on"])).toBe("${{ matrix.os }}");
+    expect(document.getIn(["permissions", "contents"])).toBe("read");
+
+    const ubuntuOnly =
+      "github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'";
+    for (const job of ["static", "vitest", "web"]) {
+      expect(document.getIn(["jobs", job, "if"])).toBe(ubuntuOnly);
+    }
+    expect(document.getIn(["jobs", "check-linux-arm64", "if"])).toBe(
+      "github.event_name != 'workflow_dispatch' || inputs.platform == 'all'",
+    );
+    expect(CI_JOBS).toContain("Check macos-26");
+    expect(CI_JOBS).not.toContain("Check macos-15");
+  });
+
   it("builds macOS packages on supported runners with matching architectures", async () => {
     const workflow = await read(".github/workflows/release-packages.yml");
     expect(workflow).toMatch(
