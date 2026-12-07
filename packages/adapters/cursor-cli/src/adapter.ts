@@ -164,14 +164,15 @@ export class CursorAdapter implements HarnessAdapter {
   };
   readonly harnessId = harnessIdSchema.parse("cursor-cli");
   readonly #sessions = new Set<CursorSession>();
+  /** ACP-only Sessions have no native store, so an open child is their only history owner. */
+  readonly #acpOnlySessions = new Map<string, CursorSession>();
   readonly #forks = new Map<AbortController, Promise<HarnessResult<HarnessSession>>>();
   readonly #inspections = new Map<
     string,
     { pending: boolean; result: Promise<HarnessInspection> }
   >();
-  /** Grok 2.0.7 holds GROK_HOME for one stdio child. Inspect and open must not overlap. */
+  /** One start at a time: ACP initialize and session creation must not overlap. */
   #stdioBusy = false;
-  #liveStdioSession: CursorSession | undefined;
   #closed = false;
   #tryAcquireStdio(): boolean {
     if (this.#stdioBusy) return false;
@@ -182,12 +183,9 @@ export class CursorAdapter implements HarnessAdapter {
     this.#stdioBusy = false;
   }
   #stdioBusyError() {
-    const id = this.#liveStdioSession?.initialState.nativeRef?.nativeSessionId;
     return rejected(
       "sessionBusy",
-      id
-        ? `Grok ACP is busy with session ${id}; close that cursor-cli thread or continue there`
-        : "Grok ACP is already starting a session; close that cursor-cli thread or retry",
+      "Cursor ACP is starting another session; retry when that start has finished",
     );
   }
   #busyInspection(): HarnessInspection {
@@ -349,15 +347,11 @@ export class CursorAdapter implements HarnessAdapter {
     const run = async (): Promise<HarnessResult<HarnessSession>> => {
       let acquired = false;
       if (held) {
-        const live = this.#liveStdioSession;
-        if (live) {
-          const liveId = live.initialState.nativeRef?.nativeSessionId;
-          if (input.kind === "resume" && liveId && input.nativeRef.nativeSessionId === liveId)
-            return { ok: true, value: live };
-          // An idle cursor-cli thread still held GROK_HOME, so Desktop New chat
-          // stayed on "Could not start this chat". Close the idle child first.
-          if (!live.stdioIdle()) return this.#stdioBusyError();
-          await live.close();
+        // One open ACP child owns a Session. Resume reuses the ACP-only session that
+        // already holds this native Session instead of loading it into a second child.
+        if (input.kind === "resume") {
+          const open = this.#acpOnlySessions.get(input.nativeRef.nativeSessionId);
+          if (open) return { ok: true, value: open };
         }
         if (!this.#tryAcquireStdio()) return this.#stdioBusyError();
         acquired = true;
@@ -376,9 +370,7 @@ export class CursorAdapter implements HarnessAdapter {
             : undefined;
         let info: CursorSessionInfo;
         if (acpOnlyResume) {
-          // Grok 2.0.7 ACP cannot load a Cursor session UUID. A load attempt
-          // starts a stdio child and then fails, and a second newSession hits
-          // the GROK_HOME lock. Always create a fresh ACP session.
+          // No native store, so ACP cannot load this id; open a fresh session.
           info = await transport.open();
         } else {
           info = await transport.open(
@@ -412,10 +404,9 @@ export class CursorAdapter implements HarnessAdapter {
             const opened = session;
             if (!opened) return;
             this.#sessions.delete(opened);
-            if (this.#liveStdioSession === opened) {
-              this.#liveStdioSession = undefined;
-              this.#releaseStdio();
-            }
+            const liveId = opened.initialState.nativeRef?.nativeSessionId;
+            if (liveId && this.#acpOnlySessions.get(liveId) === opened)
+              this.#acpOnlySessions.delete(liveId);
           },
           input.kind === "create" || acpOnlyResume,
           loadedSnapshot,
@@ -452,16 +443,15 @@ export class CursorAdapter implements HarnessAdapter {
         }
         const acpOnly =
           acpOnlyResume || !cursorNativeStoreExists(transport.sessionId, options.environment);
-        if (held && acpOnly) this.#liveStdioSession = session;
+        const liveId = session.initialState.nativeRef?.nativeSessionId;
+        if (held && acpOnly && liveId) this.#acpOnlySessions.set(liveId, session);
         return { ok: true, value: session };
       } catch (error) {
         await session?.close();
         if (!session) await transport.close();
         return { ok: false, error: cursorError(error) };
       } finally {
-        // Do not compare live === session: both are undefined on a failed open,
-        // which would skip release and leave GROK_HOME locked forever.
-        if (acquired && !this.#liveStdioSession) this.#releaseStdio();
+        if (acquired) this.#releaseStdio();
       }
     };
     return run();
@@ -617,7 +607,7 @@ export class CursorAdapter implements HarnessAdapter {
     for (const controller of this.#forks.keys()) controller.abort();
     await Promise.allSettled([importing, ...this.#forks.values()]);
     await Promise.allSettled([...this.#sessions].map((session) => session.close()));
-    this.#liveStdioSession = undefined;
+    this.#acpOnlySessions.clear();
     this.#stdioBusy = false;
     await Promise.allSettled(
       [...this.#inspections.values()].map((inspection) => inspection.result),
@@ -675,9 +665,6 @@ export class CursorSession implements HarnessSession {
   /** A Turn is running and no configuration change is in flight. */
   turnRunningForFork(): boolean {
     return !this.#closed && !this.#configuring && this.#active !== undefined;
-  }
-  stdioIdle(): boolean {
-    return this.#closed || (!this.#active && !this.#configuring);
   }
   lockForFork(): (() => void) | undefined {
     if (this.#closed || this.#active || this.#configuring) return;

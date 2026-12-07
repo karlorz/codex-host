@@ -80,6 +80,24 @@ const start = {
   turnId,
   input: [{ type: "text" as const, text: "hello" }],
 };
+const secondNativeId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+const reopenedChildId = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+function mockSequentialAcpOpens(...sessionIds: string[]) {
+  let next = 0;
+  return vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
+    this: CursorTransport,
+  ) {
+    const sessionId = sessionIds[next++];
+    if (!sessionId) throw new Error("unexpected ACP open");
+    this.sessionId = sessionId;
+    return { ...structuredClone(info), sessionId };
+  });
+}
+function spyOwnClose(transport: CursorTransport) {
+  const spy = vi.fn(async () => undefined);
+  transport.close = spy;
+  return spy;
+}
 
 class FakeTransport extends CursorTransport {
   override sessionId = info.sessionId;
@@ -323,49 +341,127 @@ describe("Cursor native configuration", () => {
       await adapter.close();
     }
   });
-  it("closes an idle ACP session so a second create can start", async () => {
+  it("starts a second create in its own child while the first ACP session is idle", async () => {
     native.storeExists = false;
-    const open = vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
-      this: CursorTransport,
-    ) {
-      this.sessionId = info.sessionId;
-      return structuredClone(info);
-    });
+    const open = mockSequentialAcpOpens(info.sessionId, secondNativeId, reopenedChildId);
     vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
     const adapter = new CursorAdapter();
+    let firstClose: ReturnType<typeof spyOwnClose> | undefined;
+    let secondClose: ReturnType<typeof spyOwnClose> | undefined;
+    let reopenedClose: ReturnType<typeof spyOwnClose> | undefined;
     try {
       const first = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
       expect(first.ok).toBe(true);
+      if (!first.ok) throw new Error(first.error.message);
+      if (!(first.value instanceof CursorSession)) throw new Error("Unexpected Session");
       const second = await adapter.open({ kind: "create", cwd: "/tmp/cursor-second-session" });
       expect(second.ok).toBe(true);
+      if (!second.ok) throw new Error(second.error.message);
+      if (!(second.value instanceof CursorSession)) throw new Error("Unexpected Session");
       expect(open).toHaveBeenCalledTimes(2);
+      expect(second.value).not.toBe(first.value);
+      const firstRef = first.value.initialState.nativeRef;
+      const secondRef = second.value.initialState.nativeRef;
+      if (!firstRef || !secondRef) throw new Error("Missing Native Session Ref");
+      expect(firstRef.nativeSessionId).toBe(info.sessionId);
+      expect(secondRef.nativeSessionId).toBe(secondNativeId);
+      firstClose = spyOwnClose(first.value.transport);
+      secondClose = spyOwnClose(second.value.transport);
+      const resumeFirst = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-live-session",
+        nativeRef: firstRef,
+      });
+      expect(resumeFirst.ok).toBe(true);
+      if (resumeFirst.ok) expect(resumeFirst.value).toBe(first.value);
+      const resumeSecond = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-second-session",
+        nativeRef: secondRef,
+      });
+      expect(resumeSecond.ok).toBe(true);
+      if (resumeSecond.ok) expect(resumeSecond.value).toBe(second.value);
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(firstClose).not.toHaveBeenCalled();
+      expect(secondClose).not.toHaveBeenCalled();
+      await first.value.close();
+      expect(firstClose).toHaveBeenCalledTimes(1);
+      expect(secondClose).not.toHaveBeenCalled();
+      const resumeSecondAfterClose = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-second-session",
+        nativeRef: secondRef,
+      });
+      expect(resumeSecondAfterClose.ok).toBe(true);
+      if (resumeSecondAfterClose.ok) expect(resumeSecondAfterClose.value).toBe(second.value);
+      expect(secondClose).not.toHaveBeenCalled();
+      const reopened = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-live-session",
+        nativeRef: firstRef,
+      });
+      expect(reopened.ok).toBe(true);
+      if (!reopened.ok) throw new Error(reopened.error.message);
+      if (!(reopened.value instanceof CursorSession)) throw new Error("Unexpected Session");
+      expect(reopened.value).not.toBe(first.value);
+      expect(reopened.value.initialState.nativeRef?.nativeSessionId).toBe(info.sessionId);
+      expect(reopened.value.transport).not.toBe(first.value.transport);
+      expect(reopened.value.transport.sessionId).toBe(reopenedChildId);
+      expect(open).toHaveBeenCalledTimes(3);
+      expect(open.mock.calls[2]?.[0]).toBeUndefined();
+      reopenedClose = spyOwnClose(reopened.value.transport);
+      expect(await second.value.readSnapshot()).toMatchObject({ ok: true });
     } finally {
       await adapter.close();
     }
+    expect(firstClose).toHaveBeenCalledTimes(1);
+    expect(secondClose).toHaveBeenCalledTimes(1);
+    expect(reopenedClose).toHaveBeenCalledTimes(1);
   });
-  it("rejects a second ACP create while a Grok stdio turn is running", async () => {
+  it("starts a second ACP create while a Grok stdio turn is running", async () => {
     native.storeExists = false;
     const gate = Promise.withResolvers<{ stopReason: "end_turn" }>();
-    vi.spyOn(CursorTransport.prototype, "open").mockImplementation(async function (
-      this: CursorTransport,
-    ) {
-      this.sessionId = info.sessionId;
-      return structuredClone(info);
-    });
+    mockSequentialAcpOpens(info.sessionId, secondNativeId);
     vi.spyOn(CursorTransport.prototype, "prompt").mockImplementation(() => gate.promise);
-    vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
+    const close = vi.spyOn(CursorTransport.prototype, "close").mockResolvedValue();
     const adapter = new CursorAdapter();
     try {
       const first = await adapter.open({ kind: "create", cwd: "/tmp/cursor-live-session" });
       expect(first.ok).toBe(true);
       if (!first.ok) throw new Error(first.error.message);
+      if (!(first.value instanceof CursorSession)) throw new Error("Unexpected Session");
       expect(await first.value.execute(start)).toMatchObject({ ok: true });
       const second = await adapter.open({ kind: "create", cwd: "/tmp/cursor-second-session" });
-      expect(second).toMatchObject({
-        ok: false,
-        error: { code: "sessionBusy" },
+      expect(second.ok).toBe(true);
+      if (!second.ok) throw new Error(second.error.message);
+      if (!(second.value instanceof CursorSession)) throw new Error("Unexpected Session");
+      const firstRef = first.value.initialState.nativeRef;
+      const secondRef = second.value.initialState.nativeRef;
+      if (!firstRef || !secondRef) throw new Error("Missing Native Session Ref");
+      expect(firstRef.nativeSessionId).toBe(info.sessionId);
+      expect(secondRef.nativeSessionId).toBe(secondNativeId);
+      const resumeFirst = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-live-session",
+        nativeRef: firstRef,
       });
-      if (!second.ok) expect(second.error.message).toContain(info.sessionId);
+      const resumeSecond = await adapter.open({
+        kind: "resume",
+        cwd: "/tmp/cursor-second-session",
+        nativeRef: secondRef,
+      });
+      const firstClose = spyOwnClose(first.value.transport);
+      const secondClose = spyOwnClose(second.value.transport);
+      expect(resumeFirst.ok).toBe(true);
+      if (resumeFirst.ok) expect(resumeFirst.value).toBe(first.value);
+      expect(resumeSecond.ok).toBe(true);
+      if (resumeSecond.ok) expect(resumeSecond.value).toBe(second.value);
+      // The running Turn keeps its child; the new Thread gets a separate one.
+      expect(close).not.toHaveBeenCalled();
+      expect(firstClose).not.toHaveBeenCalled();
+      expect(secondClose).not.toHaveBeenCalled();
+      expect(first.value.turnRunningForFork()).toBe(true);
+      expect(second.value.turnRunningForFork()).toBe(false);
     } finally {
       gate.resolve({ stopReason: "end_turn" });
       await adapter.close();
