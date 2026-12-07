@@ -24,7 +24,8 @@ mod macos_permissions;
 mod windows_command_line;
 pub use desktop_screenshot::{DesktopScreenshotError, capture_primary_desktop};
 pub use macos_permissions::{
-    MacosPermissionsSnapshot, open_privacy_pane, permissions_snapshot, privacy_pane_url,
+    MacosPermissionsSnapshot, PERMISSIONS_LAUNCH_ORIGIN_ENV, open_privacy_pane,
+    permissions_launch_origin, permissions_snapshot, privacy_pane_url,
 };
 mod independent_service;
 mod installation;

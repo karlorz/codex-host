@@ -1,6 +1,12 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
-import { manualPermissionsSnapshot } from "@codexhost/shared-contracts";
+import {
+  macosPermissionsSnapshotSchema,
+  manualPermissionsSnapshot,
+  type MacosPermissionEntry,
+} from "@codexhost/shared-contracts";
 
 import {
   InvalidPrivacyPaneError,
@@ -8,6 +14,17 @@ import {
   platformName,
   readPermissionsSnapshot,
 } from "../src/macos-permissions.ts";
+
+const nativeFixture: unknown = JSON.parse(
+  readFileSync(
+    new URL("../../../tests/fixtures/macos-permissions/native-probe.fixture.json", import.meta.url),
+    "utf8",
+  ),
+);
+
+function rowKey(row: MacosPermissionEntry): string {
+  return [row.subject, row.service, row.features.join(","), row.settingsPane ?? ""].join("|");
+}
 
 describe("console macOS permissions helper", () => {
   it("falls back to a manual snapshot when the native helper is missing", async () => {
@@ -35,6 +52,20 @@ describe("console macOS permissions helper", () => {
     });
     expect(snapshot.entries.every((row) => row.state === "unknown")).toBe(true);
     expect(JSON.stringify(snapshot)).not.toMatch(/Users|transcript|session/u);
+  });
+
+  it("accepts the native probe fixture and matches the manual row table", async () => {
+    const native = macosPermissionsSnapshotSchema.parse(nativeFixture);
+    const manual = manualPermissionsSnapshot({ platform: "macos", checkedAt: 1 });
+    expect(native.entries.map(rowKey)).toEqual(manual.entries.map(rowKey));
+
+    const snapshot = await readPermissionsSnapshot({
+      platform: "darwin",
+      launcherExecutable: "/missing-codexhost",
+      probe: async () => nativeFixture,
+      now: () => 99,
+    });
+    expect(snapshot).toEqual(native);
   });
 
   it("rejects unknown panes before opening anything", async () => {

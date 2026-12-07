@@ -24,16 +24,30 @@ proof that two copies share every grant after an ad-hoc resign.
 
 A process can only preflight **its own** Screen Recording and Accessibility
 state, and only when the checking process is attributed to the packaged
-`com.codexhost.app` launched from launchd or from that app.
+`com.codexhost.app`. The packaged launcher records its own launch origin for
+the processes it starts, and the probe uses that record. The launcher keeps a
+valid inherited origin. Otherwise a `launchd` result reached through a
+codexhost process is recorded as **unknown**, because that process may be a
+detached Console or Host whose own launch source is no longer visible; a
+direct `launchd` parent stays `launchd`, and a Terminal, IDE, or Node ancestor
+stays `developer-tool`. Without a recorded origin, the probe reads a bounded
+chain of parent processes. A probe started by the detached Console Node, a
+chain that does not reach `launchd` through the app's own processes, a
+Terminal, IDE, Node, or other app ancestor, or a recorded developer-tool
+origin makes the check **not attributed**, even when the probe executable sits
+inside the app bundle. Missing or unreadable process metadata makes the
+responsible process **unknown**.
 `CGPreflightScreenCaptureAccess` and `AXIsProcessTrusted` do not prompt.
 `CGRequestScreenCaptureAccess` and `AXIsProcessTrustedWithOptions` are never
 used by this summary.
 
 There is no supported public API to read another app’s TCC state or to learn
-the responsible process when Console was started from Terminal or Node. In
-those cases Screen Recording and Accessibility for codexhost are **unknown**,
-not granted or denied. ChatGPT and Computer Use rows are always **Check in
-System Settings**. Desktop Settings uses the local Host methods
+the responsible process when Console was started from Terminal or Node. The
+probe uses only the parent process metadata it can read; it does not call an
+undocumented responsible-process API. When that metadata is missing or the
+chain is ambiguous, Screen Recording and Accessibility for codexhost are
+**unknown**, not granted or denied. ChatGPT and Computer Use rows are always
+**Check in System Settings**. Desktop Settings uses the local Host methods
 `codexhost/macos/permissions` and `codexhost/macos/open-privacy-pane`, which
 call the same Console endpoints.
 

@@ -79,6 +79,11 @@ fn node_command(command: &ConsoleCommand) -> Result<Command, Box<dyn Error>> {
         .arg("--disable-warning=UNDICI-EHPA")
         .arg(node_entrypoint_path(&command.console_server))
         .env(LAUNCHER_EXECUTABLE_ENV, &launcher)
+        // The detached console cannot see the launcher's parent chain later.
+        .env(
+            codexhost_platform::PERMISSIONS_LAUNCH_ORIGIN_ENV,
+            codexhost_platform::permissions_launch_origin(),
+        )
         // The console checks and downloads updates itself when no Host is running.
         .envs(codexhost_platform::proxy_environment())
         .stdin(Stdio::null());
@@ -474,6 +479,12 @@ mod tests {
         assert_eq!(
             command.get_args().collect::<Vec<_>>(),
             ["--disable-warning=UNDICI-EHPA", "console-server.mjs"]
+        );
+        assert!(
+            command.get_envs().any(|(name, value)| name
+                == codexhost_platform::PERMISSIONS_LAUNCH_ORIGIN_ENV
+                && value.is_some()),
+            "the console server must inherit the launcher's permissions launch origin"
         );
     }
 

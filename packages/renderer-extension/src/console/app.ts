@@ -202,7 +202,13 @@ export function startConsoleApp(document: Document): void {
         createVoiceSettingsPage(
           locale,
           (input) => consolePost("/api/voice-settings", input, AbortSignal.timeout(10_000)),
-          { id: "live-voice", permissionsPageId: "macos-permissions" },
+          {
+            id: "live-voice",
+            openPermissionsPage: () => {
+              navigate("macos-permissions");
+              return true;
+            },
+          },
         ),
         createMacosPermissionsPage(locale, {
           read: () => consoleGet("/api/permissions", AbortSignal.timeout(10_000)),

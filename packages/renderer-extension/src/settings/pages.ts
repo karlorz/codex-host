@@ -693,6 +693,18 @@ function updatesPage(
   });
 }
 
+/** Desktop Settings owns in-app navigation; the shell installs this handle at mount. */
+function openMacosPermissionsSettingsPage(): boolean {
+  const shell = (
+    window as unknown as {
+      __codexhostSettingsShellV1?: {
+        openSettings(opener?: HTMLElement, pageId?: string): boolean;
+      };
+    }
+  ).__codexhostSettingsShellV1;
+  return shell?.openSettings(undefined, "macos-permissions") ?? false;
+}
+
 export function createDefaultRendererSettingsPages(
   messages: RendererSettingsMessages = DEFAULT_RENDERER_SETTINGS_MESSAGES,
   getUpdateClient: () => RendererUpdateClient | null = () => null,
@@ -739,7 +751,7 @@ export function createDefaultRendererSettingsPages(
     createAppearanceSettingsPage(messages, getLoadedSessionsClient),
     createVoiceSettingsPage(messages.locale, requestVoiceSettings, {
       desktop: true,
-      ...(macosPermissions ? { permissionsPageId: "macos-permissions" } : {}),
+      ...(macosPermissions ? { openPermissionsPage: openMacosPermissionsSettingsPage } : {}),
     }),
     ...(macosPermissions ? [createMacosPermissionsPage(messages.locale, macosPermissions)] : []),
     updatesPage(messages, getUpdateClient),

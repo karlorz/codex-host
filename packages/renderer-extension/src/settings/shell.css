@@ -2754,6 +2754,24 @@
   line-height: 18px;
   overflow-wrap: anywhere;
 }
+.settings-voice__permissions-link {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--settings-focus);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.settings-voice__permissions-link:hover {
+  text-decoration: underline;
+}
+.settings-voice__permissions-link:focus-visible {
+  outline: 2px solid var(--settings-focus);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
 .settings-voice__confirmation {
   margin-top: 12px;
   font-size: 13px;

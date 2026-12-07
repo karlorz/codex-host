@@ -200,6 +200,10 @@ fn ensure(arguments: &[String], options: Options) -> Result<(), Box<dyn Error>> 
         .arg("--ready-file")
         .arg(&ready);
     clean(&mut command);
+    command.env(
+        codexhost_platform::PERMISSIONS_LAUNCH_ORIGIN_ENV,
+        codexhost_platform::permissions_launch_origin(),
+    );
     configure_detached_service_command(&mut command)?;
     let mut supervisor = command.spawn()?;
     let started = Instant::now();
@@ -267,6 +271,11 @@ fn serve(mut options: Options) -> Result<(), Box<dyn Error>> {
             crate::runtime_instance::resolved_descriptor_path()?,
         )
         .env("CODEXHOST_UPDATE_SERVICE", "1")
+        // The Host may start the Console, which detaches from its launcher.
+        .env(
+            codexhost_platform::PERMISSIONS_LAUNCH_ORIGIN_ENV,
+            codexhost_platform::permissions_launch_origin(),
+        )
         // Host-side fetch (for example voice transcription) follows the system proxy.
         .envs(codexhost_platform::proxy_environment());
     configure_background_command(&mut command);
