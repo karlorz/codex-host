@@ -661,29 +661,21 @@ fn enclosing_app_bundle(path: &Path) -> Option<&Path> {
     })
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn bundle_identifier(path: &Path) -> Option<String> {
     read_bundle_string(path, "CFBundleIdentifier")
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn read_bundle_string(path: &Path, key: &str) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let bundle = enclosing_app_bundle(path)?;
-        let value = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
-        value
-            .as_dictionary()?
-            .get(key)?
-            .as_string()
-            .filter(|text| !text.is_empty())
-            .map(ToOwned::to_owned)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, key);
-        None
-    }
+    let bundle = enclosing_app_bundle(path)?;
+    let value = plist::Value::from_file(bundle.join("Contents/Info.plist")).ok()?;
+    value
+        .as_dictionary()?
+        .get(key)?
+        .as_string()
+        .filter(|text| !text.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[cfg(target_os = "macos")]
