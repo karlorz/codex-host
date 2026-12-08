@@ -11,7 +11,11 @@ import { OFFICIAL_RELAY_HOST } from "../src/remote-relay/settings.ts";
 import { acmeServer } from "./support/acme-server.ts";
 import { delay, relayData, startRelay, until } from "./support/relay.ts";
 
-async function fixture(t: TestContext, check: NonNullable<RelayOptions["check"]>) {
+async function fixture(
+  t: TestContext,
+  check: NonNullable<RelayOptions["check"]>,
+  heartbeatInterval: number = 25,
+) {
   const ca = await acmeServer(t, ({ reply }) => {
     reply(503, { detail: "test CA unavailable" });
     return true;
@@ -34,7 +38,7 @@ async function fixture(t: TestContext, check: NonNullable<RelayOptions["check"]>
       else process.env[key] = value;
     }
   });
-  const relay = await startRelay(t, 25, { check });
+  const relay = await startRelay(t, heartbeatInterval, { check });
   const data = relayData(t);
   const host = `localhost:${relay.port}`;
   saveServiceOptions(data, { relay: host });
@@ -51,6 +55,12 @@ async function fixture(t: TestContext, check: NonNullable<RelayOptions["check"]>
   );
   t.after(() => web.close());
   return { relay, data, web };
+}
+
+async function untilElapsed(predicate: () => boolean, timeout = 5_000): Promise<void> {
+  const deadline = performance.now() + timeout;
+  while (!predicate() && performance.now() < deadline) await delay(10);
+  assert.ok(predicate(), "condition did not become true");
 }
 
 it("submits and saves name and invite, remembers the hostname across disable and reconnect", async (t) => {
@@ -191,23 +201,35 @@ it(
   { timeout: 5_000 },
   async (t) => {
     let checks = 0;
-    const f = await fixture(t, () => {
-      checks++;
-      return { name: "alice", dailyQuota: 100, usedToday: 100 };
-    });
+    const f = await fixture(
+      t,
+      () => {
+        checks++;
+        return { name: "alice", dailyQuota: 100, usedToday: 100 };
+      },
+      25_000,
+    );
     t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-06T23:59:59Z") });
     f.web.setEnabled(true);
-    for (let i = 0; i < 50 && f.web.access?.quotaUntil === undefined; i++) await delay(10);
+    await untilElapsed(() => f.web.access?.quotaUntil === "2026-11-07T00:00:00.000Z");
     assert.equal(f.web.access?.quotaUntil, "2026-11-07T00:00:00.000Z");
     assert.equal(readServiceOptions(f.data).relayEnabled, true);
     assert.equal(
       readServiceOptions(f.data).relayRegistrations[OFFICIAL_RELAY_HOST]?.hostname,
       "alice.relay.test",
     );
-    await delay(1_100);
+    await untilElapsed(
+      () =>
+        f.web.access?.quotaUntil === undefined && f.web.state.status === "missing-certificate",
+    );
     assert.equal(f.web.access?.quotaUntil, undefined);
     assert.equal(checks, 1);
     assert.equal(f.web.state.status, "missing-certificate");
+    assert.equal(readServiceOptions(f.data).relayEnabled, true);
+    assert.equal(
+      readServiceOptions(f.data).relayRegistrations[OFFICIAL_RELAY_HOST]?.hostname,
+      "alice.relay.test",
+    );
   },
 );
 
