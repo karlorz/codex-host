@@ -14,6 +14,16 @@ on:
           - windows-latest
           # Supplemental GitHub-hosted standard ARM64 image. Manual opt-in only.
           - macos-15
+      format_artifact_path:
+        description: Exact literal packages/web-server/test/relay-operations.test.ts enables format-artifact mode; any other nonempty value fails validation
+        type: string
+        required: false
+        default: ""
+      format_source_sha:
+        description: Exact published source SHA f9d09e0be73666ccb04a94eb9cc9a68d953011f5 whose file preimage is formatted
+        type: string
+        required: false
+        default: ""
 
   pull_request:
     paths-ignore:
@@ -40,7 +50,7 @@ concurrency:
 jobs:
   static:
     name: Static checks
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'
+    if: github.event_name != 'workflow_dispatch' || (inputs.format_artifact_path == '' && inputs.format_source_sha == '' && (inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'))
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -70,7 +80,7 @@ jobs:
 
   vitest:
     name: Vitest
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'
+    if: github.event_name != 'workflow_dispatch' || (inputs.format_artifact_path == '' && inputs.format_source_sha == '' && (inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'))
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -96,7 +106,7 @@ jobs:
 
   web:
     name: Web Host tests
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'
+    if: github.event_name != 'workflow_dispatch' || (inputs.format_artifact_path == '' && inputs.format_source_sha == '' && (inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'))
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -125,6 +135,7 @@ jobs:
   # Linux x64 owns native checks here; secondary OS lanes also test OS-sensitive TS.
   check:
     name: Check ${{ matrix.os }}
+    if: github.event_name != 'workflow_dispatch' || (inputs.format_artifact_path == '' && inputs.format_source_sha == '')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -263,7 +274,7 @@ jobs:
 
   check-linux-arm64:
     name: Check Linux ARM64
-    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
+    if: github.event_name != 'workflow_dispatch' || (inputs.format_artifact_path == '' && inputs.format_source_sha == '' && inputs.platform == 'all')
     runs-on: ubuntu-22.04-arm
     steps:
       - name: Checkout
@@ -316,3 +327,267 @@ jobs:
         run: |
           npm run build:typescript
           node scripts/release/smoke-npm-package.mjs --target linux-arm64 --version 0.1.6-ci.0
+
+  format-artifact-validate:
+    name: Validate format-artifact input
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && (inputs.format_artifact_path != '' || inputs.format_source_sha != '')
+    timeout-minutes: 2
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Require exact path and source SHA literals
+        env:
+          FORMAT_PATH: ${{ inputs.format_artifact_path }}
+          FORMAT_SOURCE_SHA: ${{ inputs.format_source_sha }}
+        run: |
+          set -euo pipefail
+          expected_path='packages/web-server/test/relay-operations.test.ts'
+          expected_sha='f9d09e0be73666ccb04a94eb9cc9a68d953011f5'
+          if [ "$FORMAT_PATH" != "$expected_path" ] || [ "$FORMAT_SOURCE_SHA" != "$expected_sha" ]; then
+            echo "invalid format-artifact inputs path=$FORMAT_PATH sha=$FORMAT_SOURCE_SHA" >&2
+            exit 1
+          fi
+
+  format-artifact:
+    name: Format artifact
+    needs: format-artifact-validate
+    if: github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && inputs.format_artifact_path == 'packages/web-server/test/relay-operations.test.ts' && inputs.format_source_sha == 'f9d09e0be73666ccb04a94eb9cc9a68d953011f5'
+    timeout-minutes: 15
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout side ref
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Prepare artifact directory
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/format-artifact"
+          {
+            echo "github_sha=$GITHUB_SHA"
+            echo "github_workflow_sha=$WORKFLOW_SHA"
+            echo "github_ref=$GITHUB_REF"
+            echo "github_run_id=$GITHUB_RUN_ID"
+            echo "github_run_attempt=$GITHUB_RUN_ATTEMPT"
+            echo "github_workflow=$GITHUB_WORKFLOW"
+            echo "head=$(git rev-parse HEAD)"
+          } > "$RUNNER_TEMP/format-artifact/identity.txt"
+
+      - name: Verify checkout identity, single parent, tree allowlist, and source preimage
+        env:
+          FORMAT_PATH: packages/web-server/test/relay-operations.test.ts
+          FORMAT_SOURCE_SHA: f9d09e0be73666ccb04a94eb9cc9a68d953011f5
+          EXPECTED_BLOB: a37f8555d388e870a0eb5c1394dd0b69751c4cc8
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/format-artifact"
+          head=$(git rev-parse HEAD)
+          if [ -z "$GITHUB_SHA" ] || [ -z "$WORKFLOW_SHA" ]; then
+            echo "missing GITHUB_SHA or github.workflow_sha" >&2
+            exit 1
+          fi
+          if [ "$head" != "$GITHUB_SHA" ] || [ "$head" != "$WORKFLOW_SHA" ]; then
+            echo "checkout HEAD $head GITHUB_SHA $GITHUB_SHA workflow_sha $WORKFLOW_SHA" >&2
+            exit 1
+          fi
+          parents=$(git rev-list --parents -n 1 HEAD)
+          set -- $parents
+          if [ "$#" -ne 2 ]; then
+            echo "side-ref must have exactly one parent, got: $parents" >&2
+            exit 1
+          fi
+          if [ "$1" != "$head" ] || [ "$2" != "$FORMAT_SOURCE_SHA" ]; then
+            echo "single parent must be $FORMAT_SOURCE_SHA, got $parents" >&2
+            exit 1
+          fi
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "side-ref must not be a merge commit" >&2
+            exit 1
+          fi
+          changed=$(git diff --name-only HEAD^ HEAD)
+          if [ "$changed" != ".github/workflows/ci.yml" ]; then
+            echo "side-ref must differ by workflow only, got:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+          tree=$(git ls-tree HEAD^ -- "$FORMAT_PATH")
+          expected="100644 blob $EXPECTED_BLOB	$FORMAT_PATH"
+          if [ "$tree" != "$expected" ]; then
+            echo "source preimage mismatch: $tree" >&2
+            exit 1
+          fi
+          if [ -L "$FORMAT_PATH" ] || [ ! -f "$FORMAT_PATH" ]; then
+            echo "source worktree path must be a regular non-symlink file" >&2
+            exit 1
+          fi
+          head_blob=$(git rev-parse "HEAD:$FORMAT_PATH")
+          parent_blob=$(git rev-parse "HEAD^:$FORMAT_PATH")
+          if [ "$head_blob" != "$EXPECTED_BLOB" ] || [ "$parent_blob" != "$EXPECTED_BLOB" ]; then
+            echo "HEAD/parent file blob is not source preimage" >&2
+            exit 1
+          fi
+          workflow_commit=$(git rev-parse HEAD)
+          workflow_blob=$(git rev-parse HEAD:.github/workflows/ci.yml)
+          {
+            echo "workflow_commit_sha=$workflow_commit"
+            echo "workflow_blob_sha=$workflow_blob"
+            echo "source_sha=$FORMAT_SOURCE_SHA"
+            echo "source_blob=$EXPECTED_BLOB"
+            echo "source_mode=100644"
+            echo "source_type=regular-file"
+          } >> "$out/identity.txt"
+
+      - name: Require clean tree before format
+        env:
+          FORMAT_PATH: packages/web-server/test/relay-operations.test.ts
+        run: |
+          set -euo pipefail
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "worktree not clean before format:" >&2
+            git status --porcelain >&2
+            exit 1
+          fi
+          if [ -n "$(git diff --name-only)" ] || [ -n "$(git diff --cached --name-only)" ] || [ -n "$(git ls-files -o --exclude-standard)" ]; then
+            echo "tracked, staged, or untracked changes present before format" >&2
+            exit 1
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Setup npm
+        run: npm install --global --prefer-offline npm@11.8.0
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline
+
+      - name: Verify locked prettier 3.9.6 and record tool hashes
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/format-artifact"
+          prettier_bin=node_modules/prettier/bin/prettier.cjs
+          if [ ! -f "$prettier_bin" ]; then
+            echo "locked prettier binary missing at $prettier_bin" >&2
+            exit 1
+          fi
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "format-artifact"
+          lock = json.loads(pathlib.Path("package-lock.json").read_text())
+          lock_ver = lock["packages"]["node_modules/prettier"]["version"]
+          installed = json.loads(pathlib.Path("node_modules/prettier/package.json").read_text())["version"]
+          if lock_ver != "3.9.6" or installed != lock_ver:
+              raise SystemExit(f"prettier version lock={lock_ver} installed={installed}")
+          def sha256(path):
+              return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+          node = subprocess.check_output(["node", "-v"], text=True).strip()
+          npm = subprocess.check_output(["npm", "-v"], text=True).strip()
+          lines = [
+              f"node={node}",
+              f"npm={npm}",
+              f"prettier_installed={installed}",
+              f"prettier_lock={lock_ver}",
+              f"package_json_sha256={sha256('package.json')}",
+              f"package_lock_sha256={sha256('package-lock.json')}",
+          ]
+          (out / "tooling.txt").write_text("\n".join(lines) + "\n")
+          PY
+
+      - name: Format exact file with locked prettier binary
+        env:
+          FORMAT_PATH: packages/web-server/test/relay-operations.test.ts
+          FORMAT_SOURCE_SHA: f9d09e0be73666ccb04a94eb9cc9a68d953011f5
+          EXPECTED_BLOB: a37f8555d388e870a0eb5c1394dd0b69751c4cc8
+        run: |
+          set -euo pipefail
+          prettier_bin=node_modules/prettier/bin/prettier.cjs
+          out="$RUNNER_TEMP/format-artifact"
+          git show "$FORMAT_SOURCE_SHA:$FORMAT_PATH" > "$out/preimage.ts"
+          python3 - <<'PY'
+          import hashlib, os, pathlib
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "format-artifact"
+          pre = (out / "preimage.ts").read_bytes()
+          expected = os.environ["EXPECTED_BLOB"]
+          blob = hashlib.sha1(b"blob %d\0" % len(pre) + pre).hexdigest()
+          if blob != expected:
+              raise SystemExit(f"preimage git blob {blob} != {expected}")
+          (out / "preimage.sha256").write_text(hashlib.sha256(pre).hexdigest() + "\n")
+          (out / "preimage.git-blob").write_text(blob + "\n")
+          PY
+          node "$prettier_bin" --write -- "$FORMAT_PATH"
+          node "$prettier_bin" --check -- "$FORMAT_PATH"
+          cp "$FORMAT_PATH" "$out/postimage.ts"
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, stat, subprocess
+          path = os.environ["FORMAT_PATH"]
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "format-artifact"
+          post = pathlib.Path(path).read_bytes()
+          pre = (out / "preimage.ts").read_bytes()
+          if post == pre:
+              raise SystemExit("empty diff after prettier --write")
+          mode = pathlib.Path(path).stat().st_mode
+          if stat.S_IMODE(mode) != 0o644:
+              raise SystemExit(f"postimage mode {oct(stat.S_IMODE(mode))} is not 0644")
+          if pathlib.Path(path).is_symlink() or not pathlib.Path(path).is_file():
+              raise SystemExit("postimage is not a regular non-symlink file")
+          names = subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines()
+          if names != [path]:
+              raise SystemExit(f"unexpected tracked diffs: {names!r}")
+          cached = subprocess.check_output(["git", "diff", "--cached", "--name-only"], text=True).splitlines()
+          if cached:
+              raise SystemExit(f"staged changes: {cached!r}")
+          extra = subprocess.check_output(["git", "ls-files", "-o", "--exclude-standard"], text=True).splitlines()
+          if extra:
+              raise SystemExit(f"untracked files: {extra!r}")
+          summary = subprocess.check_output(["git", "diff", "--summary", "--", path], text=True)
+          if "mode" in summary:
+              raise SystemExit(f"mode/type change: {summary}")
+          patch = subprocess.check_output(["git", "diff", "--binary", "--", path])
+          if not patch:
+              raise SystemExit("empty binary patch")
+          (out / "formatted.bin.patch").write_bytes(patch)
+          (out / "postimage.sha256").write_text(hashlib.sha256(post).hexdigest() + "\n")
+          (out / "postimage.git-blob").write_text(
+              hashlib.sha1(b"blob %d\0" % len(post) + post).hexdigest() + "\n"
+          )
+          pkg = json.loads(pathlib.Path("package.json").read_text())
+          prettier_pkg = json.loads(pathlib.Path("node_modules/prettier/package.json").read_text())
+          identity = (out / "identity.txt").read_text()
+          tooling = (out / "tooling.txt").read_text()
+          provenance = {
+              "side_ref_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "source_sha": os.environ["FORMAT_SOURCE_SHA"],
+              "workflow_commit_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+              "workflow_blob_sha": subprocess.check_output(
+                  ["git", "rev-parse", "HEAD:.github/workflows/ci.yml"], text=True
+              ).strip(),
+              "ref": os.environ.get("GITHUB_REF", ""),
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              "workflow": os.environ.get("GITHUB_WORKFLOW", ""),
+              "path": path,
+              "preimage_git_blob": (out / "preimage.git-blob").read_text().strip(),
+              "preimage_mode": "100644",
+              "prettier_version": prettier_pkg.get("version"),
+              "prettier_config": pkg.get("prettier"),
+              "identity_txt": identity,
+              "tooling_txt": tooling,
+          }
+          (out / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
+          (out / "prettier-config.json").write_text(json.dumps(pkg.get("prettier"), indent=2) + "\n")
+          PY
+
+      - name: Upload format artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: format-artifact
+          if-no-files-found: error
+          path: ${{ runner.temp }}/format-artifact/
