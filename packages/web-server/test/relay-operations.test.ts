@@ -218,8 +218,8 @@ it(
       readServiceOptions(f.data).relayRegistrations[OFFICIAL_RELAY_HOST]?.hostname,
       "alice.relay.test",
     );
-    await untilElapsed(() =>
-      f.web.access?.quotaUntil === undefined && f.web.state.status === "missing-certificate",
+    await untilElapsed(
+      () => f.web.access?.quotaUntil === undefined && f.web.state.status === "missing-certificate",
     );
     assert.equal(f.web.access?.quotaUntil, undefined);
     assert.equal(checks, 1);
