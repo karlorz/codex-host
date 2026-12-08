@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import type { Writable } from "node:stream";
+import { stripVTControlCharacters } from "node:util";
 
 import {
   OfficialProcessLifecycle,
@@ -244,7 +245,9 @@ export function createRemoteOfficialAppServerListener(input: {
 }
 
 export function loopbackEndpointFromStderrLine(line: string): string | null {
-  const match = /^\s*listening on:\s+(ws:\/\/127\.0\.0\.1:(\d+))\s*$/u.exec(line);
+  const match = /^\s*listening on:\s+(ws:\/\/127\.0\.0\.1:(\d+))\s*$/u.exec(
+    stripVTControlCharacters(line),
+  );
   if (!match?.[1] || !match[2]) return null;
   const port = Number.parseInt(match[2], 10);
   return Number.isSafeInteger(port) && port >= 1 && port <= 65_535 ? match[1] : null;
@@ -311,8 +314,13 @@ export function createLoopbackOfficialAppServerListener(input: {
           readySettled = true;
           ready.reject(error);
         };
+        const environment = { ...input.environment };
+        delete environment.FORCE_COLOR;
+        delete environment.CLICOLOR_FORCE;
+        delete environment.CLICOLOR;
+        environment.NO_COLOR = "1";
         const spawned = spawnOfficial(input.stockCodexPath, input.arguments, {
-          env: input.environment,
+          env: environment,
           ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
           stdio: ["ignore", "ignore", "pipe"],
           windowsHide: true,

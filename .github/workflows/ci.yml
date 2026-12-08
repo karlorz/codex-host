@@ -12,6 +12,8 @@ on:
           - ubuntu-22.04
           - macos-26
           - windows-latest
+          # Supplemental GitHub-hosted standard ARM64 image. Manual opt-in only.
+          - macos-15
 
   pull_request:
     paths-ignore:

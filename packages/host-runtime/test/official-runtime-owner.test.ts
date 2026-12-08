@@ -825,7 +825,7 @@ describe("owned loopback backend", () => {
           "--ws-token-sha256",
           expect.stringMatching(/^[a-f0-9]{64}$/),
         ],
-        expect.objectContaining({ env: { CODEX_HOME: "/synthetic/home" } }),
+        expect.objectContaining({ env: { CODEX_HOME: "/synthetic/home", NO_COLOR: "1" } }),
       );
       expect(backend.processId).toBe(123);
       await backend.stop();

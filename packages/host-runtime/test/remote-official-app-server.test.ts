@@ -10,6 +10,7 @@ import { OfficialProcessStopTimeoutError } from "../src/official-process-lifecyc
 import {
   createLoopbackOfficialAppServerListener,
   createRemoteOfficialAppServerListener,
+  loopbackEndpointFromStderrLine,
   remoteOfficialAppServerSocketPath,
 } from "../src/remote-official-app-server.js";
 
@@ -141,7 +142,7 @@ describe("shared remote official app-server", () => {
       "C:\\synthetic\\codex.exe",
       ["app-server", "--listen", "ws://127.0.0.1:0"],
       expect.objectContaining({
-        env: { PATH: "C:\\Windows\\System32" },
+        env: { PATH: "C:\\Windows\\System32", NO_COLOR: "1" },
         stdio: ["ignore", "ignore", "pipe"],
         windowsHide: true,
       }),
@@ -149,6 +150,99 @@ describe("shared remote official app-server", () => {
 
     await listener.close();
     expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+  });
+
+  it("discovers a coloured loopback listener even when the escape spans stderr chunks", async () => {
+    const child = new FakeOfficialListenerProcess();
+    const listener = createLoopbackOfficialAppServerListener({
+      stockCodexPath: "C:\\synthetic\\codex.exe",
+      arguments: ["app-server", "--listen", "ws://127.0.0.1:0"],
+      environment: { PATH: "C:\\Windows\\System32" },
+      diagnosticOutput: new PassThrough(),
+      spawnOfficial: vi.fn(
+        () => child as unknown as ReturnType<typeof spawn> & ChildProcess,
+      ) as unknown as typeof spawn,
+    });
+
+    const first = listener.listen();
+    child.stderr.write("\x1b[32mcodex app-server (WebSockets)\x1b[0m\n");
+    child.stderr.write("\x1b[");
+    child.stderr.write("1m  listening on: ws://127.0.0.1:4");
+    child.stderr.write("3821\x1b[");
+    child.stderr.write("0m\n");
+
+    await expect(first).resolves.toBe("ws://127.0.0.1:43821");
+    await listener.close();
+  });
+
+  it("passes a colour-neutral copy of the loopback environment without mutating the caller", async () => {
+    const child = new FakeOfficialListenerProcess();
+    const spawnOfficial = vi.fn(
+      () => child as unknown as ReturnType<typeof spawn> & ChildProcess,
+    ) as unknown as typeof spawn;
+    const environment = {
+      PATH: "C:\\Windows\\System32",
+      FORCE_COLOR: "1",
+      CLICOLOR_FORCE: "1",
+      CLICOLOR: "1",
+      NO_COLOR: "0",
+      KEEP: "yes",
+    };
+    const listener = createLoopbackOfficialAppServerListener({
+      stockCodexPath: "C:\\synthetic\\codex.exe",
+      arguments: ["app-server", "--listen", "ws://127.0.0.1:0"],
+      environment,
+      diagnosticOutput: new PassThrough(),
+      spawnOfficial,
+    });
+
+    const first = listener.listen();
+    child.stderr.write("  listening on: ws://127.0.0.1:43821\n");
+    await first;
+
+    expect(environment).toEqual({
+      PATH: "C:\\Windows\\System32",
+      FORCE_COLOR: "1",
+      CLICOLOR_FORCE: "1",
+      CLICOLOR: "1",
+      NO_COLOR: "0",
+      KEEP: "yes",
+    });
+    expect(spawnOfficial).toHaveBeenCalledWith(
+      "C:\\synthetic\\codex.exe",
+      ["app-server", "--listen", "ws://127.0.0.1:0"],
+      expect.objectContaining({
+        env: {
+          PATH: "C:\\Windows\\System32",
+          KEEP: "yes",
+          NO_COLOR: "1",
+        },
+      }),
+    );
+    await listener.close();
+  });
+
+  it("parses a plain loopback listening line", () => {
+    expect(loopbackEndpointFromStderrLine("  listening on: ws://127.0.0.1:43821")).toBe(
+      "ws://127.0.0.1:43821",
+    );
+  });
+
+  it("parses a coloured loopback listening line", () => {
+    expect(
+      loopbackEndpointFromStderrLine("\x1b[32m  listening on: ws://127.0.0.1:43821\x1b[0m"),
+    ).toBe("ws://127.0.0.1:43821");
+  });
+
+  it.each([
+    ["non-loopback host", "listening on: ws://10.0.0.1:43821"],
+    ["wss scheme", "listening on: wss://127.0.0.1:43821"],
+    ["extra prefix", "ready listening on: ws://127.0.0.1:43821"],
+    ["extra suffix", "listening on: ws://127.0.0.1:43821 extra"],
+    ["port 0", "listening on: ws://127.0.0.1:0"],
+    ["port 65536", "listening on: ws://127.0.0.1:65536"],
+  ])("rejects %s even with ANSI", (_name, line) => {
+    expect(loopbackEndpointFromStderrLine(`\x1b[31m${line}\x1b[0m`)).toBeNull();
   });
 
   it.each(["unix", "loopback"])(
