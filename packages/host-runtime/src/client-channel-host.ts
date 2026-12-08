@@ -3,6 +3,8 @@ import type { StoredSectionPlacementV1, StoredThreadRecordV1 } from "@codexhost/
 import { jsonRpcRequestSchema, type JsonObject, type JsonValue } from "@codexhost/protocol-core";
 import {
   CLIENT_CHANNEL_METHODS,
+  MACOS_OPEN_PRIVACY_PANE_METHOD,
+  MACOS_PERMISSIONS_METHOD,
   REALTIME_CALL_METHOD,
   VOICE_GATEWAY_STATUS_METHOD,
   VOICE_SETTINGS_METHOD,
@@ -195,7 +197,9 @@ export class ClientChannelHost {
     if (
       method === VOICE_SETTINGS_METHOD ||
       method === VOICE_GATEWAY_STATUS_METHOD ||
-      method === REALTIME_CALL_METHOD
+      method === REALTIME_CALL_METHOD ||
+      method === MACOS_PERMISSIONS_METHOD ||
+      method === MACOS_OPEN_PRIVACY_PANE_METHOD
     ) {
       const timeoutMs =
         method === VOICE_GATEWAY_STATUS_METHOD

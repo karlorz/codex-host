@@ -1,4 +1,5 @@
 import { createVoiceSettingsPage, type VoiceSettingsRequestClient } from "./voice-page.js";
+import { createMacosPermissionsPage, type MacosPermissionsClient } from "./permissions-page.js";
 import {
   createUsageStatisticsPage,
   type RendererUsageStatisticsHostsProvider,
@@ -692,6 +693,18 @@ function updatesPage(
   });
 }
 
+/** Desktop Settings owns in-app navigation; the shell installs this handle at mount. */
+function openMacosPermissionsSettingsPage(): boolean {
+  const shell = (
+    window as unknown as {
+      __codexhostSettingsShellV1?: {
+        openSettings(opener?: HTMLElement, pageId?: string): boolean;
+      };
+    }
+  ).__codexhostSettingsShellV1;
+  return shell?.openSettings(undefined, "macos-permissions") ?? false;
+}
+
 export function createDefaultRendererSettingsPages(
   messages: RendererSettingsMessages = DEFAULT_RENDERER_SETTINGS_MESSAGES,
   getUpdateClient: () => RendererUpdateClient | null = () => null,
@@ -710,6 +723,7 @@ export function createDefaultRendererSettingsPages(
   harnessSchedules?: HarnessSchedulesPageOptions,
   getEnrollmentClient: () => RendererEnrollmentClient | null = () => null,
   getExternalClientsClient: () => RendererExternalClientsClient | null = () => null,
+  macosPermissions?: MacosPermissionsClient,
 ): readonly RendererSettingsPageDefinition[] {
   return Object.freeze([
     createConnectionsSettingsPage(messages, getDiagnostics, undefined, getRemoteConnections),
@@ -735,7 +749,11 @@ export function createDefaultRendererSettingsPages(
       usageStatisticsHosts,
     ),
     createAppearanceSettingsPage(messages, getLoadedSessionsClient),
-    createVoiceSettingsPage(messages.locale, requestVoiceSettings, { desktop: true }),
+    createVoiceSettingsPage(messages.locale, requestVoiceSettings, {
+      desktop: true,
+      ...(macosPermissions ? { openPermissionsPage: openMacosPermissionsSettingsPage } : {}),
+    }),
+    ...(macosPermissions ? [createMacosPermissionsPage(messages.locale, macosPermissions)] : []),
     updatesPage(messages, getUpdateClient),
     aboutPage(messages, getUpdateClient),
   ]);

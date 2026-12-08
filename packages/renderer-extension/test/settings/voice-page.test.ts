@@ -247,4 +247,38 @@ describe("voice settings page availability poll", () => {
     expect(renders).toBeGreaterThan(afterLoad);
     dispose?.();
   });
+
+  it("opens the macOS permissions page through the supplied navigation callback", async () => {
+    const state = voiceState();
+    const request = vi.fn(async (input?: { operation?: string }) => {
+      if (input?.operation === "diagnostics")
+        return { availability: "missing", observation: null, lastFailure: null };
+      return state;
+    });
+    const openPermissionsPage = vi.fn(() => true);
+    const document = new FakeDocument({});
+    const content = document.createElement("main");
+    const page = createVoiceSettingsPage("en", request, {
+      desktop: true,
+      openPermissionsPage,
+    });
+    const dispose = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: new AbortController().signal,
+      runLatest: async () => {},
+    });
+    await vi.waitFor(() => expect(visibleText(content)).toContain("Voice"));
+    const advanced = descendants(content).find(
+      (node) => node.tagName === "button" && node.getAttribute("aria-label") === "Advanced",
+    );
+    expect(advanced).toBeDefined();
+    advanced?.dispatch("click");
+    const shortcut = descendants(content).find(
+      (node) => node.className === "settings-voice__permissions-link",
+    );
+    expect(shortcut).toBeDefined();
+    shortcut?.dispatch("click");
+    expect(openPermissionsPage).toHaveBeenCalledOnce();
+    dispose?.();
+  });
 });

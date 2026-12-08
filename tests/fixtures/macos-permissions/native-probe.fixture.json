@@ -1,0 +1,154 @@
+{
+  "schemaVersion": 1,
+  "platform": "macos",
+  "probe": {
+    "responsible": "codexhost",
+    "observedBundleId": "com.codexhost.app",
+    "parentKind": "launchd",
+    "checkedAt": 1
+  },
+  "subjects": [
+    {
+      "id": "chatgpt",
+      "bundleId": null,
+      "version": null,
+      "teamId": null,
+      "signature": "unknown",
+      "location": "missing",
+      "running": null
+    },
+    {
+      "id": "codexhost",
+      "bundleId": null,
+      "version": null,
+      "teamId": null,
+      "signature": "unknown",
+      "location": "missing",
+      "running": null
+    },
+    {
+      "id": "computer-use",
+      "bundleId": null,
+      "version": null,
+      "teamId": null,
+      "signature": "unknown",
+      "location": "missing",
+      "running": null
+    }
+  ],
+  "entries": [
+    {
+      "subject": "chatgpt",
+      "service": "microphone",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["voice-audio"],
+      "settingsPane": "microphone"
+    },
+    {
+      "subject": "chatgpt",
+      "service": "screen-recording",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["voice-screen-context"],
+      "settingsPane": "screen-recording"
+    },
+    {
+      "subject": "chatgpt",
+      "service": "notifications",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["notifications"],
+      "settingsPane": null
+    },
+    {
+      "subject": "chatgpt",
+      "service": "camera",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["camera"],
+      "settingsPane": "camera"
+    },
+    {
+      "subject": "chatgpt",
+      "service": "automation",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["automation"],
+      "settingsPane": "automation"
+    },
+    {
+      "subject": "chatgpt",
+      "service": "files-and-folders",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["files-and-folders"],
+      "settingsPane": "files-and-folders"
+    },
+    {
+      "subject": "computer-use",
+      "service": "screen-recording",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["computer-use"],
+      "settingsPane": "screen-recording"
+    },
+    {
+      "subject": "computer-use",
+      "service": "accessibility",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["computer-use"],
+      "settingsPane": "accessibility"
+    },
+    {
+      "subject": "computer-use",
+      "service": "automation",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["automation"],
+      "settingsPane": "automation"
+    },
+    {
+      "subject": "computer-use",
+      "service": "files-and-folders",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["files-and-folders"],
+      "settingsPane": "files-and-folders"
+    },
+    {
+      "subject": "codexhost",
+      "service": "screen-recording",
+      "state": "granted",
+      "source": "self-preflight",
+      "features": ["web-screenshot"],
+      "settingsPane": "screen-recording"
+    },
+    {
+      "subject": "codexhost",
+      "service": "accessibility",
+      "state": "not-granted",
+      "source": "self-preflight",
+      "features": ["host-accessibility"],
+      "settingsPane": "accessibility"
+    },
+    {
+      "subject": "codexhost",
+      "service": "full-disk-access",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["harness-files"],
+      "settingsPane": "full-disk-access"
+    },
+    {
+      "subject": "codexhost",
+      "service": "local-network",
+      "state": "unknown",
+      "source": "manual",
+      "features": ["web-lan"],
+      "settingsPane": null
+    }
+  ],
+  "lastObservation": null
+}

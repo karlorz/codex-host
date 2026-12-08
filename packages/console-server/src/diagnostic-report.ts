@@ -7,7 +7,10 @@ import type {
   StartupRecord,
 } from "./diagnostics.js";
 import type { InspectDocument } from "./installation.js";
-import type { VoiceAppToolsDiagnostics } from "@codexhost/shared-contracts";
+import type {
+  MacosPermissionsSnapshot,
+  VoiceAppToolsDiagnostics,
+} from "@codexhost/shared-contracts";
 
 export const ISSUE_REPOSITORY_URL = "https://github.com/karlorz/codex-host";
 const ISSUE_ERROR_CHARS = 800;
@@ -27,6 +30,7 @@ export interface DiagnosticInput {
   controllerAlive: boolean;
   logs: LogFileEntry[];
   voiceAppTools?: VoiceAppToolsDiagnostics;
+  macosPermissions?: MacosPermissionsSnapshot | null;
 }
 
 export interface DiagnosticReport {
@@ -43,6 +47,7 @@ export interface DiagnosticReport {
   startup: StartupRecord[];
   logs: { name: string; size: number; tail: string }[];
   voiceAppTools: VoiceAppToolsDiagnostics | null;
+  macosPermissions: MacosPermissionsSnapshot | null;
 }
 
 /** Replaces the home directory with `~` everywhere, including JSON-escaped Windows paths. */
@@ -81,6 +86,7 @@ export async function buildDiagnosticReport(
     controller: input.controller ? { ...input.controller, alive: input.controllerAlive } : null,
     startup: input.startup.slice(0, REPORT_STARTUP_RECORDS),
     voiceAppTools: input.voiceAppTools ?? null,
+    macosPermissions: input.macosPermissions ?? null,
     logs,
   };
 }

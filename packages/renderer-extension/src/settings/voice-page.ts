@@ -30,7 +30,12 @@ export type VoiceSettingsRequestClient = (input: VoiceSettingsRequest) => Promis
 export function createVoiceSettingsPage(
   locale: string,
   request: VoiceSettingsRequestClient,
-  options: { id?: string; desktop?: boolean } = {},
+  options: {
+    id?: string;
+    desktop?: boolean;
+    /** Opens the macOS permissions page inside the hosting settings surface. */
+    openPermissionsPage?: () => boolean;
+  } = {},
 ): RendererSettingsPageDefinition {
   const m = voiceMessages(locale);
   return Object.freeze({
@@ -430,6 +435,18 @@ export function createVoiceSettingsPage(
             }
           }
           details.append(h(doc, "p", {}, m.appToolsHint));
+          if (options.openPermissionsPage) {
+            const permissions = h(
+              doc,
+              "button",
+              { type: "button", className: "settings-voice__permissions-link" },
+              m.permissionsLink,
+            );
+            permissions.addEventListener("click", () => {
+              options.openPermissionsPage?.();
+            });
+            details.append(h(doc, "p", {}, permissions));
+          }
           config.card.append(details);
         }
         root.append(chat.group, work.group, config.group);

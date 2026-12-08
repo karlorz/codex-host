@@ -464,6 +464,7 @@ export {
 } from "./remote-sessions.js";
 
 export * from "./voice-settings.js";
+export * from "./macos-permissions.js";
 
 export * from "./background-activity.js";
 export {
