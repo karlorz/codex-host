@@ -3,21 +3,22 @@ import type { MouseEvent, MutableRefObject, RefObject } from "react";
 import type { LexicalEditor } from "lexical";
 import type { ComposerKeyboard } from "../../contract/draft-editor.ts";
 import type { ComposerPrimaryAction } from "../../contract/input.ts";
-import type { ComposerBarProps } from "../../contract/slots.ts";
+import type { ComposerBarProps, DroppedDirectories } from "../../contract/slots.ts";
 import type { BusyEnterBehavior } from "../../contract/composer-submission.ts";
-import { isMobileDevice } from "@deepseek-ai/dsh-client-ui-primitives";
+import { shouldAutoFocusTextInput } from "@deepseek-ai/dsh-client-ui-primitives";
 import { resolveSubmitMode } from "../submission-policy.ts";
 import { registerComposerKeymap } from "./keymap.ts";
 
 interface DraftViewGate {
   locked: boolean;
+  canPasteText: boolean;
   machineBusy: boolean;
   primaryAction: ComposerPrimaryAction | undefined;
   canSteerQueue: boolean;
   running: boolean;
   steeringAvailable: boolean;
   busyEnter: BusyEnterBehavior;
-  intakeFiles: (files: readonly File[], directories?: ReadonlySet<File>) => void;
+  intakeFiles: (files: readonly File[], directories?: DroppedDirectories) => void;
   uploadsFailed: boolean;
   showToast: (text: string) => void;
   t: ComposerBarProps["t"];
@@ -60,6 +61,36 @@ export function focusDraftEditor(editor: LexicalEditor, revealSelection: () => v
   editor.focus(() => {
     revealSelection();
   });
+}
+
+/**
+ * Re-apply a live collapsed DOM selection inside the focused editor so WebKit
+ * recomputes and repaints the caret after sibling layout shifts (e.g. mounting
+ * or collapsing the attachment rail above the draft).
+ * @param editor - the Session-owned editor.
+ */
+export function refreshDraftCaret(editor: LexicalEditor): void {
+  const root = editor.getRootElement();
+  if (root === null || editor.isComposing()) return;
+  const doc = root.ownerDocument;
+  if (doc.activeElement !== root && !root.contains(doc.activeElement)) return;
+  const selection = doc.defaultView?.getSelection();
+  if (selection === null || selection === undefined) return;
+  if (selection.rangeCount > 0) {
+    if (!selection.isCollapsed) return;
+    const range = selection.getRangeAt(0).cloneRange();
+    if (root.contains(range.startContainer) && root.contains(range.endContainer)) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+      return;
+    }
+  }
+  const target = root.firstChild ?? root;
+  const range = doc.createRange();
+  range.setStart(target, 0);
+  range.collapse(true);
+  selection.removeAllRanges();
+  selection.addRange(range);
 }
 
 /**
@@ -129,6 +160,8 @@ export function installDraftKeymap(
     dismissPopup: () => {
       keyboard.dismissPopup();
     },
+    recallHistory: (direction) =>
+      gate.current.locked || gate.current.machineBusy ? false : keyboard.recallHistory(direction),
     canSubmit: () =>
       !gate.current.locked &&
       !gate.current.machineBusy &&
@@ -164,17 +197,58 @@ export function installDraftKeymap(
       gate.current.intakeFiles(files, directories);
     },
     pasteText: (text) => {
-      if (gate.current.machineBusy || gate.current.locked) return;
+      if (gate.current.machineBusy || !gate.current.canPasteText) return;
       keyboard.paste(text);
     },
   });
 }
 
 /**
- * Keep a toolbar press from moving focus away from the draft. The press never
- * summons focus on phones and tablets: focusing the editor there raises the
- * on-screen keyboard, so a draft that already has focus keeps it (mousedown is
- * cancelled) and an unfocused one stays unfocused.
+ * Blur an active inline annotation note editor before a primary send press so
+ * its existing blur handler commits the edited comment synchronously before
+ * click-time submission, including on touch browsers where tapping a button may
+ * not blur a focused textarea.
+ * @param doc - the button's owning document.
+ * @returns whether an active annotation textarea was blurred.
+ */
+export function blurActiveAnnotationEditor(doc: Document): boolean {
+  const active = doc.activeElement;
+  const TextArea = doc.defaultView?.HTMLTextAreaElement ?? globalThis.HTMLTextAreaElement;
+  if (
+    TextArea !== undefined &&
+    active instanceof TextArea &&
+    active.closest("[data-composer-annotations]") !== null
+  ) {
+    active.blur();
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Blur the borrowed editor when it (or a descendant inside it) currently holds
+ * DOM focus, leaving focus on unrelated controls untouched.
+ * @param editor - the borrowed editor, absent in the inert view.
+ * @returns whether editor focus was cleared.
+ */
+export function blurDraftEditor(editor: LexicalEditor | null): boolean {
+  const root = editor?.getRootElement() ?? null;
+  if (root === null) return false;
+  const active = root.ownerDocument.activeElement;
+  if (active === null || !root.contains(active)) return false;
+  if (typeof (active as HTMLElement).blur === "function") {
+    (active as HTMLElement).blur();
+  } else {
+    root.blur();
+  }
+  return true;
+}
+
+/**
+ * Keep a toolbar press from moving focus away from the draft on devices that
+ * allow automatic text-input focus. On touch devices and narrow coarse-pointer
+ * viewports, toolbar presses neither cancel mousedown nor focus the editor so
+ * they do not preserve residual focus or raise the on-screen keyboard.
  * @param event - the toolbar button's mouse event.
  * @param editor - the borrowed editor, absent in the inert view.
  */
@@ -182,7 +256,7 @@ export function keepDraftFocus(
   event: MouseEvent<HTMLButtonElement>,
   editor: LexicalEditor | null,
 ): void {
+  if (!shouldAutoFocusTextInput()) return;
   event.preventDefault();
-  if (isMobileDevice()) return;
   editor?.getRootElement()?.focus({ preventScroll: true });
 }

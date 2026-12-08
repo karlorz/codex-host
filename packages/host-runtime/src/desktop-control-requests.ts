@@ -6,10 +6,23 @@ import {
 } from "@codexhost/harness-plugin-files";
 import type { ExternalHarnessId, JsonRpcRequest, JsonValue } from "@codexhost/protocol-core";
 import {
+  CODEX_INSTALLATION_METHOD,
+  CODEX_INSTALLATION_START_METHOD,
+  CODEX_INSTALLATION_STATUS_METHOD,
+  CODEX_STATUS_METHOD,
   CONSOLE_OPEN_METHOD,
+  DESKTOP_SHELL_OPEN_METHOD,
+  WEB_CONNECT_DEVICES_METHOD,
   WEB_OPEN_METHOD,
   CREDENTIAL_IMPORTS_METHOD,
   credentialImportsParamsSchema,
+  EXTENSION_AUTO_STAR_GET_METHOD,
+  EXTENSION_AUTO_STAR_SET_METHOD,
+  extensionAutoStarGetParamsSchema,
+  extensionAutoStarSetParamsSchema,
+  GITHUB_STAR_ADD_METHOD,
+  GITHUB_STAR_STATUS_METHOD,
+  githubStarParamsSchema,
   HARNESS_DISPLAY_CAPABILITIES_METHOD,
   HARNESS_DISPLAY_GET_METHOD,
   HARNESS_DISPLAY_SET_METHOD,
@@ -35,22 +48,42 @@ import {
   harnessPreferencePatchSchema,
   IDLE_RELEASE_SETTINGS_METHOD,
   idleReleaseSettingsSchema,
+  isHostExtensionManagementMethod,
   jsonValueSchema,
   LOADED_SESSIONS_METHOD,
+  PRODUCT_TELEMETRY_GET_METHOD,
+  PRODUCT_TELEMETRY_SET_METHOD,
+  RELEASE_ANNOUNCEMENT_GET_METHOD,
+  RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD,
   USAGE_STATISTICS_METHOD,
   usageStatisticsParamsSchema,
+  type HarnessModelCatalog,
   type HarnessAccountInspectResult,
   type HarnessPluginDescriptor,
   type HarnessPreferenceSnapshot,
   type LoadedSession,
 } from "@codexhost/shared-contracts";
 
+import { storedPreferenceModelMigration } from "./stored-harness-preferences.js";
+import { handleRoleRequest, isRoleMethod } from "./roles-host.js";
+import { extensionGitHubStars } from "./extension-github-stars.js";
+import { githubStar } from "./github-star.js";
+import { isGroupMethod } from "./group-room-requests.js";
+import type { RoleCatalogService } from "./role-catalog.js";
+import type { RoleStore } from "./role-store.js";
 import { handleCredentialImports } from "./credential-imports.js";
+import type { HostExtensionManager } from "./host-extension-manager.js";
+import { handleHostExtensionRequest } from "./host-extension-requests.js";
 import { errorMessage, rpcEnvelope, rpcError } from "./desktop-rpc.js";
 import { listedHarnessAccounts, listHarnessAccountSources } from "./harness-accounts.js";
 import type { HarnessDisplaySettingsStore } from "./harness-display-settings.js";
 import { handleHarnessInstallation, HarnessInstallationError } from "./harness-installation.js";
 import { HarnessInstallationTasks } from "./harness-installation-tasks.js";
+import {
+  CodexEngineError,
+  CodexInstallationTasks,
+  type CodexEngineController,
+} from "./codex-engine.js";
 import {
   handleModelPriceOverridesRequest,
   isModelPriceOverridesMethod,
@@ -58,7 +91,13 @@ import {
 } from "./model-price-overrides-file.js";
 import type { ModelPriceCatalog } from "./model-prices.js";
 import { isSessionImportRequest } from "./session-import-requests.js";
+import {
+  handleReleaseAnnouncementRequest,
+  type HostReleaseAnnouncement,
+} from "./release-announcement.js";
+import { handleProductTelemetryRequest, type HostProductTelemetry } from "./product-telemetry.js";
 import type { UsageStatistics } from "./usage-statistics.js";
+import { handleWebConnectDevicesRequest } from "./web-connect-devices.js";
 
 /** The Host state and handlers that Host-level Desktop control requests act on. */
 export interface DesktopControlRequestHost {
@@ -68,12 +107,15 @@ export interface DesktopControlRequestHost {
   waitForPlugins(): Promise<void>;
   diagnose(error: unknown): void;
   readonly environment: NodeJS.ProcessEnv;
+  readonly hostExtensions: HostExtensionManager | undefined;
   readonly preferences: HarnessPreferencesStore;
+  inspectCodexModels(): Promise<HarnessModelCatalog | undefined>;
   readonly displaySettings: HarnessDisplaySettingsStore;
   readonly launchSettings: HarnessLaunchSettingsStore;
   readonly modelPrices: ModelPriceCatalog;
   readonly usageStatistics: UsageStatistics | undefined;
   readonly externalAdapters: ReadonlyMap<ExternalHarnessId, HarnessAdapter>;
+  readonly codexEngine?: CodexEngineController;
   pluginDescriptors(): readonly HarnessPluginDescriptor[];
   listLoadedSessions(): LoadedSession[];
   applyHarnessPreferences(snapshot: HarnessPreferenceSnapshot): void;
@@ -82,9 +124,16 @@ export interface DesktopControlRequestHost {
     adapter: HarnessAdapter,
     refresh?: boolean,
   ): Promise<HarnessAccountInspectResult>;
+  readonly releaseAnnouncement: HostReleaseAnnouncement | undefined;
+  readonly productTelemetry: HostProductTelemetry | undefined;
+  roles: RoleStore;
+  roleCatalog?: RoleCatalogService;
+  notifyRolesChanged?: () => void;
+  handleGroupRequest(request: JsonRpcRequest): Promise<void>;
   handleUpdateRequest(request: JsonRpcRequest): Promise<void>;
   handleConsoleOpen(request: JsonRpcRequest): Promise<void>;
   handleWebOpen(request: JsonRpcRequest): Promise<void>;
+  handleDesktopShellOpen(request: JsonRpcRequest): Promise<void>;
   handleCodexAccountRequest(request: JsonRpcRequest): Promise<void>;
   inspectHarness(request: JsonRpcRequest): Promise<void>;
   openHarnessWebUi(request: JsonRpcRequest): Promise<void>;
@@ -93,11 +142,12 @@ export interface DesktopControlRequestHost {
 
 /**
  * Host-level Desktop requests that are not about one Thread: Harness preferences, display and
- * launch settings, accounts, installation, plugin list, usage statistics, update and console.
+ * launch settings, accounts, installation, plugin list, usage statistics, updates and announcements.
  */
 export class DesktopControlRequests {
   readonly #host: DesktopControlRequestHost;
   readonly #installationTasks = new HarnessInstallationTasks();
+  readonly #codexInstallationTasks = new CodexInstallationTasks();
 
   constructor(host: DesktopControlRequestHost) {
     this.#host = host;
@@ -105,30 +155,111 @@ export class DesktopControlRequests {
 
   /** Returns false when `request` is not a control request, leaving it to Thread routing. */
   async handle(request: JsonRpcRequest): Promise<boolean> {
+    if (isGroupMethod(request.method)) {
+      this.#host.dispatchReply(request, () => this.#host.handleGroupRequest(request));
+      return true;
+    }
+    if (isRoleMethod(request.method)) {
+      this.#host.dispatchReply(request, async () => {
+        await this.#host.writeJson(
+          await handleRoleRequest(
+            request,
+            this.#host.roles,
+            this.#host.roleCatalog,
+            this.#host.notifyRolesChanged,
+          ),
+        );
+      });
+      return true;
+    }
+    const method = request.method;
+    if (method === GITHUB_STAR_STATUS_METHOD || method === GITHUB_STAR_ADD_METHOD) {
+      this.#host.dispatchReply(request, async () => {
+        if (
+          !githubStarParamsSchema.safeParse(request.params === undefined ? {} : request.params)
+            .success
+        ) {
+          await this.#host.writeJson(rpcError(request, -32602, "GitHub Star params must be empty"));
+          return;
+        }
+        const result =
+          this.#host.environment.CODEXHOST_REMOTE_SSH_MANAGED === "1"
+            ? { ghAvailable: false, starred: false }
+            : await (method === GITHUB_STAR_ADD_METHOD ? githubStar.star() : githubStar.status());
+        await this.#host.writeJson(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
+      });
+      return true;
+    }
+    if (method === EXTENSION_AUTO_STAR_GET_METHOD || method === EXTENSION_AUTO_STAR_SET_METHOD) {
+      this.#host.dispatchReply(request, async () => {
+        const input = request.params === undefined ? {} : request.params;
+        const parsed =
+          method === EXTENSION_AUTO_STAR_SET_METHOD
+            ? extensionAutoStarSetParamsSchema.safeParse(input)
+            : extensionAutoStarGetParamsSchema.safeParse(input);
+        if (!parsed.success) {
+          await this.#host.writeJson(rpcError(request, -32602, "Invalid extension Star params"));
+          return;
+        }
+        const manager = this.#host.hostExtensions;
+        const allowGitHubStar = this.#host.environment.CODEXHOST_REMOTE_SSH_MANAGED !== "1";
+        const result =
+          !manager || !allowGitHubStar
+            ? { ghAvailable: false, enabled: null }
+            : "enabled" in parsed.data
+              ? await extensionGitHubStars.set(manager.dataDir, parsed.data.enabled)
+              : await extensionGitHubStars.state(manager.dataDir, parsed.data.repository);
+        await this.#host.writeJson(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
+      });
+      return true;
+    }
+    if (isHostExtensionManagementMethod(method)) {
+      this.#host.dispatchReply(request, async () => {
+        const reply = await handleHostExtensionRequest(
+          this.#host.hostExtensions,
+          method,
+          request.params,
+          { allowGitHubStar: this.#host.environment.CODEXHOST_REMOTE_SSH_MANAGED !== "1" },
+        );
+        await this.#host.writeJson(rpcEnvelope(request, reply));
+      });
+      return true;
+    }
     if (
       request.method === HARNESS_PREFERENCES_GET_METHOD ||
       request.method === HARNESS_PREFERENCES_PATCH_METHOD
     ) {
-      try {
-        const result =
-          request.method === HARNESS_PREFERENCES_GET_METHOD
-            ? await this.#host.preferences.get(
-                harnessPreferenceGetSchema.parse(request.params ?? {}).scope,
-              )
-            : await this.#host.preferences.patch(
-                harnessPreferencePatchSchema.parse(request.params ?? {}),
-              );
-        this.#host.applyHarnessPreferences(result);
-        await this.#host.writeJson(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
-      } catch (error) {
-        await this.#host.writeJson(
-          rpcError(
-            request,
-            error instanceof HarnessPreferenceConflict ? -32091 : -32602,
-            errorMessage(error),
-          ),
-        );
-      }
+      this.#host.dispatchReply(request, async () => {
+        try {
+          const migrateModels = storedPreferenceModelMigration({
+            adapters: this.#host.externalAdapters,
+            loadAdapters: () => this.#host.waitForPlugins(),
+            inspectCodex: () => this.#host.inspectCodexModels(),
+          });
+          const result =
+            request.method === HARNESS_PREFERENCES_GET_METHOD
+              ? await this.#host.preferences.get(
+                  harnessPreferenceGetSchema.parse(request.params ?? {}).scope,
+                  migrateModels,
+                )
+              : await this.#host.preferences.patch(
+                  harnessPreferencePatchSchema.parse(request.params ?? {}),
+                  migrateModels,
+                );
+          this.#host.applyHarnessPreferences(result);
+          await this.#host.writeJson(
+            rpcEnvelope(request, { result: jsonValueSchema.parse(result) }),
+          );
+        } catch (error) {
+          await this.#host.writeJson(
+            rpcError(
+              request,
+              error instanceof HarnessPreferenceConflict ? -32091 : -32602,
+              errorMessage(error),
+            ),
+          );
+        }
+      });
       return true;
     }
     if (request.method === HARNESS_DISPLAY_CAPABILITIES_METHOD) {
@@ -215,7 +346,9 @@ export class DesktopControlRequests {
             operations: [{ kind: "idleRelease", value: parsed.data }],
           });
           this.#host.applyHarnessPreferences(saved);
-          await this.#host.writeJson(rpcEnvelope(request, { result: parsed.data }));
+          await this.#host.writeJson(
+            rpcEnvelope(request, { result: jsonValueSchema.parse(parsed.data) }),
+          );
         } catch (error) {
           await this.#host.writeJson(rpcError(request, -32000, errorMessage(error)));
         }
@@ -225,13 +358,46 @@ export class DesktopControlRequests {
     if (
       request.method === "codexhost/update/check" ||
       request.method === "codexhost/update/start" ||
-      request.method === "codexhost/update/status"
+      request.method === "codexhost/update/status" ||
+      request.method === "codexhost/update/macos-signing/status" ||
+      request.method === "codexhost/update/macos-signing/setup" ||
+      request.method === "codexhost/update/macos-signing/remove"
     ) {
       this.#host.dispatchReply(request, () => this.#host.handleUpdateRequest(request));
       return true;
     }
+    if (
+      method === RELEASE_ANNOUNCEMENT_GET_METHOD ||
+      method === RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD
+    ) {
+      this.#host.dispatchReply(request, async () => {
+        await this.#host.writeJson(
+          await handleReleaseAnnouncementRequest(this.#host.releaseAnnouncement, request),
+        );
+      });
+      return true;
+    }
+    if (method === PRODUCT_TELEMETRY_GET_METHOD || method === PRODUCT_TELEMETRY_SET_METHOD) {
+      this.#host.dispatchReply(request, async () => {
+        await this.#host.writeJson(
+          await handleProductTelemetryRequest(this.#host.productTelemetry, request),
+        );
+      });
+      return true;
+    }
     if (request.method === WEB_OPEN_METHOD) {
       this.#host.dispatchReply(request, () => this.#host.handleWebOpen(request));
+      return true;
+    }
+    if (request.method === WEB_CONNECT_DEVICES_METHOD) {
+      this.#host.dispatchReply(request, async () => {
+        const reply = await handleWebConnectDevicesRequest(request.params, this.#host.environment);
+        await this.#host.writeJson(rpcEnvelope(request, reply));
+      });
+      return true;
+    }
+    if (request.method === DESKTOP_SHELL_OPEN_METHOD) {
+      this.#host.dispatchReply(request, () => this.#host.handleDesktopShellOpen(request));
       return true;
     }
     if (request.method === CONSOLE_OPEN_METHOD) {
@@ -342,6 +508,67 @@ export class DesktopControlRequests {
     }
     if (request.method === "codexhost/harness/inspect") {
       this.#host.dispatchReply(request, () => this.#host.inspectHarness(request));
+      return true;
+    }
+    if (request.method === CODEX_STATUS_METHOD) {
+      this.#host.dispatchReply(request, async () => {
+        if (!this.#host.codexEngine) {
+          await this.#host.writeJson(
+            rpcError(request, -32078, "Codex status is unavailable on this Host"),
+          );
+          return;
+        }
+        try {
+          const result = await this.#host.codexEngine.status(request.params);
+          await this.#host.writeJson(
+            rpcEnvelope(request, { result: jsonValueSchema.parse(result) }),
+          );
+        } catch (error) {
+          await this.#host.writeJson(
+            rpcError(
+              request,
+              error instanceof CodexEngineError ? error.code : -32077,
+              error instanceof CodexEngineError ? error.message : "Codex status check failed",
+            ),
+          );
+        }
+      });
+      return true;
+    }
+    if (
+      request.method === CODEX_INSTALLATION_METHOD ||
+      request.method === CODEX_INSTALLATION_START_METHOD ||
+      request.method === CODEX_INSTALLATION_STATUS_METHOD
+    ) {
+      this.#host.dispatchReply(request, async () => {
+        if (!this.#host.codexEngine) {
+          await this.#host.writeJson(
+            rpcError(request, -32078, "Codex version management is unavailable on this Host"),
+          );
+          return;
+        }
+        try {
+          const result =
+            request.method === CODEX_INSTALLATION_START_METHOD
+              ? this.#codexInstallationTasks.start(request.params, this.#host.codexEngine)
+              : request.method === CODEX_INSTALLATION_STATUS_METHOD
+                ? this.#codexInstallationTasks.status(request.params)
+                : await this.#host.codexEngine.installation(request.params);
+          await this.#host.writeJson(
+            rpcEnvelope(request, { result: jsonValueSchema.parse(result) }),
+          );
+        } catch (error) {
+          await this.#host.writeJson(
+            rpcError(
+              request,
+              error instanceof CodexEngineError ? error.code : -32077,
+              error instanceof CodexEngineError
+                ? error.message
+                : "Codex installation management failed",
+            ),
+          );
+        }
+      });
       return true;
     }
     if (

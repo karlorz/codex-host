@@ -1,5 +1,8 @@
 import { routeDelegationRequest } from "./delegation-control-server.js";
 import {
+  DEFAULT_LIST_LIMIT,
+  DEFAULT_LIST_SORT,
+  DEFAULT_WAIT_TIMEOUT_MS,
   DEFAULT_WATCH_TIMEOUT_MS,
   DelegationControlError,
   type DelegationControlApi,
@@ -7,7 +10,7 @@ import {
 } from "./delegation-types.js";
 import type { ClientEventLog } from "./external-client-events.js";
 import { canSeeEvent, eventWorkspace } from "./external-client-access.js";
-import { clientOrigin, originClientName } from "./external-client-origin.js";
+import { clientOrigin, isPeerOrigin, originClientName } from "./external-client-origin.js";
 import type {
   ExternalClientCall,
   ExternalClientRouter,
@@ -15,6 +18,7 @@ import type {
 } from "./external-client-server.js";
 import { bearerToken, type ExternalClientRegistry } from "./external-clients.js";
 import type { HostInventory } from "./host-inventory.js";
+import { GROUP_CLI_LIST, GROUP_CLI_MEMORY_READ, GROUP_CLI_READ } from "./group-cli.js";
 
 const MAX_POLL_MS = 60_000;
 const MAX_EVENTS_PER_READ = 100;
@@ -23,6 +27,11 @@ const HEARTBEAT_MS = 25_000;
 /** A client may name only itself where an identifier stands for the caller. */
 function ownOrigin(client: string, value: unknown, field: string): string {
   if (value === undefined) return clientOrigin(client);
+  if (typeof value === "string" && isPeerOrigin(value))
+    throw new DelegationControlError(
+      "INVALID_ARGUMENT",
+      `${field} may name only the calling client`,
+    );
   const other = typeof value === "string" ? originClientName(value) : undefined;
   if (other !== undefined && other !== client)
     throw new DelegationControlError(
@@ -31,6 +40,27 @@ function ownOrigin(client: string, value: unknown, field: string): string {
     );
   return value as string;
 }
+
+/**
+ * Routes a `read` client may use: they observe Threads, the Host and the client's
+ * own events. Every other route, including any added later, needs `dispatch`.
+ */
+const READ_ROUTES = new Set([
+  "/v1/host/list",
+  "/v1/host/info",
+  "/v1/project/list",
+  "/v1/harness/list",
+  "/v1/harness/inspect",
+  "/v1/thread/read",
+  GROUP_CLI_LIST,
+  GROUP_CLI_READ,
+  GROUP_CLI_MEMORY_READ,
+  "/v1/thread/file",
+  "/v1/thread/wait",
+  "/v1/thread/watches",
+  "/v1/thread/list",
+  "/v1/events/poll",
+]);
 
 /** External watch=true is shorthand for the timeout-based control protocol used by the CLI. */
 function withWatch(body: Record<string, unknown>): Record<string, unknown> {
@@ -53,17 +83,61 @@ function withWatch(body: Record<string, unknown>): Record<string, unknown> {
   return { ...rest, ...(timeout !== undefined ? { watchTimeoutMs: timeout } : {}) };
 }
 
+/**
+ * Fills the optional fields the CLI and MCP tools default on their side, so a
+ * plain HTTP request behaves the same. Only absent fields are filled; a field
+ * the caller sent is left for the Runtime to validate.
+ */
+function withHttpDefaults(route: string, body: Record<string, unknown>): Record<string, unknown> {
+  switch (route) {
+    case "/v1/delegate/start": {
+      // The CLI flag and the documented field are `harness`; the Runtime reads `harnessId`.
+      const { harness, ...rest } = body;
+      if (harness !== undefined && rest.harnessId !== undefined && harness !== rest.harnessId)
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "harness and harnessId must name the same Harness",
+        );
+      const harnessId = rest.harnessId === undefined ? harness : rest.harnessId;
+      if (harnessId === undefined && rest.roleSlug === undefined)
+        throw new DelegationControlError("INVALID_ARGUMENT", "harnessId or roleSlug is required");
+      // A worktree is created before the Runtime resolves the Harness, so a malformed id must not get that far.
+      if (harnessId !== undefined && (typeof harnessId !== "string" || harnessId === ""))
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "harnessId must be a non-empty string",
+        );
+      return { ...rest, ...(harnessId === undefined ? {} : { harnessId }) };
+    }
+    case "/v1/thread/read":
+      return { view: "result", ...body };
+    case "/v1/thread/wait":
+      return { view: "result", timeoutMs: DEFAULT_WAIT_TIMEOUT_MS, ...body };
+    case "/v1/thread/watch":
+      return { timeoutMs: DEFAULT_WATCH_TIMEOUT_MS, ...body };
+    case "/v1/thread/list":
+      return { limit: DEFAULT_LIST_LIMIT, sort: DEFAULT_LIST_SORT, ...body };
+    default:
+      return body;
+  }
+}
+
 /** Applies the caller's identity: work and watches without a parent or target belong to the client. */
 function forClient(
   client: string,
   route: string,
-  body: Record<string, unknown>,
+  rawBody: Record<string, unknown>,
 ): Record<string, unknown> {
+  // Never trust a callerThreadId supplied by an external HTTP/MCP client; identity comes from client auth.
+  const { callerThreadId, ...withoutCaller } = rawBody;
+  void callerThreadId;
+  let body = withHttpDefaults(route, withoutCaller);
   if (route === "/v1/delegate/start" || route === "/v1/thread/send") body = withWatch(body);
   if (route === "/v1/delegate/start")
     return { ...body, parentThreadId: ownOrigin(client, body.parentThreadId, "parentThreadId") };
   if (
     route === "/v1/thread/watch" ||
+    route === "/v1/thread/unwatch" ||
     (route === "/v1/thread/send" && body.watchTimeoutMs !== undefined)
   )
     return { ...body, notifyThreadId: ownOrigin(client, body.notifyThreadId, "notifyThreadId") };
@@ -108,14 +182,23 @@ export function externalClientRouter(handlers: {
   watchApi?: DelegationWatchApi;
   events?: ClientEventLog;
   inventory?: HostInventory;
+  environment?: NodeJS.ProcessEnv;
 }): ExternalClientRouter {
   return async (call, route, body) => {
+    if (call.scope !== "dispatch" && !READ_ROUTES.has(route))
+      throw new DelegationControlError(
+        "FORBIDDEN",
+        `Client '${call.client}' has read scope and cannot use ${route}`,
+      );
     if (route === "/v1/events/poll") {
       if (!handlers.events)
         throw new DelegationControlError("INVALID_ARGUMENT", "This Runtime keeps no client events");
       return pollEvents(handlers.events, call.client, body);
     }
-    return routeDelegationRequest(handlers, route, forClient(call.client, route, body));
+    return routeDelegationRequest(handlers, route, forClient(call.client, route, body), {
+      kind: "external-client",
+      client: call.client,
+    });
   };
 }
 
@@ -152,7 +235,7 @@ export function externalClientEventStream(
     });
     call.response.write(": connected\n\n");
     stream: while (!closed.signal.aborted) {
-      if ((await clients.authenticate(token)) !== call.client) break;
+      if ((await clients.authenticate(token))?.name !== call.client) break;
       let page;
       try {
         page = await events.read(call.client, cursor, MAX_EVENTS_PER_READ);
@@ -170,7 +253,7 @@ export function externalClientEventStream(
       let lastHidden = false;
       for (const event of page.events) {
         const workspace = await eventWorkspace(event, workspaceOf);
-        if ((await clients.authenticate(token)) !== call.client) break stream;
+        if ((await clients.authenticate(token))?.name !== call.client) break stream;
         const current = await clients.record(call.client);
         if (!current || closed.signal.aborted) break stream;
         lastHidden = !canSeeEvent(current, workspace);
@@ -182,7 +265,7 @@ export function externalClientEventStream(
       if (page.events.length === MAX_EVENTS_PER_READ) continue;
       await events.waitForEvent(call.client, HEARTBEAT_MS, closed.signal);
       if (closed.signal.aborted) break;
-      if ((await clients.authenticate(token)) !== call.client) break;
+      if ((await clients.authenticate(token))?.name !== call.client) break;
       call.response.write(": ping\n\n");
     }
     call.response.end();

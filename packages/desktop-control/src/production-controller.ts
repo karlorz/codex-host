@@ -16,6 +16,7 @@ import {
 import {
   createControllerStatusPublisher,
   createRendererStatusReporter,
+  defaultControllerStatusPath,
   type DesktopControllerStatusDocument,
 } from "./controller-status.js";
 import {
@@ -35,6 +36,7 @@ import {
 } from "./renderer-injection-skip.js";
 import { connectControllerVoiceHost, type ControllerVoiceHost } from "./controller-voice-host.js";
 import type { RendererVoiceHostOwner } from "./renderer-voice-host-binding.js";
+import { RendererDesktopExtensions } from "./renderer-desktop-extensions.js";
 
 export interface DesktopControllerOptions {
   rendererCdpEndpoint: string;
@@ -63,6 +65,7 @@ export interface DesktopControllerDependencies {
     signal?: AbortSignal;
     voiceHost?: RendererVoiceHostOwner;
     waitForDocumentLoad?: boolean;
+    desktopExtensions?: RendererDesktopExtensions;
   }): Promise<RendererCdpControlSession>;
   startAttachmentServer(
     options: StartControllerAttachmentServerOptions,
@@ -87,8 +90,26 @@ const REMOTE_CONNECTION_RECOVERY_INTERVAL_MS = 5_000;
 // A shared Host can publish its descriptor after the Controller's startup attempts.
 const VOICE_HOST_RETRY_INITIAL_MS = 1_000;
 const VOICE_HOST_RETRY_MAX_MS = 30_000;
+const REMOTE_CONNECTION_STEADY_INTERVAL_MS = 60_000;
 // Below `npm stop`'s 10s exit bound, so a stuck Renderer evaluation cannot hold the controller.
 const SHUTDOWN_OPERATION_WAIT_MS = 3_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isRemoteConnectionsSteady(reply: unknown): boolean {
+  if (!isRecord(reply) || !Array.isArray(reply.result)) return false;
+  return reply.result.every((item) => {
+    if (!isRecord(item)) return false;
+    if (item.state === "connected") return true;
+    if (item.state !== "disconnected") return false;
+    if (item.autoConnect === false) return true;
+    const discovered =
+      typeof item.hostId === "string" && item.hostId.startsWith("remote-ssh-discovered:");
+    return discovered && item.autoConnect !== true;
+  });
+}
 
 async function settleWithin(promise: Promise<unknown>, milliseconds: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
@@ -140,7 +161,7 @@ const defaultDependencies: DesktopControllerDependencies = {
   },
   publishStatus: createControllerStatusPublisher(),
   sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
-  monitorIntervalMs: 500,
+  monitorIntervalMs: 2_000,
 };
 
 function rendererCdpEndpoint(value: string): string {
@@ -272,12 +293,25 @@ export async function runDesktopController(
   options: DesktopControllerOptions,
   signal: AbortSignal,
   dependencies: DesktopControllerDependencies = defaultDependencies,
+  lifecycle?: StartControllerAttachmentServerOptions["lifecycle"],
 ): Promise<void> {
   const now = dependencies.now ?? Date.now;
+  const desktopExtensions =
+    dependencies === defaultDependencies
+      ? new RendererDesktopExtensions(
+          path.dirname(path.dirname(defaultControllerStatusPath())),
+          (error) => {
+            process.stderr.write(`codexhost Desktop extensions: ${String(error)}\n`);
+          },
+        )
+      : undefined;
   let session: RendererCdpControlSession | undefined;
   let voiceHost: ControllerVoiceHost | undefined;
   let nextVoiceHostAt = 0;
   let voiceHostDelayMs = VOICE_HOST_RETRY_INITIAL_MS;
+  let sessionInvalidated = false;
+  let wakeMonitor: (() => void) | undefined;
+  let unsubscribeSessionInvalidate: (() => void) | undefined;
   let nextRecoveryAt = 0;
   let recoveryDelayMs = RECOVERY_RETRY_INITIAL_MS;
   const overlayDir = path.dirname(options.rendererPath);
@@ -380,6 +414,7 @@ export async function runDesktopController(
         timeoutMs: PRODUCTION_INSTALL_TIMEOUT_MS,
         signal,
         ...(waitForDocumentLoad ? { waitForDocumentLoad } : {}),
+        ...(desktopExtensions ? { desktopExtensions } : {}),
       },
       dependencies,
     );
@@ -461,14 +496,33 @@ export async function runDesktopController(
           );
         return undefined;
       })
+      .then((reply) => {
+        if (!signal.aborted && session === current && isRemoteConnectionsSteady(reply)) {
+          nextRemoteRecoveryAt = now() + REMOTE_CONNECTION_STEADY_INTERVAL_MS;
+        }
+      })
       .catch(() => undefined)
       .finally(() => {
         remoteRecovery = undefined;
       });
   };
-  // A shutdown release and a late recovery can both reach one Session object; release it once.
   const releasedSessions = new WeakSet<RendererCdpControlSession>();
+  const setSession = (next: RendererCdpControlSession | undefined): void => {
+    unsubscribeSessionInvalidate?.();
+    unsubscribeSessionInvalidate = undefined;
+    session = next;
+    nextRemoteRecoveryAt = 0;
+    if (next?.onInvalidate) {
+      unsubscribeSessionInvalidate = next.onInvalidate(() => {
+        sessionInvalidated = true;
+        wakeMonitor?.();
+      });
+    }
+  };
   const resetSession = (): void => {
+    unsubscribeSessionInvalidate?.();
+    unsubscribeSessionInvalidate = undefined;
+    sessionInvalidated = false;
     if (session && !releasedSessions.has(session)) {
       releasedSessions.add(session);
       session.close();
@@ -484,9 +538,27 @@ export async function runDesktopController(
   };
   const ensureSession = async (): Promise<RendererCdpControlSession> => {
     if (skipReason) throw new Error(skipReason);
-    if (!session) session = await createSession();
-    else await session.ensureInstalled();
+    if (!session) {
+      const created = await createSession();
+      setSession(created);
+      return created;
+    }
+    await session.ensureInstalled();
     return session;
+  };
+  /** Waits one monitor interval, or less when the Renderer Session is invalidated. */
+  const waitForMonitorCycle = async (): Promise<void> => {
+    if (!sessionInvalidated) {
+      const woken = new Promise<void>((resolve) => {
+        wakeMonitor = resolve;
+      });
+      try {
+        await Promise.race([dependencies.sleep(dependencies.monitorIntervalMs), woken]);
+      } finally {
+        wakeMonitor = undefined;
+      }
+    }
+    sessionInvalidated = false;
   };
   const recoverSession = async (): Promise<RendererCdpControlSession> => {
     if (skipReason) throw new Error(skipReason);
@@ -510,6 +582,7 @@ export async function runDesktopController(
       port: options.attachmentPort,
       nonce: options.attachmentNonce,
       ...(options.requestStop ? { stop: options.requestStop } : {}),
+      ...(lifecycle ? { lifecycle } : {}),
       remoteConnections: async (request) => {
         // Serialize session recovery, not the native request: the renderer can await Host
         // responses while other settings reads run. Never retry a submitted mutation.
@@ -550,22 +623,22 @@ export async function runDesktopController(
     await useSession(async () => {
       if (session || skipReason) return;
       try {
-        session = await createSession();
+        const created = await createSession();
+        setSession(created);
         if (signal.aborted) {
-          // Shutdown began while installing: release instead of reporting an install.
           resetSession();
           return;
         }
         recordRecoverySuccess();
-        restoreRemoteConnections(session);
+        restoreRemoteConnections(created);
       } catch (error) {
         startupTrace("initial Renderer Session unavailable", error);
-        session = undefined;
+        setSession(undefined);
         recordRecoveryFailure(error);
       }
     });
     while (!signal.aborted) {
-      await dependencies.sleep(dependencies.monitorIntervalMs);
+      await waitForMonitorCycle();
       if (signal.aborted) continue;
       await useSession(async () => {
         if (!session && now() < nextRecoveryAt) return;
@@ -580,6 +653,7 @@ export async function runDesktopController(
     }
   } finally {
     signal.removeEventListener("abort", releaseOwnedResources);
+    desktopExtensions?.close();
     await attachmentServer?.close();
     // Closing the session below releases an evaluation still waiting on the Renderer.
     await settleWithin(operation, SHUTDOWN_OPERATION_WAIT_MS);

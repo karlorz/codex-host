@@ -1,9 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
-import type { HostCommand } from "@codexhost/harness-adapter";
+import type {
+  HarnessResult,
+  HostCommand,
+  TurnStartAccepted,
+  TurnStartCommand,
+} from "@codexhost/harness-adapter";
+import { FakeHarnessAdapter, FakeHarnessSession } from "@codexhost/harness-adapter/testing";
 import type { JsonObject } from "@codexhost/protocol-core";
+import { harnessIdSchema } from "@codexhost/shared-contracts";
 
 import {
   JsonLineCollector,
+  closeFixture,
   createFixture,
   method,
   messageParams,
@@ -18,7 +26,173 @@ import {
 const text = (value: string) => [{ type: "text", text: value }];
 const queuedText = (value: string) => [{ type: "text", text: value, text_elements: [] }];
 
+/** Restarts the Host over a persisted Pi Thread whose Session is not loaded. */
+async function restartWithUnloadedPiThread() {
+  const first = createFixture();
+  const threadId = await startPiThread(first);
+  await closeFixture(first);
+  const adapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+  adapter.readSnapshot = vi.fn(async () => ({ ok: true as const, value: { turns: [] } }));
+  const open = vi.spyOn(adapter, "open");
+  const fixture = createFixture({
+    externalAdapters: new Map([["pi", adapter]]),
+    mappingStoreDirectory: first.mappingStoreDirectory,
+  });
+  return { fixture, threadId, adapter, open };
+}
+
 describe("External Thread follow-up queue", () => {
+  it("automatically starts Web input admitted to an empty idle queue", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Fake Session was not opened");
+      const execute = vi.spyOn(session, "execute");
+      const added = await fixture.host.handleClientRequest("thread/queue/add", {
+        threadId,
+        input: text("new follow-up"),
+        clientUserMessageId: "new-message",
+        codexhostQueueStartIfEmpty: true,
+      });
+      expect(added).toHaveProperty("result.queuedSubmission.clientUserMessageId", "new-message");
+      await vi.waitFor(() =>
+        expect(execute).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ type: "turn.start", input: text("new follow-up") }),
+        ),
+      );
+      await vi.waitFor(async () =>
+        expect((await fixture.host.clientSnapshot(threadId)).queue?.items).toEqual([]),
+      );
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it.each(["accepts", "rejects"] as const)(
+    "rejects a concurrent Desktop delete while the Harness %s a queued start",
+    async (outcome) => {
+      const fixture = createFixture();
+      const admission = Promise.withResolvers<undefined>();
+      const starting = Promise.withResolvers<undefined>();
+      try {
+        const threadId = await startPiThread(fixture);
+        await expect(
+          fixture.host.handleClientRequest("thread/read", { threadId, includeTurns: false }),
+        ).resolves.toHaveProperty("result.thread.codexhostSupportsStrictSteer", true);
+        const session = fixture.adapter.sessions[0];
+        if (!session) throw new Error("Fake Session was not opened");
+        if (outcome === "rejects")
+          session.rejectNextTurn({
+            code: "internalError",
+            message: "Harness declined the queued Turn",
+            retryable: false,
+          });
+        const turnStarter: {
+          execute(command: TurnStartCommand): Promise<HarnessResult<TurnStartAccepted>>;
+        } = session;
+        const execute = turnStarter.execute.bind(session);
+        const spy = vi.spyOn(turnStarter, "execute").mockImplementation(async (command) => {
+          starting.resolve(undefined);
+          await admission.promise;
+          return execute(command);
+        });
+        await fixture.host.handleClientRequest("thread/queue/add", {
+          threadId,
+          input: text("selected message"),
+          clientUserMessageId: "selected",
+          codexhostQueueStartIfEmpty: true,
+        });
+        await starting.promise;
+        await fixture.host.handleClientRequest("thread/queue/add", {
+          threadId,
+          input: text("later message"),
+          clientUserMessageId: "later",
+        });
+        const pending = (await fixture.host.clientSnapshot(threadId)).queue?.items;
+        expect(pending?.map((item) => item.clientUserMessageId)).toEqual(["selected", "later"]);
+        const selected = pending?.[0];
+        if (!selected) throw new Error("Claimed message should remain visible during admission");
+        writeRequest(fixture.desktopInput, {
+          id: 21,
+          method: "thread/queue/delete",
+          params: { threadId, queuedSubmissionId: selected.id },
+        });
+        await expect(
+          fixture.collector.waitFor((message) => requestId(message, 21)),
+        ).resolves.toMatchObject({
+          error: { code: -32072, message: "Queued message is already starting" },
+        });
+        admission.resolve(undefined);
+        await vi.waitFor(async () => {
+          const queue = (await fixture.host.clientSnapshot(threadId)).queue;
+          expect(queue?.items.map((item) => item.clientUserMessageId)).toEqual(
+            outcome === "accepts" ? ["later"] : ["selected", "later"],
+          );
+          if (outcome === "rejects") expect(queue?.pausedReason).toBe("failed");
+        });
+        expect(spy).toHaveBeenCalledTimes(1);
+        await expect(
+          fixture.host.handleClientRequest("thread/queue/delete", {
+            threadId,
+            queuedSubmissionId: selected.id,
+          }),
+        ).resolves.toHaveProperty("result.deleted", outcome === "rejects");
+      } finally {
+        admission.resolve(undefined);
+        await stopFixture(fixture);
+      }
+    },
+  );
+
+  it("honors the current External Thread queue order for automatic starts and allows manual selection", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Fake Session was not opened");
+      const execute = vi.spyOn(session, "execute");
+      const first = await fixture.host.handleClientRequest("thread/queue/add", {
+        threadId,
+        input: text("earlier follow-up"),
+        clientUserMessageId: "earlier-message",
+      });
+      expect(first).toHaveProperty(
+        "result.queuedSubmission.clientUserMessageId",
+        "earlier-message",
+      );
+      const added = await fixture.host.handleClientRequest("thread/queue/add", {
+        threadId,
+        input: text("later follow-up"),
+        clientUserMessageId: "later-message",
+        codexhostQueueStartIfEmpty: true,
+      });
+      const queue = (await fixture.host.clientSnapshot(threadId)).queue;
+      expect(queue?.items.map((item) => item.clientUserMessageId)).toEqual([
+        "earlier-message",
+        "later-message",
+      ]);
+      expect(execute).not.toHaveBeenCalled();
+      const laterItem = queue?.items[1];
+      if (!laterItem) throw new Error("Later submission was not queued");
+      expect(added).toHaveProperty("result.queuedSubmission.id", laterItem.id);
+      await expect(
+        fixture.host.handleClientRequest("thread/queue/start", {
+          threadId,
+          queuedSubmissionId: laterItem.id,
+        }),
+      ).resolves.toHaveProperty("result.turn.id");
+      expect(execute).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ type: "turn.start", input: text("later follow-up") }),
+      );
+      expect((await fixture.host.clientSnapshot(threadId)).queue?.items).toMatchObject([
+        { clientUserMessageId: "earlier-message" },
+      ]);
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
   it("keeps Desktop queue requests on the Host and starts the next follow-up after a completed Turn", async () => {
     const fixture = createFixture();
     const official = new JsonLineCollector(fixture.official.stdin);
@@ -674,6 +848,306 @@ describe("External Thread follow-up queue", () => {
         fixture.collector.waitFor((message) => requestId(message, 13)),
       ).resolves.toMatchObject({ error: { code: -32072 } });
     } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("pauses the queue when turn.start returns sessionBusy without an autonomous Turn occupying the Thread", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const runningTurnId = await startPiTurn(fixture, threadId);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Fake Session was not opened");
+      const execute = vi.spyOn(session, "execute");
+      writeRequest(fixture.desktopInput, {
+        id: 10,
+        method: "thread/queue/add",
+        params: { threadId, input: text("blocked busy"), clientUserMessageId: "busy-1" },
+      });
+      await fixture.collector.waitFor((message) => requestId(message, 10));
+      session.rejectNextTurn({
+        code: "sessionBusy",
+        message: "Harness is busy without an autonomous Turn",
+        retryable: true,
+      });
+      session.succeedTurn();
+      await fixture.collector.waitFor((message) =>
+        turnEvent(message, "turn/completed", runningTurnId),
+      );
+      await vi.waitFor(async () =>
+        expect((await fixture.host.clientSnapshot(threadId)).queue).toMatchObject({
+          pausedReason: "failed",
+          items: [{ clientUserMessageId: "busy-1" }],
+        }),
+      );
+      expect(
+        execute.mock.calls.filter(
+          ([command]) => (command as { type: string }).type === "turn.start",
+        ),
+      ).toHaveLength(1);
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("does not leave a Thread permanently busy when outputs end before turn.start resolves ok", async () => {
+    const fixture = createFixture();
+    try {
+      const threadId = await startPiThread(fixture);
+      const firstTurnId = await startPiTurn(fixture, threadId);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Fake Session was not opened");
+      session.succeedTurn();
+      await fixture.collector.waitFor((message) =>
+        turnEvent(message, "turn/completed", firstTurnId),
+      );
+      const releaseStart = Promise.withResolvers<HarnessResult<TurnStartAccepted>>();
+      const entered = Promise.withResolvers<undefined>();
+      vi.spyOn(
+        session as unknown as {
+          execute(command: HostCommand): Promise<HarnessResult<unknown>>;
+        },
+        "execute",
+      ).mockImplementationOnce((command) => {
+        if (command.type === "turn.start") {
+          entered.resolve(undefined);
+          return releaseStart.promise;
+        }
+        return Promise.resolve({
+          ok: false,
+          error: { code: "unsupported", message: "unexpected", retryable: false },
+        });
+      });
+
+      writeRequest(fixture.desktopInput, {
+        id: 30,
+        method: "turn/start",
+        params: { threadId, input: text("race with eof") },
+      });
+      await entered.promise;
+      await session.close();
+      releaseStart.resolve({
+        ok: true,
+        value: { turnId: "ignored" as TurnStartCommand["turnId"] },
+      });
+
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 30)),
+      ).resolves.toMatchObject({ error: { code: -32073 } });
+
+      // Thread must recover on a fresh Session rather than staying stuck as busy.
+      const replacement = new FakeHarnessSession(
+        fixture.adapter.harnessId,
+        fixture.adapter.catalog,
+        session.state.effectiveModel,
+        session.initialState.nativeRef,
+        session.persistedSnapshot(),
+      );
+      vi.spyOn(fixture.adapter, "open").mockResolvedValueOnce({ ok: true, value: replacement });
+      writeRequest(fixture.desktopInput, {
+        id: 31,
+        method: "turn/start",
+        params: { threadId, input: text("after eof recovery") },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 31)),
+      ).resolves.toMatchObject({ result: { turn: { status: "inProgress" } } });
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("rejects send-now with -32072 without pausing the queue while a Turn is still being admitted", async () => {
+    const fixture = createFixture();
+    const release = Promise.withResolvers<undefined>();
+    try {
+      const threadId = await startPiThread(fixture);
+      const firstTurnId = await startPiTurn(fixture, threadId);
+      const session = fixture.adapter.sessions[0];
+      if (!session) throw new Error("Fake Session was not opened");
+      session.succeedTurn();
+      await fixture.collector.waitFor((message) =>
+        turnEvent(message, "turn/completed", firstTurnId),
+      );
+
+      const executable = session as unknown as {
+        execute(command: HostCommand): Promise<HarnessResult<unknown>>;
+      };
+      const originalExecute = executable.execute.bind(session);
+      const entered = Promise.withResolvers<undefined>();
+      vi.spyOn(executable, "execute").mockImplementationOnce(async (command) => {
+        if (command.type === "turn.start") {
+          entered.resolve(undefined);
+          await release.promise;
+        }
+        return originalExecute(command);
+      });
+
+      writeRequest(fixture.desktopInput, {
+        id: 40,
+        method: "turn/start",
+        params: { threadId, input: text("admitting foreground") },
+      });
+      await entered.promise;
+
+      writeRequest(fixture.desktopInput, {
+        id: 41,
+        method: "thread/queue/add",
+        params: { threadId, input: text("queued while admitting"), clientUserMessageId: "q-admit" },
+      });
+      const added = await fixture.collector.waitFor((message) => requestId(message, 41));
+      const item = (added.result as { queuedSubmission: { id: string } }).queuedSubmission;
+
+      const sendNow = await fixture.host.handleClientRequest("codexhost/thread/queue/send-now", {
+        threadId,
+        itemId: item.id,
+      });
+      expect(sendNow).toMatchObject({ error: { code: -32072 } });
+      expect((await fixture.host.clientSnapshot(threadId)).queue).toMatchObject({
+        pausedReason: null,
+        items: [{ id: item.id, clientUserMessageId: "q-admit" }],
+      });
+
+      release.resolve(undefined);
+      const started = await fixture.collector.waitFor((message) => requestId(message, 40));
+      const admittingTurnId = ((started.result as JsonObject).turn as JsonObject).id as string;
+      await fixture.collector.waitFor((message) =>
+        turnEvent(message, "turn/started", admittingTurnId),
+      );
+      session.succeedTurn();
+      await fixture.collector.waitFor((message) =>
+        turnEvent(message, "turn/completed", admittingTurnId),
+      );
+
+      // Because the queue was not paused as failed, the queued follow-up advances automatically.
+      const followUpStarted = await fixture.collector.waitFor(
+        (message) =>
+          method(message, "turn/started") &&
+          ![firstTurnId, admittingTurnId].includes(
+            (messageParams(message).turn as JsonObject).id as string,
+          ),
+      );
+      expect(followUpStarted).toBeTruthy();
+      session.succeedTurn();
+      await vi.waitFor(async () =>
+        expect((await fixture.host.clientSnapshot(threadId)).queue).toMatchObject({
+          pausedReason: null,
+          items: [],
+        }),
+      );
+    } finally {
+      release.resolve(undefined);
+      await stopFixture(fixture);
+    }
+  });
+
+  it("lists an unloaded Thread's empty queue and reads it without opening a Session", async () => {
+    const { fixture, threadId, open } = await restartWithUnloadedPiThread();
+    try {
+      // Desktop lists the queue before reading when it switches to a cold external Thread.
+      writeRequest(fixture.desktopInput, {
+        id: 100,
+        method: "thread/queue/list",
+        params: { threadId },
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 101,
+        method: "thread/read",
+        params: { threadId, includeTurns: true },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 100)),
+      ).resolves.toMatchObject({ result: { data: [], nextCursor: null } });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 101)),
+      ).resolves.toMatchObject({ result: { thread: { id: threadId } } });
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("keeps unloaded Thread reads behind earlier writes from the same connection", async () => {
+    const { fixture, threadId } = await restartWithUnloadedPiThread();
+    const official = new JsonLineCollector(fixture.official.stdin);
+    try {
+      writeRequest(fixture.desktopInput, {
+        id: 100,
+        method: "thread/name/set",
+        params: { threadId, name: "Renamed while cold" },
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 101,
+        method: "thread/read",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 101)),
+      ).resolves.toMatchObject({
+        result: { thread: { id: threadId, name: "Renamed while cold" } },
+      });
+
+      writeRequest(fixture.desktopInput, {
+        id: 102,
+        method: "thread/delete",
+        params: { threadId },
+      });
+      writeRequest(fixture.desktopInput, {
+        id: 103,
+        method: "thread/queue/list",
+        params: { threadId },
+      });
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 102)),
+      ).resolves.toHaveProperty("result");
+      // The deleted Thread is no longer external, so its queue is not answered as empty.
+      await official.waitFor((message) => requestId(message, 103));
+      expect(fixture.collector.messages.some((message) => requestId(message, 103))).toBe(false);
+    } finally {
+      await stopFixture(fixture);
+    }
+  });
+
+  it("keeps an unloaded Thread's queue list behind an earlier queue add", async () => {
+    const { fixture, threadId, adapter, open } = await restartWithUnloadedPiThread();
+    const openGate = Promise.withResolvers<undefined>();
+    const openEntered = Promise.withResolvers<undefined>();
+    open.mockImplementation(async (input) => {
+      openEntered.resolve(undefined);
+      await openGate.promise;
+      if (input.kind !== "resume") throw new Error(`Unexpected ${input.kind} open`);
+      const restored = new FakeHarnessSession(
+        adapter.harnessId,
+        adapter.catalog,
+        undefined,
+        input.nativeRef,
+      );
+      adapter.sessions.push(restored);
+      return { ok: true, value: restored };
+    });
+    try {
+      writeRequest(fixture.desktopInput, {
+        id: 100,
+        method: "thread/queue/add",
+        params: { threadId, input: text("queued while cold") },
+      });
+      await openEntered.promise;
+      writeRequest(fixture.desktopInput, {
+        id: 101,
+        method: "thread/queue/list",
+        params: { threadId },
+      });
+      openGate.resolve(undefined);
+      await expect(
+        fixture.collector.waitFor((message) => requestId(message, 101)),
+      ).resolves.toMatchObject({ result: { data: [expect.anything()] } });
+      await fixture.collector.waitFor((message) => requestId(message, 100));
+      expect(
+        fixture.collector.messages.findIndex((message) => requestId(message, 100)),
+      ).toBeLessThan(fixture.collector.messages.findIndex((message) => requestId(message, 101)));
+    } finally {
+      openGate.resolve(undefined);
       await stopFixture(fixture);
     }
   });

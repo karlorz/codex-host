@@ -10,7 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 
 import type { AccessTokenStore } from "./access-tokens.ts";
-import { signInDocument, type SignInNotice } from "./auth-page.ts";
+import { remotePairingHint, signInDocument, type SignInNotice } from "./auth-page.ts";
 import { isLocalConnection, type RequestTrust } from "./request-trust.ts";
 
 const cookieName = (secure: boolean): string =>
@@ -184,9 +184,15 @@ export class AccessAuth {
     if (presented?.source === "cookie")
       response.setHeader("set-cookie", this.cookie(request, "", 0));
     if (pathname.startsWith("/api/") || pathname.startsWith("/plugins/")) {
+      const hint =
+        status === 401 && presented !== undefined ? remotePairingHint(request) : undefined;
+      const reason = status === 429 ? "too many attempts" : "authentication required";
       response
-        .writeHead(status, { "content-type": "text/plain", "cache-control": "no-store" })
-        .end(status === 429 ? "too many attempts" : "authentication required");
+        .writeHead(status, {
+          "content-type": hint ? "text/plain; charset=utf-8" : "text/plain",
+          "cache-control": "no-store",
+        })
+        .end(hint ? `${reason}\n${hint}` : reason);
     } else {
       const notice = status === 429 ? "limited" : presented === undefined ? undefined : "expired";
       this.signInPage(request, response, status, notice);
@@ -196,23 +202,24 @@ export class AccessAuth {
 
   /**
    * Authenticate a WebSocket upgrade and tie the socket to its credential.
-   * @returns whether the upgrade may proceed; otherwise the socket has been answered and closed.
+   * @returns the credential; otherwise the socket has been answered and closed.
+   * A signaling upgrade tracks its session instead, so revocation stops direct writes first.
    */
-  admitUpgrade(request: IncomingMessage, socket: Duplex): boolean {
+  admitUpgrade(request: IncomingMessage, socket: Duplex, trackSocket = true): string | undefined {
     const presented = presentedToken(request, this.trust.secure(request));
     const credential =
       presented === undefined ? undefined : this.credentialFor(presented.token, request);
     if (credential !== undefined) {
-      this.connections.track(credential, socket);
+      if (trackSocket) this.connections.track(credential, socket);
       this.trust.authenticated(request);
-      return true;
+      return credential;
     }
     const status = presented === undefined ? 401 : this.countFailure(request);
     socket.write(
       `HTTP/1.1 ${status === 429 ? "429 Too Many Requests" : "401 Unauthorized"}\r\nConnection: close\r\n\r\n`,
     );
     socket.destroy();
-    return false;
+    return undefined;
   }
 
   private admit(
@@ -224,7 +231,7 @@ export class AccessAuth {
     this.trust.authenticated(request);
     return {
       credential,
-      local: isLocalConnection(request),
+      local: credential === LOCAL_CREDENTIAL && isLocalConnection(request),
       release: this.connections.track(credential, response),
       ...(source === "cookie" && credential !== LOCAL_CREDENTIAL
         ? {
@@ -326,7 +333,8 @@ export class AccessAuth {
     }
     if (typeof token !== "string" || this.credentialFor(token, request) === undefined) {
       this.countFailure(request);
-      reply(401, { error: { code: "auth/invalid-token" } });
+      const message = remotePairingHint(request);
+      reply(401, { error: { code: "auth/invalid-token", ...(message ? { message } : {}) } });
       return;
     }
     this.trust.authenticated(request);

@@ -1,7 +1,14 @@
 /** Chat-owned Slot declarations and composed component props. */
 import type { ReactNode } from "react";
 import type { MessageId } from "@deepseek-ai/dsh-llm/brand";
-import type { ResponseAnnotation } from "@codexhost/shared-contracts";
+import type {
+  ResponseAnnotation,
+  ThreadHandoffExpectedGroupMember,
+  ThreadHandoffGroupRebindFailure,
+  ThreadHandoffMetadata,
+  ThreadHandoffReboundGroup,
+} from "@codexhost/shared-contracts";
+import type { ModelCatalog } from "@deepseek-ai/dsh-api-remotes/client";
 import type { SessionId, SessionSeq } from "@deepseek-ai/dsh-session/types";
 import type {
   CommandNode,
@@ -138,6 +145,12 @@ export type QuotaNoticeHostProps = PropsRuntime<"shell.overlay"> &
 export interface ChatLinks {
   resolve: MarkdownLinkResolver;
   describe?: (href: string) => { title: string; icon: ReactNode } | undefined;
+  /** Resolve a Thread watch notice target on `hostId` (or `sessionId`'s host when omitted), loading its summary on demand when absent from the list. */
+  watchTarget?: (
+    sessionId: SessionId,
+    threadId: string,
+    hostId?: string,
+  ) => { href: string; sessionUrl: string; open: () => void } | undefined;
 }
 
 /** Optional prose file-mention provider consumed by Chat. */
@@ -217,6 +230,52 @@ export interface SentMessageEditing {
   send(): void;
 }
 
+export interface ChatHandoffInput {
+  readonly atSeq?: number;
+  readonly targetHarnessId: string;
+  readonly targetModel?: string;
+  readonly targetThinkingOptionId?: string;
+  readonly rebindGroupMembers?: boolean;
+  readonly expectedGroupMember?: ThreadHandoffExpectedGroupMember;
+}
+
+export interface ChatHandoffRequest extends ChatHandoffInput {
+  readonly sessionId: string;
+}
+
+export interface ChatHandoffResult {
+  readonly sessionId: string;
+  readonly handoff: ThreadHandoffMetadata;
+  readonly reboundGroups?: readonly ThreadHandoffReboundGroup[];
+  readonly groupRebindFailures?: readonly ThreadHandoffGroupRebindFailure[];
+}
+
+export interface ChatHandoffGroupBinding {
+  readonly roomId: string;
+  readonly roomTitle: string;
+  readonly memberId: string;
+  readonly displayName: string;
+}
+
+export type ChatHandoffGroupBindingsState =
+  | { readonly status: "ready"; readonly bindings: readonly ChatHandoffGroupBinding[] }
+  | { readonly status: "loading" }
+  | { readonly status: "error"; readonly message?: string };
+
+export interface ChatHandoffModalRequest {
+  readonly seq: number;
+  readonly sessionId: SessionId;
+  readonly targetHarnessId?: string;
+  readonly atSeq?: number;
+}
+
+export interface ChatHandoffLauncher {
+  open(
+    sessionId: SessionId,
+    options?: { readonly targetHarnessId?: string; readonly atSeq?: number },
+  ): void;
+}
+
 declare module "@deepseek-ai/cordis" {
   interface Context {
     chatTurnDiffs: {
@@ -225,6 +284,13 @@ declare module "@deepseek-ai/cordis" {
     chatMessageEditing: {
       send(sessionId: string, atSeq: number, text: string): Promise<SentMessageEditReceipt>;
     };
+    chatHandoff: {
+      handoff(request: ChatHandoffRequest): Promise<ChatHandoffResult>;
+      groupMemberships?(sessionId: string): ChatHandoffGroupBindingsState;
+      loadGroupMemberships?(sessionId: string): Promise<readonly ChatHandoffGroupBinding[]>;
+      onHandoffCompleted?(sourceSessionId: string, result: ChatHandoffResult): void;
+    };
+    chatHandoffLauncher: ChatHandoffLauncher;
   }
 }
 declare module "@deepseek-ai/dsh-session-projection/types" {
@@ -242,7 +308,8 @@ export interface ChatNodeOwnerProps {
   openSkill: (name: string) => void;
   openFile: (path: string, options?: OpenFileOptions) => void;
   inspectCall: ((callId: ToolCallId) => void) | undefined;
-  forkAt: (seq: number) => Promise<void>;
+  forkAt?: ((seq: number) => Promise<void>) | undefined;
+  handoffAt?: ((seq: number) => void) | undefined;
   loadTurnDiffs?: ((turn: number, path?: string) => Promise<readonly DiffHunk[]>) | undefined;
   messageEditing?: SentMessageEditing | undefined;
   /**
@@ -316,6 +383,8 @@ export interface ChatViewInjected {
     presentation: ObservableSnapshot<ChatPresentationPolicy>;
     /** Whether the Sidebar Browser is registered. */
     browserAvailable: ObservableSnapshot<boolean>;
+    /** Pending cross-Harness handoff modal open request initiated outside ChatView. */
+    handoffRequest: ObservableSnapshot<ChatHandoffModalRequest | null>;
   };
   keyedHooks: {
     /** Resolve the stable source for one Chat Node key. */
@@ -336,6 +405,7 @@ export interface ChatViewInjected {
   /** Resolve product-specific message links without exposing their protocols to Chat. */
   resolveLink?: MarkdownLinkResolver | undefined;
   openFile: (path: string, options?: OpenFileOptions) => Promise<void>;
+  retryOpen?: (() => void) | undefined;
   loadOlder: () => void;
   /** Jump loader: page history back through seq; resolves when the window covers it. */
   loadThrough: (seq: SessionSeq) => Promise<void>;
@@ -344,7 +414,13 @@ export interface ChatViewInjected {
     save: (position: ChatScrollPosition | null) => void;
     read: () => ChatScrollPosition | null;
   };
-  forkAt: (seq: number) => Promise<void>;
+  forkAt?: ((seq: number) => Promise<void>) | undefined;
+  openSession: (sessionId: string) => void;
+  handoff?: ((input: ChatHandoffInput) => Promise<void>) | undefined;
+  handoffGroupBindings?: (() => ChatHandoffGroupBindingsState) | undefined;
+  loadHandoffGroupBindings?: (() => Promise<readonly ChatHandoffGroupBinding[]>) | undefined;
+  clearHandoffRequest: (seq: number) => void;
+  loadModelCatalog?: (() => Promise<ModelCatalog>) | undefined;
   editMessage?: ((seq: number, text: string) => Promise<SentMessageEditReceipt>) | undefined;
   loadTurnDiffs?: ((turn: number, path?: string) => Promise<readonly DiffHunk[]>) | undefined;
   fileMentions: (owner: TurnTailOwnerProps) => MarkdownFileMentions | undefined;

@@ -47,6 +47,7 @@ import {
   parseQoderCommandInvocation,
 } from "./qoder-slash-commands.js";
 import {
+  catalogModelForRef,
   harnessIdSchema,
   hostInteractionIdSchema,
   hostItemIdSchema,
@@ -75,7 +76,7 @@ import { mapQoderException, mapQoderResultError } from "./qoder-errors.js";
 import { qoderEnvironment } from "./qoder-command.js";
 import { mapQoderSnapshot } from "./qoder-history.js";
 import {
-  decodeQoderModelRef,
+  qoderModelValue,
   QODER_DEFAULT_MODEL_REF,
   qoderAvailableThinkingOptions,
 } from "./qoder-models.js";
@@ -190,7 +191,7 @@ export interface QoderSessionOptions {
   onClosed?: () => void;
 }
 
-/** Upper bound on how long a usage refresh waits for `get_settings` before using the fallback. */
+/** Upper bound on how long a usage refresh waits for `get_settings`. */
 const QODER_SETTINGS_WAIT_MS = 3_000;
 
 export class QoderSession implements HarnessSession {
@@ -218,12 +219,14 @@ export class QoderSession implements HarnessSession {
 
   #commandCatalog: HarnessCommandCatalog = QODER_FALLBACK_COMMAND_CATALOG;
   #state: HarnessSessionState;
+  #preferredThinkingOptionId: HarnessThinkingOptionId | undefined;
   #activeTurn: ActiveTurnState | null = null;
   #closed = false;
   #consumerLoopDone: Promise<void>;
   #configuredContextWindows: Promise<void> | undefined;
-  /** Set when a usage refresh stopped waiting for `get_settings` and used the fallback window. */
+  /** Set when a usage refresh stopped waiting for `get_settings`. */
   #usageRefreshedWithoutSettings = false;
+  #usageModelRevision = 0;
 
   constructor(options: QoderSessionOptions) {
     const variant = options.variant ?? "global";
@@ -250,26 +253,14 @@ export class QoderSession implements HarnessSession {
     const effectiveModel =
       options.model ?? options.catalog?.defaultModel ?? QODER_DEFAULT_MODEL_REF;
     const availableThinkingOptions = qoderAvailableThinkingOptions(options.catalog, effectiveModel);
-    let effectiveThinkingOptionId: HarnessThinkingOptionId | undefined;
-    if (options.thinkingOptionId) {
-      if (
-        !availableThinkingOptions ||
-        availableThinkingOptions.some((o) => o.id === options.thinkingOptionId)
-      ) {
-        effectiveThinkingOptionId = options.thinkingOptionId;
-      }
-    } else if (availableThinkingOptions && availableThinkingOptions.length > 0) {
-      if (
-        options.catalog?.defaultThinkingOptionId &&
-        availableThinkingOptions.some((o) => o.id === options.catalog?.defaultThinkingOptionId)
-      ) {
-        effectiveThinkingOptionId = options.catalog.defaultThinkingOptionId;
-      } else {
-        effectiveThinkingOptionId =
-          availableThinkingOptions.find((o) => o.id === "medium")?.id ??
-          availableThinkingOptions[0]?.id;
-      }
-    }
+    this.#preferredThinkingOptionId =
+      !availableThinkingOptions ||
+      availableThinkingOptions.some(({ id }) => id === options.thinkingOptionId)
+        ? options.thinkingOptionId
+        : undefined;
+    const effectiveThinkingOptionId =
+      this.#preferredThinkingOptionId ??
+      catalogModelForRef(options.catalog, effectiveModel)?.supportedThinkingOptionIds?.[0];
 
     this.capabilities = {
       configuration: {
@@ -298,7 +289,7 @@ export class QoderSession implements HarnessSession {
     };
     this.initialState = { ...this.#state };
 
-    const nativeModel = options.model ? decodeQoderModelRef(options.model) : undefined;
+    const nativeModel = options.model ? qoderModelValue(options.model) : undefined;
     this.#usageTracker = new QoderUsageTracker(nativeModel ? { modelId: nativeModel } : undefined);
     const planMode = isQoderPlanModeId(options.permissionModeId);
     const permissionMode = mapToQoderPermissionModeExcludingPlan(options.permissionModeId);
@@ -1212,8 +1203,7 @@ export class QoderSession implements HarnessSession {
 
   /**
    * `get_context_usage` may report only a percentage, so read the effective per-model
-   * `contextWindow` from `get_settings`. Best effort: unsupported or failed requests keep the
-   * built-in fallback window.
+   * `contextWindow` from `get_settings`. If no window is known, report only the measured usage.
    */
   #loadConfiguredContextWindows(): Promise<void> {
     if (typeof this.#query.request !== "function") return Promise.resolve();
@@ -1224,15 +1214,14 @@ export class QoderSession implements HarnessSession {
         const configured = parseQoderConfiguredContextWindows(settings);
         if (configured && !this.#closed && loading === this.#configuredContextWindows) {
           this.#usageTracker.setConfiguredContextWindows(configured);
-          // A refresh that already gave up waiting emitted the fallback window; refresh again
-          // so the UI picks up the configured window without waiting for the next turn.
+          // Publish the configured window even if a refresh already stopped waiting for it.
           if (this.#usageRefreshedWithoutSettings) {
             this.#usageRefreshedWithoutSettings = false;
             void this.refreshUsage();
           }
         }
       } catch {
-        // Diagnostic only; keep the fallback window.
+        // Optional telemetry; a settings failure cannot fail a Turn.
       }
     });
     this.#configuredContextWindows = loading;
@@ -1257,11 +1246,14 @@ export class QoderSession implements HarnessSession {
   }
 
   async refreshUsage(forTurnId?: HostTurnId): Promise<void> {
+    const revision = this.#usageModelRevision;
     await this.#awaitConfiguredContextWindows();
+    if (revision !== this.#usageModelRevision || this.#closed) return;
     let changed = false;
     if (this.#query.getContextUsage) {
       try {
         const usage = await this.#query.getContextUsage();
+        if (revision !== this.#usageModelRevision || this.#closed) return;
         if (usage) {
           this.#usageTracker.observeContextUsage(usage as QoderContextUsage);
           changed = true;
@@ -1273,6 +1265,7 @@ export class QoderSession implements HarnessSession {
     if (this.#query.getUsageInfo) {
       try {
         const info = await this.#query.getUsageInfo();
+        if (revision !== this.#usageModelRevision || this.#closed) return;
         if (info) {
           this.#usageTracker.observeUsageInfo(info);
           changed = true;
@@ -1281,7 +1274,7 @@ export class QoderSession implements HarnessSession {
         // Diagnostic failure only, never fails turn
       }
     }
-    if (changed && !this.#closed) {
+    if (changed && !this.#closed && revision === this.#usageModelRevision) {
       const snapshot = this.#usageTracker.snapshot();
       if (snapshot) {
         const targetTurnId = forTurnId ?? this.#activeTurn?.turnId;
@@ -1527,7 +1520,7 @@ export class QoderSession implements HarnessSession {
           };
         }
 
-        const nativeModel = decodeQoderModelRef(command.model);
+        const nativeModel = qoderModelValue(command.model);
         if (!nativeModel) {
           return {
             ok: false,
@@ -1543,19 +1536,15 @@ export class QoderSession implements HarnessSession {
           ? qoderAvailableThinkingOptions(this.#catalog, command.model)
           : this.#state.availableThinkingOptions;
 
-        let effectiveThinkingOptionId = this.#state.effectiveThinkingOptionId;
-        if (availableThinkingOptions && availableThinkingOptions.length > 0) {
-          if (
-            !effectiveThinkingOptionId ||
-            !availableThinkingOptions.some((o) => o.id === effectiveThinkingOptionId)
-          ) {
-            effectiveThinkingOptionId =
-              availableThinkingOptions.find((o) => o.id === "medium")?.id ??
-              availableThinkingOptions[0]?.id;
-          }
-        } else {
-          effectiveThinkingOptionId = undefined;
-        }
+        const compatiblePreference = availableThinkingOptions?.some(
+          ({ id }) => id === this.#preferredThinkingOptionId,
+        )
+          ? this.#preferredThinkingOptionId
+          : undefined;
+        const effectiveThinkingOptionId =
+          compatiblePreference ??
+          catalogModelForRef(this.#catalog, command.model)?.supportedThinkingOptionIds?.[0] ??
+          availableThinkingOptions?.[0]?.id;
 
         if (typeof this.#query.request === "function") {
           try {
@@ -1585,6 +1574,7 @@ export class QoderSession implements HarnessSession {
           ...this.#state,
           effectiveModel: command.model,
         };
+        this.#preferredThinkingOptionId = compatiblePreference;
         if (effectiveThinkingOptionId) {
           nextState.effectiveThinkingOptionId = effectiveThinkingOptionId;
         } else {
@@ -1596,7 +1586,9 @@ export class QoderSession implements HarnessSession {
           delete nextState.availableThinkingOptions;
         }
         this.#state = nextState;
+        this.#usageModelRevision += 1;
         this.#usageTracker.setModel(nativeModel);
+        this.#emitEvent({ type: "session.usage.changed", usage: this.#usageTracker.snapshot() });
         void this.#loadConfiguredContextWindows();
         void this.refreshUsage();
         this.#emitEvent({
@@ -1638,7 +1630,7 @@ export class QoderSession implements HarnessSession {
         }
 
         const nativeModel = this.#state.effectiveModel
-          ? decodeQoderModelRef(this.#state.effectiveModel)
+          ? qoderModelValue(this.#state.effectiveModel)
           : undefined;
         if (this.#state.effectiveModel && !nativeModel) {
           return {
@@ -1662,6 +1654,7 @@ export class QoderSession implements HarnessSession {
           }
         }
 
+        this.#preferredThinkingOptionId = thinkingOptionId;
         this.#state = {
           ...this.#state,
           effectiveThinkingOptionId: thinkingOptionId,

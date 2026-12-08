@@ -29,6 +29,7 @@ interface TurnJump {
 export class ChatNavigation {
   private jump: TurnJump | null = null;
   private settleFrame: number | null = null;
+  private prependCooldownFrame: number | null = null;
   private requestedHead: ChatNavigationInput["firstSeq"] | undefined;
 
   constructor(
@@ -65,6 +66,7 @@ export class ChatNavigation {
 
   private clearTask(): void {
     this.cancelFrame();
+    this.cancelPrependCooldown();
     this.jump = null;
     this.viewport.stopPreserving();
   }
@@ -102,7 +104,12 @@ export class ChatNavigation {
    * the top. Remember its boundary to prevent no-progress or in-flight loops.
    */
   readonly autoLoadEarlier = (): void => {
-    if (this.jump !== null || this.input.olderFailed || this.requestedHead === this.input.firstSeq)
+    if (
+      this.jump !== null ||
+      this.prependCooldownFrame !== null ||
+      this.input.olderFailed ||
+      this.requestedHead === this.input.firstSeq
+    )
       return;
     const scroll = this.viewport.readScroll();
     if (scroll === null || scroll.metrics.top > 240) return;
@@ -125,19 +132,32 @@ export class ChatNavigation {
    */
   readerSampled(sample: ReadingSample): void {
     if (sample.movedByReader && this.jump?.landing === "landed") this.jump.landing = "interrupted";
-    if (sample.followingTail || sample.movedByReader) this.viewport.stopPreserving();
+    if (sample.followingTail) {
+      this.viewport.stopPreserving();
+    } else if (sample.movedByReader) {
+      if (this.input.loadingOlder && this.jump === null) {
+        if (!this.viewport.preserving) this.viewport.beginPreserving(sample.position);
+      } else {
+        this.viewport.stopPreserving();
+      }
+    }
   }
 
   /**
    * Preserve one paging anchor after a commit or a later size change, regardless of head identity.
+   * @param historyPrepended - true when older history rows were just prepended above the current window.
    * @returns whether the retained anchor handled the layout change.
    */
-  contentCommitted(): boolean {
-    if (!this.viewport.preserving || this.reading.pending) return false;
+  contentCommitted(historyPrepended = false): boolean {
+    if (!this.viewport.preserving) return false;
+    if (this.reading.pending && !historyPrepended) return false;
     if (this.landJump(false)) return true;
-    const landing = this.viewport.preserve();
+    const landing = this.viewport.preserve(historyPrepended);
     if (landing === null) return false;
-    this.reading.preservePosition(landing);
+    if (historyPrepended) this.startPrependCooldown();
+    if (!historyPrepended || !this.reading.pending) {
+      this.reading.preservePosition(landing);
+    }
     return true;
   }
 
@@ -216,6 +236,22 @@ export class ChatNavigation {
     if (this.settleFrame !== null && typeof cancelAnimationFrame === "function")
       cancelAnimationFrame(this.settleFrame);
     this.settleFrame = null;
+  }
+
+  private startPrependCooldown(): void {
+    this.cancelPrependCooldown();
+    if (typeof requestAnimationFrame !== "function") return;
+    this.prependCooldownFrame = requestAnimationFrame(() => {
+      this.prependCooldownFrame = requestAnimationFrame(() => {
+        this.prependCooldownFrame = null;
+      });
+    });
+  }
+
+  private cancelPrependCooldown(): void {
+    if (this.prependCooldownFrame !== null && typeof cancelAnimationFrame === "function")
+      cancelAnimationFrame(this.prependCooldownFrame);
+    this.prependCooldownFrame = null;
   }
 }
 

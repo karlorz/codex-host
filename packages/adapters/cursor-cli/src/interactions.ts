@@ -1,26 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { RequestPermissionRequest, RequestPermissionResponse } from "@agentclientprotocol/sdk";
-import {
-  validateHostInteractionResponse,
-  type HarnessOutput,
-  type HarnessResult,
-  type HostInteraction,
-  type HostInteractionResponse,
-  type InteractionRespondCommand,
-  type InteractionRespondAccepted,
-} from "@codexhost/harness-adapter";
+import { AcpInteractions } from "@codexhost/adapter-acp";
+import type { HarnessOutput } from "@codexhost/harness-adapter";
 import { hostInteractionIdSchema, type HostTurnId } from "@codexhost/shared-contracts";
 
-export class CursorInteractions {
-  readonly #pending = new Map<
-    string,
-    {
-      interaction: HostInteraction;
-      resolve: (response: HostInteractionResponse | undefined) => void;
-    }
-  >();
+export class CursorInteractions extends AcpInteractions {
   constructor(
-    readonly emit: (output: HarnessOutput) => void,
+    emit: (output: HarnessOutput) => void,
     /** Unattended plans and deny-only tool prompts cancel; tool allow options auto-select under --force. */
     readonly refuseUnattendedApproval?: () => Promise<void>,
     /** Host Run everything: auto-select an offered allow option without a Host approval card. */
@@ -29,13 +15,10 @@ export class CursorInteractions {
     readonly refuseMissingAllowOption?: () => Promise<void>,
     /** Explicit user cancel wins over an in-flight native permission request. */
     readonly isCancelled?: () => boolean,
-  ) {}
-  #ask(interaction: HostInteraction): Promise<HostInteractionResponse | undefined> {
-    return new Promise((resolve) => {
-      this.#pending.set(interaction.interactionId, { interaction, resolve });
-      this.emit({ kind: "interaction", interaction });
-    });
+  ) {
+    super({ emit });
   }
+
   async permission(
     turnId: HostTurnId,
     request: RequestPermissionRequest,
@@ -56,7 +39,7 @@ export class CursorInteractions {
       }
       return { outcome: { outcome: "selected", optionId: selected.optionId } };
     }
-    const response = await this.#ask({
+    const response = await this.requestInteraction({
       type: "approval",
       interactionId: hostInteractionIdSchema.parse(randomUUID()),
       turnId,
@@ -89,7 +72,7 @@ export class CursorInteractions {
         await this.refuseUnattendedApproval();
         return { outcome: { outcome: "cancelled" } };
       }
-      const response = await this.#ask({
+      const response = await this.requestInteraction({
         type: "approval",
         interactionId,
         turnId,
@@ -140,7 +123,7 @@ export class CursorInteractions {
           optional: false,
         };
       });
-      const response = await this.#ask({
+      const response = await this.requestInteraction({
         type: "question",
         interactionId,
         turnId,
@@ -166,45 +149,5 @@ export class CursorInteractions {
         reason: "This Cursor extension is not supported by codexhost",
       },
     };
-  }
-  respond(command: InteractionRespondCommand): HarnessResult<InteractionRespondAccepted> {
-    const pending = this.#pending.get(command.interactionId);
-    const error = validateHostInteractionResponse(pending?.interaction, command.response);
-    if (error || !pending)
-      return {
-        ok: false,
-        error: error ?? {
-          code: "invalidState",
-          message: "Interaction is no longer pending",
-          retryable: false,
-        },
-      };
-    this.#pending.delete(command.interactionId);
-    this.emit({
-      kind: "event",
-      event: {
-        type: "interaction.closed",
-        interactionId: pending.interaction.interactionId,
-        turnId: pending.interaction.turnId,
-        reason: "responded",
-      },
-    });
-    pending.resolve(command.response);
-    return { ok: true, value: { accepted: true } };
-  }
-  cancel() {
-    for (const { interaction, resolve } of this.#pending.values()) {
-      this.emit({
-        kind: "event",
-        event: {
-          type: "interaction.closed",
-          interactionId: interaction.interactionId,
-          turnId: interaction.turnId,
-          reason: "cancelled",
-        },
-      });
-      resolve(undefined);
-    }
-    this.#pending.clear();
   }
 }

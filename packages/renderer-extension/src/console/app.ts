@@ -1,4 +1,9 @@
-import { hostRequestManager, consoleUpdateClient, consolePost } from "./api.js";
+import {
+  hostRequestManager,
+  consoleUpdateClient,
+  consolePost,
+  subscribeHarnessInspectionChanged,
+} from "./api.js";
 import { mountConsoleAnnouncement } from "./announcement.js";
 import { startAgentGroupSync } from "../agent-group-sync.js";
 import { getSharedAgentGroupPreferenceStore } from "../agent-group-preference.js";
@@ -20,6 +25,7 @@ import { createRendererSessionImportClient } from "../renderer-session-import-cl
 import { createRendererEnrollmentClient } from "../renderer-enrollment-client.js";
 import { createRendererExternalClientsClient } from "../renderer-external-clients-client.js";
 import { createConnectDevicesPage } from "./pages/connect-devices.js";
+import { createExtensionsPage } from "./pages/extensions.js";
 import accountsCss from "../settings/accounts.css";
 import enrollmentCss from "../settings/enrollment.css";
 import {
@@ -104,7 +110,11 @@ function statusCard(
         { className: "console-status-card__meta" },
         [
           version && `codexhost ${version}`,
-          overview?.inspect?.desktop && `Codex ${overview.inspect.desktop.version}`,
+          overview?.inspect?.desktop &&
+            (overview.inspect.desktop.version === "unknown" ||
+            overview.inspect.desktop.version === "0.0.0.0"
+              ? `${messages.desktop} (${messages.versionUnknown})`
+              : `Codex ${overview.inspect.desktop.version}`),
         ]
           .filter(Boolean)
           .join(" · "),
@@ -140,7 +150,10 @@ export function startConsoleApp(document: Document): void {
       state.stop();
     }
   });
-  const diagnostics = createConsoleConnectionDiagnostics(modelClient);
+  const diagnostics = createConsoleConnectionDiagnostics(
+    modelClient,
+    subscribeHarnessInspectionChanged,
+  );
   const sessionImportClient = createRendererSessionImportClient((method, params) =>
     manager.sendRequest(method, params),
   );
@@ -197,6 +210,7 @@ export function startConsoleApp(document: Document): void {
         hostPage(required(settingsPages, "accounts"), messages, state),
         hostPage(required(settingsPages, "session-import"), messages, state),
         createConnectDevicesPage(locale),
+        createExtensionsPage(locale),
         hostPage(required(settingsPages, "usage-statistics"), messages, state),
         createVoiceSettingsPage(
           locale,

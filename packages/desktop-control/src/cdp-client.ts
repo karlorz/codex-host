@@ -228,14 +228,15 @@ export async function waitForRendererTarget(
 }
 
 export class CdpClient {
-  readonly #commandTimeoutMs: number;
+  readonly #commandTimeoutMs: number | undefined;
   readonly #socket: CdpSocket;
   #closed = false;
   #nextId = 1;
   #pending = new Map<number, PendingCommand>();
   #listeners = new Map<string, Set<CdpEventListener>>();
+  #closeListeners = new Set<() => void>();
 
-  private constructor(socket: CdpSocket, commandTimeoutMs: number) {
+  private constructor(socket: CdpSocket, commandTimeoutMs?: number) {
     this.#socket = socket;
     this.#commandTimeoutMs = commandTimeoutMs;
     socket.addEventListener("message", (event) => this.#onMessage(event));
@@ -274,7 +275,26 @@ export class CdpClient {
       socket.addEventListener("open", onOpen);
       socket.addEventListener("error", onError);
     });
-    return new CdpClient(socket, options.commandTimeoutMs ?? 10_000);
+    return new CdpClient(socket, options.commandTimeoutMs);
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
+  }
+
+  onClose(listener: () => void): () => void {
+    if (this.#closed) {
+      try {
+        listener();
+      } catch {
+        // Close observers must not break callers after disconnect.
+      }
+      return () => {};
+    }
+    this.#closeListeners.add(listener);
+    return () => {
+      this.#closeListeners.delete(listener);
+    };
   }
 
   command(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
@@ -304,7 +324,8 @@ export class CdpClient {
     method: string,
     params: Record<string, unknown>,
     sessionId?: string,
-    timeoutMs = this.#commandTimeoutMs,
+    // Native RPC discovery scans the live renderer heap, which can take tens of seconds.
+    timeoutMs = this.#commandTimeoutMs ?? (method === "Runtime.queryObjects" ? 60_000 : 10_000),
   ): Promise<unknown> {
     if (this.#closed) return Promise.reject(new CdpConnectionClosedError("CDP client is closed"));
     const id = this.#nextId++;
@@ -329,10 +350,14 @@ export class CdpClient {
     });
   }
 
-  async evaluate<T>(expression: string, timeoutMs?: number): Promise<T> {
+  async evaluate<T>(
+    expression: string,
+    timeoutMs?: number,
+    options?: { allowUnsafeEvalBlockedByCSP: false },
+  ): Promise<T> {
     const response = await this.#send(
       "Runtime.evaluate",
-      { expression, awaitPromise: true, returnByValue: true },
+      { expression, awaitPromise: true, returnByValue: true, ...options },
       undefined,
       timeoutMs,
     );
@@ -376,6 +401,15 @@ export class CdpClient {
     this.#closed = true;
     this.#fail(error);
     this.#listeners.clear();
+    const closeListeners = [...this.#closeListeners];
+    this.#closeListeners.clear();
+    for (const listener of closeListeners) {
+      try {
+        listener();
+      } catch {
+        // Close observers must not prevent socket cleanup or other observers.
+      }
+    }
     this.#socket.close();
   }
 

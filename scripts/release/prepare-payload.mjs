@@ -13,6 +13,12 @@ import {
   VOICE_RELEASE_ARTIFACT_PATHS,
   stageAndValidateVoiceReleaseArtifacts,
 } from "./voice-release-artifacts.mjs";
+import {
+  linuxGlibcCargoArguments,
+  stripLinuxDebugInfo,
+  verifyLinuxGlibcBaseline,
+} from "./linux-glibc.mjs";
+import { MACOS_SHELL_BUNDLE_PATHS, stageMacosShellBundle } from "./macos-shell-bundle.mjs";
 import { ensureNodeArchive, extractNodeRuntime } from "./node-runtime.mjs";
 import { parseReleaseArguments, releaseUsage } from "./targets.mjs";
 
@@ -142,19 +148,38 @@ export function releaseBuildCommands(
       label: "Rust release build",
       command: "cargo",
       args: [
-        "build",
+        ...(target.hostPlatform === "linux"
+          ? linuxGlibcCargoArguments(target.rustTarget)
+          : ["build", "--target", target.rustTarget]),
         "--release",
         "--locked",
-        "--target",
-        target.rustTarget,
         "--package",
         "codexhost-launcher",
         "--package",
         "codexhost-shim",
         "--package",
         "codexhost-updater",
+        ...(target.hostPlatform === "win32" ? ["--package", "codexhost-screenshot"] : []),
       ],
     },
+    // Linux releases have no native Desktop shell; Web and Codex Desktop remain the interfaces.
+    ...(target.hostPlatform === "linux"
+      ? []
+      : [
+          {
+            label: "Desktop shell release build",
+            command: "cargo",
+            args: [
+              "build",
+              "--manifest-path",
+              "apps/desktop-shell/src-tauri/Cargo.toml",
+              "--release",
+              "--locked",
+              "--target",
+              target.rustTarget,
+            ],
+          },
+        ]),
   ];
 }
 
@@ -227,7 +252,7 @@ export async function writeThirdPartyNotices(root, payloadRoot) {
   const notices = [
     "codexhost third-party notices",
     "",
-    "Node.js 24.13.1",
+    "Node.js 24.22.1",
     "License: see licenses/Node.js-LICENSE.txt",
     "",
   ];
@@ -289,13 +314,21 @@ export function expectedPayloadPaths(target) {
     ...expectedWebPaths(target),
     `bin/codexhost${target.executableSuffix}`,
     `libexec/codexhost-shim${target.executableSuffix}`,
-    ...(target.hostPlatform === "win32" ? ["libexec/codexhost-node-repl.exe"] : []),
+    ...(target.hostPlatform === "win32"
+      ? ["libexec/codexhost-node-repl.exe", "libexec/codexhost-screenshot.exe"]
+      : []),
+    ...(target.hostPlatform === "darwin"
+      ? MACOS_SHELL_BUNDLE_PATHS
+      : target.hostPlatform === "linux"
+        ? []
+        : [`libexec/codexhost-shell${target.executableSuffix}`]),
     `libexec/codexhost-updater${target.executableSuffix}`,
     `runtime/node${target.executableSuffix}`,
     "app/codexhost-distribution.json",
     "app/console-server.mjs",
     "app/console-web.js",
     "app/desktop-controller.mjs",
+    "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
     "app/cpa-live-voice-hook.js",
@@ -371,6 +404,7 @@ export async function validatePayload({ payloadRoot, target, root }) {
         "app/console-server.mjs",
         "app/console-web.js",
         "app/desktop-controller.mjs",
+        "app/desktop-mcp-client.mjs",
         "app/renderer-extension.js",
         "app/cpa-live-voice-hook.js",
         "app/overlay-voice-bootstrap.js",
@@ -428,6 +462,12 @@ export async function prepareReleasePayload({ target, root = repositoryRoot }) {
       "release Desktop tool proxy",
       true,
     );
+    await copyReleaseFile(
+      path.join(rustOutput, "codexhost-screenshot.exe"),
+      path.join(payloadRoot, "libexec", "codexhost-screenshot.exe"),
+      "release Desktop screenshot helper",
+      true,
+    );
   }
   await copyReleaseFile(
     path.join(rustOutput, `codexhost-updater${target.executableSuffix}`),
@@ -435,6 +475,33 @@ export async function prepareReleasePayload({ target, root = repositoryRoot }) {
     "release Updater",
     true,
   );
+  const shellOutput = path.join(
+    root,
+    "apps",
+    "desktop-shell",
+    "src-tauri",
+    "target",
+    target.rustTarget,
+    "release",
+  );
+  if (target.hostPlatform === "darwin") {
+    await stageMacosShellBundle({
+      sourceExecutable: path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+      iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
+      destinationRoot: payloadRoot,
+      version,
+    });
+  } else if (target.hostPlatform === "linux") {
+    stripLinuxDebugInfo({ packageRoot: payloadRoot });
+    verifyLinuxGlibcBaseline({ packageRoot: payloadRoot });
+  } else {
+    await copyReleaseFile(
+      path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+      path.join(payloadRoot, "libexec", `codexhost-shell${target.executableSuffix}`),
+      "release Desktop shell",
+      true,
+    );
+  }
 
   await runCommand(
     {
@@ -523,18 +590,76 @@ async function requireNonEmptyArtifact(artifactPath) {
   if (metadata.size === 0) throw new Error(`release artifact is empty: ${artifactPath}`);
 }
 
-export async function packageReleaseTarget({ target, root = repositoryRoot }) {
-  const prepared = await prepareReleasePayload({ target, root });
-  const extension = target.hostPlatform === "darwin" ? ".dmg" : ".exe";
-  const artifactBase = path.join(prepared.outputRoot, `codexhost-${prepared.version}-${target.id}`);
-  const artifactPath = `${artifactBase}${extension}`;
+export function releaseArtifactExtension(target) {
+  if (target.hostPlatform === "darwin") return ".dmg";
+  if (target.hostPlatform === "win32") return ".exe";
+  return ".tar.gz";
+}
+
+// The archive holds one versioned top-level directory, so extraction never spills into the
+// destination; the Updater relies on that single root when it stages an update.
+export function linuxArchiveCommand({ payloadRoot, artifactPath, rootName }) {
+  return {
+    label: "Linux archive packaging",
+    command: "tar",
+    args: [
+      "--create",
+      "--gzip",
+      "--file",
+      artifactPath,
+      "--sort=name",
+      "--owner=0",
+      "--group=0",
+      "--numeric-owner",
+      "--directory",
+      path.dirname(payloadRoot),
+      `--transform=s,^${path.basename(payloadRoot)},${rootName},`,
+      path.basename(payloadRoot),
+    ],
+  };
+}
+
+export async function existingReleasePayload({ target, root = repositoryRoot }) {
+  if (target.hostPlatform !== process.platform) {
+    throw new Error(
+      `release target '${target.id}' requires host platform '${target.hostPlatform}', current host is '${process.platform}'`,
+    );
+  }
+  const version = await productVersion(root);
+  const installerVersion = numericPackageVersion(version);
+  const outputRoot = path.join(root, "build", "release", version, target.id);
+  const payloadRoot = path.join(outputRoot, "payload");
+  await validatePayload({ payloadRoot, target, root });
+  return { version, installerVersion, outputRoot, payloadRoot };
+}
+
+export async function packageReleaseTarget({ target, root = repositoryRoot, packageOnly = false }) {
+  const prepared = packageOnly
+    ? await existingReleasePayload({ target, root })
+    : await prepareReleasePayload({ target, root });
+  const artifactName = `codexhost-${prepared.version}-${target.id}`;
+  const artifactBase = path.join(prepared.outputRoot, artifactName);
+  const artifactPath = `${artifactBase}${releaseArtifactExtension(target)}`;
   const priorExtensions =
-    target.hostPlatform === "darwin" ? [".app.zip", ".dmg"] : [".msi", ".exe"];
+    target.hostPlatform === "darwin"
+      ? [".app.zip", ".dmg"]
+      : target.hostPlatform === "win32"
+        ? [".msi", ".exe"]
+        : [".tar.gz"];
   await Promise.all(
     priorExtensions.map((suffix) => rm(`${artifactBase}${suffix}`, { force: true })),
   );
 
-  if (target.hostPlatform === "darwin") {
+  if (target.hostPlatform === "linux") {
+    await runCommand(
+      linuxArchiveCommand({
+        payloadRoot: prepared.payloadRoot,
+        artifactPath,
+        rootName: artifactName,
+      }),
+      root,
+    );
+  } else if (target.hostPlatform === "darwin") {
     await runCommand(
       {
         label: "macOS DMG packaging",
@@ -582,7 +707,17 @@ export async function runReleaseCli(arguments_) {
     console.log(releaseUsage());
     return;
   }
-  const result = await packageReleaseTarget({ target: parsed.target });
+  if (parsed.prepareOnly) {
+    const prepared = await prepareReleasePayload({ target: parsed.target });
+    console.log(`version=${prepared.version}`);
+    console.log(`payload=${prepared.payloadRoot}`);
+    return;
+  }
+  const result = await packageReleaseTarget({
+    target: parsed.target,
+    packageOnly: parsed.packageOnly,
+  });
+  console.log(`version=${result.version}`);
   console.log(`payload=${result.payloadRoot}`);
   console.log(`artifact=${result.artifactPath}`);
 }

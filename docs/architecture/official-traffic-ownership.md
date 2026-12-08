@@ -17,7 +17,17 @@ Host 夹在 Codex Desktop 与官方 app-server 之间。官方协议的方法和
 
 Desktop 原生 Browser IPC 要求调用进程位于当前 Desktop 的进程树中。本地 macOS 前端识别 Desktop 下发的第一方 Browser `node_repl` MCP 配置，把这些工具服务启动在 Desktop 子进程中，并将其配置转换为经过能力令牌认证的本机 Streamable HTTP MCP。识别限定到所选运行时的真实 `node_repl` 可执行文件及带 Browser 服务的配置。未知配置和远程执行环境仍交给原生处理。
 
-前端通过原生 CLI 的 `mcp list --json` 读取实际启用的本地及插件工具定义。仅为识别出的第一方服务生成临时 stdio 命令覆盖，经认证的 Desktop 上下文传给共享后端，启动记录保留原始参数。`thread/start`、`thread/resume`、`thread/fork` 的显式 MCP 覆盖沿用同一转换。保留请求其余字段、工具审批设置、超时和工具选择。MCP 消息及原生请求元数据按标准传输转发。配置转换在 Desktop 前端发生，共享 Host 继续持有任务执行。
+前端通过原生 CLI 的 `mcp list --json` 读取实际启用的本地及插件工具定义。仅为识别出的第一方服务生成临时 stdio 命令覆盖，经认证的 Desktop 上下文传给共享后端，启动记录保留原始参数。`thread/start`、`thread/resume`、`thread/fork` 的显式 MCP 覆盖沿用同一转换。保留请求其余字段、工具审批设置、超时和工具选择。MCP 消息及原生请求元数据按标准传输转发。每个标准 Streamable HTTP MCP 会话在当前 Desktop 进程树内通过轻量内联脚本启动真实 stdio 工具子进程；仅完成握手与能力列举、尚未发生有状态工具调用或服务端主动通知的子进程在空闲 2 分钟后自动休眠退出，HTTP 会话保持存活并在后续请求到达时透明拉起新子进程、在受限超时内重放已确认的 MCP 握手，一旦进入有状态调用则保持常驻直至会话结束。配置转换在 Desktop 前端发生，共享 Host 继续持有任务执行。
+
+## Desktop 工具配置的生命周期
+
+共享 Host 使用最近接入且仍在线的 Desktop 提供的 Browser 授权、临时 MCP 覆盖与 app tools 管道。这些配置在连接断开时失效。共享 app-server 完成正在执行的官方任务，空闲后在下一次原生请求前按仍有效的配置重建。没有在线 Desktop 时，后端沿用已记录的原生启动参数，浏览器授权由官方工具按当前环境判定。
+
+Windows 共享 Host 同时提供 Remote Control 监听时，原生进程沿用首次确认的可执行文件与启动参数。每个本地 Desktop 连接单独提供当前工具端点。断开最近的 Desktop 后，下一次空闲请求使用上一个仍在线的 Desktop 的端点。Remote Control 观察者可以在此过程中继续使用原有 Thread。
+
+Desktop 自带的 `CODEX_INTERNAL_ORIGINATOR_OVERRIDE` 也属于这份连接上下文，按原值传给官方进程。原生 Codex 用它生成 HTTP 的 `originator` 和 User-Agent 来源前缀；共享 Host 的管理连接不能因先初始化而取代 Desktop 的来源。不替换 `clientInfo`，不写死 User-Agent，也不根据供应商选择身份。User-Agent 的其他附加信息仍由官方进程管理。
+
+来源变量与工具端点一起按在线 Desktop 更新：空闲后端在变化后重建，活动任务继续使用其原进程，连接断开后使用仍在线的 Desktop 上下文；没有在线 Desktop 时清除失效值。变量缺失时保留 Codex 的原生默认行为，不继承共享服务中的旧 Desktop 来源，也不持久化或补造原生身份。
 
 ## 原生 Codex Fork 的模型继承
 
@@ -25,7 +35,7 @@ Desktop 可能在 `thread/fork` 中省略 Model，原生 app-server 因此使用
 
 显式指定 Model 或 Provider（包括 `config.model`、`config.model_provider`）时整条请求保持原样，避免为另一个 Model 注入不适用的 Thinking。只覆盖 Thinking 或 Fast 时保留该覆盖；`model: null` / `modelProvider: null` 仍表示省略。带 `path` 或 `history` 的 Fork、未知来源和无法识别的配置形状保持原生行为。`cwd`、精确轮次边界和未来协议字段均保留；继承的是来源 Thread 当前已确认的设置，不反推历史轮次当时的 Model。
 
-确认的设置只存在于当前原生进程的内存中，关闭、归档、取消订阅或删除 Thread 时清除，进程换代后也不沿用。已有客户端订阅在换代后的首次 Fork 前按既有恢复参数重新 `thread/resume`，以新响应确认设置；没有订阅或确认时仍直接交给原生处理。Fork 的身份、历史、执行和最终配置继续以官方响应为准，不创建外部映射，也不自动重试失败的请求。
+确认的设置只存在于当前原生进程的内存中，关闭、归档、取消订阅或删除 Thread 时清除，进程换代后也不沿用。已有客户端订阅在换代后的首次 Fork 前按既有恢复参数重新 `thread/resume`，以新响应确认设置。共享 Host 的 Web 原生通道在已知源 Thread 处于冷态且需要继承 Model 时，先恢复订阅以获取原生设置。源设置无法确认时，Fork 由原生处理。Fork 的身份、历史、执行和最终配置继续以官方响应为准，不创建外部映射，也不自动重试失败的请求。
 
 ## Desktop 创建入口
 
@@ -47,7 +57,9 @@ RPC 布局下的 Windows Remote Control 复用已加载模块中的原生 Manage
 
 普通草稿的 transport Model 同时按本地 Host 连接和 `client-new-thread` 身份登记。原生 `startConversation` 进入时读取本次创建的 `clientThreadId`，在异步准备前捕获对应的路由，只替换这次创建的 Model，保留权限、工作区、输入、Thinking 和原生回调。后台发送派生新客户端身份时，通过同一草稿的原生 collaboration-mode 对象关联来源；该关联使用不进入 JSON 协议的 Symbol，并随原生浅复制保留。Codex 的备用额度模式不能改变外部 Thread 的 Harness。官方创建、其他草稿与显式定时任务没有该草稿关联时，保持传入配置；切回 Codex、Adapter 卸载和连接释放会清理路由。
 
-Desktop 26.1021 的原生预热池按工作目录匹配。每次创建使用独立的消费检查：官方创建不能消费外部预热，外部创建只能消费与本次 transport Model 一致的预热。检查读取本次创建参数，异步准备期间不依赖全局选择。错配的外部预热通过既有未提交预热释放接口清理；普通草稿的配置失效和预热接管规则保持不变。官方任务弹窗沿用原生创建链路，预热消费同样检查本次显式 Model，不额外提供独立任务创建操作。
+Desktop 的原生预热池按工作目录匹配。每次创建使用独立的消费检查：官方创建不能消费外部预热，外部创建只消费与本次 transport Model 和项目归属一致的预热。检查读取本次创建参数，异步准备期间不依赖全局选择。错配的外部预热通过既有未提交预热释放接口清理；普通草稿的配置失效和预热接管规则保持不变。官方任务弹窗沿用原生创建链路。
+
+外部 `thread/start` 接受原生请求显式传入的 `projectId`。Host 经所属 Codex app-server 校验该项目，并在分配 Harness Session 前保存项目归属和执行目录。两者可以指向不同位置，例如项目在独立 worktree 中运行。项目不可用时返回创建失败；未传项目时沿用当前工作目录或无项目工作区的创建流程。
 
 官方定时任务新建弹窗默认保留原生 Codex Model 和创建路径，不继承普通聊天偏好。用户在该弹窗显式选择外部 Harness 时，将 transport Model 写入当前任务草稿，并传给本次原生会话创建；不设置 Host 全局选择或官方默认 Model。显式指定工作区时调用原生项目创建接口，将确认后的目标 Thread 回填当前任务；不改变其他创建入口或共享预热策略。外部选择只开放本地固定聊天，选择未确认或绑定失效时阻止提交，不回落 Codex。官方列表中已有外部任务仍按原 Thread 的持久化 Harness 归属执行。固定聊天任务的接入限制见[外部 Harness 定时任务](../product/harness-schedules.md)。
 
@@ -58,6 +70,30 @@ Desktop 26.1021 的原生预热池按工作目录匹配。每次创建使用独�
 - `thread/archive`、`thread/unarchive`、`thread/delete`、`thread/metadata/update` 及 `turn/*`、`thread/read` 等：先按 `threadId` 判定归属，官方 Thread 原样转发，外部 Thread 才解码参数。
 - `thread/queue/*`：官方 Thread 原样转发；外部 Thread 的 list/add/update/delete/reorder/start 由 Host 管理真实队列，见[外部 Thread 跟进消息队列](external-thread-queue.md)。不支持的外部队列方法返回 `-32076`。
 - 其他带外部 `threadId` 的 `thread/*` 请求返回 `-32076`。例外是 `thread/attachment/list`、`thread/settings/update`：不带 codexhost 渲染扩展的官方客户端（如 SSH 连接的 ChatGPT iOS app）打开 Thread 或发送前会调用它们，因此按官方结构返回空结果。`thread/settings/update` 只确认、不应用，权限仍由 Harness 自己的权限模式决定。
+
+Web 的 `workspace/moveSessionToSection.beforeSessionId` 对应 `codexhost/thread/sections/move.beforeThreadId`。
+
+| 目标     | 省略锚点   | 显式 `null` | 会话 ID          |
+| -------- | ---------- | ----------- | ---------------- |
+| 同一分区 | 保持原位   | 移到末尾    | 插到目标成员之前 |
+| 其他分区 | 追加到末尾 | 追加到末尾  | 插到目标成员之前 |
+| 无分区   | 解除归属   | 解除归属    | 拒绝             |
+
+拖出自定义分区时，Web 额外传递 `expectedSourceSectionId`。Owner 在串行移动中读回当前归属并与该分区比较；不一致时不写入。匹配同一来源的部分写入恢复仍需验证顺序和外部锚点。
+
+锚点必须是目标分区内的其他成员。Host 按完整的官方与外部成员顺序规划移动，无法确认同一 owner 的完整顺序时拒绝写入。移动确认后，Web 优先读取 Host 的分区快照并通过 `workspace/follow` 发布，保留项目归属；遇到未知成员或定义变化时刷新目录。
+
+Desktop 的原生分区移动和置顶写入由实际 Owner 串行处理。共享连接只承接其拥有的 Thread；共用官方 Runtime 和 Mapping Store 的连接由同一 Owner 串行处理原生及外部 Thread。只有在未向共享 Owner 提交写入、且本地官方 app-server 确认目标及显式锚点归属时，才走本地原生路径。共享写入明确拒绝或回执丢失时不转发第二次。
+
+原生写入丢失回执时，Host 先读回官方分区顺序（解除归属时确认 Thread 已无分区）。混合排序时，只有受影响的官方顺序与计划一致且外部锚点未被其他写入改动，才补齐外部顺序。不能确认时返回结果未知，不重放原生写入。
+
+原生 Thread 移入或移出分区后，若外部锚点未能保存，Host 在当前进程保留恢复计划。重试同一目标且未指定不同锚点时，即使 Thread 已到达目标，也先校验官方顺序和外部锚点；补写确认后才返回成功，不再次提交原生移动。
+
+## 官方自动导入的镜像 Thread
+
+官方 Codex 开启 `external-agent-import-sync-enabled` 时，会把 `~/.claude/projects` 等位置的 Harness 原生会话导入为一个新的官方 Thread，登记在 `$CODEX_HOME/external_agent_session_imports.json`。这个 Thread 与 codexhost 已列出的外部 Thread 指向同一份原生会话，却是不同的 ID，没有父子关系，会作为多余的顶层会话出现，委派产生的子 Thread 尤其明显。
+
+Host 在 `thread/list`、`codexhost/thread/catalog/read` 和委派列表中跳过这类镜像：导入记录的 `source_path` 与本地外部 Thread 的原生会话一致（Claude Code 按会话文件名，Pi、OMP 按 `locator.sessionFile`），且该 Thread 的 `recencyAt` 不晚于导入时间。导入后在 Codex 里续聊过、或已放进分区的镜像归用户所有，保持可见。独立的 Claude 会话不在 codexhost 中，不受影响。导入索引缺失或损坏时按“无镜像”处理。项目目录按过滤后的可见行判断是否继续翻页。聚合列表达到扫描上限时返回续页游标，后续读取沿用原有排序。只在列表聚合里省略，按 ID 的 `thread/read`、`thread/resume` 与深链不变；`section_position` 排序的分区列表不过滤。共享 Host 的查看端只能用本地 Mapping Store 匹配。
 
 ## 外部 Thread 的归档与永久删除
 

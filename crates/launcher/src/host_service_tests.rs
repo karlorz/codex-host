@@ -76,6 +76,34 @@ fn ready_identity_ignores_the_image_and_cleanup_preserves_another_owner() {
 }
 
 #[test]
+fn restart_existing_leaves_an_absent_owner_and_other_installation_untouched() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = env::temp_dir().join(format!("codexhost-restart-{}-{nonce}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let requested = root.join("requested-runtime");
+    fs::write(&requested, "").unwrap();
+    let args = [
+        "restart-existing".into(),
+        "--node".into(),
+        env::current_exe().unwrap().display().to_string(),
+        "--host-runtime".into(),
+        requested.display().to_string(),
+        "--data".into(),
+        root.display().to_string(),
+    ];
+    super::run(&args).unwrap();
+    let other = root.join("other-runtime");
+    publish_ready(&root, std::process::id(), &other).unwrap();
+    let error = super::run(&args).unwrap_err();
+    assert!(error.to_string().contains("another codexhost installation"));
+    assert_eq!(super::current_runtime(&root).unwrap().0, other);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn service_environment_preserves_opt_in_settings() {
     const TEST: &str = "host_service::tests::service_environment_preserves_opt_in_settings";
     if env::var_os("CODEXHOST_TRACE_ENV_TEST").is_some() {
@@ -84,6 +112,7 @@ fn service_environment_preserves_opt_in_settings() {
         for setting in [
             "CODEXHOST_TRACE_SESSION_LIST",
             "CODEXHOST_EXTERNAL_CLIENT_PORT",
+            "CODEXHOST_CLAUDE_CODE_ENTRYPOINT",
         ] {
             assert!(!command.get_envs().any(|(key, _)| key == setting));
         }
@@ -99,9 +128,50 @@ fn service_environment_preserves_opt_in_settings() {
         .env("CODEXHOST_TRACE_ENV_TEST", "1")
         .env("CODEXHOST_TRACE_SESSION_LIST", "1")
         .env("CODEXHOST_EXTERNAL_CLIENT_PORT", "4402")
+        .env("CODEXHOST_CLAUDE_CODE_ENTRYPOINT", "cli")
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn source_checkout_clean_strips_all_npm_update_runtime_variables() {
+    const CHILD: &str = "CODEXHOST_TEST_SOURCE_CLEAN_NPM_ENV";
+    let executable = env::current_exe().unwrap();
+    if env::var_os(CHILD).is_some() {
+        let mut command = Command::new("unused");
+        super::clean(&mut command);
+        for key in crate::NPM_UPDATE_RUNTIME_ENV {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == key && value.is_none()),
+                "source checkout clean must strip {key}"
+            );
+        }
+        return;
+    }
+
+    let root = env::temp_dir().join(format!("codexhost-source-clean-{}", std::process::id()));
+    let child = root
+        .join("target/debug")
+        .join(executable.file_name().unwrap());
+    fs::create_dir_all(child.parent().unwrap()).unwrap();
+    fs::copy(&executable, &child).unwrap();
+    let mut command = Command::new(&child);
+    command
+        .args([
+            "--exact",
+            "host_service::tests::source_checkout_clean_strips_all_npm_update_runtime_variables",
+        ])
+        .env(CHILD, "1")
+        .env(crate::NPM_NODE_PATH_ENV, root.join("node"))
+        .env(crate::NPM_CLI_PATH_ENV, root.join("npm-cli.js"))
+        .env(crate::NPM_LAUNCHER_PATH_ENV, root.join("codexhost.js"))
+        .env(crate::NPM_PACKAGE_ROOT_ENV, root.join("package"));
+    let status = crate::tests::status_retrying_busy(&mut command);
+    fs::remove_dir_all(root).unwrap();
+    assert!(status.unwrap().success());
 }
 
 #[test]
@@ -227,4 +297,63 @@ fn stalled_shutdown_terminates_the_captured_fixture_process() {
     wait_for_shutdown(Some(&owner), None, Duration::from_secs(5)).unwrap();
     assert!(!child.wait().unwrap().success());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn serve_command_injects_macos_login_shell_path_under_minimal_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TEST: &str =
+        "host_service::tests::serve_command_injects_macos_login_shell_path_under_minimal_path";
+    const MARKER: &str = "CODEXHOST_TEST_HOST_SERVE_MACOS_PATH";
+    if let Some(root) = env::var_os(MARKER) {
+        let root = std::path::PathBuf::from(root);
+        let options = super::Options {
+            node: root.join("node"),
+            runtime: root.join("host-runtime.mjs"),
+            data: root.clone(),
+            ready: None,
+            extras: Vec::new(),
+        };
+        let command = super::serve_command(&options, &root.join("node.ready")).unwrap();
+        let path = command
+            .get_envs()
+            .find_map(|(key, value)| (key == "PATH").then_some(value))
+            .flatten()
+            .expect("PATH must be injected on macOS");
+        assert_eq!(
+            path,
+            "/opt/homebrew/bin:/Users/example/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        );
+        return;
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = env::temp_dir().join(format!(
+        "codexhost-host-path-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let fake_shell = root.join("zsh");
+    fs::write(
+        &fake_shell,
+        "#!/bin/sh\nprintf '\\0CODEXHOST_LOGIN_PATH_V1\\0/opt/homebrew/bin:/Users/example/.local/bin:/usr/bin\\0'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status = Command::new(env::current_exe().unwrap())
+        .args(["--exact", TEST])
+        .env(MARKER, &root)
+        .env("HOME", &root)
+        .env("SHELL", &fake_shell)
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .status()
+        .unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(status.success());
 }

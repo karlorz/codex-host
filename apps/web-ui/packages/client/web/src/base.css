@@ -8,6 +8,18 @@ body,
   margin: 0;
 }
 
+/* Suppress the WebKit/Blink dark tap-highlight flash across interactive
+   controls; components provide their own subtle :active feedback. */
+html {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Remove mobile double-tap zoom delay on common interactive controls with zero
+   specificity so component gesture rules (pan-x, none) always win. */
+:where(button, a, [role="button"], [role="tab"]) {
+  touch-action: manipulation;
+}
+
 body {
   font-family: var(
     --dsw-font-family,
@@ -64,6 +76,15 @@ body[data-codexhost-wallpaper] > #root {
   body {
     overscroll-behavior: none;
   }
+}
+
+/* Desktop shell (Tauri: WKWebView / WebView2): same frame, but driven by a
+   trackpad or wheel. The shell has no history swipe to keep, so the root's
+   elastic bounce only drags the whole window contents (sidebar, header and
+   composer) away from the edges when an inner scroller hits its end. */
+html[data-tauri-shell],
+html[data-tauri-shell] body {
+  overscroll-behavior: none;
 }
 
 /* WebKit's fixedContainerEdges recognizes backdrop-filter layers at the top edge.
@@ -187,4 +208,18 @@ input,
 select,
 textarea {
   font-family: inherit;
+}
+
+/* Pause CSS animations and drop backdrop blur layers while the desktop window
+   is hidden/minimized or the browser tab is backgrounded to avoid idle CPU and
+   GPU IOSurface compositor retention.
+   Note: because animations pause globally while hidden, animated components
+   must not rely on `animationend` for cleanup. */
+html[data-codexhost-window-hidden],
+html[data-codexhost-window-hidden] *,
+html[data-codexhost-window-hidden] *::before,
+html[data-codexhost-window-hidden] *::after {
+  animation-play-state: paused !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }

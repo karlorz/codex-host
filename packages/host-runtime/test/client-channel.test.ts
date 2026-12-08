@@ -1,18 +1,47 @@
+import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HostTurnSnapshot } from "@codexhost/harness-adapter";
 import {
   HostClientChannel,
   discoverHostClientChannel,
   type HostClientUpdate,
 } from "@codexhost/desktop-control";
-import type { ClientChannelEvent } from "@codexhost/shared-contracts";
+import { decodeExternalTransportSelection } from "@codexhost/protocol-core";
+import {
+  GROUP_ROOMS_CAPABILITY,
+  GROUP_TURN_NOTIFICATIONS_CAPABILITY,
+  THREAD_STEER_STRICT_TARGET_PARAM,
+  clientChannelEventSchema,
+  clientThreadSnapshotSchema,
+  harnessModelRefIdSchema,
+  harnessPermissionModeIdSchema,
+  harnessThinkingOptionIdSchema,
+  hostThreadIdSchema,
+  hostTurnIdSchema,
+  jsonObjectSchema,
+  type ClientChannelCursor,
+  type ClientChannelEvent,
+} from "@codexhost/shared-contracts";
 import { ClientChannelEvents } from "../src/client-channel-events.js";
+import { routeDelegationRequest } from "../src/delegation-control-server.js";
+import { DelegationControlRegistry } from "../src/delegation-control-registry.js";
 import { ClientCommandReceipts } from "../src/client-command-receipts.js";
 import { startClientChannelServer } from "../src/client-channel-server.js";
+import { compactClientSnapshot } from "../src/client-snapshot-compaction.js";
+import type { ExternalHistoryPage } from "../src/external-thread-history.js";
+import { PINNED_THREAD_SECTION_ID } from "../src/external-thread-pins.js";
+import {
+  createOwnedConnectionBackend,
+  OfficialRuntimeScope,
+} from "../src/codex-runtime/official-runtime-scope.js";
+import type { OfficialAppServerExit } from "../src/official-app-server-connection.js";
 import {
   createFixture,
+  JsonLineCollector,
   startPiThread,
   startExternalThread,
   completePiTurn,
@@ -28,7 +57,7 @@ const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
-async function setup(options: Parameters<typeof createFixture>[0] = {}) {
+async function setup(options: Parameters<typeof createFixture>[0] = {}, owner?: "service") {
   const fixture = createFixture(options);
   cleanup.push(() => stopFixture(fixture));
   await fixture.ready;
@@ -38,6 +67,7 @@ async function setup(options: Parameters<typeof createFixture>[0] = {}) {
     target: fixture.host,
     environment: {},
     directory,
+    ...(owner ? { owner } : {}),
   });
   cleanup.push(() => server.close());
   const a = new HostClientChannel(directory, server.descriptor),
@@ -58,6 +88,46 @@ function current(fixture: ReturnType<typeof createFixture>) {
 }
 
 describe("public authenticated owner channel", () => {
+  it.each(["end", "error"])("reports independent follow stream %s", async (outcome) => {
+    const { a } = await setup({}, "service");
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller;
+      },
+    });
+    const fetchResponse = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(new Response(body));
+    const controller = new AbortController();
+    const disconnected = vi.fn();
+    try {
+      await a.followThread("native-test", controller.signal, disconnected);
+    } finally {
+      fetchResponse.mockRestore();
+    }
+    stream.enqueue(new TextEncoder().encode("\n"));
+    if (outcome === "end") stream.close();
+    else stream.error(new Error("Follow transport was lost"));
+    await vi.waitFor(() => expect(disconnected).toHaveBeenCalledOnce());
+    // The other RPCs still use the live event channel.
+    await expect(
+      a.request("codexhost/thread/ownership/list", { threadIds: ["native-test"] }),
+    ).resolves.toEqual({ threads: [{ threadId: "native-test", owner: "codex" }] });
+  });
+
+  it("rejects non-Codex draft command inspection before reading the Adapter catalog", async () => {
+    const { fixture, a } = await setup();
+    const readCatalog = vi.fn(() => ({ commands: [] }));
+    Object.defineProperty(fixture.adapter, "commandCatalog", { get: readCatalog });
+
+    await expect(
+      a.request("codexhost/harness/commands/inspect", { harnessId: "pi", cwd: "/synthetic" }),
+    ).rejects.toMatchObject({
+      code: -32602,
+      message: 'Client draft command inspection requires harnessId "codex"',
+    });
+    expect(readCatalog).not.toHaveBeenCalled();
+  });
+
   it("broadcasts completed explicit inspection refreshes, including normalized failures", async () => {
     const { fixture, a, events } = await setup();
     const inspect = vi.spyOn(fixture.adapter, "inspect");
@@ -86,7 +156,9 @@ describe("public authenticated owner channel", () => {
     await fixture.host.handleConsoleRequest("codexhost/harness/inspect", {
       harnessId: "pi",
       refresh: true,
+      credentialAccess: "retry",
     });
+    expect(inspect).toHaveBeenLastCalledWith({ refresh: true, credentialAccess: "retry" });
     await vi.waitFor(() => expect(changes()).toHaveLength(2));
     expect(changes()).toEqual([
       expect.objectContaining({
@@ -96,6 +168,38 @@ describe("public authenticated owner channel", () => {
       expect.objectContaining({ harnessId: "pi" }),
     ]);
     expect(fixture.adapter.sessions).toHaveLength(0);
+  });
+
+  it("notifies Web clients when the CLI control route refreshes a project catalog", async () => {
+    const api = new DelegationControlRegistry();
+    const { fixture, events } = await setup({
+      onDelegationApi: (registration) => api.register(registration, { harnessCatalog: true }),
+    });
+    const inspect = vi.spyOn(fixture.adapter, "inspect");
+    const call = (refresh: boolean, credentialAccess?: "retry") =>
+      routeDelegationRequest({ api }, "/v1/harness/inspect", {
+        harnessId: "pi",
+        cwd: process.cwd(),
+        refresh,
+        ...(credentialAccess ? { credentialAccess } : {}),
+      });
+    const changes = () => events.filter((event) => event.type === "harness-inspection-changed");
+    await call(false);
+    expect(changes()).toHaveLength(0);
+    await call(true); // MCP also uses this route for a refresh, not for re-detect.
+    expect(inspect).toHaveBeenLastCalledWith({ cwd: process.cwd(), refresh: true });
+    await call(true, "retry");
+    expect(inspect).toHaveBeenLastCalledWith({
+      cwd: process.cwd(),
+      refresh: true,
+      credentialAccess: "retry",
+    });
+    await vi.waitFor(() =>
+      expect(changes()).toEqual([
+        expect.objectContaining({ harnessId: "pi" }),
+        expect.objectContaining({ harnessId: "pi" }),
+      ]),
+    );
   });
 
   it.each([false, true])(
@@ -122,6 +226,11 @@ describe("public authenticated owner channel", () => {
         })}\n`,
       );
       if (!fails) {
+        const config = await readJsonLine(fixture.official.stdin);
+        expect(config.method).toBe("config/read");
+        fixture.official.stdout.write(
+          `${JSON.stringify({ id: config.id, result: { config: {}, origins: {} } })}\n`,
+        );
         const permission = await readJsonLine(fixture.official.stdin);
         expect(permission.method).toBe("permissionProfile/list");
         fixture.official.stdout.write(
@@ -136,6 +245,80 @@ describe("public authenticated owner channel", () => {
       );
     },
   );
+
+  it("broadcasts one Codex catalog invalidation when the replacement backend is ready", async () => {
+    const starting = Promise.withResolvers<undefined>();
+    const ready = Promise.withResolvers<undefined>();
+    let replace = false;
+    const scope = new OfficialRuntimeScope({
+      permanentHome: tmpdir(),
+      diagnosticOutput: new PassThrough(),
+      shouldReplaceIdleBackend: () => replace,
+      createBackend: () => {
+        const model = replace ? "updated-model" : "original-model";
+        replace = false;
+        return createOwnedConnectionBackend(async () => {
+          if (model === "updated-model") {
+            starting.resolve(undefined);
+            await ready.promise;
+          }
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const closed = Promise.withResolvers<OfficialAppServerExit>();
+          const requests = new JsonLineCollector(stdin);
+          stdin.on("data", () => {
+            for (const { id, method } of requests.messages.splice(0)) {
+              if (id === undefined) continue;
+              const result =
+                method === "initialize"
+                  ? { userAgent: "fixture" }
+                  : { data: method === "model/list" ? [{ model, isDefault: true }] : [] };
+              stdout.write(`${JSON.stringify({ id, result })}\n`);
+            }
+          });
+          return {
+            stdin,
+            stdout,
+            stderr,
+            closed: closed.promise,
+            close() {
+              stdin.end();
+              stdout.end();
+              stderr.end();
+              closed.resolve({ code: 0, signal: null });
+            },
+          };
+        });
+      },
+    });
+    cleanup.push(() => scope.close());
+    const { fixture, a, events } = await setup({ externalOnly: true, officialRuntimeScope: scope });
+    const journal = fixture.host.clientEvents;
+    const before = journal.cursor;
+    const inspect = () => a.request("codexhost/harness/inspect", { harnessId: "codex" });
+    await expect(inspect()).resolves.toMatchObject({
+      catalog: { models: [expect.objectContaining({ label: "original-model" })] },
+    });
+    expect(journal.cursor).toEqual(before);
+
+    replace = true;
+    const refreshed = inspect();
+    await starting.promise;
+    const whileStarting = journal.cursor;
+    ready.resolve(undefined);
+    await expect(refreshed).resolves.toMatchObject({
+      catalog: { models: [expect.objectContaining({ label: "updated-model" })] },
+    });
+    expect(whileStarting).toEqual(before);
+    await inspect();
+    await vi.waitFor(() =>
+      expect(events.filter((event) => event.type === "harness-inspection-changed")).toEqual([
+        expect.objectContaining({ harnessId: "codex" }),
+      ]),
+    );
+    expect(journal.cursor.sequence).toBe(before.sequence + 1);
+  });
 
   it("forwards the GUI's paginated Revert with canonical identities and notifies both clients", async () => {
     const adapter = rollbackCapableAdapter();
@@ -211,12 +394,14 @@ describe("public authenticated owner channel", () => {
   });
   it("shares durable preferences between Desktop and Web without creating Harness sessions", async () => {
     const { fixture, a, b, events } = await setup();
+    const model = fixture.adapter.catalog.defaultModel;
+    assert(model, "Expected a default Model in the fake catalog");
     const patchMethod = "codexhost/harness/preferences/patch";
     const getMethod = "codexhost/harness/preferences/get";
     writeRequest(fixture.desktopInput, {
       id: 700,
       method: patchMethod,
-      params: {
+      params: jsonObjectSchema.parse({
         scope: "external",
         operations: [
           { kind: "idleRelease", value: { enabled: true, timeoutMinutes: 20 } },
@@ -224,10 +409,10 @@ describe("public authenticated owner channel", () => {
             kind: "newThread",
             lastHarness: "pi",
             harnessId: "pi",
-            configuration: { model: { id: "native" } },
+            configuration: { model },
           },
         ],
-      },
+      }),
     });
     await fixture.collector.waitFor((message) => message.id === 700);
     await vi.waitFor(() =>
@@ -236,15 +421,15 @@ describe("public authenticated owner channel", () => {
     expect(await a.request(getMethod, {})).toMatchObject({
       values: {
         idleRelease: { enabled: true, timeoutMinutes: 20 },
-        newThread: { lastHarness: "pi" },
+        newThread: { lastHarness: "pi", byHarness: { pi: { model } } },
       },
     });
     await b.request(patchMethod, {
-      operations: [{ kind: "favorite", harnessId: "pi", modelId: "native", enabled: true }],
+      operations: [{ kind: "favorite", harnessId: "pi", modelId: model.id, enabled: true }],
     });
     writeRequest(fixture.desktopInput, { id: 701, method: getMethod, params: {} });
     expect(await fixture.collector.waitFor((message) => message.id === 701)).toMatchObject({
-      result: { values: { favorites: { pi: ["native"] } } },
+      result: { values: { favorites: { pi: [model.id] } } },
     });
     expect(
       JSON.parse(
@@ -253,16 +438,34 @@ describe("public authenticated owner channel", () => {
           "utf8",
         ),
       ).scopes.external.favorites.pi,
-    ).toEqual(["native"]);
+    ).toEqual([model.id]);
+    const codexDefault = { newThread: { byHarness: { codex: { model: { id: "gpt" } } } } };
     await expect(
       a.request(patchMethod, {
         operations: [
           { kind: "newThread", harnessId: "codex", configuration: { model: { id: "gpt" } } },
         ],
       }),
-    ).resolves.toMatchObject({
-      values: { newThread: { byHarness: { codex: { model: { id: "gpt" } } } } },
-    });
+    ).resolves.toMatchObject({ values: codexDefault });
+    const codexPreferences = b.request(getMethod, {});
+    let request = await readJsonLine(fixture.official.stdin);
+    if (request.method === "initialize") {
+      fixture.official.stdout.write(
+        `${JSON.stringify({ id: request.id, result: { userAgent: "fixture" } })}\n`,
+      );
+      request = await readJsonLine(fixture.official.stdin);
+      if (request.method === "initialized") request = await readJsonLine(fixture.official.stdin);
+    }
+    expect(request.method).toBe("model/list");
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: request.id, result: { data: [{ model: "gpt", isDefault: true }] } })}\n`,
+    );
+    const config = await readJsonLine(fixture.official.stdin);
+    expect(config.method).toBe("config/read");
+    fixture.official.stdout.write(
+      `${JSON.stringify({ id: config.id, result: { config: {}, origins: {} } })}\n`,
+    );
+    await expect(codexPreferences).resolves.toMatchObject({ values: codexDefault });
     expect(fixture.adapter.sessions).toHaveLength(0);
   });
   it("rejects unauthenticated/browser-origin traffic and official Thread execution", async () => {
@@ -315,11 +518,88 @@ describe("public authenticated owner channel", () => {
     expect(fixture.adapter.sessions).toHaveLength(1);
     current(fixture).succeedTurn();
   });
+  it("serves history, queue, and pending approvals when section placement cannot be read", async () => {
+    const { fixture, a } = await setup();
+    const threadId = await startPiThread(fixture);
+    current(fixture).requestApprovalOnNextTurn("Allow test action?");
+    const turnId = await startPiTurn(fixture, threadId);
+    await fixture.collector.waitFor((value) => value.method === "mcpServer/elicitation/request");
+    await a.request("turn/start", {
+      threadId,
+      delivery: "queue",
+      clientUserMessageId: "queued-after-approval",
+      input: [{ type: "text", text: "wait for approval" }],
+    });
+
+    vi.spyOn(fixture.mappingStore, "listSectionPlacements").mockRejectedValueOnce(
+      new Error("Section placements unavailable"),
+    );
+    const snapshot = await a.snapshot(threadId);
+    expect(snapshot.thread).not.toHaveProperty("section");
+    expect(snapshot.thread).not.toHaveProperty("sectionEnteredAt");
+    expect(snapshot.turnsPage.data.map((turn) => turn.id)).toContain(turnId);
+    expect(snapshot.queue?.items).toMatchObject([{ clientUserMessageId: "queued-after-approval" }]);
+    expect(snapshot.interactions).toHaveLength(1);
+    const request = snapshot.interactions[0];
+    assert(request);
+    expect(request).toMatchObject({ threadId, kind: "approval" });
+    await a.respond({
+      epoch: snapshot.cursor.epoch,
+      threadId,
+      requestId: request.requestId,
+      result: { action: "accept", content: {} },
+    });
+    current(fixture).succeedTurn();
+  });
+  it("keeps a section change replayable when a snapshot returns an older placement", async () => {
+    const { fixture, a } = await setup();
+    const threadId = hostThreadIdSchema.parse(await startPiThread(fixture));
+    const section = { id: PINNED_THREAD_SECTION_ID, name: "Pinned", appearance: null };
+    await fixture.mappingStore.replaceSectionPlacements([
+      {
+        hostThreadId: threadId,
+        section,
+        enteredAt: "2026-01-01T00:00:00.000Z",
+        beforeThreadId: null,
+      },
+    ]);
+    const readPlacements = fixture.mappingStore.listSectionPlacements.bind(fixture.mappingStore);
+    const read = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    vi.spyOn(fixture.mappingStore, "listSectionPlacements").mockImplementationOnce(async () => {
+      const placements = await readPlacements();
+      read.resolve(undefined);
+      await release.promise;
+      return placements;
+    });
+
+    const pending = a.snapshot(threadId);
+    await read.promise;
+    const journal = fixture.host.clientEvents;
+    const method = "codexhost/thread/tree/changed";
+    try {
+      await fixture.mappingStore.replaceSectionPlacements([]);
+      journal.changed(threadId, method);
+    } finally {
+      release.resolve(undefined);
+    }
+
+    const snapshot = await pending;
+    expect(snapshot.thread).toMatchObject({ section });
+    const replayed: ClientChannelEvent[] = [];
+    journal.subscribe((event) => replayed.push(event), snapshot.cursor)();
+    expect(replayed).toContainEqual(expect.objectContaining({ type: "changed", threadId, method }));
+    expect((await a.snapshot(threadId)).thread).toMatchObject({
+      section: null,
+      sectionEnteredAt: null,
+    });
+  });
   it("includes in-progress reasoning and tool output, not Desktop's partial pending-Turn shape", async () => {
     const { fixture, a } = await setup();
     const id = await startPiThread(fixture);
     await startPiTurn(fixture, id);
-    current(fixture).startReasoning("thinking snapshot");
+    // A settled first sentence titles the preview part, so the live read carries the text.
+    current(fixture).startReasoning("thinking snapshot. still streaming");
     const command = current(fixture).startCommandExecution("echo streamed");
     current(fixture).appendCommandOutput(command, "tool progress");
     await fixture.collector.waitFor(
@@ -349,26 +629,70 @@ describe("public authenticated owner channel", () => {
     );
     current(fixture).succeedTurn();
   });
-  it("serves unchanged completed Turns as placeholders and full tool output on demand over HTTP", async () => {
+  it("serves byte-identical completed Turns, placeholders, and full tool output over HTTP", async () => {
     const { fixture, a } = await setup();
     const id = await startPiThread(fixture);
-    const turnId = await startPiTurn(fixture, id);
-    const command = current(fixture).startCommandExecution("cat big");
-    const output = "line of output\n".repeat(8_000);
-    current(fixture).appendCommandOutput(command, output);
-    current(fixture).completeItem(command, { status: "succeeded" });
-    current(fixture).succeedTurn();
-    await fixture.collector.waitFor((value) => value.method === "turn/completed");
+    const clientId = "snapshot-receipt";
+    const { turn } = await a.request<{ turn: { id: string } }>("turn/start", {
+      threadId: id,
+      clientUserMessageId: clientId,
+      input: [{ type: "text", text: "show tool output" }],
+    });
+    const turnId = hostTurnIdSchema.parse(turn.id);
+    const session = current(fixture);
+    const command = session.startCommandExecution("cat big");
+    const output = 'line of "output"\n'.repeat(66_000);
+    session.appendCommandOutput(command, output);
+    session.completeItem(command, { status: "succeeded" });
+    const detached = session.startCommandExecution("stream later");
+    session.detachItem(detached);
+    session.succeedTurn();
+    await fixture.collector.waitFor(
+      (value) =>
+        value.method === "turn/completed" &&
+        (value.params as { turn?: { id?: string } })?.turn?.id === turnId,
+    );
 
+    // Seed the Fake Harness's native history without 200 live submissions and disk writes.
+    const readSnapshot = session.readSnapshot.bind(session);
+    session.readSnapshot = async () => {
+      const result = await readSnapshot();
+      if (!result.ok) return result;
+      const latest = result.value.turns.at(-1);
+      assert(latest);
+      const older = Array.from({ length: 200 }, (_, i): HostTurnSnapshot => ({
+        nativeTurnRef: { ...latest.nativeTurnRef, nativeTurnKey: `older-${i}` },
+        input: [{ type: "text", text: `earlier prompt ${i}` }],
+        items: [],
+        outcome: { status: "succeeded" },
+      }));
+      return { ok: true, value: { ...result.value, turns: [...older, ...result.value.turns] } };
+    };
+    const pageParams = { threadId: id, limit: 5, itemsView: "full", sortDirection: "desc" };
+    const page = await a.request<ExternalHistoryPage>("thread/turns/list", pageParams);
     const plain = await a.snapshot(id);
+    expect(plain.turnsPage.data).toHaveLength(5);
+    expect(plain.turnsPage.nextCursor).not.toBeNull();
     expect(plain.turnsPage.data[0]?.fingerprint).toBeUndefined();
+    // The Desktop page exposes the same history before applying client receipts.
+    const legacy = clientThreadSnapshotSchema.parse(
+      JSON.parse(JSON.stringify({ ...plain, turnsPage: page })),
+    );
+    const legacyUser = legacy.turnsPage.data[0]?.items.find((item) => item.type === "userMessage");
+    assert(legacyUser);
+    expect(legacyUser.clientId).toBeNull();
+    legacyUser.clientId = clientId;
+    assert.equal(JSON.stringify(plain), JSON.stringify(legacy));
     expect(
       plain.turnsPage.data
         .find((turn) => turn.id === turnId)
         ?.items.find((item) => item.type === "commandExecution")?.aggregatedOutput,
     ).toBe(output);
 
-    const first = await a.snapshot(id, { knownTurns: [], truncateToolOutput: true });
+    const options = { knownTurns: [], truncateToolOutput: true };
+    const first = await a.snapshot(id, options);
+    const legacyServed = clientThreadSnapshotSchema.parse(compactClientSnapshot(legacy, options));
+    assert.equal(JSON.stringify(first), JSON.stringify(legacyServed));
     const served = first.turnsPage.data.find((turn) => turn.id === turnId);
     expect(served?.fingerprint).toEqual(expect.any(String));
     const shortened = served?.items.find((item) => item.type === "commandExecution");
@@ -393,11 +717,40 @@ describe("public authenticated owner channel", () => {
       untruncated.turnsPage.data.find((turn) => turn.id === turnId)?.unchanged,
     ).toBeUndefined();
 
+    // An anchored page does not refresh the cache, so it would expose a write-back.
+    const after = await a.request<ExternalHistoryPage>("thread/turns/list", {
+      ...pageParams,
+      cursor: page.backwardsCursor,
+    });
+    expect(after.data).toEqual(page.data);
     const full = await a.request<{
       data: Array<{ item: { id: string; aggregatedOutput?: string } }>;
     }>("thread/items/list", { threadId: id, turnId });
     expect(full.data.find((entry) => entry.item.id === shortened?.id)?.item.aggregatedOutput).toBe(
       output,
+    );
+
+    session.emitEvent({
+      type: "item.updated",
+      turnId,
+      itemId: detached,
+      update: { type: "output.append", text: "late output" },
+    });
+    await fixture.collector.waitFor(
+      (value) =>
+        value.method === "item/commandExecution/outputDelta" &&
+        (value.params as { itemId?: string })?.itemId === detached,
+    );
+    const changed = await a.snapshot(id, {
+      knownTurns: [{ id: turnId, fingerprint: served?.fingerprint ?? "" }],
+      truncateToolOutput: true,
+    });
+    const changedTurn = changed.turnsPage.data[0];
+    expect(changedTurn).toMatchObject({ id: turnId, status: "completed" });
+    expect(changedTurn?.fingerprint).not.toBe(served?.fingerprint);
+    expect(changedTurn?.unchanged).toBeUndefined();
+    expect(changedTurn?.items).toContainEqual(
+      expect.objectContaining({ id: detached, aggregatedOutput: "late output" }),
     );
   });
   it("publishes GUI model changes and native cancellation to every client", async () => {
@@ -607,7 +960,7 @@ describe("public authenticated owner channel", () => {
     expect((await a.snapshot(id)).queue?.items).toEqual([]);
     current(fixture).succeedTurn();
   });
-  it("keeps a late Web Steer as a queued follow-up after the busy window closes", async () => {
+  it("rejects a late targeted steer while retaining the older client-channel behavior", async () => {
     const { fixture, a } = await setup();
     const id = await startPiThread(fixture);
     const completedTurnId = await startPiTurn(fixture, id);
@@ -616,6 +969,21 @@ describe("public authenticated owner channel", () => {
       (value) =>
         value.method === "turn/completed" && JSON.stringify(value).includes(completedTurnId),
     );
+    await expect(
+      a.request("turn/steer", {
+        threadId: id,
+        expectedTurnId: completedTurnId,
+        [THREAD_STEER_STRICT_TARGET_PARAM]: true,
+        clientUserMessageId: "targeted-web-steer",
+        input: [{ type: "text", text: "keep this draft" }],
+      }),
+    ).rejects.toMatchObject({
+      code: -32074,
+      message: "External steering must reference the active Turn",
+    });
+    const idle = await a.snapshot(id);
+    expect(idle.thread.status.type).toBe("idle");
+    expect(idle.queue?.items).toEqual([]);
     await expect(
       a.request("turn/steer", {
         threadId: id,
@@ -783,6 +1151,249 @@ describe("public authenticated owner channel", () => {
       expect.arrayContaining([expect.objectContaining({ type: "userMessage", clientId: "same" })]),
     );
   });
+  it("negotiates section and group invalidations without leaving cursor gaps in legacy streams", async () => {
+    const { fixture, server, events } = await setup();
+    const hub = fixture.host.clientEvents;
+    const controller = new AbortController();
+    cleanup.push(() => controller.abort());
+    async function* legacyEvents(after?: ClientChannelCursor) {
+      const url = new URL(`http://127.0.0.1:${server.descriptor.port}/v1/events`);
+      if (after) {
+        url.searchParams.set("epoch", after.epoch);
+        url.searchParams.set("after", String(after.sequence));
+      }
+      const response = await fetch(url, {
+        headers: { authorization: `Bearer ${server.descriptor.token}` },
+        signal: controller.signal,
+      });
+      assert.equal(response.status, 200);
+      assert.ok(response.body);
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true });
+        let newline: number;
+        while ((newline = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line) yield clientChannelEventSchema.parse(JSON.parse(line));
+        }
+      }
+    }
+
+    const live = legacyEvents();
+    const hello = (await live.next()).value;
+    assert.ok(hello?.type === "hello");
+    hub.sectionsChanged();
+    const sectionCursor = hub.cursor;
+    hub.groupsChanged("room-1");
+    const groupsCursor = hub.cursor;
+    hub.groupTurnNotification({
+      threadId: "a",
+      turnId: "turn-1",
+      roomId: "room-1",
+      silent: false,
+    });
+    const groupNotificationCursor = hub.cursor;
+    hub.changed("a", "thread/name/updated");
+    const changed = {
+      type: "changed",
+      cursor: hub.cursor,
+      threadId: "a",
+      method: "thread/name/updated",
+    };
+    const sectionReset = { type: "hello", version: 1, cursor: sectionCursor, reset: true };
+    const groupsReset = { type: "hello", version: 1, cursor: groupsCursor, reset: true };
+    const groupNotificationReset = {
+      type: "hello",
+      version: 1,
+      cursor: groupNotificationCursor,
+      reset: true,
+    };
+    expect((await live.next()).value).toEqual(sectionReset);
+    expect((await live.next()).value).toEqual(groupsReset);
+    expect((await live.next()).value).toEqual(groupNotificationReset);
+    expect((await live.next()).value).toEqual(changed);
+
+    const replay = legacyEvents(hello.cursor);
+    expect((await replay.next()).value).toEqual({
+      type: "hello",
+      version: 1,
+      cursor: changed.cursor,
+      reset: false,
+    });
+    expect((await replay.next()).value).toEqual(sectionReset);
+    expect((await replay.next()).value).toEqual(groupsReset);
+    expect((await replay.next()).value).toEqual(groupNotificationReset);
+    expect((await replay.next()).value).toEqual(changed);
+    await vi.waitFor(() =>
+      expect(events.slice(-4)).toEqual([
+        { type: "sections-changed", cursor: sectionCursor },
+        { type: "groups-changed", cursor: groupsCursor, roomId: "room-1" },
+        {
+          type: "group-turn-notification",
+          cursor: groupNotificationCursor,
+          threadId: "a",
+          turnId: "turn-1",
+          roomId: "room-1",
+          silent: false,
+        },
+        changed,
+      ]),
+    );
+  });
+
+  it("negotiates role invalidations without leaving cursor gaps in legacy streams", async () => {
+    const { fixture, server, events } = await setup();
+    const hub = fixture.host.clientEvents;
+    const controller = new AbortController();
+    cleanup.push(() => controller.abort());
+    async function* legacyEvents(after?: ClientChannelCursor) {
+      const url = new URL(`http://127.0.0.1:${server.descriptor.port}/v1/events`);
+      if (after) {
+        url.searchParams.set("epoch", after.epoch);
+        url.searchParams.set("after", String(after.sequence));
+      }
+      const response = await fetch(url, {
+        headers: { authorization: `Bearer ${server.descriptor.token}` },
+        signal: controller.signal,
+      });
+      assert.equal(response.status, 200);
+      assert.ok(response.body);
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true });
+        let newline: number;
+        while ((newline = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line) yield clientChannelEventSchema.parse(JSON.parse(line));
+        }
+      }
+    }
+
+    const live = legacyEvents();
+    const hello = (await live.next()).value;
+    assert.ok(hello?.type === "hello");
+    hub.rolesChanged();
+    const roleCursor = hub.cursor;
+    hub.changed("a", "thread/name/updated");
+    const changed = {
+      type: "changed",
+      cursor: hub.cursor,
+      threadId: "a",
+      method: "thread/name/updated",
+    };
+    const reset = { type: "hello", version: 1, cursor: roleCursor, reset: true };
+    expect((await live.next()).value).toEqual(reset);
+    expect((await live.next()).value).toEqual(changed);
+
+    const replay = legacyEvents(hello.cursor);
+    expect((await replay.next()).value).toEqual({
+      type: "hello",
+      version: 1,
+      cursor: changed.cursor,
+      reset: false,
+    });
+    expect((await replay.next()).value).toEqual(reset);
+    expect((await replay.next()).value).toEqual(changed);
+    await vi.waitFor(() =>
+      expect(events.slice(-2)).toEqual([{ type: "roles-changed", cursor: roleCursor }, changed]),
+    );
+  });
+
+  it("delivers groups-changed but folds group-turn-notification for v0.37.0 clients without groupTurnNotificationsV1", async () => {
+    const { fixture, server } = await setup();
+    const hub = fixture.host.clientEvents;
+    const controller = new AbortController();
+    cleanup.push(() => controller.abort());
+    async function* streamEvents(capabilities: readonly string[], after?: ClientChannelCursor) {
+      const url = new URL(`http://127.0.0.1:${server.descriptor.port}/v1/events`);
+      for (const capability of capabilities) url.searchParams.set(capability, "1");
+      if (after) {
+        url.searchParams.set("epoch", after.epoch);
+        url.searchParams.set("after", String(after.sequence));
+      }
+      const response = await fetch(url, {
+        headers: { authorization: `Bearer ${server.descriptor.token}` },
+        signal: controller.signal,
+      });
+      assert.equal(response.status, 200);
+      assert.ok(response.body);
+      const decoder = new TextDecoder();
+      let buffer = "";
+      for await (const chunk of response.body) {
+        buffer += decoder.decode(chunk, { stream: true });
+        let newline: number;
+        while ((newline = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, newline);
+          buffer = buffer.slice(newline + 1);
+          if (line) yield clientChannelEventSchema.parse(JSON.parse(line));
+        }
+      }
+    }
+
+    const v037 = streamEvents([GROUP_ROOMS_CAPABILITY]);
+    const capable = streamEvents([GROUP_ROOMS_CAPABILITY, GROUP_TURN_NOTIFICATIONS_CAPABILITY]);
+    const v037Hello = (await v037.next()).value;
+    const capableHello = (await capable.next()).value;
+    assert.ok(v037Hello?.type === "hello");
+    assert.ok(capableHello?.type === "hello");
+
+    hub.groupsChanged("room-1");
+    const groupsCursor = hub.cursor;
+    hub.groupTurnNotification({
+      threadId: "a",
+      turnId: "turn-1",
+      roomId: "room-1",
+      silent: false,
+    });
+    const groupNotificationCursor = hub.cursor;
+    hub.changed("a", "thread/name/updated");
+    const changed = {
+      type: "changed",
+      cursor: hub.cursor,
+      threadId: "a",
+      method: "thread/name/updated",
+    };
+
+    const groupsEvent = { type: "groups-changed", cursor: groupsCursor, roomId: "room-1" };
+    const groupNotificationEvent = {
+      type: "group-turn-notification",
+      cursor: groupNotificationCursor,
+      threadId: "a",
+      turnId: "turn-1",
+      roomId: "room-1",
+      silent: false,
+    };
+    const foldedNotification = {
+      type: "hello",
+      version: 1,
+      cursor: groupNotificationCursor,
+      reset: true,
+    };
+
+    expect((await v037.next()).value).toEqual(groupsEvent);
+    expect((await v037.next()).value).toEqual(foldedNotification);
+    expect((await v037.next()).value).toEqual(changed);
+
+    expect((await capable.next()).value).toEqual(groupsEvent);
+    expect((await capable.next()).value).toEqual(groupNotificationEvent);
+    expect((await capable.next()).value).toEqual(changed);
+
+    const v037Replay = streamEvents([GROUP_ROOMS_CAPABILITY], v037Hello.cursor);
+    expect((await v037Replay.next()).value).toEqual({
+      type: "hello",
+      version: 1,
+      cursor: changed.cursor,
+      reset: false,
+    });
+    expect((await v037Replay.next()).value).toEqual(groupsEvent);
+    expect((await v037Replay.next()).value).toEqual(foldedNotification);
+    expect((await v037Replay.next()).value).toEqual(changed);
+  });
+
   it("rediscovers a restarted owner and emits a new epoch/reset without replaying writes", async () => {
     const { fixture, server, directory, a, events } = await setup();
     const oldEpoch = server.descriptor.epoch;
@@ -810,6 +1421,246 @@ describe("public authenticated owner channel", () => {
     expect((await discoverHostClientChannel(directory))?.epoch).toBe(next.descriptor.epoch);
     expect(nextFixture.adapter.sessions).toHaveLength(0);
     expect(fixture.adapter.sessions).toHaveLength(0);
+  });
+
+  it("serves a client snapshot cold for an idle-released external Thread without resuming its Session", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    try {
+      const { fixture, a } = await setup();
+      const threadId = await startPiThread(fixture);
+      const turnId = await completePiTurn(fixture, threadId, 2);
+      const source = current(fixture);
+      const snapshot = await source.readSnapshot();
+      if (!snapshot.ok) throw new Error(snapshot.error.message);
+
+      writeRequest(fixture.desktopInput, {
+        id: 901,
+        method: "codexhost/settings/idle-release/set",
+        params: { enabled: true, timeoutMinutes: 10 },
+      });
+      await fixture.collector.waitFor((message) => message.id === 901);
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      writeRequest(fixture.desktopInput, {
+        id: 902,
+        method: "codexhost/sessions/loaded/list",
+        params: {},
+      });
+      expect(await fixture.collector.waitFor((message) => message.id === 902)).toMatchObject({
+        result: [],
+      });
+
+      const open = vi.spyOn(fixture.adapter, "open");
+      const inspect = vi.spyOn(fixture.adapter, "inspect");
+      const readSnapshot = vi.fn(async () => snapshot);
+      fixture.adapter.readSnapshot = readSnapshot;
+
+      const coldSnapshot = await a.snapshot(threadId);
+      expect(coldSnapshot.thread.id).toBe(threadId);
+      expect(coldSnapshot.turnsPage.data.map((turn) => turn.id)).toContain(turnId);
+      expect(coldSnapshot.activeTurnId).toBeNull();
+      expect(coldSnapshot.configuration.effectiveModel).toBeDefined();
+      expect(open).not.toHaveBeenCalled();
+      expect(inspect).not.toHaveBeenCalled();
+      expect(readSnapshot).toHaveBeenCalledTimes(1);
+      writeRequest(fixture.desktopInput, {
+        id: 903,
+        method: "codexhost/sessions/loaded/list",
+        params: {},
+      });
+      expect(await fixture.collector.waitFor((message) => message.id === 903)).toMatchObject({
+        result: [],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries an observed configuration after a failed save without changing the saved selection", async () => {
+    const { fixture, a } = await setup();
+    const id = await startPiThread(fixture);
+    const threadId = hostThreadIdSchema.parse(id);
+    const original = (await fixture.mappingStore.getThread(threadId))?.transportModelId;
+    expect(original).toBeTypeOf("string");
+    const session = current(fixture);
+    const event = {
+      type: "session.state.changed" as const,
+      state: {
+        ...session.initialState,
+        effectiveModel: { id: harnessModelRefIdSchema.parse("confirmed") },
+        effectiveThinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
+        effectivePermissionModeId: harnessPermissionModeIdSchema.parse("default"),
+      },
+    };
+    vi.spyOn(fixture.mappingStore, "setTransportModelId").mockRejectedValueOnce(
+      new Error("Synthetic configuration write failure"),
+    );
+    const failed = new Promise<void>((resolve) => {
+      fixture.diagnosticOutput.on("data", (data) => {
+        if (data.toString().includes("Synthetic configuration write failure")) resolve();
+      });
+    });
+    session.emitEvent(event);
+    await failed;
+    const inspected = await a.request<{ transportModelId: string }>("codexhost/thread/inspect", {
+      threadId: id,
+    });
+    expect(inspected.transportModelId).toBe(original);
+    expect((await fixture.mappingStore.getThread(threadId))?.transportModelId).toBe(original);
+    session.emitEvent(event);
+    await vi.waitFor(async () => {
+      expect(
+        decodeExternalTransportSelection(
+          "pi",
+          (await fixture.mappingStore.getThread(threadId))?.transportModelId,
+        ),
+      ).toEqual({
+        model: { id: "confirmed" },
+        thinkingOptionId: "high",
+        permissionModeId: "default",
+      });
+    });
+  });
+
+  it("saves observed configurations in order and clears old thinking while a model save is pending", async () => {
+    const { fixture, a } = await setup();
+    const id = await startPiThread(fixture);
+    const threadId = hostThreadIdSchema.parse(id);
+    const session = current(fixture);
+    const emit = (model: string, thinking?: string) =>
+      session.emitEvent({
+        type: "session.state.changed",
+        state: {
+          ...(session.initialState.nativeRef ? { nativeRef: session.initialState.nativeRef } : {}),
+          effectiveModel: { id: harnessModelRefIdSchema.parse(model) },
+          ...(thinking
+            ? { effectiveThinkingOptionId: harnessThinkingOptionIdSchema.parse(thinking) }
+            : {}),
+        },
+      });
+    emit("old", "high");
+    await vi.waitFor(async () => {
+      expect(
+        decodeExternalTransportSelection(
+          "pi",
+          (await fixture.mappingStore.getThread(threadId))?.transportModelId,
+        )?.thinkingOptionId,
+      ).toBe("high");
+    });
+    const gate = Promise.withResolvers<undefined>();
+    const started = Promise.withResolvers<undefined>();
+    const completed = Promise.withResolvers<undefined>();
+    const save = fixture.mappingStore.setTransportModelId.bind(fixture.mappingStore);
+    const persistedModels: string[] = [];
+    vi.spyOn(fixture.mappingStore, "setTransportModelId").mockImplementation(async (...args) => {
+      const model = decodeExternalTransportSelection("pi", args[1])?.model?.id;
+      if (model === "new") {
+        started.resolve(undefined);
+        await gate.promise;
+      }
+      const record = await save(...args);
+      const persistedModel = decodeExternalTransportSelection("pi", record.transportModelId)?.model
+        ?.id;
+      if (persistedModel) persistedModels.push(persistedModel);
+      if (model === "new") completed.resolve(undefined);
+      return record;
+    });
+    try {
+      emit("new");
+      await started.promise;
+      expect((await a.snapshot(id)).configuration.effectiveThinkingOptionId).toBeUndefined();
+      const inspected = await a.request<{ effectiveThinkingOptionId?: string }>(
+        "codexhost/thread/inspect",
+        { threadId: id },
+      );
+      expect(inspected.effectiveThinkingOptionId).toBeUndefined();
+      emit("latest", "low");
+      expect(
+        decodeExternalTransportSelection(
+          "pi",
+          (await fixture.mappingStore.getThread(threadId))?.transportModelId,
+        ),
+      ).toEqual({
+        model: { id: "old" },
+        thinkingOptionId: "high",
+      });
+      gate.resolve(undefined);
+      await completed.promise;
+      await vi.waitFor(async () => {
+        expect(
+          decodeExternalTransportSelection(
+            "pi",
+            (await fixture.mappingStore.getThread(threadId))?.transportModelId,
+          ),
+        ).toEqual({
+          model: { id: "latest" },
+          thinkingOptionId: "low",
+        });
+      });
+      expect(persistedModels).toEqual(["new", "latest"]);
+    } finally {
+      gate.resolve(undefined);
+    }
+  });
+
+  it("persists observed session.state.changed configuration and falls back to saved permissionModeId in snapshots", async () => {
+    const { fixture, a } = await setup();
+    const id = await startPiThread(fixture);
+    const threadId = hostThreadIdSchema.parse(id);
+    const session = current(fixture);
+
+    // Initially no permission mode was passed on create.
+    expect(
+      decodeExternalTransportSelection(
+        "pi",
+        (await fixture.mappingStore.getThread(threadId))?.transportModelId,
+      )?.permissionModeId,
+    ).toBeUndefined();
+
+    // Adapter lazily confirms native permission mode and thinking option via session.state.changed.
+    const confirmedMode = harnessPermissionModeIdSchema.parse("dangerously-skip-permissions");
+    const confirmedThinking = harnessThinkingOptionIdSchema.parse("xhigh");
+    session.emitEvent({
+      type: "session.state.changed",
+      state: {
+        ...session.initialState,
+        effectiveModel: { id: harnessModelRefIdSchema.parse("pi/test-model") },
+        effectiveThinkingOptionId: confirmedThinking,
+        effectivePermissionModeId: confirmedMode,
+      },
+    });
+
+    await vi.waitFor(async () => {
+      const stored = await fixture.mappingStore.getThread(threadId);
+      expect(decodeExternalTransportSelection("pi", stored?.transportModelId)).toMatchObject({
+        model: { id: "pi/test-model" },
+        thinkingOptionId: "xhigh",
+        permissionModeId: "dangerously-skip-permissions",
+      });
+    });
+
+    const liveSnap = await a.snapshot(id);
+    expect(liveSnap.configuration.effectivePermissionModeId).toBe("dangerously-skip-permissions");
+    expect(liveSnap.configuration.effectiveThinkingOptionId).toBe("xhigh");
+
+    // If a loaded session's stateObserver omits effectivePermissionModeId (e.g., before lazy reconnect),
+    // clientSnapshot still falls back to the saved transport selection just like codexhost/thread/inspect.
+    session.emitEvent({
+      type: "session.state.changed",
+      state: {
+        ...(session.initialState.nativeRef ? { nativeRef: session.initialState.nativeRef } : {}),
+        effectiveModel: { id: harnessModelRefIdSchema.parse("pi/test-model") },
+      },
+    });
+    await vi.waitFor(async () => {
+      const snap = await a.snapshot(id);
+      expect(snap.configuration.effectivePermissionModeId).toBe("dangerously-skip-permissions");
+    });
+
+    const inspected = await a.request<{ effectivePermissionModeId?: string }>(
+      "codexhost/thread/inspect",
+      { threadId: id },
+    );
+    expect(inspected.effectivePermissionModeId).toBe("dangerously-skip-permissions");
   });
 });
 
@@ -843,5 +1694,52 @@ describe("bounded invalidation recovery", () => {
     expect(await receipts.run("id", { text: "one", mode: "same" }, submit)).toHaveProperty("error");
     await receipts.run("id", { mode: "same", text: "one" }, submit);
     expect(submit).toHaveBeenCalledOnce();
+  });
+  it("suppresses resolved group turn/completed changed events without attaching groupRoomId and forwards failed on group-turn-notification", () => {
+    const hub = new ClientChannelEvents(16);
+    const events: ClientChannelEvent[] = [];
+    hub.subscribe((event) => events.push(event));
+    hub.setTurnNotificationClassifier((_threadId, turnId) => {
+      if (turnId === "turn-pending") return { kind: "pending" };
+      if (turnId === "turn-resolved-visible") {
+        return { kind: "resolved", roomId: "room-1", silent: false };
+      }
+      if (turnId === "turn-resolved-silent") {
+        return { kind: "resolved", roomId: "room-1", silent: true };
+      }
+      return { kind: "none" };
+    });
+
+    hub.changed("t1", "turn/completed", "turn-pending");
+    hub.changed("t1", "turn/completed", "turn-resolved-visible");
+    hub.changed("t1", "turn/completed", "turn-resolved-silent");
+    hub.changed("t1", "turn/completed", "turn-direct");
+    hub.groupTurnNotification({
+      threadId: "t1",
+      turnId: "turn-resolved-visible",
+      roomId: "room-1",
+      silent: false,
+      failed: true,
+    });
+
+    const changed = events.filter((event) => event.type === "changed");
+    expect(changed[0]).toMatchObject({ groupNotificationPending: true });
+    expect(changed[1]).toMatchObject({ groupNotificationSuppressed: true });
+    expect(changed[1]).not.toHaveProperty("groupRoomId");
+    expect(changed[2]).toMatchObject({ groupNotificationSuppressed: true });
+    expect(changed[2]).not.toHaveProperty("groupRoomId");
+    expect(changed[3]).not.toHaveProperty("groupNotificationPending");
+    expect(changed[3]).not.toHaveProperty("groupNotificationSuppressed");
+    expect(changed[3]).not.toHaveProperty("groupRoomId");
+
+    const groupEvent = events.find((event) => event.type === "group-turn-notification");
+    expect(groupEvent).toMatchObject({
+      type: "group-turn-notification",
+      threadId: "t1",
+      turnId: "turn-resolved-visible",
+      roomId: "room-1",
+      silent: false,
+      failed: true,
+    });
   });
 });

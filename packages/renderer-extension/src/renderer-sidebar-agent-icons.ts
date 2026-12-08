@@ -119,6 +119,9 @@ export interface SidebarAgentIconRow {
   hostId(): string | null;
   threadId(): string | null;
   draftId(): string | null;
+  placeholderPath?(): string | null;
+  /** Resolve placement without mutating DOM; returns a commit callback if a write is needed. */
+  prepareRender?(agent: RendererAgent, plugin?: HarnessPluginDescriptor): (() => void) | null;
   render(agent: RendererAgent, plugin?: HarnessPluginDescriptor): void;
   clear(): void;
 }
@@ -132,6 +135,7 @@ export interface SidebarAgentIconDom {
 
 export interface RendererSidebarAgentIcons {
   refresh(): void;
+  remoteThreadClosed(hostId: string, threadId: string): void;
   dispose(): void;
 }
 
@@ -140,11 +144,23 @@ export function rendererAgentForThreadOwnership(ownership: ThreadOwnership): Ren
   return ownership.harnessId;
 }
 
-// Desktop wraps some titles (hover label, secondary line), so the title is not always a direct
-// child of the trigger. Anchor the icon to the title's outermost wrapper that still sits in a
-// horizontal flex row, keeping it on the title line.
 function sidebarAgentIconAnchor(titleTrigger: HTMLElement, title: HTMLElement): HTMLElement {
   const view = title.ownerDocument.defaultView;
+  if (
+    titleTrigger.hasAttribute("data-thread-title-trigger") &&
+    titleTrigger.parentElement &&
+    titleTrigger.contains(
+      title.closest("button[data-interactive-row-button], a[data-interactive-row-link]"),
+    )
+  ) {
+    // The button/link has no gap. Use the native leading position in the content row instead.
+    const style = view?.getComputedStyle(titleTrigger.parentElement);
+    if (style?.display.includes("flex") && !style.flexDirection.startsWith("column")) {
+      return titleTrigger;
+    }
+  }
+
+  // Older and scheduled rows can wrap the title; keep the icon on the title line.
   let anchor = title;
   while (anchor.parentElement && anchor.parentElement !== titleTrigger) {
     const style = view?.getComputedStyle(anchor.parentElement);
@@ -154,10 +170,21 @@ function sidebarAgentIconAnchor(titleTrigger: HTMLElement, title: HTMLElement): 
   return anchor;
 }
 
-class BrowserSidebarAgentIconRow implements SidebarAgentIconRow {
-  #scheduledThread: string | null | undefined;
+const selfRemovedSidebarIcons = new WeakSet<Node>();
 
-  constructor(private readonly element: HTMLElement) {}
+export class BrowserSidebarAgentIconRow implements SidebarAgentIconRow {
+  #scheduledThread: string | null | undefined;
+  #cachedAnchor: {
+    titleTrigger: HTMLElement;
+    title: HTMLElement;
+    titleTriggerParent: HTMLElement | null;
+    titleTriggerParentClass: string | undefined;
+    titleParent: HTMLElement | null;
+    anchor: HTMLElement;
+    anchorParent: HTMLElement | null;
+  } | null = null;
+
+  constructor(readonly element: HTMLElement) {}
 
   isConnected(): boolean {
     return this.element.isConnected;
@@ -179,12 +206,16 @@ class BrowserSidebarAgentIconRow implements SidebarAgentIconRow {
     return threadId;
   }
 
+  placeholderPath(): string | null {
+    const title = this.element.getAttribute("data-app-action-sidebar-thread-title");
+    return title?.startsWith("/") ? title : null;
+  }
+
   draftId(): string | null {
     return draftIdFromSidebarRowElement(this.element);
   }
 
-  render(agent: RendererAgent, plugin?: HarnessPluginDescriptor): void {
-    const presentation = JSON.stringify([agent, plugin?.name, plugin?.icon, plugin?.iconStyle]);
+  #findTitleParts(): { titleTrigger: HTMLElement; title: HTMLElement } | null {
     const scheduled =
       !this.element.hasAttribute(SIDEBAR_THREAD_ROW_ATTRIBUTE) &&
       this.element.matches(NATIVE_SCHEDULE_SIDEBAR_ROW_SELECTOR);
@@ -196,22 +227,16 @@ class BrowserSidebarAgentIconRow implements SidebarAgentIconRow {
           (node) => node.id === this.element.getAttribute("aria-labelledby"),
         )
       : titleTrigger?.querySelector<HTMLElement>("[data-thread-title]");
-    if (!titleTrigger || !title) {
-      this.clear();
-      return;
-    }
-    const anchor = sidebarAgentIconAnchor(titleTrigger, title);
-    const icons = [
-      ...this.element.querySelectorAll<HTMLElement>(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`),
-    ];
-    if (
-      icons.length === 1 &&
-      icons[0]?.nextElementSibling === anchor &&
-      icons[0].getAttribute(SIDEBAR_AGENT_ICON_ATTRIBUTE) === agent &&
-      icons[0].dataset.presentation === presentation
-    ) {
-      return;
-    }
+    return titleTrigger && title ? { titleTrigger, title } : null;
+  }
+
+  #commitIcon(
+    anchor: HTMLElement,
+    titleTrigger: HTMLElement,
+    agent: RendererAgent,
+    presentation: string,
+    plugin?: HarnessPluginDescriptor,
+  ): void {
     this.clear();
 
     const label = `${rendererAgentLabel(agent, plugin)} Agent`;
@@ -224,22 +249,78 @@ class BrowserSidebarAgentIconRow implements SidebarAgentIconRow {
     marker.style.display = "inline-flex";
     marker.style.alignItems = "center";
     marker.style.justifyContent = "center";
-    marker.style.width = "14px";
-    marker.style.height = "14px";
+    const leadingSlot = anchor === titleTrigger;
+    const slotSize = leadingSlot ? "var(--icon-leading-size, 16px)" : "14px";
+    marker.style.width = slotSize;
+    marker.style.height = slotSize;
     marker.style.flex = "none";
     marker.style.pointerEvents = "none";
     marker.append(createRendererAgentIcon(agent, 14, this.element.ownerDocument, plugin));
     anchor.before(marker);
   }
 
+  prepareRender(agent: RendererAgent, plugin?: HarnessPluginDescriptor): (() => void) | null {
+    const presentation = JSON.stringify([agent, plugin?.name, plugin?.icon, plugin?.iconStyle]);
+    const parts = this.#findTitleParts();
+    if (!parts) {
+      this.#cachedAnchor = null;
+      const hasIcons = this.element.querySelector(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`) !== null;
+      return hasIcons ? () => this.clear() : null;
+    }
+    const { titleTrigger, title } = parts;
+    const icons = this.element.querySelectorAll<HTMLElement>(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`);
+    const cached = this.#cachedAnchor;
+    if (
+      icons.length === 1 &&
+      cached !== null &&
+      cached.titleTrigger === titleTrigger &&
+      cached.title === title &&
+      cached.titleTriggerParent === titleTrigger.parentElement &&
+      cached.titleTriggerParentClass === titleTrigger.parentElement?.className &&
+      cached.titleParent === title.parentElement &&
+      cached.anchorParent === cached.anchor.parentElement &&
+      cached.anchor.isConnected &&
+      this.element.contains(cached.anchor) &&
+      icons[0]?.nextElementSibling === cached.anchor &&
+      icons[0].getAttribute(SIDEBAR_AGENT_ICON_ATTRIBUTE) === agent &&
+      icons[0].dataset.presentation === presentation
+    ) {
+      return null;
+    }
+    const anchor = sidebarAgentIconAnchor(titleTrigger, title);
+    this.#cachedAnchor = {
+      titleTrigger,
+      title,
+      titleTriggerParent: titleTrigger.parentElement,
+      titleTriggerParentClass: titleTrigger.parentElement?.className,
+      titleParent: title.parentElement,
+      anchor,
+      anchorParent: anchor.parentElement,
+    };
+    if (
+      icons.length === 1 &&
+      icons[0]?.nextElementSibling === anchor &&
+      icons[0].getAttribute(SIDEBAR_AGENT_ICON_ATTRIBUTE) === agent &&
+      icons[0].dataset.presentation === presentation
+    ) {
+      return null;
+    }
+    return () => this.#commitIcon(anchor, titleTrigger, agent, presentation, plugin);
+  }
+
+  render(agent: RendererAgent, plugin?: HarnessPluginDescriptor): void {
+    this.prepareRender(agent, plugin)?.();
+  }
+
   clear(): void {
     for (const icon of this.element.querySelectorAll(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`)) {
+      selfRemovedSidebarIcons.add(icon);
       icon.remove();
     }
   }
 }
 
-class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
+export class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
   readonly #rowsByElement = new WeakMap<HTMLElement, BrowserSidebarAgentIconRow>();
   readonly #trackedRows = new Set<BrowserSidebarAgentIconRow>();
 
@@ -257,7 +338,7 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
     return row;
   }
 
-  rows(): readonly SidebarAgentIconRow[] {
+  rows(): readonly BrowserSidebarAgentIconRow[] {
     for (const row of this.#trackedRows) {
       if (!row.isConnected()) this.#trackedRows.delete(row);
     }
@@ -267,6 +348,8 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
   }
 
   observe(onChange: (rows: readonly SidebarAgentIconRow[]) => void): () => void {
+    const isIconMarker = (node: Node): boolean =>
+      node instanceof Element && node.hasAttribute(SIDEBAR_AGENT_ICON_ATTRIBUTE);
     const observer = new MutationObserver((mutations) => {
       const changed = new Set<SidebarAgentIconRow>();
       const collect = (node: Node): void => {
@@ -277,8 +360,17 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
           changed.add(this.#row(element));
       };
       for (const mutation of mutations) {
+        if (
+          mutation.type === "childList" &&
+          (mutation.addedNodes.length > 0 || mutation.removedNodes.length > 0) &&
+          [...mutation.addedNodes].every(isIconMarker) &&
+          [...mutation.removedNodes].every((node) => selfRemovedSidebarIcons.has(node))
+        ) {
+          continue;
+        }
         const target =
           mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+        if (target?.closest(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`)) continue;
         const row = target?.closest<HTMLElement>(SIDEBAR_AGENT_ICON_ROW_SELECTOR);
         if (row) changed.add(this.#row(row));
         // Removing the row marker must also clear its old decoration and identity.
@@ -295,6 +387,7 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
         SIDEBAR_THREAD_ROW_ATTRIBUTE,
         SIDEBAR_THREAD_ID_ATTRIBUTE,
         SIDEBAR_THREAD_HOST_ID_ATTRIBUTE,
+        "data-app-action-sidebar-thread-title",
         "data-sidebar-cycle-item",
         "aria-labelledby",
         "role",
@@ -313,6 +406,7 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
 
 export function installRendererSidebarAgentIcons(options: {
   getClient(hostId: string): RendererModelClient | null;
+  checkRemotePlaceholder?(hostId: string, threadId: string, cwd: string): void | Promise<void>;
   getPlugins?(hostId: string): readonly HarnessPluginDescriptor[] | undefined;
   getLocalAgent?(input: {
     hostId: string;
@@ -322,13 +416,21 @@ export function installRendererSidebarAgentIcons(options: {
   dom?: SidebarAgentIconDom;
 }): RendererSidebarAgentIcons {
   const dom = options.dom ?? new BrowserSidebarAgentIconDom(document);
-  const ownershipByThread = new Map<string, { agent: RendererAgent; stale: boolean }>();
+  const ownershipByThread = new Map<
+    string,
+    { agent: RendererAgent; stale: boolean; client?: RendererModelClient }
+  >();
   const pending = new Set<string>();
   const failed = new Set<string>();
   const provisionalCodex = new Set<string>();
   const ownershipRetryAttempts = new Map<string, number>();
   const ownershipRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const dirtyRows = new Set<SidebarAgentIconRow>();
+  const checked = new WeakMap<
+    SidebarAgentIconRow,
+    { key: string; client: RendererModelClient; cwd: string; retry: boolean; waiting: boolean }
+  >();
+  const placeholderRetryTimers = new Set<ReturnType<typeof setTimeout>>();
   // Index mounted row identities so replies/retries update only the affected
   // Thread, including duplicate rows, without retaining stale recycled identities.
   const rowsByThread = new Map<string, Set<SidebarAgentIconRow>>();
@@ -413,6 +515,7 @@ export function installRendererSidebarAgentIcons(options: {
         for (const ownership of threads) {
           const key = ownershipKey(hostId, ownership.threadId);
           ownershipByThread.set(key, {
+            client,
             agent: rendererAgentForThreadOwnership(ownership),
             stale: false,
           });
@@ -443,6 +546,56 @@ export function installRendererSidebarAgentIcons(options: {
       });
   };
 
+  function checkPlaceholder(
+    row: SidebarAgentIconRow,
+    hostId: string,
+    threadId: string,
+    client: RendererModelClient,
+  ) {
+    const check = options.checkRemotePlaceholder;
+    if (!check || !hostId.startsWith("remote-ssh")) return;
+    const cwd = row.placeholderPath?.();
+    if (!cwd) {
+      checked.delete(row);
+      return;
+    }
+    const key = ownershipKey(hostId, threadId);
+    let state = checked.get(row);
+    if (!state || state.key !== key || state.cwd !== cwd || state.client !== client) {
+      state = { key, cwd, client, retry: false, waiting: false };
+      checked.set(row, state);
+    }
+    if (state.waiting) return;
+    const attempt = state;
+    attempt.waiting = true;
+    void Promise.resolve()
+      .then(() => {
+        if (
+          !disposed &&
+          checked.get(row) === attempt &&
+          row.isConnected() &&
+          row.hostId() === hostId &&
+          row.threadId() === threadId &&
+          row.placeholderPath?.() === cwd &&
+          options.getClient(hostId) === client
+        )
+          return check(hostId, threadId, cwd);
+        if (checked.get(row) === attempt) checked.delete(row);
+      })
+      .catch(() => {
+        if (disposed || checked.get(row) !== attempt) return;
+        const automaticRetry = !attempt.retry;
+        attempt.retry = true;
+        const timer = setTimeout(() => {
+          placeholderRetryTimers.delete(timer);
+          if (checked.get(row) !== attempt) return;
+          attempt.waiting = false;
+          if (automaticRetry) scheduleScan([row]);
+        }, 300);
+        placeholderRetryTimers.add(timer);
+      });
+  }
+
   const scan = (): void => {
     scanScheduled = false;
     if (disposed) return;
@@ -457,45 +610,74 @@ export function installRendererSidebarAgentIcons(options: {
       if (!pluginsByHost.has(hostId)) pluginsByHost.set(hostId, options.getPlugins?.(hostId));
       return pluginsByHost.get(hostId)?.find(({ id }) => id === agent);
     };
+    // Batch DOM style reads across all dirty rows before applying DOM writes so
+    // layout/style recalculation runs at most once per frame instead of once per row.
+    const pendingWrites: Array<() => void> = [];
+    const queueRender = (
+      row: SidebarAgentIconRow,
+      agent: RendererAgent,
+      plugin?: HarnessPluginDescriptor,
+    ): void => {
+      if (row.prepareRender) {
+        const commit = row.prepareRender(agent, plugin);
+        if (commit) pendingWrites.push(commit);
+      } else {
+        pendingWrites.push(() => row.render(agent, plugin));
+      }
+    };
+    const queueClear = (row: SidebarAgentIconRow): void => {
+      pendingWrites.push(() => row.clear());
+    };
     for (const row of rows) {
       if (!row.isConnected()) {
         trackRowThread(row);
-        row.clear();
+        queueClear(row);
         continue;
       }
       const hostId = row.hostId();
       if (!hostId) {
         trackRowThread(row);
-        row.clear();
+        queueClear(row);
         continue;
       }
       const threadId = hostThreadIdSchema.safeParse(row.threadId());
-      trackRowThread(row, threadId.success ? ownershipKey(hostId, threadId.data) : undefined);
+      const key = threadId.success ? ownershipKey(hostId, threadId.data) : undefined;
+      trackRowThread(row, key);
       const localAgent = options.getLocalAgent?.({
         hostId,
         threadId: threadId.success ? threadId.data : null,
         draftId: row.draftId(),
       });
+      const cached = key ? ownershipByThread.get(key) : undefined;
       if (localAgent !== null && localAgent !== undefined) {
-        if (threadId.success) {
-          const key = ownershipKey(hostId, threadId.data);
-          ownershipByThread.set(key, { agent: localAgent, stale: false });
-          clearOwnershipRetry(key);
+        // A duplicate Composer row shares the same ownership entry as the path row.
+        const verifyPlaceholder =
+          key &&
+          (cached?.stale || cached?.client) &&
+          hostId.startsWith("remote-ssh") &&
+          [...(rowsByThread.get(key) ?? [])].some((candidate) => candidate.placeholderPath?.());
+        if (!verifyPlaceholder) {
+          if (key) {
+            ownershipByThread.set(key, { agent: localAgent, stale: false });
+            clearOwnershipRetry(key);
+          }
+          queueRender(row, localAgent, getPlugin(hostId, localAgent));
+          continue;
         }
-        row.render(localAgent, getPlugin(hostId, localAgent));
+      }
+      if (!threadId.success || !key) {
+        queueClear(row);
         continue;
       }
-      if (!threadId.success) {
-        row.clear();
-        continue;
-      }
-      const key = ownershipKey(hostId, threadId.data);
-      const cached = ownershipByThread.get(key);
       if (cached) {
         // Revalidation must not remove a known icon while its reply is pending.
-        row.render(cached.agent, getPlugin(hostId, cached.agent));
-        if (!cached.stale) continue;
-      } else row.clear();
+        queueRender(row, cached.agent, getPlugin(hostId, cached.agent));
+        if (!cached.stale) {
+          if (cached.agent === "codex" && cached.client)
+            checkPlaceholder(row, hostId, threadId.data, cached.client);
+          continue;
+        }
+      } else queueClear(row);
       if (!pending.has(key) && !failed.has(key)) {
         let unresolved = unresolvedByHost.get(hostId);
         if (!unresolved) {
@@ -505,6 +687,7 @@ export function installRendererSidebarAgentIcons(options: {
         unresolved.add(threadId.data);
       }
     }
+    for (const write of pendingWrites) write();
     for (const [hostId, unresolved] of unresolvedByHost) {
       const client = options.getClient(hostId);
       if (!client) {
@@ -531,6 +714,16 @@ export function installRendererSidebarAgentIcons(options: {
   scan();
 
   return {
+    remoteThreadClosed(hostId, threadId) {
+      const key = ownershipKey(hostId, threadId);
+      const rows = rowsByThread.get(key);
+      if (!rows || ![...rows].some((row) => row.placeholderPath?.())) return;
+      for (const row of rows) checked.delete(row);
+      const cached = ownershipByThread.get(key);
+      if (cached) cached.stale = true;
+      failed.delete(key);
+      scheduleScan(rows);
+    },
     refresh() {
       if (disposed) return;
       failed.clear();
@@ -548,6 +741,8 @@ export function installRendererSidebarAgentIcons(options: {
       if (disposed) return;
       disposed = true;
       stopObserving();
+      for (const timer of placeholderRetryTimers) clearTimeout(timer);
+      placeholderRetryTimers.clear();
       for (const row of dirtyRows) row.clear();
       dirtyRows.clear();
       rowsByThread.clear();

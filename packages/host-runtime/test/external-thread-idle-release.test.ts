@@ -90,7 +90,22 @@ afterEach(() => {
 });
 
 describe("external Thread idle release", () => {
-  it("is disabled by default; validates settings before applying them", async () => {
+  it("keeps a brokered Session while its native Harness still has background work", async () => {
+    const f = await fixture();
+    let running = true;
+    Object.assign(f.thread.session, { readBackgroundWork: async () => running });
+    f.idle.configure({ enabled: true, timeoutMinutes: 30 });
+    await vi.advanceTimersByTimeAsync(30 * MINUTE);
+    await f.queue.drain();
+    expect(f.close).not.toHaveBeenCalled();
+    running = false;
+    f.idle.check();
+    await f.queue.drain();
+    expect(f.close).toHaveBeenCalledTimes(1);
+    f.idle.stop();
+  });
+
+  it("is disabled until configured; validates settings before applying them", async () => {
     const f = await fixture();
     await vi.advanceTimersByTimeAsync(31 * MINUTE);
     f.idle.check();
@@ -98,6 +113,11 @@ describe("external Thread idle release", () => {
     expect(f.close).not.toHaveBeenCalled();
     for (const timeoutMinutes of [0, 4, 1441, 10.5, NaN, Infinity]) {
       expect(() => f.idle.configure({ enabled: true, timeoutMinutes })).toThrow();
+    }
+    for (const maxIdleSessions of [0, -1, 2.5, NaN, Infinity]) {
+      expect(() =>
+        f.idle.configure({ enabled: true, timeoutMinutes: 10, maxIdleSessions }),
+      ).toThrow();
     }
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -220,6 +240,68 @@ describe("external Thread idle release", () => {
     f.idle.stop();
   });
 
+  it("protects touch:false operations without extending lastActivity or losing overlapping activity", async () => {
+    const f = await fixture();
+    f.idle.configure({ enabled: true, timeoutMinutes: 10 });
+    const passiveGate = deferred();
+    const passive = f.idle.runOperation(f.id, () => passiveGate.promise, { touch: false });
+    await vi.advanceTimersByTimeAsync(11 * MINUTE);
+    expect(f.close).not.toHaveBeenCalled();
+    expect(f.idle.list()[0]).toMatchObject({ state: "busy", reason: "operation" });
+    passiveGate.resolve();
+    await passive;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(f.close).toHaveBeenCalledTimes(1);
+    f.idle.stop();
+
+    const overlap = await fixture();
+    overlap.idle.configure({ enabled: true, timeoutMinutes: 10 });
+    const activeGate = deferred();
+    const passiveOverlapGate = deferred();
+    await vi.advanceTimersByTimeAsync(5 * MINUTE);
+    const activeOp = overlap.idle.runOperation(overlap.id, () => activeGate.promise);
+    const passiveOp = overlap.idle.runOperation(overlap.id, () => passiveOverlapGate.promise, {
+      touch: false,
+    });
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    activeGate.resolve();
+    await activeOp;
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    passiveOverlapGate.resolve();
+    await passiveOp;
+    await vi.advanceTimersByTimeAsync(7 * MINUTE);
+    expect(overlap.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(overlap.close).toHaveBeenCalledTimes(1);
+    overlap.idle.stop();
+  });
+
+  it("holds occupancy for touch:false consumeOutput without extending lastActivity, while default consumeOutput touches", async () => {
+    const f = await fixture();
+    f.idle.configure({ enabled: true, timeoutMinutes: 10 });
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    const gate = deferred();
+    const passive = f.idle.consumeOutput(f.thread, () => gate.promise, { touch: false });
+    await vi.advanceTimersByTimeAsync(2 * MINUTE);
+    expect(f.close).not.toHaveBeenCalled();
+    expect(f.idle.list()[0]).toMatchObject({ state: "busy", reason: "operation" });
+    gate.resolve();
+    await passive;
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(f.close).toHaveBeenCalledTimes(1);
+    f.idle.stop();
+
+    const active = await fixture();
+    active.idle.configure({ enabled: true, timeoutMinutes: 10 });
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    await active.idle.consumeOutput(active.thread, async () => undefined);
+    await vi.advanceTimersByTimeAsync(9 * MINUTE);
+    expect(active.close).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    expect(active.close).toHaveBeenCalledTimes(1);
+    active.idle.stop();
+  });
+
   it("releases occupancy in finally after a failed operation", async () => {
     const f = await fixture();
     f.idle.configure({ enabled: true, timeoutMinutes: 10 });
@@ -297,6 +379,66 @@ describe("external Thread idle release", () => {
       expect(f.close).toHaveBeenCalledTimes(1);
       expect(f.runtime.get(f.id)).toBe(f.thread);
       f.idle.stop();
+    },
+  );
+
+  it.each(["confirmed", "persistence failure"] as const)(
+    "rechecks the original idle release on a later request after timeout (%s)",
+    async (outcome) => {
+      const f = await fixture();
+      const late = deferred();
+      const cleanup = deferred();
+      const blocked = { kind: "error", error: { code: -32075 } };
+      f.close.mockImplementation(async () => {
+        await late.promise;
+        if (outcome === "persistence failure")
+          f.thread.persistenceError = new Error("Store failed");
+        await FakeHarnessSession.prototype.close.call(f.thread.session);
+      });
+      f.onClosed.mockImplementation(async () => {
+        await cleanup.promise;
+        return undefined;
+      });
+      f.idle.configure({ enabled: true, timeoutMinutes: 10 });
+      try {
+        await vi.advanceTimersByTimeAsync(11 * MINUTE);
+        expect(await f.runtime.resolve(f.id)).toMatchObject(blocked);
+
+        late.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.onClosed).toHaveBeenCalledWith(f.thread);
+        expect(await f.runtime.locate(f.id)).toMatchObject(blocked);
+        expect(f.open).not.toHaveBeenCalled();
+
+        cleanup.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        // A late close may record its result, but only a new request can retire its owner.
+        expect(f.runtime.get(f.id)).toBe(f.thread);
+        const [first, second] = await Promise.all([
+          f.runtime.resolve(f.id),
+          f.runtime.resolve(f.id),
+        ]);
+        if (outcome === "persistence failure") {
+          expect(first).toMatchObject(blocked);
+          expect(second).toMatchObject(blocked);
+          expect(f.open).not.toHaveBeenCalled();
+          return;
+        }
+        if (first.kind !== "external" || second.kind !== "external") {
+          throw new Error(
+            `Expected recovery after confirmed shutdown, got ${first.kind} and ${second.kind}`,
+          );
+        }
+        expect(first.thread).toBe(second.thread);
+        expect(first.thread).not.toBe(f.thread);
+        expect(f.open).toHaveBeenCalledTimes(1);
+        expect(f.open).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "resume", nativeRef: f.thread.record.nativeSessionRef }),
+        );
+        await first.thread.session.close();
+      } finally {
+        f.idle.stop();
+      }
     },
   );
 
@@ -378,5 +520,222 @@ describe("external Thread idle release", () => {
     expect(f.close).toHaveBeenCalledTimes(1);
     f.idle.stop();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("retires loaded child subagents when their parent is idle-released and serves idle subagents via stateless cold reads", async () => {
+    const adapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+    const readSubagentSnapshot = vi.fn(async () => ({
+      ok: true as const,
+      value: { turns: [] },
+    }));
+    adapter.subagents = {
+      readSnapshot: readSubagentSnapshot,
+    };
+    const opened = await adapter.open({ kind: "create", cwd: "/synthetic" });
+    if (!opened.ok) throw new Error(opened.error.message);
+    const parentSession = opened.value;
+    const nativeSessionRef = parentSession.initialState.nativeRef!;
+    const parentId = hostThreadIdSchema.parse("parent-idle-sub");
+    const childId = hostThreadIdSchema.parse("child-idle-sub");
+    const parentRecord: StoredThreadRecordV1 = {
+      formatVersion: 1,
+      revision: 1,
+      hostThreadId: parentId,
+      createRequestId: "create-parent-idle-sub",
+      harnessId: adapter.harnessId,
+      state: "ready",
+      nativeSessionRef,
+      cwd: "/synthetic",
+      title: "Parent",
+      archived: false,
+      transportModelId: "codexhost/pi-native",
+      ephemeral: false,
+      historyMode: "legacy",
+      turnMappings: [],
+      createdAt: "2026-09-15T00:00:00.000Z",
+      updatedAt: "2026-09-15T00:00:00.000Z",
+    } as StoredThreadRecordV1;
+    const childRecord: StoredThreadRecordV1 = {
+      ...parentRecord,
+      hostThreadId: childId,
+      createRequestId: "create-child-idle-sub",
+      title: "Child",
+      subagent: { parentHostThreadId: parentId, nativeSubagentId: "sub-1" },
+    };
+    const records = new Map<string, StoredThreadRecordV1>([
+      [parentId, parentRecord],
+      [childId, childRecord],
+    ]);
+    const repository = {
+      find: async (id: string) => records.get(id) ?? null,
+      alignSnapshot: async (record: StoredThreadRecordV1) => ({
+        record,
+        turns: [],
+        historicalPlans: new Map(),
+      }),
+      sessionTreeId: async () => parentId,
+    } as unknown as ExternalThreadRepository;
+    const runtime = new ExternalThreadRuntime({
+      adapters: new Map([["pi", adapter]]),
+      repository,
+      consumeOutputs: async (thread) => {
+        for await (const output of thread.session.outputs) void output;
+      },
+      diagnose: vi.fn(),
+      idleRelease: {
+        queue: new DesktopRequestQueue(),
+        canRelease: () => true,
+      },
+    });
+    runtime.register({
+      record: parentRecord,
+      session: parentSession,
+      sessionId: parentId,
+      thread: { id: parentId },
+      turns: [],
+    });
+
+    // Cold read on an unloaded idle subagent must not retain a session in runtime.
+    const cold = await runtime.readCold(childId);
+    expect(cold.kind).toBe("cold");
+    expect(runtime.get(childId)).toBeUndefined();
+    expect(readSubagentSnapshot).toHaveBeenCalledTimes(1);
+
+    // Resolving the subagent loads it; idle-releasing the parent retires the child too.
+    const resolvedChild = await runtime.resolve(childId);
+    expect(resolvedChild.kind).toBe("external");
+    expect(runtime.get(childId)).toBeDefined();
+
+    runtime.idleRelease.configure({ enabled: true, timeoutMinutes: 10 });
+    await vi.advanceTimersByTimeAsync(10 * MINUTE);
+    expect(runtime.get(parentId)).toBeUndefined();
+    expect(runtime.get(childId)).toBeUndefined();
+    runtime.idleRelease.stop();
+  });
+
+  it("evicts oldest idle sessions per Harness via LRU when exceeding maxIdleSessions while protecting busy or disabled sessions", async () => {
+    const agyAdapter = new FakeHarnessAdapter(harnessIdSchema.parse("antigravity"));
+    const piAdapter = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+    const records = new Map<string, StoredThreadRecordV1>();
+    const canReleaseMap = new Map<string, boolean>();
+    const queue = new DesktopRequestQueue();
+    const repository = {
+      find: async (id: string) => records.get(id) ?? null,
+      alignSnapshot: async (record: StoredThreadRecordV1) => ({ record, turns: [] }),
+      sessionTreeId: async (id: string) => id,
+    } as unknown as ExternalThreadRepository;
+    const runtime = new ExternalThreadRuntime({
+      adapters: new Map([
+        ["antigravity", agyAdapter],
+        ["pi", piAdapter],
+      ]),
+      repository,
+      consumeOutputs: async (thread) => {
+        for await (const output of thread.session.outputs) void output;
+      },
+      diagnose: vi.fn(),
+      idleRelease: {
+        queue,
+        canRelease: (thread) => canReleaseMap.get(thread.id) ?? true,
+      },
+    });
+
+    const addSession = async (adapter: FakeHarnessAdapter, rawId: string) => {
+      const opened = await adapter.open({ kind: "create", cwd: "/synthetic" });
+      if (!opened.ok) throw new Error(opened.error.message);
+      const session = opened.value;
+      const id = hostThreadIdSchema.parse(rawId);
+      const record: StoredThreadRecordV1 = {
+        formatVersion: 1,
+        revision: 1,
+        hostThreadId: id,
+        createRequestId: `create-${rawId}`,
+        harnessId: adapter.harnessId,
+        state: "ready",
+        nativeSessionRef: session.initialState.nativeRef!,
+        cwd: "/synthetic",
+        title: rawId,
+        archived: false,
+        transportModelId: `codexhost/${adapter.harnessId}-native`,
+        ephemeral: false,
+        historyMode: "legacy",
+        turnMappings: [],
+        createdAt: "2026-09-15T00:00:00.000Z",
+        updatedAt: "2026-09-15T00:00:00.000Z",
+      } as StoredThreadRecordV1;
+      records.set(id, record);
+      const thread = runtime.register({
+        record,
+        session,
+        sessionId: id,
+        thread: { id },
+        turns: [],
+      });
+      const close = vi.spyOn(session, "close");
+      return { id, thread, close };
+    };
+
+    // Register 10 antigravity sessions and 4 pi sessions staggered 1 second apart (well below 30 min timeout).
+    const agySessions = [];
+    for (let index = 0; index < 10; index += 1) {
+      agySessions.push(await addSession(agyAdapter, `agy-${index}`));
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    const piSessions = [];
+    for (let index = 0; index < 4; index += 1) {
+      piSessions.push(await addSession(piAdapter, `pi-${index}`));
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+
+    // Mark the 2 oldest antigravity sessions as busy (one running, one awaiting interaction/background work).
+    agySessions[0]!.thread.running = true;
+    canReleaseMap.set(agySessions[1]!.id, false);
+
+    // Explicit enabled: false never evicts even when idle count exceeds maxIdleSessions.
+    runtime.idleRelease.configure({ enabled: false, timeoutMinutes: 30, maxIdleSessions: 3 });
+    runtime.idleRelease.check();
+    await queue.drain();
+    expect(agySessions.every((entry) => runtime.get(entry.id) !== undefined)).toBe(true);
+
+    // Default maxIdleSessions (6) with 8 idle-evictable antigravity sessions (agy-2..agy-9)
+    // evicts the 2 oldest evictable ones (agy-2, agy-3) and keeps agy-0 (running), agy-1 (background),
+    // agy-4..agy-9 (6 newest idle), and all 4 pi sessions (separate Harness bucket).
+    runtime.idleRelease.configure({ enabled: true, timeoutMinutes: 30 });
+    expect(
+      runtime.idleRelease
+        .list()
+        .filter((row) => row.harnessId === "antigravity" && row.reason === "none")
+        .map((row) => row.threadId),
+    ).toEqual(["agy-2", "agy-3"]);
+
+    await vi.advanceTimersByTimeAsync(MINUTE);
+    await queue.drain();
+    expect(agySessions[0]!.close).not.toHaveBeenCalled();
+    expect(agySessions[1]!.close).not.toHaveBeenCalled();
+    expect(agySessions[2]!.close).toHaveBeenCalledTimes(1);
+    expect(agySessions[3]!.close).toHaveBeenCalledTimes(1);
+    for (let index = 4; index < 10; index += 1) {
+      expect(agySessions[index]!.close).not.toHaveBeenCalled();
+      expect(runtime.get(agySessions[index]!.id)).toBeDefined();
+    }
+    for (const pi of piSessions) {
+      expect(pi.close).not.toHaveBeenCalled();
+      expect(runtime.get(pi.id)).toBeDefined();
+    }
+
+    // Touch agy-4 so it becomes the MRU idle session, then tighten maxIdleSessions to 4:
+    // agy-5 and agy-6 (now the oldest idle) are evicted while agy-4, agy-7, agy-8, agy-9 survive.
+    runtime.idleRelease.touch(agySessions[4]!.thread);
+    runtime.idleRelease.configure({ enabled: true, timeoutMinutes: 30, maxIdleSessions: 4 });
+    runtime.idleRelease.check();
+    await queue.drain();
+    expect(agySessions[4]!.close).not.toHaveBeenCalled();
+    expect(agySessions[5]!.close).toHaveBeenCalledTimes(1);
+    expect(agySessions[6]!.close).toHaveBeenCalledTimes(1);
+    expect(agySessions[7]!.close).not.toHaveBeenCalled();
+    expect(agySessions[8]!.close).not.toHaveBeenCalled();
+    expect(agySessions[9]!.close).not.toHaveBeenCalled();
+
+    runtime.idleRelease.stop();
   });
 });

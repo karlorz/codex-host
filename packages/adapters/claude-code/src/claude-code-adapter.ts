@@ -6,8 +6,10 @@ import {
 import { claudeUsageHistory, type ClaudeUsageRecord } from "./claude-usage.js";
 import { createClaudeUsageStatistics } from "./claude-usage-statistics.js";
 import {
+  claudePromptCacheFromMessages,
   claudePromptCacheIndicators,
-  lastClaudeAssistantResponseUnix,
+  claudePromptCacheTtlSeconds,
+  type ClaudePromptCacheTtlSeconds,
 } from "./claude-prompt-cache.js";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -57,6 +59,7 @@ import {
   type OpenSessionInput,
   type PermissionModeSelectCommand,
   type PermissionModeSelectCompleted,
+  type ReadThreadSnapshotInput,
   type HostThreadSnapshot,
   type ThinkingSelectCommand,
   type ThinkingSelectCompleted,
@@ -80,6 +83,7 @@ import {
   nativeCheckpointRefSchema,
   nativeSessionRefSchema,
   nativeTurnRefSchema,
+  type AccountBalanceSnapshot,
   type AccountCreditsSnapshot,
   type HarnessAccountSnapshot,
   type HarnessId,
@@ -92,6 +96,7 @@ import {
 } from "@codexhost/shared-contracts";
 
 import { ClaudeBackgroundOccupancy } from "./background-occupancy.js";
+import { fetchClaudeCustomProviderAccounts } from "./custom-provider-quota.js";
 import { ClaudeUltracodeUnavailableError, claudeUltracodeFailure } from "./ultracode.js";
 import { ClaudeSessionImportIndex } from "./claude-session-import.js";
 import { SessionImportScope } from "@codexhost/harness-adapter/session-import";
@@ -109,8 +114,9 @@ import { readClaudeTranscript } from "./claude-transcript.js";
 import { readClaudeQueuedCommand } from "./claude-queued-command.js";
 import {
   CLAUDE_DEFAULT_MODEL_REF,
-  decodeClaudeModelRef,
+  claudeModelValue,
   normalizeClaudeModelCatalog,
+  normalizeStoredClaudeModelRef,
 } from "./model-catalog.js";
 import {
   CLAUDE_BYPASS_PERMISSIONS_UNAVAILABLE_MESSAGE,
@@ -147,6 +153,7 @@ import type {
   ClaudeModelInspector,
   ClaudePlanApprovalRequest,
   ClaudePlanLimitEvent,
+  ClaudePlanLimitWindow,
   ClaudeQuestionRequest,
   ClaudeTransportFailureKind,
   ClaudeTransportTurnResult,
@@ -234,6 +241,7 @@ interface ActiveTurn {
   nativeTurnRef: NativeTurnRef | null;
   cancellationRequested: boolean;
   usageRequestIds: Set<string>;
+  promptCacheTtlObserved: boolean;
   estimatedInputTokens: number;
   estimatedOutputTokens: number;
   estimatedCostUsd: number;
@@ -384,6 +392,7 @@ function transcriptRequestUsage(
       safeNonNegativeInteger(cacheCreationInputTokens) &&
       safeNonNegativeInteger(cacheReadInputTokens)
     ) {
+      const promptCacheTtlSeconds = claudePromptCacheTtlSeconds(entry.message.usage);
       return {
         requestId:
           typeof entry.request_id === "string" && entry.request_id.length > 0
@@ -401,6 +410,7 @@ function transcriptRequestUsage(
         outputTokens,
         cacheCreationInputTokens,
         cacheReadInputTokens,
+        ...(promptCacheTtlSeconds !== undefined ? { promptCacheTtlSeconds } : {}),
       };
     }
   }
@@ -411,7 +421,7 @@ function invalidState(message: string): HarnessError {
   return { code: "invalidState", message, retryable: false };
 }
 
-function transportFailure(kind: ClaudeTransportFailureKind): HarnessError {
+function transportFailure(kind: ClaudeTransportFailureKind, resetsAtUnix?: number): HarnessError {
   if (kind === "authentication") {
     return {
       code: "authenticationRequired",
@@ -423,6 +433,40 @@ function transportFailure(kind: ClaudeTransportFailureKind): HarnessError {
     return {
       code: "protocolError",
       message: "Claude Code returned an invalid Tool lifecycle",
+      retryable: false,
+    };
+  }
+  const resetsAt =
+    resetsAtUnix !== undefined &&
+    Number.isSafeInteger(resetsAtUnix) &&
+    resetsAtUnix > 0 &&
+    resetsAtUnix <= 8_640_000_000_000
+      ? isoFromUnix(resetsAtUnix)
+      : undefined;
+  if (kind === "rateLimited") {
+    return {
+      code: "rateLimited",
+      message: resetsAt
+        ? `Claude Code rate limit reached (resets at ${resetsAt})`
+        : "Claude Code rate limit reached",
+      retryable: true,
+      ...(resetsAt ? { resetsAt } : {}),
+    };
+  }
+  if (kind === "quotaExhausted") {
+    return {
+      code: "quotaExhausted",
+      message: resetsAt
+        ? `Claude Code usage limit reached (resets at ${resetsAt})`
+        : "Claude Code usage limit reached",
+      retryable: true,
+      ...(resetsAt ? { resetsAt } : {}),
+    };
+  }
+  if (kind === "billing") {
+    return {
+      code: "quotaExhausted",
+      message: "Claude Code billing or credit limit reached",
       retryable: false,
     };
   }
@@ -556,6 +600,49 @@ function isoFromUnix(unixSeconds: number): string {
   return new Date(unixSeconds * 1000).toISOString();
 }
 
+function unixFromIso(iso: string): number | undefined {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return undefined;
+  const unix = Math.trunc(ms / 1000);
+  return Number.isSafeInteger(unix) ? unix : undefined;
+}
+
+function planLimitWindowFromCredits(
+  utilizationPercent: number,
+  resetsAt: string | undefined,
+): ClaudePlanLimitWindow {
+  const resetsAtUnix = resetsAt === undefined ? undefined : unixFromIso(resetsAt);
+  return {
+    utilizationPercent,
+    ...(resetsAtUnix !== undefined ? { resetsAtUnix } : {}),
+  };
+}
+
+/** Inverse of `projectClaudePlanLimitToCredits`, for seeding the cache from an account inspection. */
+export function planLimitFromAccountCredits(
+  credits: AccountCreditsSnapshot | null | undefined,
+): ClaudePlanLimitEvent | null {
+  if (!credits) return null;
+  const event: ClaudePlanLimitEvent = {};
+  if (credits.periodType === "five_hour") {
+    event.fiveHour = planLimitWindowFromCredits(credits.usedPercent, credits.resetsAt);
+    const sevenDay = credits.productUsage?.find(
+      (product) => product.periodType === "seven_day" && !product.scope,
+    );
+    if (sevenDay) {
+      event.sevenDay = planLimitWindowFromCredits(sevenDay.usagePercent, sevenDay.resetsAt);
+    }
+  } else if (credits.periodType === "seven_day" && !credits.scope) {
+    event.sevenDay = planLimitWindowFromCredits(credits.usedPercent, credits.resetsAt);
+  } else {
+    return null;
+  }
+  if (!accountCreditsSnapshotSchema.safeParse(projectClaudePlanLimitToCredits(event)).success) {
+    return null;
+  }
+  return event.fiveHour || event.sevenDay ? event : null;
+}
+
 export function projectClaudePlanLimitToCredits(
   planLimit: ClaudePlanLimitEvent | null,
 ): AccountCreditsSnapshot | null {
@@ -600,6 +687,8 @@ class ClaudeHarnessSession implements HarnessSession {
     },
     history: { fork: true, forkAcrossCwd: false, rollbackLastTurn: true },
     subagents: { observe: true, readTranscript: true },
+    // Native tasks (TaskCreate/TaskUpdate) persist across Turns of the conversation.
+    persistentPlan: true,
     // Read live: native delivery joins this Turn while a root tool call runs, or while a held
     // Turn's continuation waits on background work, on a CLI that confirms steers
     // (`msg_lifecycle_v1`). A Turn whose cancellation is in flight must not take more input;
@@ -623,10 +712,13 @@ class ClaudeHarnessSession implements HarnessSession {
   readonly #cwd: string;
   readonly #nativeRef: NativeSessionRef;
   readonly #onClosed: () => void;
-  readonly #onPlanLimitObserved: (planLimit: ClaudePlanLimitEvent) => ClaudePlanLimitEvent | null;
+  readonly #onPlanLimitObserved: (
+    planLimit: ClaudePlanLimitEvent,
+  ) => { planLimit: ClaudePlanLimitEvent; replace: boolean } | null;
   #openMode: "create" | "resume";
   readonly #pendingSessions: ClaudePendingSessions;
   #pendingClaimed = false;
+  #claimRelease: Promise<void> | null = null;
   #submittedInput = false;
   #startupTask: Promise<ClaudeTurnTransport> | null = null;
   readonly #randomUUID: () => string;
@@ -653,10 +745,13 @@ class ClaudeHarnessSession implements HarnessSession {
   #statePublished = false;
   #unpersistedMessageIds: string[] = [];
   #transport: ClaudeTurnTransport | null = null;
+  readonly #transportCloses = new WeakMap<ClaudeTurnTransport, Promise<void>>();
   #hardCancelTask: Promise<void> | null = null;
   #usageGeneration = 0;
   #latestUsage: HostUsage | null = null;
+  #latestUsageTurnId: TurnStartCommand["turnId"] | undefined;
   #lastAssistantResponseAtUnix: number | undefined;
+  #promptCacheTtlSeconds: ClaudePromptCacheTtlSeconds | undefined;
   #accountCreditsSupported: boolean;
   #minimumContextUsedTokens: number | null = null;
   #calibratedInputTokens = 0;
@@ -680,7 +775,9 @@ class ClaudeHarnessSession implements HarnessSession {
     dependencies: ClaudeAdapterDependencies,
     closeTimeoutMs: number,
     onClosed: () => void,
-    onPlanLimitObserved: (planLimit: ClaudePlanLimitEvent) => ClaudePlanLimitEvent | null,
+    onPlanLimitObserved: (
+      planLimit: ClaudePlanLimitEvent,
+    ) => { planLimit: ClaudePlanLimitEvent; replace: boolean } | null,
     options: {
       environment?: NodeJS.ProcessEnv;
       bypassPermissionsAvailable: boolean;
@@ -701,16 +798,19 @@ class ClaudeHarnessSession implements HarnessSession {
         requests: HostUsageRequest[];
         complete: boolean;
         lastResponseAtUnix?: number;
+        promptCacheTtlSeconds?: ClaudePromptCacheTtlSeconds;
       };
       accountCreditsSupported: boolean;
     },
   ) {
     this.#cwd = cwd;
     this.#lastAssistantResponseAtUnix = options.usageHistory.lastResponseAtUnix;
+    this.#promptCacheTtlSeconds = options.usageHistory.promptCacheTtlSeconds;
     this.#accountCreditsSupported = options.accountCreditsSupported;
     const composerIndicators = claudePromptCacheIndicators(
       this.#accountCreditsSupported,
       this.#lastAssistantResponseAtUnix,
+      this.#promptCacheTtlSeconds,
     );
     this.initialUsage = composerIndicators.length ? { composerIndicators } : null;
     this.#latestUsage = this.initialUsage;
@@ -783,7 +883,7 @@ class ClaudeHarnessSession implements HarnessSession {
 
   #subagentConfiguration(): SubagentConfiguration {
     const state = this.#state;
-    const model = state.effectiveModel ? decodeClaudeModelRef(state.effectiveModel) : undefined;
+    const model = state.effectiveModel ? claudeModelValue(state.effectiveModel) : undefined;
     return {
       ...(model ? { model } : {}),
       ...(state.effectiveThinkingOptionId
@@ -898,13 +998,11 @@ class ClaudeHarnessSession implements HarnessSession {
         };
       }
       try {
-        return {
-          ok: true,
-          value: {
-            ...mapClaudeSnapshot(messages, this.#sessionId, this.#mcpServers),
-            state: this.#state,
-          },
-        };
+        const tasks = new ClaudeTaskTracker();
+        const snapshot = mapClaudeSnapshot(messages, this.#sessionId, this.#mcpServers, tasks);
+        // Native tasks outlive a Turn; later status-only updates apply to the restored list.
+        this.#taskTracker.replaceWith(tasks);
+        return { ok: true, value: { ...snapshot, state: this.#state } };
       } catch {
         return {
           ok: false,
@@ -1049,6 +1147,7 @@ class ClaudeHarnessSession implements HarnessSession {
       cancellationRequested: false,
       steersAwaitingNative: new Set(),
       usageRequestIds: new Set(),
+      promptCacheTtlObserved: false,
       estimatedInputTokens: 0,
       estimatedOutputTokens: 0,
       estimatedCostUsd: 0,
@@ -1257,6 +1356,7 @@ class ClaudeHarnessSession implements HarnessSession {
       cancellationRequested: false,
       steersAwaitingNative: new Set(),
       usageRequestIds: new Set(),
+      promptCacheTtlObserved: false,
       estimatedInputTokens: 0,
       estimatedOutputTokens: 0,
       estimatedCostUsd: 0,
@@ -1353,8 +1453,15 @@ class ClaudeHarnessSession implements HarnessSession {
   }
 
   close(): Promise<void> {
-    if (!this.#closePromise) this.#closePromise = this.#close();
-    return this.#closePromise;
+    if (this.#closePromise) return this.#closePromise;
+    const first = this.#phase !== "closing";
+    this.#phase = "closing";
+    const attempt = Promise.resolve().then(() => this.#close(first));
+    this.#closePromise = attempt;
+    void attempt.catch(() => {
+      if (this.#closePromise === attempt) this.#closePromise = null;
+    });
+    return attempt;
   }
 
   async #selectModel(command: ModelSelectCommand): Promise<HarnessResult<ModelSelectCompleted>> {
@@ -1370,7 +1477,7 @@ class ClaudeHarnessSession implements HarnessSession {
     }
     let model: string | undefined;
     try {
-      model = decodeClaudeModelRef(command.model);
+      model = claudeModelValue(command.model);
     } catch {
       return {
         ok: false,
@@ -1799,18 +1906,31 @@ class ClaudeHarnessSession implements HarnessSession {
     cancellation.quiet = null;
   }
 
-  async #close(): Promise<void> {
-    if (this.#phase === "closed") return;
-    this.#phase = "closing";
-    this.#usageGeneration += 1;
-    this.#contextUsageFreshUntilMs = 0;
-    this.#contextUsageCooldownUntilMs = 0;
-    this.#contextRefreshPending = null;
-    this.#requestUsageBoundary += 1;
-    this.#contextRefreshWake?.();
-    this.#contextRefreshWake = null;
-    this.#clearCancelEscalation();
-    this.#clearContinuationQuiescence();
+  #closeTransport(transport: ClaudeTurnTransport | null): Promise<void> | undefined {
+    if (!transport) return undefined;
+    const pending = this.#transportCloses.get(transport);
+    if (pending) return pending;
+    // A Session timeout does not cancel native cleanup. Only a rejection permits another attempt.
+    const attempt = Promise.resolve().then(() => transport.close());
+    this.#transportCloses.set(transport, attempt);
+    void attempt.catch(() => {
+      if (this.#transportCloses.get(transport) === attempt) this.#transportCloses.delete(transport);
+    });
+    return attempt;
+  }
+
+  async #close(first: boolean): Promise<void> {
+    if (first) {
+      this.#usageGeneration += 1;
+      this.#contextUsageFreshUntilMs = 0;
+      this.#contextUsageCooldownUntilMs = 0;
+      this.#contextRefreshPending = null;
+      this.#requestUsageBoundary += 1;
+      this.#contextRefreshWake?.();
+      this.#contextRefreshWake = null;
+      this.#clearCancelEscalation();
+      this.#clearContinuationQuiescence();
+    }
     const failures: unknown[] = [];
     const settle = async (task: Promise<unknown> | undefined): Promise<void> => {
       if (!task) return;
@@ -1825,7 +1945,7 @@ class ClaudeHarnessSession implements HarnessSession {
     };
     // Closing the transport also releases in-flight configuration/initialization RPCs.
     const closingTransport = this.#transport;
-    await settle(closingTransport?.close());
+    await settle(this.#closeTransport(closingTransport));
     await settle(this.#configurationTask ?? undefined);
     await settle(
       this.#startupTask?.then(
@@ -1833,17 +1953,19 @@ class ClaudeHarnessSession implements HarnessSession {
         () => undefined,
       ),
     );
-    if (this.#transport !== closingTransport) await settle(this.#transport?.close());
+    if (this.#transport !== closingTransport) await settle(this.#closeTransport(this.#transport));
     if (failures.length === 0) await settle(this.#releaseUnusedClaim());
-    const active = this.#active;
-    if (active)
-      this.#finishFailed(active, invalidState("Claude Code Session closed during active Turn"));
-    this.#backgroundCommands.abandonAll("Claude Code Session closed");
-    this.#phase = "closed";
-    this.#channel.end();
-    this.#onClosed();
+    if (first) {
+      const active = this.#active;
+      if (active)
+        this.#finishFailed(active, invalidState("Claude Code Session closed during active Turn"));
+      this.#backgroundCommands.abandonAll("Claude Code Session closed");
+      this.#channel.end();
+    }
     if (failures.length > 0)
       throw new AggregateError(failures, "Claude Code Session could not stop safely");
+    this.#phase = "closed";
+    this.#onClosed();
   }
 
   #ensureTransport(): Promise<ClaudeTurnTransport> {
@@ -1863,6 +1985,7 @@ class ClaudeHarnessSession implements HarnessSession {
     if (this.#openMode === "create" && isPendingClaudeSession(this.#nativeRef)) {
       await this.#pendingSessions.claim(this.#nativeRef, this.#cwd);
       this.#pendingClaimed = true;
+      this.#claimRelease = null;
     }
     if (this.#phase !== "open") {
       await this.#releaseUnusedClaim();
@@ -1870,7 +1993,7 @@ class ClaudeHarnessSession implements HarnessSession {
     }
     const selectedModel =
       this.#requestedModel ?? (this.#openMode === "create" ? CLAUDE_DEFAULT_MODEL_REF : undefined);
-    const model = selectedModel ? decodeClaudeModelRef(selectedModel) : undefined;
+    const model = selectedModel ? claudeModelValue(selectedModel) : undefined;
     const permissionMode = decodeClaudePermissionModeId(this.#requestedPermissionModeId);
     let transport: ClaudeTurnTransport;
     try {
@@ -1916,10 +2039,11 @@ class ClaudeHarnessSession implements HarnessSession {
         effectivePermissionModeId: encodeClaudePermissionModeId(transport.getPermissionMode()),
       };
     } catch (error) {
+      if (this.#phase !== "open") throw error;
       try {
-        await this.#transport?.close();
+        await this.#closeTransport(this.#transport);
       } catch (closeError) {
-        this.#fault(faultError());
+        this.#fault(faultError(), false);
         throw closeError;
       }
       this.#transport = null;
@@ -1933,7 +2057,9 @@ class ClaudeHarnessSession implements HarnessSession {
 
   async #releaseUnusedClaim(): Promise<void> {
     if (!this.#pendingClaimed || this.#submittedInput) return;
-    await this.#pendingSessions.release(this.#nativeRef, this.#cwd);
+    // Unlink may already have succeeded even if the durability step failed. Never unlink
+    // again for the same claim: another owner could have acquired it in the meantime.
+    await (this.#claimRelease ??= this.#pendingSessions.release(this.#nativeRef, this.#cwd));
     this.#pendingClaimed = false;
     this.#openMode = "create";
   }
@@ -2022,7 +2148,13 @@ class ClaudeHarnessSession implements HarnessSession {
   #handleTurnEvent(active: ActiveTurn, event: ClaudeTurnEvent): void {
     // Usage belongs to the Session, so a request settling after its Turn ended still counts.
     if (event.type === "usage.request") {
-      if (this.#phase !== "closed" && this.#phase !== "faulted") this.#meterUsage(event.record);
+      if (this.#phase !== "closed" && this.#phase !== "faulted") {
+        this.#meterUsage(event.record);
+        if (event.promptCacheTtlSeconds !== undefined) {
+          active.promptCacheTtlObserved = true;
+          this.#observePromptCacheTtl(event.promptCacheTtlSeconds);
+        }
+      }
       return;
     }
     if (this.#active !== active || this.#phase === "closed" || this.#phase === "faulted") return;
@@ -2049,6 +2181,12 @@ class ClaudeHarnessSession implements HarnessSession {
         if (event.delta.length > 0) this.#observeRootOutput(active);
         this.#appendText(active, event.messageId, event.delta);
         return;
+      case "narration.completed":
+        this.#observeRootOutput(active);
+        if (event.completeOnly) active.reasoningOrdinal += 1;
+        this.#appendText(active, event.messageId, event.text, "commentary");
+        this.#completeAgentItem(active, { status: "succeeded" }, false);
+        return;
       case "reasoning.delta":
         if (event.delta.length > 0) this.#observeRootOutput(active);
         this.#activateAssistantMessage(active, event.messageId);
@@ -2059,6 +2197,10 @@ class ClaudeHarnessSession implements HarnessSession {
         return;
       case "message.completed": {
         if (!event.localCommand) {
+          if (event.lastRequestUsage?.promptCacheTtlSeconds !== undefined) {
+            active.promptCacheTtlObserved = true;
+            this.#promptCacheTtlSeconds = event.lastRequestUsage.promptCacheTtlSeconds;
+          }
           this.#lastAssistantResponseAtUnix = Math.floor(Date.now() / 1000);
           this.publishAccountCreditsSupport(this.#accountCreditsSupported);
         }
@@ -2069,7 +2211,10 @@ class ClaudeHarnessSession implements HarnessSession {
         if (event.lastRequestUsage) {
           this.#requestUsageBoundary += 1;
           this.#applyLatestRequestUsage(active, event.lastRequestUsage);
-        } else {
+        } else if (!event.localCommand) {
+          // Local command output and synthetic notices have no transcript
+          // message carrying usage; reading the JSONL for their ids would
+          // only burn the retry budget. Real assistant completions keep it.
           this.#requestLatestRequestUsage(active, event.messageId);
         }
         if (event.checkpointId) active.checkpointId = event.checkpointId;
@@ -2290,6 +2435,21 @@ class ClaudeHarnessSession implements HarnessSession {
       };
       pending = { type: "approval", interaction, request };
     } else if (request.type === "planApproval") {
+      // Question prompts are plain text in a fixed composer panel. Keep the
+      // unabridged Markdown in the transcript so long plans remain readable.
+      if (request.plan) {
+        const item: HostAgentMessageItem = {
+          type: "agentMessage",
+          itemId: hostItemIdSchema.parse(this.#randomUUID()),
+          text: request.plan,
+        };
+        this.#event({ type: "item.started", turnId: active.command.turnId, item });
+        this.#event({
+          type: "item.completed",
+          turnId: active.command.turnId,
+          snapshot: { item, outcome: { status: "succeeded" } },
+        });
+      }
       pending = {
         type: "planApproval",
         interaction: createClaudePlanReview(request, interactionId, active.command.turnId),
@@ -2397,11 +2557,11 @@ class ClaudeHarnessSession implements HarnessSession {
     active.assistantMessageId = messageId;
   }
 
-  #appendText(active: ActiveTurn, messageId: string, delta: string): void {
+  #appendText(active: ActiveTurn, messageId: string, delta: string, phase?: "commentary"): void {
     if (this.#active !== active || delta.length === 0) return;
     this.#activateAssistantMessage(active, messageId);
     if (!active.item) throw new Error("Claude Assistant text has no active Item");
-    active.item = { ...active.item, text: active.item.text + delta };
+    active.item = { ...active.item, ...(phase ? { phase } : {}), text: active.item.text + delta };
     this.#event({
       type: "item.updated",
       turnId: active.command.turnId,
@@ -2521,6 +2681,7 @@ class ClaudeHarnessSession implements HarnessSession {
       }),
       cancellationRequested: false,
       usageRequestIds: new Set(),
+      promptCacheTtlObserved: false,
       estimatedInputTokens: 0,
       estimatedOutputTokens: 0,
       estimatedCostUsd: 0,
@@ -2544,7 +2705,13 @@ class ClaudeHarnessSession implements HarnessSession {
   #deliverLiveEvent(target: ActiveTurn | null, event: ClaudeTurnEvent): void {
     // Requests belong to Session usage even when no foreground Turn owns the event.
     if (event.type === "usage.request") {
-      this.#meterUsage(event.record);
+      if (this.#phase !== "closed" && this.#phase !== "faulted") {
+        this.#meterUsage(event.record);
+        if (event.promptCacheTtlSeconds !== undefined) {
+          if (target && this.#active === target) target.promptCacheTtlObserved = true;
+          this.#observePromptCacheTtl(event.promptCacheTtlSeconds);
+        }
+      }
       return;
     }
     if (target && this.#active === target) {
@@ -2606,11 +2773,12 @@ class ClaudeHarnessSession implements HarnessSession {
     // A late native terminal cannot substitute for the process shutdown already in progress.
     if (this.#active !== active || this.#hardCancelTask) return;
     active.rootSegmentActive = false;
+    active.promptCacheTtlObserved = false;
     if (active.cancellation) {
       // The Turn ends only once its background work is confirmed stopped; later Segments
       // still reach it through the idle handler. An unproven interruption still fails it.
       if (result.status === "failed") {
-        active.cancellation.failure ??= transportFailure(result.kind);
+        active.cancellation.failure ??= transportFailure(result.kind, result.resetsAtUnix);
       }
       active.cancellation.interrupting = false;
       this.#clearCancelEscalation();
@@ -2631,7 +2799,7 @@ class ClaudeHarnessSession implements HarnessSession {
     } else if (result.status === "cancelled") {
       this.#finish(active, { status: "cancelled", reason: result.reason });
     } else {
-      this.#finishFailed(active, transportFailure(result.kind));
+      this.#finishFailed(active, transportFailure(result.kind, result.resetsAtUnix));
     }
   }
 
@@ -2788,10 +2956,23 @@ class ClaudeHarnessSession implements HarnessSession {
       usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
     if (promptTokens > 0) this.#minimumContextUsedTokens = promptTokens;
     const cacheHitRatePercent = claudeCacheHitRatePercent(usage);
+    if (usage.promptCacheTtlSeconds !== undefined) {
+      active.promptCacheTtlObserved = true;
+      this.#promptCacheTtlSeconds = usage.promptCacheTtlSeconds;
+    }
+    const composerIndicators = claudePromptCacheIndicators(
+      this.#accountCreditsSupported,
+      this.#lastAssistantResponseAtUnix,
+      this.#promptCacheTtlSeconds,
+    );
+    const indicatorChanged =
+      composerIndicators[0]?.expiresAtUnix !==
+      this.#latestUsage?.composerIndicators?.[0]?.expiresAtUnix;
     const contextWindowTokens = this.#latestUsage?.contextWindowTokens;
     this.#mergeAndPublishUsage(
       {
         ...(cacheHitRatePercent !== undefined ? { cacheHitRatePercent } : {}),
+        ...(indicatorChanged ? { composerIndicators } : {}),
         inputTokens: this.#calibratedInputTokens + active.estimatedInputTokens,
         outputTokens: this.#calibratedOutputTokens + active.estimatedOutputTokens,
         ...(active.estimatedCostAvailable
@@ -2837,6 +3018,23 @@ class ClaudeHarnessSession implements HarnessSession {
     if (event.lastRequestUsage) {
       const cacheHitRatePercent = claudeCacheHitRatePercent(event.lastRequestUsage);
       if (cacheHitRatePercent !== undefined) delta.cacheHitRatePercent = cacheHitRatePercent;
+      if (
+        !active.promptCacheTtlObserved &&
+        event.lastRequestUsage.promptCacheTtlSeconds !== undefined
+      ) {
+        this.#promptCacheTtlSeconds = event.lastRequestUsage.promptCacheTtlSeconds;
+        const composerIndicators = claudePromptCacheIndicators(
+          this.#accountCreditsSupported,
+          this.#lastAssistantResponseAtUnix,
+          this.#promptCacheTtlSeconds,
+        );
+        if (
+          composerIndicators[0]?.expiresAtUnix !==
+          this.#latestUsage?.composerIndicators?.[0]?.expiresAtUnix
+        ) {
+          delta.composerIndicators = composerIndicators;
+        }
+      }
     }
     // Result modelUsage describes Model capacity, not the Session's configured cap.
     // The native summary reads the effective window without count_tokens calls.
@@ -2859,7 +3057,14 @@ class ClaudeHarnessSession implements HarnessSession {
    */
   #handlePlanLimit(planLimit: ClaudePlanLimitEvent): void {
     const effective = this.#onPlanLimitObserved(planLimit);
-    if (effective) this.publishPlanLimit(effective);
+    if (!effective) return;
+    if (effective.replace) this.replacePlanLimit(effective.planLimit);
+    else this.publishPlanLimit(effective.planLimit);
+  }
+
+  #observePromptCacheTtl(ttlSeconds: ClaudePromptCacheTtlSeconds): void {
+    this.#promptCacheTtlSeconds = ttlSeconds;
+    this.publishAccountCreditsSupport(this.#accountCreditsSupported);
   }
 
   publishAccountCreditsSupport(supported: boolean): void {
@@ -2868,6 +3073,7 @@ class ClaudeHarnessSession implements HarnessSession {
     const composerIndicators = claudePromptCacheIndicators(
       supported,
       this.#lastAssistantResponseAtUnix,
+      this.#promptCacheTtlSeconds,
     );
     if (
       composerIndicators[0]?.expiresAtUnix ===
@@ -2896,6 +3102,45 @@ class ClaudeHarnessSession implements HarnessSession {
   }
 
   /**
+   * Replace all plan-limit fields on `#latestUsage`, clearing removed windows
+   * when custom Provider quota changes or expires while preserving other usage.
+   */
+  replacePlanLimit(planLimit: ClaudePlanLimitEvent | null): void {
+    if (this.#phase !== "open") return;
+    const {
+      planFiveHourUsedPercent: _fiveHourUsed,
+      planFiveHourResetsAtUnix: _fiveHourReset,
+      planSevenDayUsedPercent: _sevenDayUsed,
+      planSevenDayResetsAtUnix: _sevenDayReset,
+      ...base
+    } = this.#latestUsage ?? {};
+    const next: Partial<HostUsage> = { ...base };
+    if (planLimit?.fiveHour) {
+      next.planFiveHourUsedPercent = planLimit.fiveHour.utilizationPercent;
+      if (planLimit.fiveHour.resetsAtUnix !== undefined) {
+        next.planFiveHourResetsAtUnix = planLimit.fiveHour.resetsAtUnix;
+      }
+    }
+    if (planLimit?.sevenDay) {
+      next.planSevenDayUsedPercent = planLimit.sevenDay.utilizationPercent;
+      if (planLimit.sevenDay.resetsAtUnix !== undefined) {
+        next.planSevenDayResetsAtUnix = planLimit.sevenDay.resetsAtUnix;
+      }
+    }
+    if (Object.keys(next).length === 0) {
+      if (this.#latestUsage !== null) this.#publishUsage(null, this.#active?.command.turnId);
+      return;
+    }
+    let usage: HostUsage;
+    try {
+      usage = parseHostUsage(next);
+    } catch {
+      return;
+    }
+    this.#publishUsage(usage, this.#active?.command.turnId);
+  }
+
+  /**
    * Every Usage observation replaces `#latestUsage` in full: unaffected fields
    * from the prior snapshot are carried forward, never cleared by an
    * incomplete new observation.
@@ -2911,18 +3156,12 @@ class ClaudeHarnessSession implements HarnessSession {
     } catch {
       return;
     }
-    if (this.#latestUsage) {
-      const latestKeys = Object.keys(this.#latestUsage);
-      const nextKeys = Object.keys(usage);
-      if (
-        latestKeys.length === nextKeys.length &&
-        nextKeys.every(
-          (key) => this.#latestUsage?.[key as keyof HostUsage] === usage[key as keyof HostUsage],
-        )
-      ) {
-        return;
-      }
-    }
+    this.#publishUsage(usage, turnId);
+  }
+
+  #publishUsage(usage: HostUsage | null, turnId: TurnStartCommand["turnId"] | undefined): void {
+    if (this.#latestUsageTurnId === turnId && isDeepStrictEqual(this.#latestUsage, usage)) return;
+    this.#latestUsageTurnId = usage === null ? undefined : turnId;
     this.#latestUsage = usage;
     this.#event({
       type: "session.usage.changed",
@@ -3113,8 +3352,7 @@ class ClaudeHarnessSession implements HarnessSession {
     const transport = this.#transport;
     // Retain both the active Turn and its Transport until shutdown is confirmed. Session close
     // must still own this resource, and no new Turn may resume the same native history yet.
-    this.#hardCancelTask = Promise.resolve()
-      .then(() => transport?.close())
+    this.#hardCancelTask = Promise.resolve(this.#closeTransport(transport))
       .then(
         () => {
           if (this.#phase !== "open" || this.#active !== active) return;
@@ -3122,14 +3360,14 @@ class ClaudeHarnessSession implements HarnessSession {
           this.#openMode = "resume";
           this.#finish(active, { status: "cancelled", reason: "Cancelled by user" });
         },
-        () => this.#fault(faultError()),
+        () => this.#fault(faultError(), false),
       )
       .finally(() => {
         this.#hardCancelTask = null;
       });
   }
 
-  #fault(error: HarnessError): void {
+  #fault(error: HarnessError, stopTransport = true): void {
     if (this.#phase === "closed" || this.#phase === "closing" || this.#phase === "faulted") return;
     this.#clearCancelEscalation();
     this.#usageGeneration += 1;
@@ -3145,7 +3383,7 @@ class ClaudeHarnessSession implements HarnessSession {
     this.#phase = "faulted";
     this.#event({ type: "session.faulted", error });
     this.#channel.end();
-    void this.#transport?.close().catch(() => undefined);
+    if (stopTransport) void this.#closeTransport(this.#transport)?.catch(() => undefined);
     // Keep faulted resources owned until explicit close confirms resource shutdown.
   }
 
@@ -3155,7 +3393,10 @@ class ClaudeHarnessSession implements HarnessSession {
   }
 }
 
+const CUSTOM_PROVIDER_REFRESH_INTERVAL_MS = 60_000;
+
 export class ClaudeCodeAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef = normalizeStoredClaudeModelRef;
   readonly commandCatalog = claudeCommandCatalog;
   readonly liveCommandCatalog = true;
   readonly harnessId: HarnessId = claudeCodeHarnessId;
@@ -3170,6 +3411,85 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       this.#importScope.resolve((signal) => this.#importIndex.resolve(nativeSessionId, signal)),
   } satisfies HarnessSessionImportCapability);
   readonly usageStatistics: ReturnType<typeof createClaudeUsageStatistics>;
+  async readSnapshot(input: ReadThreadSnapshotInput): Promise<HarnessResult<HostThreadSnapshot>> {
+    if (this.#closePromise) {
+      return { ok: false, error: invalidState("Claude Code Adapter is closed") };
+    }
+    if (
+      input.nativeRef.harnessId !== this.harnessId ||
+      input.nativeRef.nativeSessionId.trim().length === 0
+    ) {
+      return {
+        ok: false,
+        error: {
+          code: "invalidRequest",
+          message: "Claude Code Native Session reference is invalid",
+          retryable: false,
+        },
+      };
+    }
+    let messages: unknown[];
+    try {
+      messages =
+        (await this.#dependencies.readSessionMessages({
+          cwd: input.cwd,
+          sessionId: input.nativeRef.nativeSessionId,
+        })) ?? [];
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "nativeFailure",
+          message: "Claude Code history could not be read",
+          retryable: true,
+        },
+      };
+    }
+    if (messages.length === 0 && isPendingClaudeSession(input.nativeRef)) {
+      try {
+        const pending = await this.#pendingSessions.read(input.nativeRef, input.cwd);
+        if (!pending.started) return { ok: true, value: { turns: [] } };
+      } catch {
+        return {
+          ok: false,
+          error: {
+            code: "sessionNotFound",
+            message: "Claude Code pending Session is unavailable",
+            retryable: false,
+          },
+        };
+      }
+    }
+    if (messages.length === 0) {
+      return {
+        ok: false,
+        error: {
+          code: "sessionNotFound",
+          message: "Claude Code Native Session is unavailable",
+          retryable: false,
+        },
+      };
+    }
+    try {
+      return {
+        ok: true,
+        value: {
+          ...mapClaudeSnapshot(messages, input.nativeRef.nativeSessionId),
+          persistentPlan: true,
+        },
+      };
+    } catch {
+      return {
+        ok: false,
+        error: {
+          code: "protocolError",
+          message: "Claude Code history is invalid",
+          retryable: false,
+        },
+      };
+    }
+  }
+
   readonly subagents = {
     readSnapshot: async (input: {
       parent: NativeSessionRef;
@@ -3235,12 +3555,24 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   readonly #continuationQuiescenceMs: number;
   readonly #inspectionCache = new Map<string, HarnessInspection>();
   readonly #inspectionInFlight = new Map<string, Promise<HarnessInspection>>();
+  readonly #inspectionTasks = new Set<Promise<HarnessInspection>>();
   readonly #inspectors = new Set<ClaudeModelInspector>();
   readonly #sessions = new Set<ClaudeHarnessSession>();
+  readonly #abortController = new AbortController();
   #closePromise: Promise<void> | null = null;
   #latestPlanLimit: ClaudePlanLimitEvent | null = null;
-  #accountInspection: Promise<HarnessAccountSnapshot | null> | null = null;
+  // Seeded once on cold start (or by the first passive push / explicit account inspection);
+  // runtime usage refreshes rely on passive `rate_limit_event` pushes without spawning probes.
+  #creditsSeeded = false;
+  #accountInspection: Promise<readonly HarnessAccountSnapshot[]> | null = null;
   #accountCreditsSupported = false;
+  #quotaGeneration = 0;
+  #committedQuotaGeneration = 0;
+  #customProviderActive = false;
+  #customProviderCredits: AccountCreditsSnapshot | null = null;
+  #customProviderBalance: AccountBalanceSnapshot | null = null;
+  #customProviderRefreshAt = Number.NEGATIVE_INFINITY;
+  #customProviderRefresh: Promise<void> | null = null;
 
   constructor(options: ClaudeCodeAdapterOptions = {}, dependencies?: ClaudeAdapterDependencies) {
     const environment = options.environment ?? process.env;
@@ -3275,6 +3607,11 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           environment: options.environment ?? process.env,
         });
       },
+      inspectCustomProviderAccounts: (signal) =>
+        fetchClaudeCustomProviderAccounts({
+          environment: options.environment ?? process.env,
+          ...(signal ? { signal } : {}),
+        }),
       createInspector: (input) =>
         new ClaudeSdkModelInspector({
           ...input,
@@ -3331,21 +3668,27 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       };
     }
     const cwd = path.resolve(input.cwd ?? process.cwd());
-    if (!input.refresh) {
+    const current = this.#inspectionInFlight.get(cwd);
+    if (input.refresh) {
+      this.#inspectionCache.clear();
+      this.#inspectionInFlight.clear();
+      if (current) this.#inspectionInFlight.set(cwd, current);
+    } else {
       const cached = this.#inspectionCache.get(cwd);
       if (cached) return cached;
     }
-    const current = this.#inspectionInFlight.get(cwd);
     if (current) return current;
     const inspection = this.#inspectModels(cwd).then((result) => {
-      if (result.status === "ready") {
+      if (result.status === "ready" && this.#inspectionInFlight.get(cwd) === inspection) {
         this.#inspectionCache.set(cwd, result);
         for (const session of this.#sessions) session.refitThinking(cwd);
       }
       return result;
     });
     this.#inspectionInFlight.set(cwd, inspection);
+    this.#inspectionTasks.add(inspection);
     void inspection.finally(() => {
+      this.#inspectionTasks.delete(inspection);
       if (this.#inspectionInFlight.get(cwd) === inspection) {
         this.#inspectionInFlight.delete(cwd);
       }
@@ -3353,38 +3696,133 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     return inspection;
   }
 
-  inspectAccount(): Promise<HarnessAccountSnapshot | null> {
-    if (this.#closePromise) return Promise.resolve(null);
+  inspectAccounts(): Promise<readonly HarnessAccountSnapshot[]> {
+    if (this.#closePromise) return Promise.resolve([]);
     if (this.#accountInspection) return this.#accountInspection;
-    this.#accountInspection = this.#readAccount().finally(() => {
+    this.#accountInspection = this.#readAccounts().finally(() => {
       this.#accountInspection = null;
     });
     return this.#accountInspection;
   }
 
-  async #readAccount(): Promise<HarnessAccountSnapshot | null> {
-    const planLimitAtStart = this.#latestPlanLimit;
+  async inspectAccount(): Promise<HarnessAccountSnapshot | null> {
+    return (await this.inspectAccounts())[0] ?? null;
+  }
+
+  #applyCustomProviderAccounts(
+    accounts: readonly HarnessAccountSnapshot[],
+    generation: number,
+  ): boolean {
+    if (this.#closePromise || generation < this.#committedQuotaGeneration) return false;
+    this.#committedQuotaGeneration = generation;
+    const primary = accounts[0] ?? null;
+    if (primary) this.#latestPlanLimit = null;
+    this.#customProviderCredits = primary?.credits ?? null;
+    this.#customProviderBalance = this.#customProviderCredits ? null : (primary?.balance ?? null);
+    this.#accountCreditsSupported =
+      this.#customProviderCredits !== null || this.#customProviderBalance !== null;
+    const inspected = planLimitFromAccountCredits(this.#customProviderCredits);
+    for (const session of this.#sessions) {
+      if (inspected) {
+        session.replacePlanLimit(inspected);
+      } else if (this.#latestPlanLimit === null) {
+        session.replacePlanLimit(null);
+      }
+      session.publishAccountCreditsSupport(this.#accountCreditsSupported);
+    }
+    return true;
+  }
+
+  #refreshCustomProvider(): Promise<void> {
+    if (this.#closePromise) return Promise.resolve();
+    if (this.#accountInspection) return this.#accountInspection.then(() => undefined);
+    if (this.#customProviderRefresh) return this.#customProviderRefresh;
+    const generation = ++this.#quotaGeneration;
+    this.#customProviderRefresh = (async () => {
+      let committed = false;
+      try {
+        const accounts =
+          (await this.#dependencies.inspectCustomProviderAccounts?.(
+            this.#abortController.signal,
+          )) ?? [];
+        committed = this.#applyCustomProviderAccounts(accounts, generation);
+      } catch {
+        committed = this.#applyCustomProviderAccounts([], generation);
+      } finally {
+        if (committed && !this.#closePromise) this.#customProviderRefreshAt = Date.now();
+      }
+    })().finally(() => {
+      this.#customProviderRefresh = null;
+    });
+    return this.#customProviderRefresh;
+  }
+
+  async #readAccounts(): Promise<readonly HarnessAccountSnapshot[]> {
+    const generation = ++this.#quotaGeneration;
+    try {
+      const customAccounts =
+        (await this.#dependencies.inspectCustomProviderAccounts?.(this.#abortController.signal)) ??
+        [];
+      if (this.#closePromise) return [];
+      if (customAccounts.length > 0) {
+        if (this.#applyCustomProviderAccounts(customAccounts, generation)) {
+          this.#customProviderActive = true;
+          this.#creditsSeeded = true;
+          this.#customProviderRefreshAt = Date.now();
+        }
+        return customAccounts;
+      }
+    } catch {
+      if (this.#closePromise) return [];
+    }
+    if (generation >= this.#committedQuotaGeneration) {
+      this.#committedQuotaGeneration = generation;
+      const hadCustomProvider = this.#customProviderActive || this.#customProviderCredits !== null;
+      this.#customProviderActive = false;
+      this.#customProviderCredits = null;
+      this.#customProviderBalance = null;
+      if (hadCustomProvider && this.#latestPlanLimit === null) {
+        for (const session of this.#sessions) {
+          session.replacePlanLimit(null);
+        }
+      }
+    }
     let inspector: ClaudeModelInspector | undefined;
     try {
       this.#dependencies.inspectInstallation();
       inspector = this.#dependencies.createInspector({ cwd: process.cwd() });
       this.#inspectors.add(inspector);
       const account = (await inspector.inspectAccount?.()) ?? null;
-      // A native quota push received during inspection is newer evidence than this result.
-      if (this.#latestPlanLimit === planLimitAtStart) {
+      // A newer quota push or inspection received during this read takes precedence.
+      if (!this.#closePromise && generation >= this.#committedQuotaGeneration) {
+        this.#committedQuotaGeneration = generation;
         this.#accountCreditsSupported = account?.credits !== undefined;
+        const inspected = planLimitFromAccountCredits(account?.credits);
+        if (inspected) {
+          const next: ClaudePlanLimitEvent = { ...(this.#latestPlanLimit ?? {}) };
+          if (inspected.fiveHour) next.fiveHour = inspected.fiveHour;
+          if (inspected.sevenDay) next.sevenDay = inspected.sevenDay;
+          if (
+            accountCreditsSnapshotSchema.safeParse(projectClaudePlanLimitToCredits(next)).success
+          ) {
+            this.#latestPlanLimit = next.fiveHour || next.sevenDay ? next : null;
+            this.#accountCreditsSupported = true;
+          }
+        }
         for (const session of this.#sessions) {
           session.publishAccountCreditsSupport(this.#accountCreditsSupported);
+          if (this.#latestPlanLimit && inspected) session.publishPlanLimit(this.#latestPlanLimit);
         }
       }
-      return account;
+      return account ? [account] : [];
     } catch {
-      return null;
+      return [];
     } finally {
       if (inspector) {
         await inspector.close().catch(() => undefined);
         this.#inspectors.delete(inspector);
       }
+      if (!this.#closePromise) this.#creditsSeeded = true;
     }
   }
 
@@ -3524,7 +3962,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       input.model
     ) {
       try {
-        decodeClaudeModelRef(input.model);
+        claudeModelValue(input.model);
       } catch {
         return {
           ok: false,
@@ -3643,7 +4081,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
           openMode = "create";
         }
         if (pending.configuration.effectiveModel)
-          decodeClaudeModelRef(pending.configuration.effectiveModel);
+          claudeModelValue(pending.configuration.effectiveModel);
         if (pending.configuration.effectiveThinkingOptionId)
           parseClaudeThinkingOptionId(pending.configuration.effectiveThinkingOptionId);
         if (pending.configuration.effectivePermissionModeId)
@@ -3718,15 +4156,25 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     cwd: string,
     sessionId: string,
     openMode: "create" | "resume",
-  ): Promise<{ requests: HostUsageRequest[]; complete: boolean; lastResponseAtUnix?: number }> {
+  ): Promise<{
+    requests: HostUsageRequest[];
+    complete: boolean;
+    lastResponseAtUnix?: number;
+    promptCacheTtlSeconds?: ClaudePromptCacheTtlSeconds;
+  }> {
     if (openMode === "create") return { requests: [], complete: true };
     try {
       const messages = await this.#dependencies.readSessionMessages({ cwd, sessionId });
       if (messages === null) return { requests: [], complete: false };
-      const lastResponseAtUnix = lastClaudeAssistantResponseUnix(messages);
+      const promptCache = claudePromptCacheFromMessages(messages);
       return {
         ...claudeUsageHistory(messages),
-        ...(lastResponseAtUnix !== undefined ? { lastResponseAtUnix } : {}),
+        ...(promptCache.lastResponseAtUnix !== undefined
+          ? { lastResponseAtUnix: promptCache.lastResponseAtUnix }
+          : {}),
+        ...(promptCache.ttlSeconds !== undefined
+          ? { promptCacheTtlSeconds: promptCache.ttlSeconds }
+          : {}),
       };
     } catch {
       return { requests: [], complete: false };
@@ -3737,7 +4185,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   #recordPlanLimit(
     origin: ClaudeHarnessSession,
     planLimit: ClaudePlanLimitEvent,
-  ): ClaudePlanLimitEvent | null {
+  ): { planLimit: ClaudePlanLimitEvent; replace: boolean } | null {
     const next: ClaudePlanLimitEvent = { ...(this.#latestPlanLimit ?? {}) };
     if (planLimit.fiveHour) next.fiveHour = planLimit.fiveHour;
     if (planLimit.sevenDay) next.sevenDay = planLimit.sevenDay;
@@ -3748,29 +4196,77 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       // Optional quota observations must not fault the Session when native timestamps are invalid.
       return null;
     }
+    const hadCustomProvider = this.#customProviderActive || this.#customProviderCredits !== null;
     this.#latestPlanLimit = next.fiveHour || next.sevenDay ? next : null;
     if (this.#latestPlanLimit) {
+      this.#committedQuotaGeneration = ++this.#quotaGeneration;
+      this.#customProviderActive = false;
+      this.#customProviderCredits = null;
+      this.#customProviderBalance = null;
+      this.#creditsSeeded = true;
       this.#accountCreditsSupported = true;
       for (const session of this.#sessions) {
-        session.publishAccountCreditsSupport(true);
-        if (session !== origin) session.publishPlanLimit(this.#latestPlanLimit);
+        if (hadCustomProvider && session !== origin) {
+          session.replacePlanLimit(this.#latestPlanLimit);
+          session.publishAccountCreditsSupport(true);
+        } else {
+          session.publishAccountCreditsSupport(true);
+          if (session !== origin) session.publishPlanLimit(this.#latestPlanLimit);
+        }
       }
     }
-    return this.#latestPlanLimit;
+    return this.#latestPlanLimit
+      ? { planLimit: this.#latestPlanLimit, replace: hadCustomProvider }
+      : null;
   }
 
   credits(): AccountCreditsSnapshot | null {
-    return projectClaudePlanLimitToCredits(this.#latestPlanLimit);
+    return this.#closePromise
+      ? null
+      : (projectClaudePlanLimitToCredits(this.#latestPlanLimit) ?? this.#customProviderCredits);
+  }
+
+  balance(): AccountBalanceSnapshot | null {
+    return this.#closePromise || this.credits() !== null ? null : this.#customProviderBalance;
+  }
+
+  refreshCredits(): Promise<AccountCreditsSnapshot | null> {
+    if (this.#closePromise) return Promise.resolve(null);
+    if (this.#latestPlanLimit) return Promise.resolve(this.credits());
+    if (this.#customProviderActive) {
+      if (
+        !this.#customProviderRefresh &&
+        !this.#accountInspection &&
+        Date.now() - this.#customProviderRefreshAt < CUSTOM_PROVIDER_REFRESH_INTERVAL_MS
+      ) {
+        return Promise.resolve(this.credits());
+      }
+      return this.#refreshCustomProvider().then(() => (this.#closePromise ? null : this.credits()));
+    }
+    if (this.#creditsSeeded) return Promise.resolve(this.credits());
+    return this.inspectAccounts().then(() => (this.#closePromise ? null : this.credits()));
+  }
+
+  refreshBalance(): Promise<AccountBalanceSnapshot | null> {
+    if (this.#closePromise || this.credits() !== null) return Promise.resolve(null);
+    return this.refreshCredits().then(() => (this.#closePromise ? null : this.balance()));
   }
 
   close(): Promise<void> {
     if (!this.#closePromise) {
+      this.#abortController.abort();
+      this.#committedQuotaGeneration = ++this.#quotaGeneration;
+      this.#creditsSeeded = false;
+      this.#customProviderActive = false;
+      this.#customProviderCredits = null;
+      this.#customProviderBalance = null;
+      this.#customProviderRefreshAt = Number.NEGATIVE_INFINITY;
       this.#inspectionCache.clear();
       this.#closePromise = Promise.all([
         this.#importScope.close(),
         ...[...this.#inspectors].map((inspector) => inspector.close()),
         ...[...this.#sessions].map((session) => session.close()),
-        ...this.#inspectionInFlight.values(),
+        ...this.#inspectionTasks,
       ]).then(() => undefined);
     }
     return this.#closePromise;

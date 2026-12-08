@@ -6,6 +6,9 @@ import {
   harnessPreferenceSnapshotSchema,
   harnessPreferenceOperationSchema,
   harnessIdSchema,
+  harnessModelRefFromKey,
+  sameHarnessModelRef,
+  type HarnessModelServiceTier,
   type HarnessPreferenceOperation,
   type HarnessPreferenceSnapshot,
 } from "@codexhost/shared-contracts";
@@ -52,8 +55,17 @@ export class WebHarnessPreferences {
       await this.host.request(HARNESS_PREFERENCES_GET_METHOD, { scope: "external" }),
     );
   }
-  private async patch(operations: HarnessPreferenceOperation[], initializeOnly = false) {
-    const input = { scope: "external", operations, initializeOnly };
+  private async patch(
+    operations: HarnessPreferenceOperation[],
+    initializeOnly = false,
+    expectedRevision?: number,
+  ) {
+    const input = {
+      scope: "external",
+      operations,
+      initializeOnly,
+      ...(expectedRevision === undefined ? {} : { expectedRevision }),
+    };
     const result = harnessPreferenceSnapshotSchema.parse(
       await this.host.request(HARNESS_PREFERENCES_PATCH_METHOD, input),
     );
@@ -63,47 +75,63 @@ export class WebHarnessPreferences {
   async configuration(harnessId: string) {
     return (await this.get()).values.newThread?.byHarness[harnessId];
   }
+  /** One Harness default together with the revision it was read at, so a later write can
+   * reject a concurrent edit instead of replacing the entry with stale fields. */
+  async readForWrite(harnessId: string) {
+    const snapshot = await this.get();
+    return {
+      revision: snapshot.revision,
+      configuration: snapshot.values.newThread?.byHarness[harnessId],
+    };
+  }
+  /** The Model default and the default Harness land in one operation, so one revision check
+   * covers both and a rejected write saves neither. */
   async remember(
     harnessId: string,
     configuration: {
-      model?: { id: string };
+      model?: { id: string; serviceTier?: HarnessModelServiceTier | undefined };
       thinkingOptionId?: string | undefined;
       permissionModeId?: string | undefined;
     },
+    expectedRevision?: number,
   ) {
     const id = harnessIdSchema.parse(harnessId);
     const operation = harnessPreferenceOperationSchema.parse({
       kind: "newThread",
+      lastHarness: id,
       harnessId: id,
       configuration,
     });
-    await this.patch([operation]);
-    await this.patch([{ kind: "newThread", lastHarness: id }]);
+    await this.patch([operation], false, expectedRevision);
   }
   async decorate<
     T extends {
       default: { provider: string; model: string; reasoningEffort?: string };
       groups: ModelGroup[];
     },
-  >(catalog: T) {
-    try {
-      const external = await this.get();
+  >(catalog: T, snapshot = this.get().catch(() => undefined), projectHarnessId?: string) {
+    const external = await snapshot;
+    if (external) {
       const favorites = external.values.favorites;
       const configurationFor = (harnessId: string) =>
         external.values.newThread?.byHarness[harnessId];
       const preferred =
-        catalog.groups.find((group) => group.id === external.values.newThread?.lastHarness) ??
-        catalog.groups.find((group) => group.id === catalog.default.provider);
+        catalog.groups.find(
+          (group) => group.id === (projectHarnessId ?? external.values.newThread?.lastHarness),
+        ) ?? catalog.groups.find((group) => group.id === catalog.default.provider);
       const selectionFor = (
         group: ModelGroup,
         fallbackModelId?: string,
       ): { provider: string; model: string; reasoningEffort?: string } | undefined => {
         const configuration = configurationFor(group.id);
+        const modelRef = configuration?.model;
         const model =
-          // A remembered Fast ref restores its base Model: new Threads start with Fast off.
-          group.models.find(
-            (model) =>
-              model.id === configuration?.model?.id || model.fastModel === configuration?.model?.id,
+          // A remembered speed variant restores its base Model.
+          group.models.find((model) =>
+            [model.id, model.fastModel, model.ultrafastModel].some(
+              (key) =>
+                key !== undefined && sameHarnessModelRef(harnessModelRefFromKey(key), modelRef),
+            ),
           ) ??
           group.models.find((model) => model.id === fallbackModelId) ??
           group.models[0];
@@ -139,15 +167,14 @@ export class WebHarnessPreferences {
         modelFavorites: favorites,
         preferencesAvailable: true,
       };
-    } catch {
-      // An older Host may lack preference RPCs; ordinary Sessions stay usable.
-      return {
-        ...catalog,
-        rememberedSelections: {},
-        modelFavorites: {},
-        preferencesAvailable: false,
-      };
     }
+    // An older Host may lack preference RPCs; ordinary Sessions stay usable.
+    return {
+      ...catalog,
+      rememberedSelections: {},
+      modelFavorites: {},
+      preferencesAvailable: false,
+    };
   }
   register(rpc: RpcRegistry) {
     rpc.register("codexhost/preferences/get", async () => {
@@ -155,6 +182,7 @@ export class WebHarnessPreferences {
       return {
         idleRelease: external.values.idleRelease ?? DEFAULT_IDLE_RELEASE_SETTINGS,
         idleReleaseAvailable: true,
+        showGroupChatsInSidebar: external.values.showGroupChatsInSidebar ?? true,
         revision: external.revision,
       };
     });

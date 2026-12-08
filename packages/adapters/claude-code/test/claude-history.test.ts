@@ -30,6 +30,11 @@ describe("Claude history mapping", () => {
           message("assistant", "assistant-string-progress", "preparing the export"),
           message("assistant", "assistant-progress", [
             { type: "thinking", thinking: "inspect the existing files" },
+            {
+              type: "thinking",
+              thinking: "I will check the existing files",
+              signature: "Eg0KC0IJbmFycmF0aW9u",
+            },
             { type: "text", text: "checking the existing files" },
           ]),
           {
@@ -52,6 +57,14 @@ describe("Claude history mapping", () => {
             },
             {
               item: { type: "reasoning", text: "inspect the existing files" },
+              outcome: { status: "succeeded" },
+            },
+            {
+              item: {
+                type: "agentMessage",
+                text: "I will check the existing files",
+                phase: "commentary",
+              },
               outcome: { status: "succeeded" },
             },
             {
@@ -136,20 +149,52 @@ describe("Claude history mapping", () => {
   });
 
   it.each(["[Request interrupted by user]", "[Request interrupted by user for tool use]"])(
-    "recognizes %s without an assistant checkpoint",
+    "recognizes %s for human and task-notification prompts without an assistant checkpoint",
     (text) => {
+      const notification = (uuid: string, promptId: string) => ({
+        ...message("user", uuid, "<task-notification>Task finished</task-notification>"),
+        origin: { kind: "task-notification", producer: "session-task" },
+        promptSource: "system",
+        promptId,
+      });
       const snapshot = mapClaudeSnapshot(
         [
+          { ...message("user", "launch", "run a task"), promptId: "launch", promptSource: "sdk" },
+          message("assistant", "reply", "task started", "end_turn"),
+          notification("notification", "task"),
+          { type: "attachment", attachment: { type: "hook_additional_context" } },
+          { ...message("user", "task-interruption", [{ type: "text", text }]), promptId: "task" },
+          notification("next-notification", "next"),
+          notification("batched-notification", "batched"),
+          {
+            ...message("user", "batch-interruption", [{ type: "text", text }]),
+            promptId: "batched",
+          },
           { ...message("user", "first", "start"), promptId: "first", promptSource: "sdk" },
           { ...message("user", "interruption", [{ type: "text", text }]), promptId: "first" },
         ],
         sessionId,
       );
-      expect(snapshot.turns).toHaveLength(1);
-      expect(snapshot.turns[0]).toMatchObject({
-        checkpoint: { checkpointId: "interruption" },
-        outcome: { status: "cancelled" },
-      });
+      expect(snapshot.turns).toMatchObject([
+        { input: [{ text: "run a task" }], checkpoint: { checkpointId: "reply" } },
+        {
+          nativeTurnRef: { nativeTurnKey: "notification" },
+          input: [],
+          checkpoint: { checkpointId: "task-interruption" },
+          outcome: { status: "cancelled" },
+        },
+        {
+          nativeTurnRef: { nativeTurnKey: "next-notification" },
+          input: [],
+          checkpoint: { checkpointId: "batch-interruption" },
+          outcome: { status: "cancelled" },
+        },
+        {
+          input: [{ text: "start" }],
+          checkpoint: { checkpointId: "interruption" },
+          outcome: { status: "cancelled" },
+        },
+      ]);
     },
   );
 
@@ -325,6 +370,105 @@ describe("Claude history mapping", () => {
         },
       ],
     });
+  });
+
+  it("replays Claude task tools across Turns into the live Todo plan state", () => {
+    const toolUse = (id: string, name: string, input: unknown) => ({
+      type: "tool_use",
+      id,
+      name,
+      input,
+    });
+    const toolResult = (uuid: string, id: string, result: unknown, isError = false) => ({
+      ...message("user", uuid, [
+        {
+          type: "tool_result",
+          tool_use_id: id,
+          content: "ok",
+          ...(isError ? { is_error: true } : {}),
+        },
+      ]),
+      toolUseResult: result,
+    });
+    const history = [
+      message("user", "user-1", "plan the work"),
+      message("assistant", "create-a", [
+        toolUse("create-1", "TaskCreate", { subject: "Write code", description: "d" }),
+      ]),
+      toolResult("create-a-result", "create-1", { task: { id: "1", subject: "Write code" } }),
+      message("assistant", "create-b", [
+        toolUse("create-2", "TaskCreate", { subject: "Run tests", description: "d" }),
+      ]),
+      toolResult("create-b-result", "create-2", { task: { id: "2", subject: "Run tests" } }),
+      {
+        ...message("assistant", "nested-create", [
+          toolUse("nested-1", "TaskCreate", { subject: "Subagent task", description: "d" }),
+        ]),
+        parent_tool_use_id: "agent-call",
+      },
+      {
+        ...toolResult("nested-result", "nested-1", { task: { id: "9", subject: "Subagent task" } }),
+        parent_tool_use_id: "agent-call",
+      },
+      message("assistant", "answer-1", [{ type: "text", text: "planned" }], "end_turn"),
+      message("user", "user-2", "continue"),
+      message("assistant", "update-a", [
+        toolUse("update-1", "TaskUpdate", { taskId: "1", status: "completed" }),
+      ]),
+      toolResult("update-a-result", "update-1", { success: true, taskId: "1" }),
+      message("assistant", "update-b", [
+        toolUse("update-2", "TaskUpdate", { taskId: "2", status: "deleted" }),
+      ]),
+      toolResult("update-b-result", "update-2", { success: false }, true),
+      message("assistant", "get-a", [toolUse("get-1", "TaskGet", { taskId: "2" })]),
+      toolResult("get-a-result", "get-1", {
+        task: {
+          id: "2",
+          subject: "Run tests",
+          description: "d",
+          status: "in_progress",
+          blocks: [],
+          blockedBy: [],
+        },
+      }),
+    ];
+
+    const snapshot = mapClaudeSnapshot(history, sessionId);
+    const tools = snapshot.turns.map(({ items }) =>
+      items.flatMap(({ item }) =>
+        item.type === "toolExecution"
+          ? [{ toolName: item.toolName, arguments: item.arguments }]
+          : [],
+      ),
+    );
+    const plan = (...todos: [string, string, string][]) => ({
+      todos: todos.map(([id, content, status]) => ({ id, content, status })),
+    });
+    expect(tools).toEqual([
+      [
+        { toolName: "Todo", arguments: plan(["1", "Write code", "pending"]) },
+        {
+          toolName: "Todo",
+          arguments: plan(["1", "Write code", "pending"], ["2", "Run tests", "pending"]),
+        },
+        // Live, Subagent Tools never reach the root Tool lifecycle or its task state.
+        {
+          toolName: "TaskCreate",
+          arguments: { subject: "Subagent task", description: "d" },
+        },
+      ],
+      [
+        {
+          toolName: "Todo",
+          arguments: plan(["1", "Write code", "completed"], ["2", "Run tests", "pending"]),
+        },
+        { toolName: "Todo", arguments: {} },
+        {
+          toolName: "Todo",
+          arguments: plan(["1", "Write code", "completed"], ["2", "Run tests", "in_progress"]),
+        },
+      ],
+    ]);
   });
 
   it("restores Claude MCP tools and WebSearch as MCP and web search Items", () => {
@@ -589,37 +733,41 @@ describe("Claude history mapping", () => {
   it.each([true, false])(
     "keeps an occupancy-held continuation on its original Turn (explicit background=%s)",
     (background) => {
-      const snapshot = mapClaudeSnapshot(
-        [
-          message("user", "user-1", "delegate"),
-          message("assistant", "launch", [
+      const history = [
+        { ...message("user", "user-1", "delegate"), promptId: "h", promptSource: "sdk" },
+        message("assistant", "launch", [
+          {
+            type: "tool_use",
+            id: "agent-call",
+            name: "Agent",
+            input: { prompt: "work", run_in_background: background },
+          },
+        ]),
+        {
+          ...message("user", "launch-result", [
             {
-              type: "tool_use",
-              id: "agent-call",
-              name: "Agent",
-              input: { prompt: "work", run_in_background: background },
+              type: "tool_result",
+              tool_use_id: "agent-call",
+              content: "The agent is working in the background.",
+              is_error: false,
             },
           ]),
-          {
-            ...message("user", "launch-result", [
-              {
-                type: "tool_result",
-                tool_use_id: "agent-call",
-                content: "The agent is working in the background.",
-                is_error: false,
-              },
-            ]),
-            toolUseResult: { isAsync: true, agentId: "agent-1" },
-          },
-          message("assistant", "waiting", "waiting", "end_turn"),
-          {
-            ...message(
-              "user",
-              "notification",
-              "<task-notification><task-id>agent-1</task-id><tool-use-id>agent-call</tool-use-id><status>completed</status></task-notification>",
-            ),
-            origin: { kind: "task-notification" },
-          },
+          toolUseResult: { isAsync: true, agentId: "agent-1" },
+        },
+        message("assistant", "waiting", "waiting", "end_turn"),
+        {
+          ...message(
+            "user",
+            "notification",
+            "<task-notification><task-id>agent-1</task-id><tool-use-id>agent-call</tool-use-id><status>completed</status></task-notification>",
+          ),
+          origin: { kind: "task-notification" },
+          promptId: "n",
+        },
+      ];
+      const snapshot = mapClaudeSnapshot(
+        [
+          ...history,
           message("assistant", "continuation", "agent finished", "end_turn"),
           {
             ...message("assistant", "nested-last", "child text", "end_turn"),
@@ -639,6 +787,20 @@ describe("Claude history mapping", () => {
           item: expect.objectContaining({ type: "agentMessage", text: "agent finished" }),
         }),
       );
+      const interruption = {
+        ...message("user", "interruption", [
+          { type: "text", text: "[Request interrupted by user]" },
+        ]),
+        promptId: "h",
+      };
+      expect(mapClaudeSnapshot([...history, interruption], sessionId).turns).toMatchObject([
+        {
+          nativeTurnRef: { nativeTurnKey: "user-1" },
+          input: [{ text: "delegate" }],
+          outcome: { status: "cancelled" },
+          checkpoint: { checkpointId: "interruption" },
+        },
+      ]);
     },
   );
 
@@ -1064,5 +1226,21 @@ describe("Claude history mapping", () => {
         sessionId,
       ),
     ).toThrow("duplicate message IDs");
+  });
+
+  it("preserves historical turn timestamps from transcript records", () => {
+    const started = "2026-11-20T10:00:00.000Z";
+    const completed = "2026-11-20T10:00:12.500Z";
+    const snapshot = mapClaudeSnapshot(
+      [
+        { ...message("user", "u1", "first"), timestamp: started },
+        { ...message("assistant", "a1", "answer", "end_turn"), timestamp: completed },
+      ],
+      sessionId,
+    );
+    expect(snapshot.turns[0]).toMatchObject({
+      startedAtMs: Date.parse(started),
+      completedAtMs: Date.parse(completed),
+    });
   });
 });

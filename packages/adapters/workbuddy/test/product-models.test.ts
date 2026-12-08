@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { harnessModelCatalogSchema } from "@codexhost/shared-contracts";
+import { harnessModelCatalogSchema, harnessModelRefSchema } from "@codexhost/shared-contracts";
 import { modelRef } from "@codexhost/adapter-codebuddy";
 import * as command from "../src/command.js";
 import {
@@ -10,6 +10,7 @@ import {
   mergeWorkBuddyProductModels,
   parseWorkBuddyProductModels,
 } from "../src/product-models.js";
+import { WorkBuddyAdapter } from "../src/workbuddy-adapter.js";
 
 describe("WorkBuddy product Model metadata", () => {
   it("loads bundled product models with credential preload arguments", async () => {
@@ -44,7 +45,7 @@ describe("WorkBuddy product Model metadata", () => {
       ]);
       expect(invocation.environment.ACC_PRODUCT_CONFIG_PATH).toBeUndefined();
       vi.spyOn(command, "workBuddyInvocation").mockReturnValue(invocation);
-      expect(await loadWorkBuddyProductModels(environment)).toEqual([
+      expect(await loadWorkBuddyProductModels(environment, "global")).toEqual([
         { id: "glm-5.2", name: "GLM-5.2" },
       ]);
     } finally {
@@ -86,15 +87,61 @@ describe("WorkBuddy product Model metadata", () => {
       { id: "glm-5.2", name: "GLM-5.2", credits: "x0.79 credits" },
       { id: "glm-5.2-alias", name: "GLM-5.2" },
       { id: "hy3", name: "Hy3", credits: "x0.00 credits" },
+      { id: "hy4-free", name: "Hy4", credits: "x0.00" },
+      { id: "hy4", name: "Hy4", credits: "x0.29" },
     ]);
 
     expect(merged).toMatchObject({
       defaultModel: modelRef("auto"),
       models: [
         { ref: modelRef("auto"), label: "Auto" },
-        { ref: modelRef("glm-5.2"), label: "GLM-5.2 · 0.79x" },
-        { ref: modelRef("hy3"), label: "Hy3 · 0.00x" },
+        { ref: { id: "another-auto" }, label: " auto " },
+        { ref: { id: "glm-5.2" }, label: "GLM-5.2 · 0.79x" },
+        { ref: { id: "glm-5.2-alias" }, label: "GLM-5.2" },
+        { ref: { id: "hy3" }, label: "Hy3 · Free" },
+        { ref: { id: "hy4-free" }, label: "Hy4 · Free" },
+        { ref: { id: "hy4" }, label: "Hy4 · 0.29x" },
       ],
     });
+    const saved = harnessModelRefSchema.parse({ id: "cb.Z2xtLTUuMg" });
+    expect(new WorkBuddyAdapter().normalizeStoredModelRef(saved, merged)).toEqual({
+      id: "glm-5.2",
+    });
   });
+
+  it.each([undefined, "catalog", "activeModel"] as const)(
+    "preserves native Thinking support and defers supplemental Models for scope %s",
+    (scope) => {
+      const catalog = harnessModelCatalogSchema.parse({
+        models: [
+          { ref: modelRef("current"), label: "Current", supportedThinkingOptionIds: ["high"] },
+          { ref: modelRef("other"), label: "Other", supportedThinkingOptionIds: ["low"] },
+          { ref: modelRef("disabled"), label: "Disabled", supportedThinkingOptionIds: [] },
+          { ref: modelRef("omitted"), label: "Omitted" },
+        ],
+        defaultModel: modelRef("current"),
+        thinkingOptions: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+        ...(scope ? { thinkingOptionsScope: scope } : {}),
+      });
+      expect(
+        mergeWorkBuddyProductModels(catalog, [{ id: "current", name: "Duplicate" }]),
+      ).toStrictEqual(catalog);
+      const merged = mergeWorkBuddyProductModels(catalog, [{ id: "extra", name: "Extra" }]);
+      expect(merged).toStrictEqual({
+        ...catalog,
+        thinkingOptionsScope: "activeModel",
+        models: [
+          ...catalog.models.slice(0, 3),
+          {
+            ...catalog.models[3],
+            ...(scope === "activeModel" ? {} : { supportedThinkingOptionIds: [] }),
+          },
+          { ref: modelRef("extra"), label: "Extra" },
+        ],
+      });
+    },
+  );
 });

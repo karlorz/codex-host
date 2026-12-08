@@ -26,6 +26,18 @@
   border: 0;
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-prominent);
+  /* High-frequency typing menu: opaque crisp surface avoids per-frame 40px
+     backdrop blur recomposition and keeps text legible over busy transcripts. */
+  --dsw-menu-backdrop-filter: none;
+  --dsw-menu-surface-fill: rgb(248, 249, 250);
+  --dsw-specific-menu: var(--dsw-menu-surface-fill);
+  --dsw-alias-menu-group-header-fill: var(--dsw-menu-surface-fill);
+}
+
+:global(body[data-ds-dark-theme]) .menu {
+  --dsw-menu-surface-fill: rgb(48, 49, 54);
+  --dsw-specific-menu: var(--dsw-menu-surface-fill);
+  --dsw-alias-menu-group-header-fill: var(--dsw-menu-surface-fill);
 }
 
 /* The hint covers content, not the scrollbar rail, and disappears once the
@@ -116,6 +128,11 @@
   color: var(--dsw-alias-menu-icon);
 }
 
+.itemIcon:has([data-role-avatar]) {
+  width: 24px;
+  height: 24px;
+}
+
 .itemIcon svg {
   width: 14px;
   height: 14px;
@@ -130,10 +147,14 @@
 }
 
 /* Names without metadata can use all space left by the icon and drill controls. */
-.item:not(:has(.itemAlias, .itemDescription)) .itemName {
+.item:not(:has(.itemAlias, .itemDescription, .itemHint)) .itemName {
   flex: 0 1 auto;
   min-width: 0;
   max-width: none;
+}
+
+.item:not(:has(.itemDescription)) .itemHint {
+  margin-left: auto;
 }
 
 /* The command name beside a localized title, in the description's ink so
@@ -161,6 +182,19 @@
   color: var(--dsw-alias-label-tertiary);
   font-size: 12px;
   line-height: 18px;
+}
+
+.itemHint {
+  flex: none;
+  max-width: 28%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  line-height: 16px;
+  opacity: 0.85;
 }
 
 /* Trailing seat on drillable rows (directories): the Tab keycap hint plus the

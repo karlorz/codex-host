@@ -1,3 +1,4 @@
+import path from "node:path";
 import { performance } from "node:perf_hooks";
 import type { StoredSectionPlacementV1, StoredThreadSummaryV1 } from "@codexhost/mapping-store";
 import {
@@ -8,9 +9,11 @@ import {
 } from "@codexhost/protocol-core";
 import {
   THREAD_OWNERSHIP_LIST_MAX_LENGTH,
+  desktopProjectPathKey,
   hostThreadIdSchema,
   harnessIdSchema,
   type HostThreadId,
+  type ThreadCatalogReadParams,
   type ThreadCatalogReadResult,
   type ThreadOwnership,
 } from "@codexhost/shared-contracts";
@@ -23,9 +26,46 @@ import {
   type ThreadListEntry,
 } from "./external-thread-list.js";
 import type { SharedThreadBridge } from "./shared-thread-bridge.js";
+import {
+  isShadowedOfficialThread,
+  type OfficialImportTimes,
+} from "./official-import-duplicates.js";
 import { OfficialAdmissionError } from "./codex-runtime/official-work-gate.js";
 
 const OFFICIAL_PAGE_SIZE = 20;
+/** A scoped read: larger native pages, and a bound on how far one request reads ahead. */
+const SCOPED_PAGE_SIZE = 100;
+const SCOPED_MAX_PAGES = 10;
+
+/** Whether `cwd` is `folder` or lies below it. */
+export function withinFolder(folder: string, cwd: string): boolean {
+  const relative = path.relative(path.resolve(folder), path.resolve(cwd));
+  return (
+    relative === "" ||
+    (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`))
+  );
+}
+
+/** A native project lists exact registered roots; legacy folder scopes include descendants. */
+function scopeMatcher(scope: NonNullable<ThreadCatalogReadParams["scope"]>) {
+  if ("projectId" in scope) {
+    const roots = new Set(scope.rootPaths?.map(desktopProjectPathKey));
+    const assigned = new Set(scope.legacyThreadIds);
+    return (row: JsonObject) => {
+      if (typeof row.projectId === "string") return row.projectId === scope.projectId;
+      if (typeof row.id === "string" && assigned.has(row.id)) return true;
+      return (
+        row.workspaceKind !== "projectless" &&
+        typeof row.cwd === "string" &&
+        roots.has(desktopProjectPathKey(row.cwd))
+      );
+    };
+  }
+  return ({ cwd }: JsonObject) =>
+    typeof cwd === "string" &&
+    withinFolder(scope.cwd, cwd) &&
+    !scope.excludeCwds.some((folder) => withinFolder(folder, cwd));
+}
 
 interface CatalogEntry {
   entry: ThreadListEntry;
@@ -33,13 +73,23 @@ interface CatalogEntry {
   archived: boolean;
 }
 
+interface ExternalCatalog {
+  rows: CatalogEntry[];
+  archivedThreadIds: HostThreadId[];
+  reservedIds: Set<string>;
+}
+
 export interface ThreadCatalogInput {
   includeArchived?: boolean;
   officialCursor?: ThreadCatalogReadResult["officialCursor"];
+  /** Read native pages ahead until one holds a Thread of this folder. */
+  scope?: ThreadCatalogReadParams["scope"];
   readLocal(): Promise<{
     records: readonly StoredThreadSummaryV1[];
     placements: readonly StoredSectionPlacementV1[];
+    officialImportTimes?: OfficialImportTimes;
   }>;
+  readContinuationImportTimes?(): Promise<OfficialImportTimes>;
   sharedThreads?: Pick<SharedThreadBridge, "list" | "ownership">;
   runtimeFor(threadId: string): ExternalThreadListRuntimeState | null;
   /** Lazy admission to the existing managed scope; only unavailable here permits external-only. */
@@ -55,7 +105,7 @@ function listQuery(archived: boolean): DecodedThreadListRequest {
     params: {
       archived,
       limit: OFFICIAL_PAGE_SIZE,
-      sortKey: "updated_at",
+      sortKey: "recency_at",
       sortDirection: "desc",
     },
   });
@@ -67,7 +117,7 @@ function rowId(row: JsonObject): HostThreadId {
   return hostThreadIdSchema.parse(row.id);
 }
 
-/** External metadata is complete; official branches read one native page each. */
+/** First page returns complete external metadata with one official page per branch; continuations read only official branches. */
 export async function readThreadCatalog(
   input: ThreadCatalogInput,
 ): Promise<ThreadCatalogReadResult> {
@@ -115,35 +165,53 @@ export async function readThreadCatalog(
       }
     }));
 
-  const readOfficial = (query: DecodedThreadListRequest): Promise<CatalogEntry[]> =>
+  const readOfficial = (
+    query: DecodedThreadListRequest,
+    importTimes: Promise<OfficialImportTimes | undefined>,
+  ): Promise<CatalogEntry[]> =>
     measure(query.archived ? "officialArchived" : "official", async (count) => {
       const branch = query.archived ? "archived" : "live";
       const cursor = input.officialCursor?.[branch];
       if (cursor === null || !(await prepareOfficial())) return [];
-      count();
-      const page = await input.requestOfficialPage({ ...query.params, cursor: cursor ?? null });
-      if (page.nextCursor !== null && page.nextCursor === cursor)
-        throw new Error("Official Thread catalog pagination did not advance");
-      officialCursor[branch] = page.nextCursor;
-      return page.data.map((thread) => ({
-        entry: officialThreadListEntry(thread, "updated_at"),
+      const inScope = input.scope && scopeMatcher(input.scope);
+      const data: JsonObject[] = [];
+      let next: string | null = cursor ?? null;
+      for (let pages = 0; pages < (inScope ? SCOPED_MAX_PAGES : 1); pages += 1) {
+        count();
+        const page = await input.requestOfficialPage({
+          ...query.params,
+          // A project can contain Codex conversations from more than one model provider.
+          modelProviders: [],
+          ...(inScope ? { limit: SCOPED_PAGE_SIZE } : {}),
+          cursor: next,
+        });
+        if (page.nextCursor !== null && page.nextCursor === next)
+          throw new Error("Official Thread catalog pagination did not advance");
+        const times = await importTimes;
+        const visible = page.data.filter((thread) => !isShadowedOfficialThread(times, thread));
+        data.push(...visible);
+        next = page.nextCursor;
+        if (next === null || !inScope || visible.some(inScope)) break;
+      }
+      officialCursor[branch] = next;
+      return data.map((thread) => ({
+        entry: officialThreadListEntry(thread, "recency_at"),
         ownership: { threadId: rowId(thread), owner: "codex" as const },
         archived: query.archived,
       }));
     });
 
-  const readExternal = async () => {
+  const readExternal = async (
+    localRead: ReturnType<ThreadCatalogInput["readLocal"]>,
+  ): Promise<ExternalCatalog> => {
     const [local, sharedPages] = await Promise.all([
-      measure("local", async (count) => {
-        count();
-        return input.readLocal();
-      }),
+      localRead,
       Promise.all(
         queries.map((query) =>
           measure(query.archived ? "sharedArchived" : "shared", async (count) => {
             if (!input.sharedThreads) return [];
             count();
-            return input.sharedThreads.list(query.params);
+            return input.sharedThreads.list(query.params, { requireComplete: true });
           }),
         ),
       ),
@@ -202,14 +270,29 @@ export async function readThreadCatalog(
       query: listQuery(true),
       runtimeFor: input.runtimeFor,
       placementOf: (id) => placements.get(id),
-    }).map((record) => record.hostThreadId);
+    })
+      .filter((record) => !record.ephemeral)
+      .map((record) => record.hostThreadId);
     return { rows, archivedThreadIds, reservedIds: new Set([...localOwners.keys(), ...sharedIds]) };
   };
 
   try {
-    const [external, ...official] = await Promise.all([
-      readExternal(),
-      ...queries.map(readOfficial),
+    const local =
+      input.officialCursor === undefined
+        ? measure("local", (count) => {
+            count();
+            return input.readLocal();
+          })
+        : undefined;
+    const times = local
+      ? local.then((snapshot) => snapshot.officialImportTimes)
+      : Promise.resolve(input.readContinuationImportTimes?.());
+    const [external, official] = await Promise.all([
+      local
+        ? readExternal(local)
+        : { rows: [], archivedThreadIds: [], reservedIds: new Set<string>() },
+      Promise.all(queries.map((query) => readOfficial(query, times))),
+      times,
     ]);
     const byId = new Map<string, CatalogEntry>();
     // Live rows win over archived duplicates; confirmed external ownership wins over native echoes.
@@ -218,11 +301,12 @@ export async function readThreadCatalog(
     }
     for (const row of official.flat()) {
       const id = row.ownership.threadId;
-      if (!external.reservedIds.has(id) && !byId.has(id)) byId.set(id, row);
+      if (external.reservedIds.has(id) || byId.has(id)) continue;
+      byId.set(id, row);
     }
-    const rows = [...byId.values()].sort((left, right) =>
-      compareThreadListEntries(left.entry, right.entry, "desc"),
-    );
+    const rows = [...byId.values()]
+      .filter(({ entry }) => entry.thread.ephemeral !== true)
+      .sort((left, right) => compareThreadListEntries(left.entry, right.entry, "desc"));
     const result: ThreadCatalogReadResult = {
       officialCursor,
       threads: rows.map(({ entry }) => ({ ...entry.thread, turns: [] })),

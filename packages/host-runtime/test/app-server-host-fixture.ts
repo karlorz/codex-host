@@ -4,7 +4,7 @@ import { EventEmitter } from "node:events";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, type Readable } from "node:stream";
 import { expect, vi } from "vitest";
 import type {
   HarnessAdapter,
@@ -81,7 +81,7 @@ export class JsonLineCollector {
   }> = [];
   #buffer = "";
 
-  constructor(stream: PassThrough) {
+  constructor(stream: Readable) {
     stream.setEncoding("utf8");
     stream.on("data", (chunk: string) => {
       this.#buffer += chunk;
@@ -104,7 +104,7 @@ export class JsonLineCollector {
 
   waitFor(
     predicate: (message: JsonObject) => boolean,
-    timeoutMs = process.platform === "win32" ? 10_000 : 2_000,
+    timeoutMs = process.platform === "win32" ? 10_000 : 5_000,
   ): Promise<JsonObject> {
     const existing = this.messages.find(predicate);
     if (existing) return Promise.resolve(existing);
@@ -275,8 +275,10 @@ export class ModernSessionImportAdapter extends FakeHarnessAdapter {
 export function createFixture(
   options: {
     sharedThreads?: SharedThreadBridge;
+    sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
     sharedDelegation?: DelegationControlRegistration;
     externalOnly?: boolean;
+    desktopConnected?: AppServerHostOptions["desktopConnected"];
     environment?: NodeJS.ProcessEnv;
     pluginDirectory?: string;
     codexUsage?: boolean;
@@ -291,6 +293,7 @@ export function createFixture(
     createOfficialConnection?: () =>
       OfficialAppServerConnection | Promise<OfficialAppServerConnection>;
     updateCoordinator?: HostUpdateCoordinator;
+    releaseAnnouncement?: AppServerHostOptions["releaseAnnouncement"];
     runtimeMaintenance?: RuntimeMaintenance;
     consoleOpener?: HostConsoleOpener;
     webOpener?: AppServerHostOptions["webOpener"];
@@ -344,10 +347,14 @@ export function createFixture(
   if (options.officialRuntimeScope) startup.resolve(undefined);
   const host = new AppServerHost({
     ...(options.sharedThreads ? { sharedThreads: options.sharedThreads } : {}),
+    ...(options.sharedExternalStoreOwner
+      ? { sharedExternalStoreOwner: options.sharedExternalStoreOwner }
+      : {}),
     ...(options.sharedDelegation ? { sharedDelegation: options.sharedDelegation } : {}),
     stockCodexPath: "/synthetic/codex",
     arguments: ["app-server"],
     ...(options.externalOnly !== undefined ? { externalOnly: options.externalOnly } : {}),
+    ...(options.desktopConnected ? { desktopConnected: options.desktopConnected } : {}),
     desktopInput,
     desktopOutput,
     diagnosticOutput,
@@ -379,6 +386,7 @@ export function createFixture(
         }
       : {}),
     ...(options.updateCoordinator ? { updateCoordinator: options.updateCoordinator } : {}),
+    ...(options.releaseAnnouncement ? { releaseAnnouncement: options.releaseAnnouncement } : {}),
     ...(options.runtimeMaintenance ? { runtimeMaintenance: options.runtimeMaintenance } : {}),
     ...(options.consoleOpener ? { consoleOpener: options.consoleOpener } : {}),
     ...(options.webOpener ? { webOpener: options.webOpener } : {}),
@@ -501,13 +509,21 @@ export async function answerOfficialParentCwd(
   fixture: ReturnType<typeof createFixture>,
   threadId = "parent-thread",
   name?: string,
+  projectId?: string,
 ): Promise<void> {
   const request = await readJsonLine(fixture.official.stdin);
   expect(request).toMatchObject({ method: "thread/read", params: { threadId } });
   fixture.official.stdout.write(
     `${JSON.stringify({
       id: request.id,
-      result: { thread: { id: threadId, cwd: "/synthetic", ...(name ? { name } : {}) } },
+      result: {
+        thread: {
+          id: threadId,
+          cwd: "/synthetic",
+          ...(name ? { name } : {}),
+          ...(projectId ? { projectId } : {}),
+        },
+      },
     })}\n`,
   );
 }

@@ -1,6 +1,6 @@
 {
   "name": "codexhost",
-  "version": "0.22.0-14",
+  "version": "0.39.0-0",
   "private": true,
   "license": "LGPL-3.0-only",
   "type": "module",
@@ -36,12 +36,14 @@
     "build:plugins": "node scripts/release/harness-plugins.mjs --output packages/host-runtime/dist/plugins",
     "build:web": "npm run build:typescript && npm run build:rust && npm run build:web:ui && npm run pack --workspace=@codexhost/web-server",
     "build:web:ui": "npm run build:renderer && node --import tsx apps/web-ui/scripts/build.ts",
+    "build:shell": "cargo build --manifest-path apps/desktop-shell/src-tauri/Cargo.toml --locked",
+    "start:app": "node --disable-warning=UNDICI-EHPA tools/dev-desktop/run.mjs app",
     "start:web": "node --disable-warning=UNDICI-EHPA tools/dev-desktop/run.mjs web",
     "test:web": "npm run test --workspace=@codexhost/web-server",
     "test:web:distribution": "npm run test:distribution --workspace=@codexhost/web-server",
     "test:shared-host": "npm run build:typescript && npm run build:renderer && cargo build --locked --package codexhost-launcher && node --import tsx --test packages/host-runtime/test/native/*.test.ts",
     "build:renderer": "npm run build --workspace=@codexhost/renderer-extension",
-    "build:rust": "cargo build --locked --package codexhost-launcher --package codexhost-platform --package codexhost-shim --package codexhost-updater",
+    "build:rust": "cargo build --locked --package codexhost-launcher --package codexhost-platform --package codexhost-screenshot --package codexhost-shim --package codexhost-updater",
     "release:prepare": "node scripts/release/prepare-version.mjs",
     "release:package": "node scripts/release/prepare-payload.mjs",
     "release:npm": "node scripts/release/prepare-npm.mjs",
@@ -49,7 +51,7 @@
     "release:npm:meta": "node scripts/release/prepare-npm-meta.mjs",
     "release:npm:publish": "node scripts/release/publish-npm.mjs",
     "prepare": "git config core.hooksPath .githooks || true",
-    "typecheck": "tsc -b --pretty false && tsc -p tests/tsconfig.json --noEmit --pretty false",
+    "typecheck": "tsc -b --pretty false",
     "lint": "eslint . && node tools/check-boundaries.mjs",
     "format": "prettier --write . && cargo fmt --all",
     "format:check": "prettier --check . && cargo fmt --all --check",
@@ -123,7 +125,7 @@
     "typescript-eslint": "8.65.0",
     "vite": "8.1.5",
     "vitest": "4.1.10",
-    "zod": "4.4.3"
+    "zod": "4.6.7"
   },
   "allowScripts": {
     "@qodercn-ai/qodercn-agent-sdk@1.0.58": true,

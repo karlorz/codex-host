@@ -90,8 +90,13 @@ export interface SidebarPanelIconOwnerProps {
 export interface SidebarPrimaryActionOwnerProps {
   /** Requested icon size; the shell owns wide/rail presentation. */
   size: number;
-  /** Render a navigation action without changing the active main panel. */
-  renderAction: (action: { label: string; icon: ReactNode; onClick: () => void }) => ReactNode;
+  /** Render a navigation action beside the global panel entries. */
+  renderAction: (action: {
+    label: string;
+    icon: ReactNode;
+    onClick: () => void;
+    active?: boolean;
+  }) => ReactNode;
 }
 
 /** Serializable metadata for one active global panel list registration. */
@@ -101,6 +106,16 @@ export interface SidebarPanelMetadata {
   /** Ascending row order; ties retain registration order. */
   order: number;
   /** Row title and accessible name: resolved label, or the id when omitted. */
+  label: string;
+}
+
+/** Serializable metadata for one primary action registration (or any navigation row). */
+export interface SidebarNavigationEntry {
+  /** List id; the key stored when the user hides this row. */
+  id: string;
+  /** Ascending row order; ties retain registration order. */
+  order: number;
+  /** Name shown in the visibility menu: resolved label, or the id when omitted. */
   label: string;
 }
 
@@ -145,9 +160,13 @@ export type SidebarRootInjected = {
   toggleSidebar: () => void;
   /** Select the global panel addressed by a sidebar row. */
   selectPanel: (id: MainPanelId) => void;
+  /** Toggle whether one global navigation entry stays visible in the sidebar. */
+  toggleHiddenEntry: (id: string) => void;
   /** Private reactive sources bound to framework selector hooks. */
   hooks: {
     panels: ObservableSnapshot<readonly SidebarPanelMetadata[]>;
+    primaryActions: ObservableSnapshot<readonly SidebarNavigationEntry[]>;
+    hiddenEntries: ObservableSnapshot<ReadonlySet<string>>;
     shortcuts: ObservableSnapshot<readonly ShortcutCatalogEntry[]>;
   };
 };

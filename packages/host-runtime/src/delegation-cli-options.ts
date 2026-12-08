@@ -1,9 +1,18 @@
+import { roleSlugSchema } from "@codexhost/shared-contracts";
 import { DelegationControlError } from "./delegation-types.js";
 
 /** Options whose value is user text: the next argument is taken verbatim, even empty or dash-leading. */
-const FREE_TEXT_OPTIONS: ReadonlySet<string> = new Set(["--task", "--task-name", "--message"]);
+const FREE_TEXT_OPTIONS: ReadonlySet<string> = new Set([
+  "--task",
+  "--task-name",
+  "--message",
+  "--content",
+  "--note",
+]);
 /** Presence flags; a following `true`/`false` is consumed, otherwise the flag is true. */
 const FLAG_OPTIONS: ReadonlySet<string> = new Set(["--fallback-default", "--machine", "--session"]);
+/** Valueless boolean flags that never consume the next positional or option argument. */
+const BOOLEAN_SWITCH_OPTIONS: ReadonlySet<string> = new Set(["--interrupt", "--notice", "--clear"]);
 /** Options that may be given more than once; every value is kept in order. */
 const REPEATABLE_OPTIONS: ReadonlySet<string> = new Set(["--ref"]);
 
@@ -21,10 +30,17 @@ export interface DelegationCliArguments {
  */
 export function consumesNextArgument(argument: string, next: string | undefined): boolean {
   if (!argument.startsWith("--") || argument.includes("=")) return false;
-  if (argument === "--interrupt") return false;
+  if (BOOLEAN_SWITCH_OPTIONS.has(argument)) return false;
   if (FREE_TEXT_OPTIONS.has(argument)) return true;
   if (FLAG_OPTIONS.has(argument)) return next === "true" || next === "false";
   return next !== undefined && !next.startsWith("--");
+}
+
+export function parseDelegationRoleSlug(value: string | undefined): string | undefined {
+  const slug = roleSlugSchema.optional().safeParse(value);
+  if (!slug.success)
+    throw new DelegationControlError("INVALID_ARGUMENT", "--role requires a valid Role slug");
+  return slug.data;
 }
 
 export function parseDelegationTurnRange(options: ReadonlyMap<string, string>): {
@@ -47,7 +63,11 @@ export function parseDelegationTurnRange(options: ReadonlyMap<string, string>): 
   return range;
 }
 
-export function parseDelegationArguments(arguments_: readonly string[]): DelegationCliArguments {
+export function parseDelegationArguments(
+  arguments_: readonly string[],
+  additionalRepeatable: readonly string[] = [],
+): DelegationCliArguments {
+  const repeatable = new Set([...REPEATABLE_OPTIONS, ...additionalRepeatable]);
   const positionals: string[] = [];
   const parsed = new Map<string, string>();
   const repeated = new Map<string, string[]>();
@@ -60,12 +80,12 @@ export function parseDelegationArguments(arguments_: readonly string[]): Delegat
     }
     const separator = argument.indexOf("=");
     const name = separator === -1 ? argument : argument.slice(0, separator);
-    if (parsed.has(name) && !REPEATABLE_OPTIONS.has(name))
+    if (parsed.has(name) && !repeatable.has(name))
       throw new DelegationControlError("INVALID_ARGUMENT", `${name} may only be provided once`);
     let optionValue: string | undefined;
     if (separator !== -1) {
       optionValue = argument.slice(separator + 1);
-    } else if (name === "--interrupt") {
+    } else if (BOOLEAN_SWITCH_OPTIONS.has(name)) {
       optionValue = "true";
     } else if (consumesNextArgument(argument, arguments_[index + 1])) {
       optionValue = arguments_[index + 1];
@@ -81,8 +101,7 @@ export function parseDelegationArguments(arguments_: readonly string[]): Delegat
       throw new DelegationControlError("INVALID_ARGUMENT", `${name} must be true or false`);
     }
     parsed.set(name, optionValue);
-    if (REPEATABLE_OPTIONS.has(name))
-      repeated.set(name, [...(repeated.get(name) ?? []), optionValue]);
+    if (repeatable.has(name)) repeated.set(name, [...(repeated.get(name) ?? []), optionValue]);
   }
   return { positionals, options: parsed, repeated };
 }

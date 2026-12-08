@@ -1,11 +1,13 @@
 import { usageMeasurementsSchema } from "@codexhost/shared-contracts";
 import {
+  HARNESS_TRANSPORT_MODEL_ID_MAX_LENGTH,
   harnessIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
   nativeCheckpointRefSchema,
   nativeSessionRefSchema,
   nativeTurnRefSchema,
+  threadRoleSnapshotSchema,
   type HarnessId,
   type HostThreadId,
   type HostTurnId,
@@ -24,19 +26,28 @@ const isoDateSchema = z.string().refine((value) => !Number.isNaN(Date.parse(valu
   message: "Timestamp must be an ISO date",
 });
 
-export const storedTurnMappingV1Schema = z
-  .object({
-    hostTurnId: hostTurnIdSchema,
-    nativeTurnRef: nativeTurnRefSchema,
-    nativeCheckpointRef: nativeCheckpointRefSchema.optional(),
-    /** Desktop presentation for work completed during an external voice call. */
-    realtimeInline: z.literal(true).optional(),
-    /** Voice-originated input uses Desktop's native delegation presentation. */
-    realtimeDelegation: z.literal(true).optional(),
-  })
-  .strict();
+export const storedTurnMappingV1Schema = z.object({
+  hostTurnId: hostTurnIdSchema,
+  nativeTurnRef: nativeTurnRefSchema,
+  nativeCheckpointRef: nativeCheckpointRefSchema.optional(),
+  /** Desktop presentation for work completed during an external voice call. */
+  realtimeInline: z.literal(true).optional(),
+  /** Voice-originated input uses Desktop's native delegation presentation. */
+  realtimeDelegation: z.literal(true).optional(),
+});
 
 export type StoredTurnMappingV1 = z.infer<typeof storedTurnMappingV1Schema>;
+
+export const storedTurnTimingV1Schema = z
+  .object({
+    startedAtMs: z.number().int().nonnegative(),
+    completedAtMs: z.number().int().nonnegative(),
+  })
+  .refine((value) => value.completedAtMs >= value.startedAtMs, {
+    message: "Turn completedAtMs must not precede startedAtMs",
+  });
+
+export type StoredTurnTimingV1 = z.infer<typeof storedTurnTimingV1Schema>;
 
 const storedGitInfoV1Schema = z
   .object({
@@ -62,8 +73,9 @@ const storedThreadCoreV1Shape = {
   importSourceRef: nativeSessionRefSchema.optional(),
   cwd: nonBlankTextSchema.max(16_384),
   title: z.string().max(4_096),
+  titleIsPromptFallback: z.literal(true).optional(),
   archived: z.boolean(),
-  transportModelId: nonBlankTextSchema.max(1_024),
+  transportModelId: nonBlankTextSchema.max(HARNESS_TRANSPORT_MODEL_ID_MAX_LENGTH),
   ephemeral: z.boolean(),
   historyMode: z.enum(["legacy", "paginated"]),
   forkSource: z
@@ -88,7 +100,9 @@ const storedThreadCoreV1Shape = {
   attachedToThreadId: hostThreadIdSchema.optional().catch(undefined),
   /** Leading Turns an attached Side Chat inherited from its source; they are not listed. */
   inheritedTurnCount: z.number().int().nonnegative().optional().catch(undefined),
-  /** `thread/inject_items` text not yet delivered; the next Turn carries it. */
+  /** Role identity captured at Thread creation, independent of future Role edits. */
+  roleSnapshot: threadRoleSnapshotSchema.optional().catch(undefined),
+  /** Text not yet delivered; the next Turn carries it. */
   pendingInjectedText: z
     .array(z.string())
     .max(MAX_PENDING_INJECTED_TEXTS)
@@ -111,6 +125,20 @@ const storedThreadCoreV1Shape = {
     .optional()
     .catch(undefined),
   turnMappings: z.array(storedTurnMappingV1Schema),
+  /** Host execution outcomes, separate from Native history; never includes Items or input. */
+  failedTurns: z
+    .array(
+      z
+        .object({
+          hostTurnId: hostTurnIdSchema,
+          afterTurnId: hostTurnIdSchema.optional(),
+          nativeTurnRef: nativeTurnRefSchema.optional(),
+          error: z.enum(["authenticationRequired", "executionFailed"]),
+        })
+        .strict(),
+    )
+    .optional()
+    .catch(undefined),
   createdAt: isoDateSchema,
   updatedAt: isoDateSchema,
 };
@@ -122,6 +150,8 @@ const storedThreadMetadataFieldsShape = {
     .strict()
     .optional()
     .catch(undefined),
+  /** Turn start/completion fallback timestamps keyed by Host Turn ID. */
+  turnTimes: z.record(hostTurnIdSchema, storedTurnTimingV1Schema).optional().catch(undefined),
   /** Bounded first user message, independent of the official title. Empty means textless. */
   preview: z.string().max(4_096).optional(),
   subagentConfiguration: z
@@ -145,6 +175,7 @@ const storedThreadMetadataFieldsShape = {
 
 export const THREAD_METADATA_FIELDS = [
   "usageMeasurements",
+  "turnTimes",
   "preview",
   "projectId",
   "projectlessWorkspace",
@@ -353,7 +384,10 @@ export interface CreateProvisionalThreadInput {
   transportModelId: string;
   ephemeral: boolean;
   historyMode: "legacy" | "paginated";
+  projectId?: StoredThreadRecordV1["projectId"];
   projectlessWorkspace?: StoredThreadRecordV1["projectlessWorkspace"];
+  roleSnapshot?: StoredThreadRecordV1["roleSnapshot"];
+  pendingInjectedText?: StoredThreadRecordV1["pendingInjectedText"];
   forkSource?: { hostThreadId: HostThreadId; hostTurnId: HostTurnId };
   attachedToThreadId?: HostThreadId;
   inheritedTurnCount?: number;

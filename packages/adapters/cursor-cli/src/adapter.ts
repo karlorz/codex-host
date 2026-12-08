@@ -59,6 +59,7 @@ import {
   cursorRunnableNativeModeId,
   cursorUsesNativeSessionModes,
   HOST_RUN_EVERYTHING_MODE_ID,
+  normalizeStoredCursorModelRef,
 } from "./models.js";
 import {
   CursorTransport,
@@ -123,7 +124,9 @@ export function cursorError(error: unknown): HarnessError {
 function rejected(code: HarnessError["code"], message: string): { ok: false; error: HarnessError } {
   return { ok: false, error: { code, message, retryable: false } };
 }
+const openingSessions = new WeakSet<CursorSession>();
 export class CursorAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef = normalizeStoredCursorModelRef;
   readonly commandCatalog = CURSOR_COMMAND_CATALOG;
   readonly liveCommandCatalog = true;
   readonly subagents: HarnessSubagentCapability = {
@@ -167,10 +170,8 @@ export class CursorAdapter implements HarnessAdapter {
   /** ACP-only Sessions have no native store, so an open child is their only history owner. */
   readonly #acpOnlySessions = new Map<string, CursorSession>();
   readonly #forks = new Map<AbortController, Promise<HarnessResult<HarnessSession>>>();
-  readonly #inspections = new Map<
-    string,
-    { pending: boolean; result: Promise<HarnessInspection> }
-  >();
+  readonly #inspections = new Map<string, Promise<HarnessInspection>>();
+  readonly #inspectionTasks = new Set<Promise<HarnessInspection>>();
   /** One start at a time: ACP initialize and session creation must not overlap. */
   #stdioBusy = false;
   #closed = false;
@@ -250,7 +251,12 @@ export class CursorAdapter implements HarnessAdapter {
     if (live) return live;
     if (this.#stdioBusy) return this.#busyInspection();
     const cached = this.#inspections.get(cwd);
-    if (cached && (cached.pending || !input.refresh)) return cached.result;
+    if (input.refresh) {
+      this.#inspections.clear();
+      if (cached && this.#inspectionTasks.has(cached)) this.#inspections.set(cwd, cached);
+    }
+    const current = this.#inspections.get(cwd);
+    if (current) return current;
     const result = (async (): Promise<HarnessInspection> => {
       if (!this.#tryAcquireStdio()) {
         this.#inspections.delete(cwd);
@@ -285,11 +291,9 @@ export class CursorAdapter implements HarnessAdapter {
       }
     })();
     // Keep results, including failures, until explicit refresh or Adapter shutdown.
-    const entry = { pending: true, result };
-    this.#inspections.set(cwd, entry);
-    void result.finally(() => {
-      entry.pending = false;
-    });
+    this.#inspections.set(cwd, result);
+    this.#inspectionTasks.add(result);
+    void result.finally(() => this.#inspectionTasks.delete(result));
     return result;
   }
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
@@ -404,6 +408,7 @@ export class CursorAdapter implements HarnessAdapter {
             const opened = session;
             if (!opened) return;
             this.#sessions.delete(opened);
+            openingSessions.delete(opened);
             const liveId = opened.initialState.nativeRef?.nativeSessionId;
             if (liveId && this.#acpOnlySessions.get(liveId) === opened)
               this.#acpOnlySessions.delete(liveId);
@@ -412,6 +417,7 @@ export class CursorAdapter implements HarnessAdapter {
           loadedSnapshot,
           input.kind === "resume" ? input.nativeRef.nativeSessionId : undefined,
         );
+        openingSessions.add(session);
         this.#sessions.add(session);
         const restoreOrThrow = async (
           selected: { ok: true } | { ok: false; error: { message: string } },
@@ -441,6 +447,7 @@ export class CursorAdapter implements HarnessAdapter {
           await session.close();
           return rejected("invalidState", "Cursor adapter closed during session startup");
         }
+        openingSessions.delete(session);
         const acpOnly =
           acpOnlyResume || !cursorNativeStoreExists(transport.sessionId, options.environment);
         const liveId = session.initialState.nativeRef?.nativeSessionId;
@@ -487,7 +494,7 @@ export class CursorAdapter implements HarnessAdapter {
     let session: HarnessSession | undefined;
     let transport: CursorTransport | undefined;
     const cancel = () => {
-      void transport?.close();
+      void transport?.close().catch(() => undefined);
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
@@ -609,9 +616,7 @@ export class CursorAdapter implements HarnessAdapter {
     await Promise.allSettled([...this.#sessions].map((session) => session.close()));
     this.#acpOnlySessions.clear();
     this.#stdioBusy = false;
-    await Promise.allSettled(
-      [...this.#inspections.values()].map((inspection) => inspection.result),
-    );
+    await Promise.allSettled(this.#inspectionTasks);
   }
 }
 
@@ -624,6 +629,10 @@ export class CursorSession implements HarnessSession {
   readonly harnessId = harnessIdSchema.parse("cursor-cli");
   get capabilities() {
     return cursorCapabilities(this.info);
+  }
+  /** The live Session catalog from the active Cursor ACP session. */
+  modelCatalog() {
+    return cursorCatalog(this.info);
   }
   readonly initialUsage = null;
   readonly commands: HarnessCommandCapability = {
@@ -896,7 +905,7 @@ export class CursorSession implements HarnessSession {
     } catch (error) {
       return { ok: false, error: cursorError(error) };
     } finally {
-      await replay?.close();
+      await replay?.close().catch(() => undefined);
       this.#configuring = false;
     }
   }
@@ -931,14 +940,14 @@ export class CursorSession implements HarnessSession {
         return rejected("invalidState", "Cursor turn is not active");
       const active = this.#active;
       active.cancelled = true;
-      this.#interactions.cancel();
+      this.#interactions.cancelAll();
       try {
         await this.transport.cancel();
       } catch {
-        await this.transport.close();
+        await this.transport.close().catch(() => undefined);
       }
       const timer = setTimeout(() => {
-        if (this.#active === active) void this.transport.close();
+        if (this.#active === active) void this.transport.close().catch(() => undefined);
       }, 5_000);
       void active.task.finally(() => clearTimeout(timer));
       return { ok: true, value: { cancellationRequested: true } };
@@ -1026,6 +1035,15 @@ export class CursorSession implements HarnessSession {
         }
         selections = [["mode", command.permissionModeId]];
       }
+      let published = false;
+      const publish = (): void => {
+        published = true;
+        if (openingSessions.has(this)) return;
+        this.#channel.emit({
+          kind: "event",
+          event: { type: "session.state.changed", state: structuredClone(this.initialState) },
+        });
+      };
       for (const [configId, value] of selections) {
         // Recheck after each response: selecting a model may change other configuration values.
         if (
@@ -1063,8 +1081,10 @@ export class CursorSession implements HarnessSession {
         }
         delete this.initialState.effectiveThinkingOptionId;
         Object.assign(this.initialState, cursorThinkingState(this.info));
-        this.#emitState();
+        publish();
       }
+      // An already-applied selection is still a confirmation. Desktop waits for this event.
+      if (!published) publish();
       return { ok: true, value: { completed: true } };
     } catch (error) {
       return { ok: false, error: cursorError(error) };
@@ -1208,7 +1228,7 @@ export class CursorSession implements HarnessSession {
     } catch (error) {
       if (outcome.status === "succeeded") outcome = { status: "failed", error: cursorError(error) };
     }
-    this.#interactions.cancel();
+    this.#interactions.cancelAll();
     output.finish(outcome);
     this.#active = undefined;
     this.#channel.emit({
@@ -1230,7 +1250,7 @@ export class CursorSession implements HarnessSession {
     this.#closed = true;
     const active = this.#active;
     if (active) active.cancelled = true;
-    this.#interactions.cancel();
+    this.#interactions.cancelAll();
     try {
       await this.transport.close();
       await active?.task;

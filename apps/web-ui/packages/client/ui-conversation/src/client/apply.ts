@@ -4,7 +4,11 @@ import type { Context } from "@deepseek-ai/cordis";
 import z from "@deepseek-ai/schemastery";
 import type { ISessions, SessionBinding } from "@deepseek-ai/dsh-api-session-controller/client";
 import { IconPaperclipOutlineRegular } from "@deepseek-ai/dsh-client-ui-primitives";
-import { createSnapshotStore, type BoundActions } from "@deepseek-ai/dsh-client-store";
+import {
+  createSnapshotStore,
+  type BoundActions,
+  type ObservableSnapshot,
+} from "@deepseek-ai/dsh-client-store";
 import { resolveSlotLabel } from "@deepseek-ai/dsh-client-ui-slots";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 // Type-only service and declaration merges used by this assembly.
@@ -24,28 +28,34 @@ import type {
   ConversationSessionHeaderInjected,
   ConversationSessionInjected,
   DraftFileUploads,
+  SessionCreationView,
 } from "./contract/slots.ts";
 import type { InputNotice } from "./contract/input.ts";
 import type { ReferenceInsert } from "./contract/draft-editor.ts";
 import { createConversationStore, readConversationViewPreference } from "./stores.ts";
-import { formatFileMention } from "@deepseek-ai/dsh-file-reference/grammar";
-import { relativizeToCwd, workspaceTitleOf } from "@deepseek-ai/dsh-util-workspace-path";
+import { describeDroppedFolder, hostPathReferenceInsert } from "./host-path-reference.ts";
 import { ConversationController, isImageMediaType } from "./service.ts";
 import type { IConversation } from "./service.ts";
 import { ComposerBlockRegistry } from "./input/blocks.ts";
 import type { ComposerBlock } from "./contract/composer-blocks.ts";
+import { createComposerFileIntake } from "./input/file-intake.ts";
 import { InputHub } from "./input/hub.ts";
+import { PendingDraftBuffer, type PendingSessionCreation } from "./input/pending-draft.ts";
 import { ComposerSubmissionPolicy } from "./input/submission-policy.ts";
 import { queueDockEntry } from "./queue/QueueDock.tsx";
 import { EnterBehaviorRow } from "./settings/EnterBehaviorRow.tsx";
 import type { EnterBehaviorRowInjected } from "./settings/EnterBehaviorRow.tsx";
 import { ConversationRoot } from "./skeleton/ConversationRoot.tsx";
 import { ConversationContent } from "./skeleton/ConversationContent.tsx";
-import { ConversationPanel } from "./skeleton/ConversationPanel.tsx";
+import {
+  ConversationPanel,
+  type ConversationPanelInjected,
+} from "./skeleton/ConversationPanel.tsx";
 import { ConversationHeader } from "./skeleton/ConversationHeader.tsx";
 import { ConversationSession, ConversationSessionHeader } from "./skeleton/ConversationSession.tsx";
 import { InputBar } from "./skeleton/InputBar.tsx";
 import { todoDockEntry } from "./skeleton/TodoPanel.tsx";
+import { SplitPaneController } from "./split/controller.ts";
 import { installStopShortcut } from "./stop-shortcut.ts";
 import { TRAJECTORY_VIEW_ID, resolveActiveView } from "./view-selection.ts";
 import { en, NS, zh, type ConversationKey } from "./locales.ts";
@@ -107,6 +117,15 @@ const ABSENT_FILE_UPLOADS = {
   getSnapshot: () => EMPTY_FILE_UPLOADS,
   subscribe: () => () => {},
 };
+const IDLE_CREATION: SessionCreationView = { state: "idle" };
+const ABSENT_CREATION: ObservableSnapshot<SessionCreationView> = {
+  getSnapshot: () => IDLE_CREATION,
+  subscribe: () => () => {},
+};
+const ABSENT_PENDING_DRAFT_TEXT: ObservableSnapshot<string> = {
+  getSnapshot: () => "",
+  subscribe: () => () => {},
+};
 
 /**
  * Browser-shell bridge reporting the harness-host path of a picked file. The
@@ -116,6 +135,12 @@ const ABSENT_FILE_UPLOADS = {
 interface HostPathBridge {
   /** Absolute harness-host path of one picked file, or empty when the shell has none for it. */
   pathFor(file: File): string;
+  /**
+   * Absolute path of one dropped folder as the shell's native drop hook saw
+   * it, or empty. Asked while the drop event is dispatched; the Host checks
+   * the answer before a chip uses it.
+   */
+  folderPath?(file: File): Promise<string>;
 }
 
 /** The shell-installed bridge, when this document runs inside the Desktop application. */
@@ -129,6 +154,8 @@ interface WorkspaceNavigation {
     workspaceId: Parameters<ConversationInjected["selectWorkspace"]>[0],
     beforeOpen: (sessionId: SessionId) => void,
   ): Promise<void>;
+  readonly creating?: ObservableSnapshot<SessionCreationView & PendingSessionCreation>;
+  retryCreating?: () => void;
 }
 
 /** Action registration used by the composer without importing its command-UI consumer. */
@@ -176,6 +203,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), "ui-conversation: dictionaries");
   const t = ctx.locale.bind(NS);
   const conversationStore = createConversationStore();
+  const registerFileIntake = createComposerFileIntake();
   const submissionPolicy = new ComposerSubmissionPolicy(
     ctx.configForms.get<ConversationSettings>(CONVERSATION_SETTINGS_NAMESPACE),
   );
@@ -345,8 +373,44 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     }, "ui-conversation: fixed stop reference");
   });
 
-  const inputHub = new InputHub(ctx, t);
+  const pendingDraft = new PendingDraftBuffer();
+  ctx.effect(() => {
+    const source = workspaceNavigation.creating;
+    if (source !== undefined) pendingDraft.syncCreation(source.getSnapshot());
+    const off = source?.subscribe(() => {
+      pendingDraft.syncCreation(source.getSnapshot());
+    });
+    return () => {
+      off?.();
+      pendingDraft.dispose();
+    };
+  }, "ui-conversation: pending new-session draft");
+  const inputHub = new InputHub(ctx, t, pendingDraft);
   const composerBlocks = new ComposerBlockRegistry();
+  const workspacesService = ctx.get("workspaces") as
+    | { readonly list: ObservableSnapshot<{ readonly archivedSessionIds: readonly SessionId[] }> }
+    | undefined;
+  const splitController = new SplitPaneController({
+    sessions,
+    openMainSession: (sessionId) => {
+      workspaceNavigation.openSession(sessionId);
+    },
+    isArchived: (sessionId) =>
+      workspacesService?.list.getSnapshot().archivedSessionIds.includes(sessionId) === true,
+  });
+  ctx.effect(() => {
+    const reconcile = () => {
+      splitController.reconcileSessions();
+    };
+    const disposeSessions = sessions.list.subscribe(reconcile);
+    const disposeWorkspaces = workspacesService?.list.subscribe(reconcile);
+    reconcile();
+    return () => {
+      disposeWorkspaces?.();
+      disposeSessions();
+      splitController.dispose();
+    };
+  }, "ui-conversation: split conversation panes");
 
   ctx.inject(["commandUi"], (scope) => {
     const commands = scope.get("commandUi") as FileCommandRegistry;
@@ -395,6 +459,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         children: {
           "conversation.header": { kind: "single", scope: "session-maybe" },
           "conversation.header.notice": { kind: "list", scope: "session-maybe" },
+          "conversation.overlay": { kind: "list", scope: "session-maybe" },
         },
       },
       ConversationRoot,
@@ -421,9 +486,13 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         },
         inject: (sessionId: SessionId | undefined): ConversationInjected => ({
           referenceEditor: sessionId === undefined ? undefined : inputHub.shell(sessionId).editor,
+          retrySessionCreation: () => {
+            workspaceNavigation.retryCreating?.();
+          },
           hooks: {
             composerBlock:
               sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
+            sessionCreation: workspaceNavigation.creating ?? ABSENT_CREATION,
           },
           selectWorkspace: (workspaceId) =>
             workspaceNavigation.openWorkspace(workspaceId, (nextId) => {
@@ -498,6 +567,10 @@ export function apply(ctx: Context, config: Config = Config({})): void {
               },
             },
             bindDraftPersistence: (write) => inputHub.shell(sessionId).bindDraftPersistence(write),
+            onRevealResponseAnnotation: (listener) => {
+              const scope = sessions.scope(sessionId);
+              return scope?.on("conversation/reveal-response-annotation", listener) ?? (() => {});
+            },
             openView,
           };
         },
@@ -509,10 +582,12 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     slots.register(
       {
         name: "conversation.header",
+        locale: NS,
         children: {
           "conversation.header.leading": { kind: "single", scope: "root" },
           "conversation.header.navigation": { kind: "single", scope: "session-maybe" },
           "conversation.header.shortcuts": { kind: "single", scope: "session-maybe" },
+          "conversation.header.trailing": { kind: "single", scope: "root" },
           "conversation.session.header": { kind: "single", scope: "session" },
         },
       },
@@ -548,6 +623,83 @@ export function apply(ctx: Context, config: Config = Config({})): void {
       ConversationSessionHeader,
     );
 
+  /** Most folders one drop may ask the Host to locate. */
+  const MAX_DROPPED_FOLDERS = 8;
+
+  /**
+   * Locate dropped folders on the Host and add them to the draft of the
+   * Session they were dropped on, even if another Session is shown by then.
+   * @returns the first problem to report, null when every folder landed, or
+   *   undefined when the draft was sent or replaced meanwhile and the result was dropped.
+   */
+  const resolveDroppedFolders = async (
+    sessionId: SessionId,
+    lookups: readonly {
+      file: File;
+      entry: FileSystemDirectoryEntry;
+      shellPath: Promise<string> | undefined;
+    }[],
+    resolution: NonNullable<Context["droppedFolderResolution"]>,
+  ): Promise<string | null | undefined> => {
+    const origin = inputHub.shell(sessionId);
+    const generation = origin.draftGeneration;
+    // One lookup at a time: each may start a Host index query and directory reads.
+    const outcomes: (
+      | { name: string; result: Awaited<ReturnType<typeof resolution.resolve>> }
+      | { name: string; failure: string }
+    )[] = [];
+    for (const { file, entry, shellPath } of lookups) {
+      try {
+        const folder = await describeDroppedFolder(entry, file);
+        const path = (await shellPath?.catch(() => "")) ?? "";
+        outcomes.push({
+          name: entry.name,
+          result: await resolution.resolve(sessionId, path === "" ? folder : { ...folder, path }),
+        });
+      } catch (error: unknown) {
+        const message = error instanceof Error ? error.message : String(error);
+        outcomes.push({ name: entry.name, failure: message });
+      }
+    }
+    // The draft this drop belonged to was sent, replaced, or released meanwhile.
+    if (
+      origin.isDisposed ||
+      origin.draftGeneration !== generation ||
+      sessions.binding(sessionId) === undefined ||
+      inputHub.shell(sessionId) !== origin
+    )
+      return undefined;
+    const cwd = sessions.list.getSnapshot().byId[sessionId]?.cwd;
+    const inserts: ReferenceInsert[] = [];
+    let problem: string | null = null;
+    for (const outcome of outcomes) {
+      const { name } = outcome;
+      let message: string | null;
+      if ("failure" in outcome) {
+        message = t("attachment.folderLookupFailed", { name, message: outcome.failure });
+      } else if (outcome.result.status === "resolved") {
+        const insert = hostPathReferenceInsert(outcome.result.path, "folder", cwd);
+        if (insert !== undefined) inserts.push(insert);
+        message = insert === undefined ? t("attachment.pathUnsupported") : null;
+      } else if (outcome.result.status === "ambiguous") {
+        message = t("attachment.folderAmbiguous", { name });
+      } else if (outcome.result.status === "unsupported") {
+        message = t("attachment.folderRemote");
+      } else {
+        message = t("attachment.folderNotFound", { name });
+      }
+      problem ??= message;
+    }
+    if (inserts.length === 0) return problem;
+    if (
+      origin.snapshot.phase === "adjudicating" ||
+      origin.snapshot.phase === "submitting" ||
+      !origin.addFiles(inserts, [])
+    )
+      return t("attachment.dropBlocked");
+    return problem;
+  };
+
   const registerComposerBar = () =>
     slots.register(
       {
@@ -569,13 +721,22 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           if (sessionId === undefined) {
             return {
               keyboard: undefined,
+              pendingDraft: {
+                editor: pendingDraft.editor,
+                paste: (text) => {
+                  pendingDraft.paste(text);
+                },
+              },
+              registerFileIntake,
               addFiles: undefined,
               removeAttachment: undefined,
               resolveDraftAttachments: undefined,
               retryFileUpload: undefined,
+              revealResponseAnnotation: undefined,
               toggleCommandMenu: undefined,
               stop: undefined,
               hooks: {
+                pendingDraftText: pendingDraft.text,
                 stopShortcut,
                 busyEnter: submissionPolicy.busyEnter,
                 fileUploads: ABSENT_FILE_UPLOADS,
@@ -591,7 +752,9 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           const bridge = hostPathBridge();
           return {
             keyboard: shell,
-            addFiles: (files, directories = new Set()) => {
+            pendingDraft: undefined,
+            registerFileIntake,
+            addFiles: (files, directories = new Map()) => {
               if (sessions.binding(sessionId) === undefined) return t("file.sessionUnavailable");
               if (
                 shell.snapshot.phase === "adjudicating" ||
@@ -601,47 +764,65 @@ export function apply(ctx: Context, config: Config = Config({})): void {
               }
               const uploads: File[] = [];
               const references: ReferenceInsert[] = [];
+              const lookups: {
+                file: File;
+                entry: FileSystemDirectoryEntry;
+                shellPath: Promise<string> | undefined;
+              }[] = [];
               const cwd = sessions.list.getSnapshot().byId[sessionId]?.cwd;
+              const resolution = ctx.get("droppedFolderResolution");
+              let tooMany = false;
               for (const file of files) {
                 const directory = directories.has(file);
-                if (bridge === undefined && directory) return t("attachment.directoryDesktopOnly");
                 const path = bridge?.pathFor(file) ?? "";
-                if (directory && path === "") return t("attachment.pathUnavailable");
+                if (directory && path === "") {
+                  // Extra folders are refused, but the rest of the batch still lands.
+                  if (lookups.length >= MAX_DROPPED_FOLDERS) {
+                    tooMany = true;
+                    continue;
+                  }
+                  const entry = directories.get(file);
+                  if (resolution === undefined || entry === undefined)
+                    return t(
+                      bridge === undefined
+                        ? "attachment.directoryDesktopOnly"
+                        : "attachment.pathUnavailable",
+                    );
+                  // Ask now: the native drop hook's answer is tied to this drop event.
+                  lookups.push({ file, entry, shellPath: bridge?.folderPath?.(file) });
+                  continue;
+                }
                 if (path === "" || (!directory && isImageMediaType(file.type))) {
                   uploads.push(file);
                   continue;
                 }
-                const relative = relativizeToCwd(path, cwd);
-                // A completed directory chip needs closed quotes; the directory grammar keeps them open for drill.
-                const mention = formatFileMention(
-                  { path: directory ? `${relative}/` : relative, kind: "file" },
-                  false,
-                );
-                if (mention === undefined) return t("attachment.pathUnsupported");
-                const label = workspaceTitleOf(path) || file.name;
-                references.push({
-                  source: "reference",
-                  ref: mention,
-                  label: directory ? `${label}/` : label,
-                  appearance: directory ? "folder" : "file",
-                  clipboardText: mention,
-                });
+                const insert = hostPathReferenceInsert(path, directory ? "folder" : "file", cwd);
+                if (insert === undefined) return t("attachment.pathUnsupported");
+                references.push(insert);
               }
-              try {
-                const drafts = conversation.createDrafts(sessionId, uploads);
-                if (
-                  !shell.addFiles(
-                    references,
-                    drafts.map((draft) => draft.id),
-                  )
-                ) {
-                  conversation.releaseDraftAttachments(drafts);
-                  return t("attachment.dropBlocked");
+              if (uploads.length > 0 || references.length > 0) {
+                try {
+                  const drafts = conversation.createDrafts(sessionId, uploads);
+                  if (
+                    !shell.addFiles(
+                      references,
+                      drafts.map((draft) => draft.id),
+                    )
+                  ) {
+                    conversation.releaseDraftAttachments(drafts);
+                    return t("attachment.dropBlocked");
+                  }
+                } catch (error: unknown) {
+                  return error instanceof Error ? error.message : String(error);
                 }
-                return null;
-              } catch (error: unknown) {
-                return error instanceof Error ? error.message : String(error);
               }
+              const limitNotice = tooMany
+                ? t("attachment.folderTooMany", { count: MAX_DROPPED_FOLDERS })
+                : null;
+              if (lookups.length === 0 || resolution === undefined) return limitNotice;
+              return resolveDroppedFolders(sessionId, lookups, resolution).then((problem) =>
+                problem === undefined ? undefined : (problem ?? limitNotice),
+              );
             },
             removeAttachment: (id) => {
               if (shell.removeAttachment(id)) conversation.releaseDraftAttachment(id);
@@ -650,6 +831,10 @@ export function apply(ctx: Context, config: Config = Config({})): void {
             retryFileUpload: (id) => {
               if (sessions.binding(sessionId) !== undefined)
                 conversation.retryFileUpload(sessionId, id);
+            },
+            revealResponseAnnotation: (id) => {
+              const scope = sessions.scope(sessionId);
+              scope?.emit(scope, "conversation/reveal-response-annotation", id);
             },
             toggleCommandMenu:
               inputTriggers === undefined
@@ -672,6 +857,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
               stop(sessionId);
             },
             hooks: {
+              pendingDraftText: ABSENT_PENDING_DRAFT_TEXT,
               stopShortcut,
               busyEnter: submissionPolicy.busyEnter,
               fileUploads: conversation.fileUploads,
@@ -691,7 +877,33 @@ export function apply(ctx: Context, config: Config = Config({})): void {
         {
           name: "main",
           key: "conversation",
+          locale: NS,
           children: { "main.conversation": { kind: "single", scope: "session-maybe" } },
+          inject: (): ConversationPanelInjected => ({
+            hooks: { splitWorkspace: splitController.snapshot },
+            splitActions: {
+              focusPane: (paneId) => {
+                splitController.focusPane(paneId);
+              },
+              openInSplit: (params) => {
+                splitController.openInSplit(params);
+              },
+              closePane: (paneId) => {
+                splitController.closePane(paneId);
+              },
+              resizeAdjacent: (leftIndex, deltaPx, containerWidth, visiblePaneIds) => {
+                splitController.resizeAdjacent(leftIndex, deltaPx, containerWidth, visiblePaneIds);
+              },
+              equalizeWeights: () => {
+                splitController.equalizeWeights();
+              },
+              setMaxPanes: (maxPanes) => {
+                splitController.setMaxPanes(maxPanes);
+              },
+              mountReference: splitController.mountReference,
+              isReferenceAlive: splitController.isReferenceAlive,
+            },
+          }),
         },
         ConversationPanel,
       );
@@ -708,6 +920,14 @@ export function apply(ctx: Context, config: Config = Config({})): void {
     input: inputHub,
     blocks: composerBlocks,
     maxConcurrentFileUploads,
+    openSessionInSplit: (sessionId, side) => {
+      splitController.openSessionSideBySide(sessionId, side);
+    },
+    splitMaxPanes: splitController.maxPanesSnapshot,
+    splitWorkspace: splitController.visibleWorkspaceSnapshot,
+    focusSplitSession: (sessionId) => {
+      splitController.focusSession(sessionId);
+    },
   });
   ctx.plugin(todoDockEntry);
   ctx.plugin(queueDockEntry, inputHub);

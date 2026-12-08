@@ -64,22 +64,23 @@ describe("workflow and form contracts", () => {
     const ubuntuOnly =
       "github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04'";
     for (const job of ["static", "vitest", "web"]) {
-      expect(document.getIn(["jobs", job, "if"])).toBe(ubuntuOnly);
+      expect(document.getIn(["jobs", job, "if"])).toContain(ubuntuOnly);
     }
-    expect(document.getIn(["jobs", "check-linux-arm64", "if"])).toBe(
-      "github.event_name != 'workflow_dispatch' || inputs.platform == 'all'",
-    );
+    const linuxArm64If = document.getIn(["jobs", "check-linux-arm64", "if"]);
+    expect(linuxArm64If).toContain("needs.changes.outputs.rust == 'true'");
+    expect(linuxArm64If).toContain("github.event_name == 'push'");
+    expect(linuxArm64If).toContain("inputs.platform == 'all'");
     expect(CI_JOBS).toContain("Check macos-26");
     expect(CI_JOBS).not.toContain("Check macos-15");
   });
 
-  it("builds macOS packages on supported runners with matching architectures", async () => {
+  it("builds both macOS targets on Apple Silicon runners", async () => {
     const workflow = await read(".github/workflows/release-packages.yml");
     expect(workflow).toMatch(
       /- target: macos-arm64\s+runner: macos-26\s+rustTarget: aarch64-apple-darwin/u,
     );
     expect(workflow).toMatch(
-      /- target: macos-x64\s+runner: macos-15-intel\s+rustTarget: x86_64-apple-darwin/u,
+      /- target: macos-x64\s+runner: macos-26\s+rustTarget: x86_64-apple-darwin/u,
     );
   });
 
@@ -195,7 +196,7 @@ describe("workflow and form contracts", () => {
     const workflow = await read(".github/workflows/release-packages.yml");
     expect(workflow).not.toContain("ref: ${{ needs.prepare.outputs.tag }}");
     expect(workflow.match(/ref: \$\{\{ needs\.prepare\.outputs\.commit_sha \}\}/gu)).toHaveLength(
-      3,
+      4,
     );
     expect(
       workflow.match(/ref: \$\{\{ needs\.prepare\.outputs\.automation_sha \}\}/gu),

@@ -1,10 +1,11 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
 import { CodexTurnProjector } from "@codexhost/protocol-core";
 import {
+  harnessModelRefSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
   hostItemIdSchema,
@@ -813,6 +814,85 @@ describe("Pi HarnessAdapter Session", () => {
     await adapter.close();
   });
 
+  it("restores child cards whose status artifact records the parent's session file", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "pi-adapter-subagent-"));
+    const { adapter, transports } = fixture();
+    try {
+      const asyncDir = path.join(dir, "run-1");
+      await mkdir(asyncDir);
+      await writeFile(
+        path.join(asyncDir, "status.json"),
+        JSON.stringify({
+          lifecycleArtifactVersion: 3,
+          runId: "run-1",
+          sessionId: "/synthetic/pi-session.jsonl",
+          mode: "single",
+          state: "complete",
+          steps: [{ agent: "reviewer", status: "completed" }],
+        }),
+      );
+      const session = await openSession(adapter);
+      await session.readSnapshot();
+      const transport = transports[0];
+      if (!transport) throw new Error("Missing transport");
+      transport.history = {
+        leafId: "result",
+        entries: [
+          {
+            id: "user",
+            parentId: null,
+            type: "message",
+            message: { role: "user", content: [{ type: "text", text: "review" }] },
+          },
+          {
+            id: "assistant",
+            parentId: "user",
+            type: "message",
+            message: {
+              role: "assistant",
+              stopReason: "toolUse",
+              content: [
+                {
+                  type: "toolCall",
+                  id: "call",
+                  name: "subagent",
+                  arguments: { agent: "reviewer", task: "review", async: true },
+                },
+              ],
+            },
+          },
+          {
+            id: "result",
+            parentId: "assistant",
+            type: "message",
+            message: {
+              role: "toolResult",
+              toolCallId: "call",
+              toolName: "subagent",
+              isError: false,
+              content: [{ type: "text", text: "launched" }],
+              details: { mode: "single", asyncId: "run-1", asyncDir },
+            },
+          },
+        ],
+      };
+      const snapshot = await session.readSnapshot();
+      expect(snapshot).toMatchObject({ ok: true });
+      if (!snapshot.ok) throw new Error(snapshot.error.message);
+      expect(snapshot.value.turns.flatMap((turn) => turn.items)).toContainEqual(
+        expect.objectContaining({
+          item: expect.objectContaining({
+            type: "subagentDelegation",
+            subagents: [expect.objectContaining({ status: "completed" })],
+          }),
+        }),
+      );
+    } finally {
+      await adapter.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reads a live parent's child without opening another Pi process and rejects a different cwd", async () => {
     const { adapter, transports } = fixture();
     const session = await openSession(adapter);
@@ -1143,6 +1223,35 @@ describe("Pi HarnessAdapter Session", () => {
       status: "ready",
     });
     await expect(adapter.inspect({ cwd: "/other" })).resolves.toMatchObject({ status: "ready" });
+    expect(dependencies.createTransport).toHaveBeenCalledTimes(3);
+    await adapter.close();
+  });
+
+  it("does not publish Thinking support from an older cwd after a refresh", async () => {
+    const { adapter, dependencies, transports } = fixture();
+    const pending = Promise.withResolvers<null>();
+    const stale = adapter.inspect({ cwd: "/synthetic" });
+    transports[0]?.getAvailableThinkingLevels.mockReturnValueOnce(pending.promise);
+
+    const refreshed = await adapter.inspect({ cwd: "/other", refresh: true });
+    expect(refreshed).toMatchObject({
+      status: "ready",
+      capabilities: { configuration: { selectThinkingOption: true } },
+    });
+    pending.resolve(null);
+    await expect(stale).resolves.toMatchObject({
+      status: "ready",
+      capabilities: { configuration: { selectThinkingOption: false } },
+    });
+    await expect(adapter.inspect({ cwd: "/other" })).resolves.toBe(refreshed);
+    await expect(adapter.open({ kind: "create", cwd: "/other" })).resolves.toMatchObject({
+      ok: true,
+      value: { capabilities: { configuration: { selectThinkingOption: true } } },
+    });
+    await expect(adapter.inspect({ cwd: "/synthetic" })).resolves.toMatchObject({
+      status: "ready",
+      capabilities: { configuration: { selectThinkingOption: true } },
+    });
     expect(dependencies.createTransport).toHaveBeenCalledTimes(3);
     await adapter.close();
   });
@@ -2934,38 +3043,56 @@ describe("Pi HarnessAdapter Session", () => {
     await expect(iterator.next()).resolves.toEqual({ done: true, value: undefined });
   });
 
-  it("applies a create Model before publishing state and starting the first Turn", async () => {
-    const { adapter, transports } = fixture();
-    const model = encodePiModelRef({
-      provider: "synthetic-provider",
-      id: "alternate-model",
-    });
-    const opened = await adapter.open({ kind: "create", cwd: "/synthetic", model });
-    if (!opened.ok) throw new Error(opened.error.message);
-    const session = opened.value;
-    const iterator = session.outputs[Symbol.asyncIterator]();
+  it.each([false, true])(
+    "applies a create Model before the first Turn (collision: %s)",
+    async (collision) => {
+      const native = { provider: "synthetic-provider/project", id: "alternate-model" };
+      const transport = new FakePiTransport();
+      transport.getAvailableModels.mockResolvedValue([
+        { ...native, reasoning: true, api: "openai-responses" },
+        ...(collision
+          ? [
+              {
+                provider: "synthetic-provider",
+                id: "project/alternate-model",
+                reasoning: true,
+                api: "openai-responses",
+              },
+            ]
+          : []),
+      ]);
+      const adapter = new PiAdapter({}, { createTransport: () => transport });
+      const model = harnessModelRefSchema.parse({
+        id: collision
+          ? `pi-model-v1.${Buffer.from(JSON.stringify([native.provider, native.id])).toString("base64url")}`
+          : "synthetic-provider/project/alternate-model",
+      });
+      const opened = await adapter.open({ kind: "create", cwd: "/synthetic", model });
+      if (!opened.ok) throw new Error(opened.error.message);
+      const session = opened.value;
+      const iterator = session.outputs[Symbol.asyncIterator]();
 
-    await expect(session.execute(textTurn("selected-first"))).resolves.toMatchObject({ ok: true });
-    expect(transports[0]?.selectModel).toHaveBeenCalledWith({
-      provider: "synthetic-provider",
-      id: "alternate-model",
-    });
-    expect(await nextEvent(iterator)).toMatchObject({
-      type: "session.state.changed",
-      state: {
-        effectiveModel: model,
-        effectiveThinkingOptionId: "low",
-        availableThinkingOptions: [
-          { id: "off", label: "Off" },
-          { id: "low", label: "Low" },
-        ],
-      },
-    });
-    expect((await nextEvent(iterator)).type).toBe("turn.started");
-    expect((await nextEvent(iterator)).type).toBe("item.started");
-    transports[0]?.succeed("done");
-    await session.close();
-  });
+      await expect(session.execute(textTurn("selected-first"))).resolves.toMatchObject({
+        ok: true,
+      });
+      expect(transport.selectModel).toHaveBeenCalledWith(native);
+      expect(await nextEvent(iterator)).toMatchObject({
+        type: "session.state.changed",
+        state: {
+          effectiveModel: model,
+          effectiveThinkingOptionId: "low",
+          availableThinkingOptions: [
+            { id: "off", label: "Off" },
+            { id: "low", label: "Low" },
+          ],
+        },
+      });
+      expect((await nextEvent(iterator)).type).toBe("turn.started");
+      expect((await nextEvent(iterator)).type).toBe("item.started");
+      transport.succeed("done");
+      await adapter.close();
+    },
+  );
 
   it("applies create Thinking and publishes Pi-corrected readback before the first Turn", async () => {
     const { adapter, transports } = fixture();
@@ -4224,5 +4351,77 @@ describe("Pi HarnessAdapter Session", () => {
       undefined,
       undefined,
     ]);
+  });
+
+  it("reads a persisted Pi Session snapshot cold from disk without creating a transport", async () => {
+    const cwd = await realpath(await mkdtemp(path.join(os.tmpdir(), "codexhost-pi-cold-read-")));
+    const sessionFile = path.join(cwd, "cold.jsonl");
+    const history = sourceHistory();
+    const { adapter, dependencies } = fixture();
+    try {
+      await writeFile(
+        sessionFile,
+        [{ type: "session", version: 3, id: "cold-session", cwd }, ...history.entries]
+          .map((entry) => JSON.stringify(entry))
+          .join("\n") + "\n",
+      );
+      const nativeRef = nativeSessionRefSchema.parse({
+        harnessId: "pi",
+        nativeSessionId: "cold-session",
+        locator: { sessionFile },
+        formatVersion: 1,
+      });
+      await expect(adapter.readSnapshot({ nativeRef, cwd })).resolves.toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            { nativeTurnRef: { nativeTurnKey: "source-user-1" } },
+            { nativeTurnRef: { nativeTurnKey: "source-user-2" } },
+          ],
+        },
+      });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "pi",
+            nativeSessionId: "wrong-session",
+            locator: { sessionFile },
+            formatVersion: 1,
+          }),
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "sessionNotFound" } });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "pi",
+            nativeSessionId: "missing",
+            locator: { sessionFile: path.join(cwd, "missing.jsonl") },
+            formatVersion: 1,
+          }),
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "sessionNotFound" } });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: nativeSessionRefSchema.parse({
+            harnessId: "pi",
+            nativeSessionId: "no-locator",
+            formatVersion: 1,
+          }),
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "unsupported" } });
+      await expect(
+        adapter.readSnapshot({
+          nativeRef: { harnessId: "pi", nativeSessionId: "" } as never,
+          cwd,
+        }),
+      ).resolves.toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+      expect(dependencies.createTransport).not.toHaveBeenCalled();
+    } finally {
+      await adapter.close();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

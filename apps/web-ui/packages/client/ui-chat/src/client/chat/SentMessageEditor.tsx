@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { composeAnnotatedMessage } from "@codexhost/shared-contracts";
-import { Button } from "@deepseek-ai/dsh-client-ui-primitives";
+import { Button, hasCoarsePrimaryPointer } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { ChatViewInjected, ChatViewSlotProps, SentMessageEditing } from "../contract/slots.ts";
 import css from "./MessageItem.module.css";
 
@@ -12,57 +12,60 @@ export function useSentMessageEditing(
 ): SentMessageEditing {
   const [draft, setDraft] = useState<SentMessageEditing["draft"]>(null);
   const pending = useRef(false);
-  return {
-    targetSeq: send && !unavailable ? targetSeq : null,
-    draft,
-    begin(seq, text, content, responseAnnotations = []) {
-      if (pending.current || unavailable || seq !== targetSeq) return;
-      setDraft({ seq, text, content, responseAnnotations, pending: false, blocked: false });
-    },
-    change(text) {
-      setDraft((d) => (d && !d.pending ? { ...d, text } : d));
-    },
-    cancel() {
-      if (!pending.current) setDraft(null);
-    },
-    send() {
-      if (
-        !send ||
-        !draft ||
-        draft.blocked ||
-        pending.current ||
-        unavailable ||
-        (!draft.text.trim() && draft.responseAnnotations.length === 0)
-      )
-        return;
-      pending.current = true;
-      setDraft({ ...draft, pending: true, error: undefined });
-      void send(draft.seq, composeAnnotatedMessage(draft.responseAnnotations, draft.text))
-        .then(
-          (receipt) => {
-            if (receipt.status === "accepted") setDraft(null);
-            else
+  return useMemo<SentMessageEditing>(
+    () => ({
+      targetSeq: send && !unavailable ? targetSeq : null,
+      draft,
+      begin(seq, text, content, responseAnnotations = []) {
+        if (pending.current || unavailable || seq !== targetSeq) return;
+        setDraft({ seq, text, content, responseAnnotations, pending: false, blocked: false });
+      },
+      change(text) {
+        setDraft((d) => (d && !d.pending ? { ...d, text } : d));
+      },
+      cancel() {
+        if (!pending.current) setDraft(null);
+      },
+      send() {
+        if (
+          !send ||
+          !draft ||
+          draft.blocked ||
+          pending.current ||
+          unavailable ||
+          (!draft.text.trim() && draft.responseAnnotations.length === 0)
+        )
+          return;
+        pending.current = true;
+        setDraft({ ...draft, pending: true, error: undefined });
+        void send(draft.seq, composeAnnotatedMessage(draft.responseAnnotations, draft.text))
+          .then(
+            (receipt) => {
+              if (receipt.status === "accepted") setDraft(null);
+              else
+                setDraft({
+                  ...draft,
+                  pending: false,
+                  blocked: receipt.status !== "rejected",
+                  error: receipt.message,
+                });
+            },
+            (error: unknown) => {
               setDraft({
                 ...draft,
                 pending: false,
-                blocked: receipt.status !== "rejected",
-                error: receipt.message,
+                blocked: true,
+                error: error instanceof Error ? error.message : String(error),
               });
-          },
-          (error: unknown) => {
-            setDraft({
-              ...draft,
-              pending: false,
-              blocked: true,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
-        )
-        .finally(() => {
-          pending.current = false;
-        });
-    },
-  };
+            },
+          )
+          .finally(() => {
+            pending.current = false;
+          });
+      },
+    }),
+    [send, targetSeq, unavailable, draft],
+  );
 }
 
 /** Inline editor leaves the ordinary composer and its attachment rail untouched. */
@@ -74,6 +77,18 @@ export function SentMessageEditor({
   t: ChatViewSlotProps["t"];
 }) {
   const draft = editing.draft;
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const hasDraft = draft !== null;
+
+  useEffect(() => {
+    const field = textareaRef.current;
+    if (!hasDraft || !field || field.disabled) return;
+    field.focus({ preventScroll: true });
+    const end = field.value.length;
+    field.setSelectionRange(end, end);
+    field.scrollTop = field.scrollHeight;
+  }, [hasDraft]);
+
   if (!draft) return null;
   return (
     <form
@@ -85,7 +100,7 @@ export function SentMessageEditor({
       }}
     >
       <textarea
-        autoFocus
+        ref={textareaRef}
         aria-label={t("message.edit")}
         value={draft.text}
         disabled={draft.pending}
@@ -93,6 +108,7 @@ export function SentMessageEditor({
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter" && !event.shiftKey) {
+            if (hasCoarsePrimaryPointer() && !event.ctrlKey && !event.metaKey) return;
             event.preventDefault();
             editing.send();
           }

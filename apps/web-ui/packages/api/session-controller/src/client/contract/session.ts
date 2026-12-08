@@ -17,7 +17,12 @@ import type { MessageId } from "@deepseek-ai/dsh-llm/brand";
 import type { SessionId, SessionSeq } from "@deepseek-ai/dsh-session/types";
 import type { RemoteResult } from "@deepseek-ai/dsh-typert-protocol";
 import type { ObservableSnapshot } from "@deepseek-ai/dsh-client-store";
-import type { PromptContentPart, QueueAction, SessionRequestId } from "../../types.ts";
+import type {
+  PromptContentPart,
+  QueueAction,
+  SessionPromptValue,
+  SessionRequestId,
+} from "../../types.ts";
 import type { PendingSubmissionAttachment, SessionSnapshot } from "./snapshot.ts";
 
 /**
@@ -41,6 +46,12 @@ export interface BeginSubmissionInput {
   readonly text: string;
   /** Ordered image previews and durable file metadata matching the upcoming prompt attachments. */
   readonly attachments: readonly PendingSubmissionAttachment[];
+  /**
+   * Synchronous callback fired at most once when the submission is first
+   * observed with its admitted or queued attachment references, before the
+   * echo's next-frame retirement.
+   */
+  readonly onObserved?: (attachments: readonly (ImageAttachmentRef | FileAttachmentRef)[]) => void;
   /** Settlement callback fired exactly once when the echo retires. */
   readonly onRetire?: (retirement: PendingSubmissionRetirement) => void;
 }
@@ -94,7 +105,7 @@ export interface ISession {
     mode: "queue" | "steer",
     signal?: AbortSignal,
     requestId?: SessionRequestId,
-  ): Promise<RemoteResult<{ accepted: true }>>;
+  ): Promise<RemoteResult<SessionPromptValue>>;
   /** Read a projected tool fragment, caching by its complete identity and content version. */
   readToolOutput(reference: WebToolOutputReference): Promise<string>;
   /**

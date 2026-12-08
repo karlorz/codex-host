@@ -6,7 +6,7 @@ type Props = Pick<WorkspaceBrowserProps, "refreshSessions" | "loadMoreSessions" 
   list: Pick<SessionListState, "listError" | "listErrorPage" | "loading">;
 };
 
-/** A list failure retries only its failed page, without acquiring any conversation. */
+/** Retry a failed general catalog read. Workspace retries live under the Workspace. */
 export function SessionListError({ list, refreshSessions, loadMoreSessions, t }: Props) {
   if (!list.listError) return null;
   return (
@@ -16,7 +16,10 @@ export function SessionListError({ list, refreshSessions, loadMoreSessions, t }:
         type="button"
         className={css.sessionOverflowButton}
         disabled={list.loading}
-        onClick={list.listErrorPage === "more" ? loadMoreSessions : refreshSessions}
+        onClick={() => {
+          if (list.listErrorPage === "more") loadMoreSessions();
+          else refreshSessions();
+        }}
       >
         {t("sessions.retry")}
       </button>

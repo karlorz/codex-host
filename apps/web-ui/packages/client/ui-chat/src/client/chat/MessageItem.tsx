@@ -1,6 +1,12 @@
 import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
-import { parseAnnotatedMessage, parseThreadWatchNotice } from "@codexhost/shared-contracts";
+import type { SessionId } from "@deepseek-ai/dsh-session/types";
+import {
+  parseAnnotatedMessage,
+  parseGroupContextMessage,
+  parseThreadWatchNotice,
+  responseAnnotationsOf,
+} from "@codexhost/shared-contracts";
 import type { ResponseAnnotation } from "@codexhost/shared-contracts";
 import { ResponseAnnotationChip } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { ResponseAnnotationLabels } from "@deepseek-ai/dsh-client-ui-primitives";
@@ -10,10 +16,11 @@ import type {
 } from "@deepseek-ai/dsh-api-session-controller/client";
 import type { MessageImageSource } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import {
+  IconChevronDownOutlineRegular,
+  IconChevronUpOutlineRegular,
   IconEditOutlineRegular,
   fileExtension,
   FileTypeIcon,
-  fileSizeText,
   JsonBlock,
   projectUserText,
   StateDot,
@@ -28,25 +35,77 @@ import type {
 } from "../contract/slots.ts";
 import { annotationLabels } from "../markdown-labels.ts";
 import type { ModelRetryNode, TurnErrorNode, UserMessageNode } from "../contract/snapshot.ts";
+import { GroupContextMessage } from "./GroupContextMessage.tsx";
 import { ThreadWatchNotice } from "./ThreadWatchNotice.tsx";
 import { CompactionItem } from "./CompactionItem.tsx";
 import { ContextInjectionRow } from "./ContextInjectionRow.tsx";
 import { MessageIconActions } from "./MessageIconActions.tsx";
+import { clampMultiClickSelection } from "./response-selection.ts";
 import { useTurnMessageTime } from "./turn-message-time.ts";
 import { SentMessageEditor } from "./SentMessageEditor.tsx";
+import { fileNativePath, sentFileOpenPath, sentFileSizeLabel } from "./sent-file-open.ts";
+import { useUserBubbleCollapse } from "./use-user-bubble-collapse.ts";
 import css from "./MessageItem.module.css";
 
 type UserImage = Extract<UserMessageNode["content"][number], { type: "image" }>;
 type UserFile = Extract<UserMessageNode["content"][number], { type: "file" }>;
-/** Native files are history references, not uploaded objects with a known byte size. */
-function nativeFilePath(file: UserFile["attachment"]): string | undefined {
-  return "nativePath" in file && typeof file.nativePath === "string" ? file.nativePath : undefined;
-}
 
 type PresentedAttachment = (
   | { readonly type: "image"; readonly image: MessageImageSource }
   | { readonly type: "file"; readonly file: UserFile["attachment"] }
 ) & { readonly upload?: PendingSubmissionAttachment["upload"] };
+
+function subscribeToNothing(): () => void {
+  return () => undefined;
+}
+
+function SentFileCard({
+  file,
+  upload,
+  onOpenFile,
+  t,
+}: {
+  file: UserFile["attachment"];
+  upload: PendingSubmissionAttachment["upload"];
+  onOpenFile: ((path: string) => void) | undefined;
+  t: ChatViewSlotProps["t"];
+}) {
+  const uploadState = useSyncExternalStore(upload?.subscribe ?? subscribeToNothing, () =>
+    upload === undefined ? undefined : upload.getSnapshot(),
+  );
+  const path = sentFileOpenPath(file, uploadState);
+  const meta = [fileExtension(file.name).toUpperCase().slice(0, 8), sentFileSizeLabel(file)]
+    .filter(Boolean)
+    .join(" ");
+  const body = (
+    <>
+      <FileTypeIcon path={file.name} className={css.fileIcon} />
+      <span className={css.fileContent}>
+        <span className={css.fileName}>{file.name}</span>
+        {meta !== "" && <span className={css.fileMeta}>{meta}</span>}
+      </span>
+    </>
+  );
+  const title = path ?? fileNativePath(file) ?? file.name;
+  if (path === undefined || onOpenFile === undefined) {
+    return (
+      <span className={css.fileCard} title={title}>
+        {body}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className={css.fileCard}
+      title={title}
+      aria-label={t("chat.openFile", { path: file.name })}
+      onClick={() => onOpenFile(path)}
+    >
+      {body}
+    </button>
+  );
+}
 
 function AttachmentUploadProgress({
   upload,
@@ -224,13 +283,16 @@ function UserStyleBubble({
   previewAttachments,
   references,
   links,
+  sessionId,
   editor,
+  onOpenFile,
   t,
 }: {
   content: readonly unknown[];
   /** Selected passages the message carried, shown above the bubble. */
   responseAnnotations?: readonly ResponseAnnotation[] | undefined;
   links?: ChatLinks | undefined;
+  sessionId?: SessionId | undefined;
   editor?: ReactNode;
   renderMessageImages: ChatNodeOwnerProps["renderMessageImages"];
   /** Optional IconActions (or similar) below the bubble; receives the joined text. */
@@ -246,6 +308,8 @@ function UserStyleBubble({
   /** Local submission-echo attachments replacing the content-derived attachment sequence. */
   previewAttachments?: readonly PresentedAttachment[];
   references?: Pick<ChatNodeOwnerProps, "openFile" | "openSkill">;
+  /** Opens one sent file through the session's existing preview. */
+  onOpenFile?: ((path: string) => void) | undefined;
   t: ChatViewSlotProps["t"];
 }): ReactNode {
   const { text, attachments: contentAttachments, rest } = contentParts(content);
@@ -254,6 +318,9 @@ function UserStyleBubble({
   const truncated = (total: number): string => t("json.truncated", { total });
   const showBubble = text !== "" || rest.length > 0;
   const notice = parseThreadWatchNotice(text);
+  const groupContext = notice ? null : parseGroupContextMessage(text);
+  const canCollapse = !notice && !groupContext && !editor && showBubble;
+  const collapse = useUserBubbleCollapse(canCollapse, `${text}\0${String(rest.length)}`);
   return (
     <div
       className={notice ? css.noticeRow : css.userRow}
@@ -284,25 +351,12 @@ function UserStyleBubble({
                     compact: compactImages,
                   })
                 ) : (
-                  <span
-                    className={css.fileCard}
-                    title={nativeFilePath(attachment.file) ?? attachment.file.name}
-                  >
-                    <FileTypeIcon path={attachment.file.name} className={css.fileIcon} />
-                    <span className={css.fileContent}>
-                      <span className={css.fileName}>{attachment.file.name}</span>
-                      <span className={css.fileMeta}>
-                        {[
-                          fileExtension(attachment.file.name).toUpperCase().slice(0, 8),
-                          nativeFilePath(attachment.file) === undefined
-                            ? fileSizeText(attachment.file.bytes)
-                            : undefined,
-                        ]
-                          .filter(Boolean)
-                          .join(" ")}
-                      </span>
-                    </span>
-                  </span>
+                  <SentFileCard
+                    file={attachment.file}
+                    upload={attachment.upload}
+                    onOpenFile={onOpenFile}
+                    t={t}
+                  />
                 )}
                 {attachment.upload && <AttachmentUploadProgress upload={attachment.upload} t={t} />}
               </div>
@@ -310,23 +364,95 @@ function UserStyleBubble({
           </div>
         )}
         {editor ??
-          (showBubble && (
-            <div className={notice ? undefined : css.bubble}>
-              {notice ? (
-                <ThreadWatchNotice entries={notice} links={links} t={t} />
-              ) : (
-                projectUserText(text, referenceLabels, skillNames, "skill", references)
-              )}
-              {rest.map((block, i) => (
-                <JsonBlock
-                  key={i}
-                  label={t("message.extraBlock")}
-                  payload={block}
-                  truncatedLabel={truncated}
-                />
-              ))}
-            </div>
-          ))}
+          (showBubble &&
+            (notice ? (
+              <div
+                onClick={(event) => {
+                  if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
+                }}
+              >
+                <ThreadWatchNotice entries={notice} links={links} sessionId={sessionId} t={t} />
+                {rest.map((block, i) => (
+                  <JsonBlock
+                    key={i}
+                    label={t("message.extraBlock")}
+                    payload={block}
+                    truncatedLabel={truncated}
+                  />
+                ))}
+              </div>
+            ) : groupContext ? (
+              <div
+                onClick={(event) => {
+                  if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
+                }}
+              >
+                <GroupContextMessage context={groupContext} t={t} />
+                {rest.map((block, i) => (
+                  <JsonBlock
+                    key={i}
+                    label={t("message.extraBlock")}
+                    payload={block}
+                    truncatedLabel={truncated}
+                  />
+                ))}
+              </div>
+            ) : (
+              <div
+                ref={collapse.bubbleRef}
+                className={
+                  collapse.collapsible ? `${css.bubble} ${css.bubbleCollapsible}` : css.bubble
+                }
+                data-user-bubble-collapsed={collapse.collapsed || undefined}
+              >
+                <div
+                  ref={collapse.contentRef}
+                  className={
+                    collapse.collapsed
+                      ? `${css.bubbleContent} ${css.bubbleContentCollapsed}`
+                      : css.bubbleContent
+                  }
+                  onClick={(event) => {
+                    if (event.detail >= 2) clampMultiClickSelection(event.currentTarget);
+                  }}
+                >
+                  {projectUserText(text, referenceLabels, skillNames, "skill", references, true)}
+                  {rest.map((block, i) => (
+                    <JsonBlock
+                      key={i}
+                      label={t("message.extraBlock")}
+                      payload={block}
+                      truncatedLabel={truncated}
+                    />
+                  ))}
+                </div>
+                {collapse.collapsible && (
+                  <div
+                    className={
+                      collapse.expanded
+                        ? `${css.bubbleToggleRow} ${css.bubbleToggleRowExpanded}`
+                        : css.bubbleToggleRow
+                    }
+                    data-user-bubble-toggle-row
+                  >
+                    <button
+                      type="button"
+                      className={css.bubbleToggle}
+                      aria-expanded={collapse.expanded}
+                      data-user-bubble-toggle
+                      onClick={collapse.toggle}
+                    >
+                      <span>{collapse.expanded ? t("message.collapse") : t("message.expand")}</span>
+                      {collapse.expanded ? (
+                        <IconChevronUpOutlineRegular className={css.bubbleToggleIcon} />
+                      ) : (
+                        <IconChevronDownOutlineRegular className={css.bubbleToggleIcon} />
+                      )}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )))}
         {referenceLabels.length > 0 && (
           <div className={css.referenceSummary}>
             {t("message.referenceSummary", {
@@ -349,16 +475,30 @@ function UserStyleBubble({
 export function PendingSteeringBubble({
   content,
   renderMessageImages,
+  onOpenFile,
   t,
 }: {
   content: readonly unknown[];
   renderMessageImages: ChatNodeOwnerProps["renderMessageImages"];
+  onOpenFile?: ((path: string) => void) | undefined;
   t: ChatViewSlotProps["t"];
 }): ReactNode {
+  const responseAnnotations = useMemo(() => {
+    const out: ResponseAnnotation[] = [];
+    for (const block of content) {
+      const b = block as { type?: string; text?: string };
+      if (b.type === "text" && typeof b.text === "string") {
+        out.push(...responseAnnotationsOf(b.text));
+      }
+    }
+    return out;
+  }, [content]);
   return (
     <UserStyleBubble
       content={content}
+      responseAnnotations={responseAnnotations}
       renderMessageImages={renderMessageImages}
+      onOpenFile={onOpenFile}
       pending
       t={t}
       actions={(text) => (
@@ -379,14 +519,20 @@ export function PendingSteeringBubble({
 export function PendingSubmissionBubble({
   submission,
   renderMessageImages,
+  onOpenFile,
   t,
 }: {
   submission: PendingSubmission;
   renderMessageImages: ChatNodeOwnerProps["renderMessageImages"];
+  onOpenFile?: ((path: string) => void) | undefined;
   t: ChatViewSlotProps["t"];
 }): ReactNode {
   const content = useMemo(
     () => (submission.text === "" ? [] : [{ type: "text", text: submission.text }]),
+    [submission.text],
+  );
+  const responseAnnotations = useMemo(
+    () => responseAnnotationsOf(submission.text),
     [submission.text],
   );
   const previewAttachments = useMemo<readonly PresentedAttachment[]>(
@@ -416,8 +562,10 @@ export function PendingSubmissionBubble({
   return (
     <UserStyleBubble
       content={content}
+      responseAnnotations={responseAnnotations}
       previewAttachments={previewAttachments}
       renderMessageImages={renderMessageImages}
+      onOpenFile={onOpenFile}
       pending={submission.placement === "steering"}
       echo
       t={t}
@@ -443,8 +591,12 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
   messageEditing,
   useProjection,
   links,
+  sessionId,
   t,
-}: ChatNodeViewProps<"user" | "steering"> & { links?: ChatLinks | undefined }) {
+}: ChatNodeViewProps<"user" | "steering"> & {
+  links?: ChatLinks | undefined;
+  sessionId?: SessionId | undefined;
+}) {
   const data = node.data;
   const turn =
     node.location.kind === "turn" || node.location.kind === "step"
@@ -461,6 +613,8 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
       }
       references={{ openFile, openSkill }}
       links={links}
+      sessionId={sessionId}
+      onOpenFile={openFile}
       renderMessageImages={renderMessageImages}
       responseAnnotations={data.responseAnnotations}
       {...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels })}
@@ -500,10 +654,12 @@ export const UserMessageNodeView = memo(function UserMessageNodeView({
 export function SentMessageRecovery({
   editing,
   renderMessageImages,
+  onOpenFile,
   t,
 }: {
   editing: SentMessageEditing;
   renderMessageImages: ChatNodeOwnerProps["renderMessageImages"];
+  onOpenFile?: ((path: string) => void) | undefined;
   t: ChatViewSlotProps["t"];
 }) {
   return (
@@ -511,6 +667,7 @@ export function SentMessageRecovery({
       content={editing.draft?.content ?? []}
       responseAnnotations={editing.draft?.responseAnnotations}
       renderMessageImages={renderMessageImages}
+      onOpenFile={onOpenFile}
       editor={<SentMessageEditor editing={editing} t={t} />}
       t={t}
     />

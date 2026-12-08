@@ -1,7 +1,15 @@
-import { readFile } from "node:fs/promises";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, it } from "vitest";
+import {
+  MACOS_SHELL_APP_RELATIVE,
+  MACOS_SHELL_SIGNATURE_PATH,
+  createMacosShellInfoPlist,
+  stageMacosShellBundle,
+} from "../../scripts/release/macos-shell-bundle.mjs";
 
 const root = path.resolve(import.meta.dirname, "../..");
 
@@ -10,6 +18,7 @@ describe("platform packagers", () => {
     const source = await readFile(path.join(root, "scripts/release/macos/package.sh"), "utf8");
     expect(source).toContain('CONTENTS="$APP_PATH/Contents"');
     expect(source).toContain('RESOURCES="$CONTENTS/Resources"');
+    expect(source).toContain('"$CONTENTS/Helpers/CodexHost.app"');
     expect(source).toContain("codesign --verify --deep --strict");
     expect(source).toContain('runtime/node" -e');
     expect(source).not.toContain("--options runtime");
@@ -18,6 +27,8 @@ describe("platform packagers", () => {
     expect(source).toContain("iconutil -c icns");
     expect(source).toContain("CFBundleIconFile");
     expect(source).toContain("codexhost.icns");
+    expect(source).not.toContain("NSMicrophoneUsageDescription");
+    expect(createMacosShellInfoPlist("0.26.1")).toContain("NSMicrophoneUsageDescription");
     expect(source).toContain("create-dmg");
     expect(source).toContain("--window-size 800 400");
     expect(source).toContain("--window-pos 200 120");
@@ -32,6 +43,37 @@ describe("platform packagers", () => {
     expect(source).not.toContain("ditto -c -k");
     expect(source).not.toContain("cargo-packager");
   });
+
+  it.runIf(process.platform === "darwin")(
+    "ad-hoc signs staged macOS CodexHost.app with com.codexhost.shell identifier",
+    async () => {
+      const work = await mkdtemp(path.join(os.tmpdir(), "codexhost-shell-bundle-test-"));
+      try {
+        await stageMacosShellBundle({
+          sourceExecutable: "/usr/bin/true",
+          iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
+          destinationRoot: work,
+          version: "0.29.0",
+        });
+        const appPath = path.join(work, MACOS_SHELL_APP_RELATIVE);
+        const signatureStats = await stat(path.join(work, MACOS_SHELL_SIGNATURE_PATH));
+        expect(signatureStats.isFile()).toBe(true);
+        execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath], {
+          stdio: "pipe",
+        });
+        const details = spawnSync("/usr/bin/codesign", ["-dvv", appPath], {
+          encoding: "utf8",
+        });
+        expect(details.status).toBe(0);
+        const signatureOutput = `${details.stdout}${details.stderr}`;
+        expect(signatureOutput).toContain("Identifier=com.codexhost.shell");
+        expect(signatureOutput).toMatch(/Info\.plist entries=\d+/u);
+        expect(signatureOutput).not.toContain("Info.plist=not bound");
+      } finally {
+        await rm(work, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("publishes one tag-bound four-platform installer and npm release", async () => {
     const [workflow, releaseBuilder, releaseClient, releaseValidation] = await Promise.all([
@@ -59,6 +101,7 @@ describe("platform packagers", () => {
 
     expect(workflow).toContain("codexhost-*.dmg");
     expect(workflow).toContain("codexhost-*.exe");
+    expect(workflow).toContain("codexhost-*.tar.gz");
     expect(workflow).not.toContain("codexhost-*.msi");
     expect(workflow).toContain("npm run release:npm --");
     expect(workflow).toContain("Build npm package from installer outputs");
@@ -101,6 +144,8 @@ describe("platform packagers", () => {
     expect(publishRelease).toContain('"codexhost-${VERSION}-windows-arm64.exe"');
     expect(publishRelease).toContain('"codexhost-${VERSION}-macos-x64.dmg"');
     expect(publishRelease).toContain('"codexhost-${VERSION}-macos-arm64.dmg"');
+    expect(publishRelease).toContain('"codexhost-${VERSION}-linux-x64.tar.gz"');
+    expect(publishRelease).toContain('"codexhost-${VERSION}-linux-arm64.tar.gz"');
     expect(publishRelease).not.toContain('"codexhost-cli-${VERSION}');
     expect(workflow).not.toContain("softprops/action-gh-release");
     expect(workflow).not.toContain("codexhost-*.sha256");

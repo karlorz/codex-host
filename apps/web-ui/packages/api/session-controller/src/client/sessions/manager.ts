@@ -47,6 +47,25 @@ function sessionSeqCursor(value: number): SessionSeqCursor {
  */
 export type SessionListPhase = "pending" | "ready";
 
+export type WorkspaceHistoryState = "search" | "continue" | "loading" | "retry" | "done";
+
+export type ParentChildrenState = "idle" | "loading" | "retry" | "done";
+
+const DEFAULT_CHILDREN_PAGE_LIMIT = 25;
+const MAX_CHILDREN_SKIP_PAGES = 12;
+
+interface WorkspaceHistoryPage {
+  cursor: string | null;
+  state: WorkspaceHistoryState;
+  pending?: Promise<void>;
+}
+
+interface ParentChildrenPage {
+  cursor: string | null | undefined;
+  state: ParentChildrenState;
+  pending?: Promise<void>;
+}
+
 /** Request-local content hit returned to sidebar search consumers. */
 export interface SessionSearchResultItem {
   sessionId: SessionId;
@@ -63,6 +82,10 @@ export interface SessionListSnapshot {
   /** Which existing list operation retries the failed request, independent of hasMore. */
   errorPage: "head" | "more" | null;
   hasMore: boolean;
+  canSearchWorkspaceHistory: boolean;
+  workspaceHistory: Readonly<Partial<Record<WorkspaceId, WorkspaceHistoryState>>>;
+  parentChildrenHistory: Readonly<Partial<Record<SessionId, ParentChildrenState>>>;
+  workspaceOnlyIds: readonly SessionId[];
   /** Accepted successful head refreshes only; not a catalog-membership completeness claim. */
   headRefreshRevision?: number;
   /** Header-only discoveries are not automatic background-history discovery. */
@@ -92,6 +115,46 @@ type SessionListMutation =
   /** Local first-send flip: the sender clears blank without waiting for a host frame. */
   | { kind: "engaged"; sessionId: SessionId };
 
+/**
+ * Read-only display projections that keep their last value while a reconnect
+ * re-syncs, so the title and usage dock do not blank out. Behavioral keys
+ * (permissions, queue, inbox, questions) are always cleared.
+ */
+const RECONNECT_DISPLAY_KEYS: ReadonlySet<string> = new Set([
+  "title",
+  "codexhostUsage",
+  "contextPressure",
+  "contextBreakdown",
+]);
+
+/**
+ * High-frequency conversation-only projection keys that are consumed per-key via
+ * `useProjection` and never affect sidebar/list snapshots.
+ */
+const LIST_IGNORED_PROJECTION_KEYS: ReadonlySet<string> = new Set([
+  ...WEB_FOLLOW_PROJECTION_KEYS,
+  "codexhostTurnTimes",
+  "codexhostUsage",
+  "contextPressure",
+  "contextBreakdown",
+  "inbox",
+  "queueState",
+  "turnOutline",
+  "sessionStats",
+  "compacting",
+  "goal",
+  "agentPreset",
+  "plan",
+  "todos",
+  "permissions",
+  "nativePermissions",
+  "modelSelection",
+  "draftSelectionExplicit",
+  "attachmentInput",
+  "imageLimits",
+  "sentMessageEdit",
+]);
+
 /** Instance cluster + frame entry + the session list. */
 export class SessionManager {
   private readonly sessions = new Map<SessionId, Session>();
@@ -114,6 +177,7 @@ export class SessionManager {
   private readonly projectionStores = new Map<SessionId, ProjectionValueStore>();
   private summaries: SessionSummary[] = [];
   private readonly summaryOnlyIds = new Set<SessionId>();
+  private readonly workspaceOnlyIds = new Set<SessionId>();
   private listState: "idle" | "loading" | "error" = "idle";
   /** Arrival phase; the pending → ready edge fires on the first successful pull (see SessionListPhase). */
   private listPhase: SessionListPhase = "pending";
@@ -124,6 +188,11 @@ export class SessionManager {
   /** Browser-local query scope, retained across reconnects and automatic refreshes. */
   private includeArchived = false;
   private nextCursor: string | null | undefined;
+  private workspaceStartCursor: string | null | undefined;
+  private workspaceHistory = new Map<WorkspaceId, WorkspaceHistoryPage>();
+  private parentChildrenHistory = new Map<SessionId, ParentChildrenPage>();
+  private activeWorkspacePage: WorkspaceId | undefined;
+  private activeListCursor: string | undefined;
   /** Active list request's mutation log; its identity also fences completion after reconnect. */
   private listMutations: SessionListMutation[] | null = null;
   private readonly addresses = new Map<SessionId, SubagentAddress>();
@@ -136,6 +205,8 @@ export class SessionManager {
    *  must be recovered by value or every SessionListItem memo misses on every refresh. */
   private entryCache = new Map<SessionId, SessionListEntry>();
   private itemsCache: readonly SessionListEntry[] = [];
+  private projectionSnapshotCache = new Map<SessionId, SessionProjectionSnapshot>();
+  private projectionsBySessionCache: Readonly<Record<SessionId, SessionProjectionSnapshot>> = {};
   private readonly notifier = new Notifier(() => {
     this.listSnapshotCache = this.buildListSnapshot();
   });
@@ -208,8 +279,9 @@ export class SessionManager {
     if (session !== expected) return Promise.resolve();
     const view = session.captureView();
     if (view) {
-      const evicted = this.recentViews.remember(sessionId, view);
-      if (evicted) this.projectionStores.get(evicted)?.discard(WEB_FOLLOW_PROJECTION_KEYS);
+      for (const evicted of this.recentViews.remember(sessionId, view)) {
+        this.projectionStores.get(evicted)?.discard(WEB_FOLLOW_PROJECTION_KEYS);
+      }
     }
     this.sessions.delete(sessionId);
     this.addresses.delete(sessionId);
@@ -223,8 +295,7 @@ export class SessionManager {
    */
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.listMutations = null;
-    this.listInflight = null;
+    this.resetListQueries();
     this.engagedSessions.clear();
     const reads = [...this.projectionInflight.values()];
     for (const { controller } of reads) controller.abort();
@@ -356,14 +427,14 @@ export class SessionManager {
   private projectionStore(sessionId: SessionId): ProjectionValueStore {
     let store = this.projectionStores.get(sessionId);
     if (store === undefined) {
-      store = new ProjectionValueStore();
+      store = new ProjectionValueStore(LIST_IGNORED_PROJECTION_KEYS);
       const projections = store;
       store.subscribeAny(() => {
         // Newer history or control metadata corrects a resident Session's stale list hint.
         if (projections.values().sessionListMetadata?.blank === false) {
           this.sessions.get(sessionId)?.handleBlank(false);
         }
-        this.notifier.markDirty();
+        this.notifier.markFrameDirty();
       });
       this.projectionStores.set(sessionId, store);
     }
@@ -381,7 +452,7 @@ export class SessionManager {
     if (this.projectionLoads.get(sessionId)?.state === "ready") return Promise.resolve();
     const controller = new AbortController();
     const store = this.projectionStore(sessionId);
-    const initialValues = store.values();
+    const initialRevision = store.revision;
     this.projectionLoads.set(sessionId, { state: "loading", error: null });
     this.notifier.markDirty();
     const operation = (async () => {
@@ -391,7 +462,7 @@ export class SessionManager {
         if (result.ok) {
           if (result.value !== null) {
             store.seed({ ...result.value, asOfSeq: sessionSeqCursor(result.value.asOfSeq) });
-          } else if (store.values() === initialValues) {
+          } else if (store.revision === initialRevision) {
             // A later frame proves existence independently of an earlier missing read.
             store.clear();
           }
@@ -435,10 +506,24 @@ export class SessionManager {
   setIncludeArchived(includeArchived: boolean): Promise<void> {
     if (this.includeArchived === includeArchived) return this.listInflight ?? Promise.resolve();
     this.includeArchived = includeArchived;
+    this.resetListQueries();
+    return this.refreshList();
+  }
+
+  private resetListQueries(): void {
     this.nextCursor = undefined;
+    this.workspaceStartCursor = undefined;
+    this.workspaceHistory = new Map();
+    this.parentChildrenHistory = new Map();
+    this.activeWorkspacePage = undefined;
+    this.activeListCursor = undefined;
     this.listMutations = null;
     this.listInflight = null;
-    return this.refreshList();
+  }
+
+  /** Report whether a summary is already cached, even before the next frame flush. */
+  hasSummary(sessionId: SessionId): boolean {
+    return this.summaries.some((row) => row.sessionId === sessionId);
   }
 
   /** Resolve a direct link without loading any preceding catalog pages. */
@@ -454,20 +539,120 @@ export class SessionManager {
     }
   }
 
-  /** Fetch exactly one older native page in this browser's current scope. */
-  loadMore(): Promise<void> {
-    if (!this.nextCursor) return Promise.resolve();
-    return this.refreshList(this.nextCursor);
+  /** Load one bounded batch of unloaded descendants for an expanded parent Session. */
+  loadMoreChildren(parentSessionId: SessionId, limit = DEFAULT_CHILDREN_PAGE_LIMIT): Promise<void> {
+    const history = this.parentChildrenHistory;
+    const existing = history.get(parentSessionId);
+    if (existing?.pending) return existing.pending;
+    if (existing?.state === "done" || existing?.cursor === null || this.disposed) {
+      return Promise.resolve();
+    }
+    const page: ParentChildrenPage = {
+      cursor: existing?.cursor,
+      state: "loading",
+    };
+    history.set(parentSessionId, page);
+    this.notifier.markDirty();
+    const batchLimit = Math.max(1, Math.floor(limit));
+    page.pending = (async () => {
+      try {
+        for (let attempt = 0; attempt < MAX_CHILDREN_SKIP_PAGES; attempt++) {
+          if (this.disposed || history !== this.parentChildrenHistory) return;
+          const result = await this.remote.session.list({
+            parentSessionId,
+            includeArchived: this.includeArchived,
+            limit: batchLimit,
+            ...(page.cursor !== undefined && page.cursor !== null ? { cursor: page.cursor } : {}),
+          });
+          if (this.disposed || history !== this.parentChildrenHistory) return;
+          if (!result.ok) {
+            page.state = "retry";
+            return;
+          }
+          const knownIds = new Set(this.summaries.map((summary) => summary.sessionId));
+          let addedCount = 0;
+          for (const summary of result.value.items) {
+            if (!knownIds.has(summary.sessionId)) addedCount += 1;
+            this.handleSessionAdded(summary, true);
+          }
+          const nextCursor = result.value.nextCursor ?? null;
+          page.cursor = nextCursor;
+          if (nextCursor === null) {
+            page.state = "done";
+            return;
+          }
+          if (addedCount > 0) {
+            page.state = "idle";
+            return;
+          }
+        }
+        page.state = "idle";
+      } catch (error: unknown) {
+        if (this.disposed || history !== this.parentChildrenHistory) return;
+        if (isRemoteFailure(error)) {
+          page.state = "retry";
+          return;
+        }
+        page.state = "retry";
+      }
+    })().finally(() => {
+      delete page.pending;
+      if (history === this.parentChildrenHistory) this.notifier.markDirty();
+    });
+    return page.pending;
+  }
+
+  /** Search a Workspace independently of the recent Sessions and other Workspaces. */
+  loadMore(workspaceId?: WorkspaceId): Promise<void> {
+    if (workspaceId === undefined)
+      return this.nextCursor ? this.refreshList(this.nextCursor) : Promise.resolve();
+    const history = this.workspaceHistory;
+    const existing = history.get(workspaceId);
+    if (existing?.pending) return existing.pending;
+    const cursor = existing ? existing.cursor : this.workspaceStartCursor;
+    if (!cursor || this.disposed) return Promise.resolve();
+    const page: WorkspaceHistoryPage = { cursor, state: "loading" };
+    history.set(workspaceId, page);
+    this.notifier.markDirty();
+    page.pending = (async () => {
+      if (history === this.workspaceHistory) await this.refreshList(cursor, workspaceId);
+    })().finally(() => {
+      delete page.pending;
+      if (history === this.workspaceHistory) this.notifier.markDirty();
+    });
+    return page.pending;
   }
 
   /** Refresh the head or an explicit page, single-flight within this browser and scope. */
-  refreshList(cursor?: string): Promise<void> {
+  refreshList(cursor?: string, workspaceId?: WorkspaceId): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    if (this.listInflight !== null) return this.listInflight;
+    if (this.listInflight !== null) {
+      if (workspaceId === this.activeWorkspacePage && cursor === this.activeListCursor)
+        return this.listInflight;
+      const history = this.workspaceHistory;
+      return this.listInflight
+        .catch(() => undefined)
+        .then(() => {
+          if (history === this.workspaceHistory) return this.refreshList(cursor, workspaceId);
+        });
+    }
     const includeArchived = this.includeArchived;
-    this.listState = "loading";
-    this.listError = null;
-    this.listRequestIsMore = cursor !== undefined;
+    this.activeWorkspacePage = workspaceId;
+    this.activeListCursor = cursor;
+    const workspacePage =
+      workspaceId === undefined ? undefined : this.workspaceHistory.get(workspaceId);
+    if (!workspacePage) {
+      this.listState = "loading";
+      this.listError = null;
+      this.listRequestIsMore = cursor !== undefined;
+    }
+    const reportError = (error: RemoteFailure): void => {
+      if (workspacePage) workspacePage.state = "retry";
+      else {
+        this.listState = "error";
+        this.listError = error;
+      }
+    };
     const established = this.summaries;
     const mutations: SessionListMutation[] = [];
     this.listMutations = mutations;
@@ -476,15 +661,28 @@ export class SessionManager {
       try {
         const result = await this.remote.session.list({
           includeArchived,
-          ...(cursor ? { cursor } : {}),
+          ...(cursor ? { cursor, ...(workspaceId ? { workspaceId } : {}) } : {}),
         });
         if (this.listMutations !== mutations) return;
         if (result.ok) {
           const archived = new Set(result.value.archivedSessionIds);
           const received = new Set(result.value.items.map((summary) => summary.sessionId));
-          const partial = result.value.nextCursor !== undefined;
-          if (cursor !== undefined || this.nextCursor === undefined)
-            this.nextCursor = result.value.nextCursor ?? null;
+          const partial = workspacePage !== undefined || result.value.nextCursor !== undefined;
+          const nextCursor = result.value.nextCursor ?? null;
+          if (workspacePage) {
+            const knownIds = new Set(this.summaries.map((summary) => summary.sessionId));
+            const added = result.value.items.filter(
+              (summary) => !summary.blank && !knownIds.has(summary.sessionId),
+            );
+            for (const summary of added) this.workspaceOnlyIds.add(summary.sessionId);
+            workspacePage.cursor = nextCursor;
+            workspacePage.state = nextCursor ? (added.length > 0 ? "search" : "continue") : "done";
+          } else {
+            for (const id of received) this.workspaceOnlyIds.delete(id);
+            if (cursor !== undefined || this.nextCursor === undefined) this.nextCursor = nextCursor;
+            if (cursor === undefined && this.workspaceStartCursor == null)
+              this.workspaceStartCursor = nextCursor;
+          }
           // Partial pages cannot remove already-loaded identities, including hidden archives.
           const rows = [
             ...result.value.items,
@@ -513,11 +711,16 @@ export class SessionManager {
           for (const id of this.summaryOnlyIds) {
             if (received.has(id) || !knownIds.has(id)) this.summaryOnlyIds.delete(id);
           }
+          for (const id of this.workspaceOnlyIds) {
+            if (!knownIds.has(id)) this.workspaceOnlyIds.delete(id);
+          }
           // A full list can remove identities without a removal frame.
           const retained = this.retainedIds(summaries);
           for (const sessionId of this.engagedSessions) this.pruneEngagement(sessionId, retained);
-          this.listState = "idle";
-          this.listPhase = "ready";
+          if (!workspacePage) {
+            this.listState = "idle";
+            this.listPhase = "ready";
+          }
           this.updateParentAvailability();
           // Resident Sessions and list rows share one display blank, reconciled with the metadata projection.
           for (const s of this.summaries) {
@@ -533,19 +736,22 @@ export class SessionManager {
           for (const s of result.value.items) {
             if (s.projections !== undefined) this.applyListBlock(s.sessionId, s.projections);
           }
-          if (cursor === undefined && this.listMutations === mutations)
+          if (cursor === undefined && this.listMutations === mutations) {
             this.headRefreshRevision += 1;
-        } else {
-          this.listState = "error";
-          this.listError = result.error;
-        }
+            for (const [id, page] of this.parentChildrenHistory) {
+              if (!page.pending) this.parentChildrenHistory.delete(id);
+            }
+          }
+        } else reportError(result.error);
       } catch (error) {
-        if (!isRemoteFailure(error)) throw error;
         if (this.listMutations !== mutations) return;
-        this.listState = "error";
-        this.listError = error;
+        if (workspacePage) workspacePage.state = "retry";
+        else if (isRemoteFailure(error)) reportError(error);
+        else throw error;
       } finally {
         if (this.listMutations === mutations) {
+          this.activeWorkspacePage = undefined;
+          this.activeListCursor = undefined;
           this.listMutations = null;
           this.listInflight = null;
           this.notifier.markDirty();
@@ -584,6 +790,8 @@ export class SessionManager {
    * wait for the next refresh). A created session is blank by definition
    * (entity birth precedes the first message).
    * @param opts - target workspace or working directory, plus an optional caller-owned id.
+   *   `matchProjectDefault` rejects adopting a blank draft whose Harness no longer matches
+   *   the project's current default.
    * @returns the create result.
    */
   async create(
@@ -591,9 +799,15 @@ export class SessionManager {
       workspaceId?: WorkspaceId;
       cwd?: string;
       sessionId?: SessionId;
+      matchProjectDefault?: boolean;
+      roleSlug?: string;
     } = {},
   ): Promise<RemoteResult<{ sessionId: SessionId }>> {
-    const shared = opts.sessionId === undefined ? {} : { sessionId: opts.sessionId };
+    const shared = {
+      ...(opts.sessionId === undefined ? {} : { sessionId: opts.sessionId }),
+      ...(opts.matchProjectDefault ? { matchProjectDefault: true } : {}),
+      ...(opts.roleSlug === undefined ? {} : { roleSlug: opts.roleSlug }),
+    };
     const payload =
       opts.workspaceId !== undefined
         ? { workspaceId: opts.workspaceId, ...shared }
@@ -688,11 +902,15 @@ export class SessionManager {
   async rename(sessionId: SessionId, title: string): Promise<RemoteResult<SessionRenameValue>> {
     const result = await this.remote.session.rename({ sessionId, title });
     if (result.ok) {
-      this.projectionStore(sessionId).apply(
-        "title",
-        result.value.title,
-        SessionSeq(result.value.seq),
-      );
+      if (
+        this.projectionStore(sessionId).apply(
+          "title",
+          result.value.title,
+          SessionSeq(result.value.seq),
+        )
+      ) {
+        this.notifier.markDirty();
+      }
     }
     return result;
   }
@@ -701,17 +919,25 @@ export class SessionManager {
    * Merge a Host summary, replacing live state and filling missing metadata.
    * Local create/fork placeholders only fill metadata on an existing row.
    */
-  private mergeSummary(summary: SessionSummary): void {
-    this.recordMutation({ kind: "upsert", summary });
+  private mergeSummary(summary: SessionSummary): boolean {
+    const updated = this.recordMutation({ kind: "upsert", summary }, "frame");
     this.updateParentAvailability();
+    return updated;
   }
 
   /** Apply immediately and retain for replay when a list response is in flight. */
-  private recordMutation(mutation: SessionListMutation): void {
-    if (this.disposed) return;
+  private recordMutation(
+    mutation: SessionListMutation,
+    delivery: "microtask" | "frame" = "microtask",
+  ): boolean {
+    if (this.disposed) return false;
     this.listMutations?.push(mutation);
-    this.summaries = applyMutation(this.summaries, mutation);
-    this.notifier.markDirty();
+    const next = applyMutation(this.summaries, mutation);
+    if (next === this.summaries) return false;
+    this.summaries = next;
+    if (delivery === "frame") this.notifier.markFrameDirty();
+    else this.notifier.markDirty();
+    return true;
   }
 
   // ---- Subscription API (for useSessionList) ----
@@ -754,8 +980,14 @@ export class SessionManager {
       this.replaceControlBaseline(frame.value);
       return;
     }
-    this.projectionStore(frame.sessionId).applyLive(frame.key, frame.value, SessionSeq(frame.seq));
-    this.notifier.markDirty();
+    const changed = this.projectionStore(frame.sessionId).applyLive(
+      frame.key,
+      frame.value,
+      SessionSeq(frame.seq),
+    );
+    if (changed && !LIST_IGNORED_PROJECTION_KEYS.has(frame.key)) {
+      this.notifier.markFrameDirty();
+    }
   }
 
   private replaceControlBaseline(baseline: SessionControlBaseline): void {
@@ -764,7 +996,7 @@ export class SessionManager {
       const asOfSeq = sessionSeqCursor(block.asOfSeq);
       store.seed({ ...block, asOfSeq }, undefined, WEB_FOLLOW_PROJECTION_KEYS);
     }
-    this.notifier.markDirty();
+    this.notifier.markFrameDirty();
   }
 
   /**
@@ -773,8 +1005,11 @@ export class SessionManager {
    * @param catalogEntry - false for the direct metadata lookup path, not catalog discovery.
    */
   handleSessionAdded(summary: SessionSummary, catalogEntry = true): void {
-    if (catalogEntry) this.summaryOnlyIds.delete(summary.sessionId);
-    this.mergeSummary(summary);
+    const clearedSummaryOnly = catalogEntry && this.summaryOnlyIds.delete(summary.sessionId);
+    const clearedWorkspaceOnly = catalogEntry && this.workspaceOnlyIds.delete(summary.sessionId);
+    const updatedSummary = this.mergeSummary(summary);
+    if ((clearedSummaryOnly || clearedWorkspaceOnly) && !updatedSummary)
+      this.notifier.markFrameDirty();
     if (!this.disposed && summary.running) this.engagedSessions.add(summary.sessionId);
     const session = this.sessions.get(summary.sessionId);
     session?.handleRestored();
@@ -812,30 +1047,47 @@ export class SessionManager {
    * @param sessionId - removed Session identity.
    */
   handleSessionRemoved(sessionId: SessionId): void {
-    this.summaryOnlyIds.delete(sessionId);
+    const clearedSummaryOnly = this.summaryOnlyIds.delete(sessionId);
+    const clearedWorkspaceOnly = this.workspaceOnlyIds.delete(sessionId);
     const durableSubagent =
       this.subagentAddress(sessionId) !== undefined ||
       this.summaries.some(
         (summary) => summary.sessionId === sessionId && summary.origin === "subagent",
       );
-    this.recordMutation(
+    const updatedSummary = this.recordMutation(
       durableSubagent
         ? { kind: "status", sessionId, running: false, agentAvailable: false }
         : { kind: "remove", sessionId },
+      "frame",
     );
-    if (durableSubagent) this.sessions.get(sessionId)?.handleRunning(false);
-    else {
+    let subagentStopped = false;
+    if (durableSubagent) {
+      const session = this.sessions.get(sessionId);
+      subagentStopped = session?.getSnapshot().running === true;
+      session?.handleRunning(false);
+    } else {
       this.recentViews.delete(sessionId);
       this.sessions.get(sessionId)?.handleRemoved();
     }
     const catalog = this.projectionStores.get(sessionId)?.values().subagentCatalog;
-    if (!durableSubagent && (catalog === undefined || catalog.length === 0)) {
-      this.projectionStores.delete(sessionId);
-    }
+    const deletedProjectionStore =
+      !durableSubagent && (catalog === undefined || catalog.length === 0)
+        ? this.projectionStores.delete(sessionId)
+        : false;
     this.pruneEngagement(sessionId, this.retainedIds(this.summaries));
     this.projectionInflight.get(sessionId)?.controller.abort();
     this.projectionInflight.delete(sessionId);
-    this.projectionLoads.delete(sessionId);
+    const deletedProjectionLoad = this.projectionLoads.delete(sessionId);
+    if (
+      !updatedSummary &&
+      (clearedSummaryOnly ||
+        clearedWorkspaceOnly ||
+        deletedProjectionStore ||
+        deletedProjectionLoad ||
+        subagentStopped)
+    ) {
+      this.notifier.markFrameDirty();
+    }
     for (const [childId, address] of this.addresses) {
       if (address.parentSessionId === sessionId) {
         this.sessions.get(childId)?.handleSubagentParentAvailable(false);
@@ -850,9 +1102,17 @@ export class SessionManager {
    */
   handleSessionStatus(sessionId: SessionId, running: boolean): void {
     if (!this.disposed && running) this.engagedSessions.add(sessionId);
-    this.recordMutation({ kind: "status", sessionId, running, agentAvailable: true });
+    const updatedSummary = this.recordMutation(
+      { kind: "status", sessionId, running, agentAvailable: true },
+      "frame",
+    );
     this.updateParentAvailability();
-    this.sessions.get(sessionId)?.handleRunning(running);
+    const session = this.sessions.get(sessionId);
+    const previousRunning = session?.getSnapshot().running;
+    session?.handleRunning(running);
+    if (!updatedSummary && session !== undefined && previousRunning !== running) {
+      this.notifier.markFrameDirty();
+    }
   }
 
   /**
@@ -861,7 +1121,7 @@ export class SessionManager {
    * @param updatedAt - durable message timestamp.
    */
   handleSessionActivity(sessionId: SessionId, updatedAt: number): void {
-    this.recordMutation({ kind: "activity", sessionId, updatedAt });
+    this.recordMutation({ kind: "activity", sessionId, updatedAt }, "frame");
   }
 
   /**
@@ -883,10 +1143,8 @@ export class SessionManager {
     for (const session of this.sessions.values()) {
       if (session.getSnapshot().openState === "error") void session.resync();
     }
-    for (const store of this.projectionStores.values()) store.clear();
-    this.listMutations = null;
-    this.listInflight = null;
-    this.nextCursor = undefined;
+    for (const store of this.projectionStores.values()) store.clear(RECONNECT_DISPLAY_KEYS);
+    this.resetListQueries();
     void this.refreshList();
     const parents = new Set(this.projectionLoads.keys());
     for (const id of this.sessions.keys()) {
@@ -923,6 +1181,7 @@ export class SessionManager {
         prev !== undefined &&
         prev.updatedAt === entry.updatedAt &&
         prev.running === entry.running &&
+        prev.agentAvailable === entry.agentAvailable &&
         prev.blank === entry.blank &&
         prev.parentSessionId === entry.parentSessionId &&
         prev.cwd === entry.cwd &&
@@ -942,26 +1201,51 @@ export class SessionManager {
     const sameOrder =
       items.length === this.itemsCache.length && items.every((e, i) => e === this.itemsCache[i]);
     if (!sameOrder) this.itemsCache = items;
+    let projectionsChanged = this.projectionSnapshotCache.size !== this.projectionStores.size;
+    for (const [sessionId, store] of this.projectionStores) {
+      const values = store.values();
+      const load = this.projectionLoads.get(sessionId);
+      const state = load?.state ?? "idle";
+      const error = load?.error ?? null;
+      const prev = this.projectionSnapshotCache.get(sessionId);
+      if (
+        prev !== undefined &&
+        prev.values === values &&
+        prev.state === state &&
+        prev.error === error
+      ) {
+        continue;
+      }
+      this.projectionSnapshotCache.set(sessionId, { values, state, error });
+      projectionsChanged = true;
+    }
+    if (projectionsChanged) {
+      for (const sessionId of this.projectionSnapshotCache.keys()) {
+        if (!this.projectionStores.has(sessionId)) this.projectionSnapshotCache.delete(sessionId);
+      }
+      this.projectionsBySessionCache = Object.fromEntries(this.projectionSnapshotCache);
+    }
     return {
       items: this.itemsCache,
       hasMore: !!this.nextCursor,
+      canSearchWorkspaceHistory: !!this.workspaceStartCursor,
+      workspaceHistory: Object.fromEntries(
+        [...this.workspaceHistory].map(([id, page]) => [id, page.pending ? "loading" : page.state]),
+      ),
+      parentChildrenHistory: Object.fromEntries(
+        [...this.parentChildrenHistory].map(([id, page]) => [
+          id,
+          page.pending ? "loading" : page.state,
+        ]),
+      ),
+      workspaceOnlyIds: [...this.workspaceOnlyIds],
       headRefreshRevision: this.headRefreshRevision,
       summaryOnlyIds: [...this.summaryOnlyIds],
       state: this.listState,
       phase: this.listPhase,
       error: this.listError,
       errorPage: this.listError ? (this.listRequestIsMore ? "more" : "head") : null,
-      projectionsBySession: Object.fromEntries(
-        [...this.projectionStores].map(([sessionId, store]) => [
-          sessionId,
-          {
-            values: store.values(),
-            state: "idle",
-            error: null,
-            ...this.projectionLoads.get(sessionId),
-          },
-        ]),
-      ),
+      projectionsBySession: this.projectionsBySessionCache,
     };
   }
 }
@@ -974,10 +1258,11 @@ function applyMutation(
   switch (mutation.kind) {
     case "upsert":
     case "placeholder": {
-      const existing = summaries.find(
+      const index = summaries.findIndex(
         (summary) => summary.sessionId === mutation.summary.sessionId,
       );
-      if (existing === undefined) return [mutation.summary, ...summaries];
+      if (index === -1) return [mutation.summary, ...summaries];
+      const existing = summaries[index]!;
       const filled: SessionSummary = {
         ...existing,
         // Blank only lowers: a stale true (session-added racing the local
@@ -1007,40 +1292,55 @@ function applyMutation(
         filled.agentAvailable === existing.agentAvailable &&
         filled.running === existing.running
       )
-        return [...summaries];
-      return summaries.map((summary) =>
-        summary.sessionId === mutation.summary.sessionId ? filled : summary,
-      );
+        return summaries as SessionSummary[];
+      const next = [...summaries];
+      next[index] = filled;
+      return next;
     }
-    case "remove":
+    case "remove": {
+      const index = summaries.findIndex((summary) => summary.sessionId === mutation.sessionId);
+      if (index === -1) return summaries as SessionSummary[];
       return summaries.filter((summary) => summary.sessionId !== mutation.sessionId);
-    case "status":
+    }
+    case "status": {
       // Running converts display state; it does not establish durable history.
-      return summaries.map((summary) =>
-        summary.sessionId === mutation.sessionId &&
-        (summary.running !== mutation.running ||
-          summary.agentAvailable !== mutation.agentAvailable ||
-          (mutation.running && summary.blank))
-          ? {
-              ...summary,
-              running: mutation.running,
-              agentAvailable: mutation.agentAvailable,
-              blank: summary.blank && !mutation.running,
-            }
-          : summary,
-      );
-    case "activity":
-      return summaries.map((summary) =>
-        summary.sessionId === mutation.sessionId && mutation.updatedAt > summary.updatedAt
-          ? { ...summary, updatedAt: mutation.updatedAt }
-          : summary,
-      );
-    case "engaged":
-      return summaries.map((summary) =>
-        summary.sessionId === mutation.sessionId && summary.blank
-          ? { ...summary, blank: false }
-          : summary,
-      );
+      const index = summaries.findIndex((summary) => summary.sessionId === mutation.sessionId);
+      if (index === -1) return summaries as SessionSummary[];
+      const existing = summaries[index]!;
+      if (
+        existing.running === mutation.running &&
+        existing.agentAvailable === mutation.agentAvailable &&
+        (!mutation.running || !existing.blank)
+      ) {
+        return summaries as SessionSummary[];
+      }
+      const next = [...summaries];
+      next[index] = {
+        ...existing,
+        running: mutation.running,
+        agentAvailable: mutation.agentAvailable,
+        blank: existing.blank && !mutation.running,
+      };
+      return next;
+    }
+    case "activity": {
+      const index = summaries.findIndex((summary) => summary.sessionId === mutation.sessionId);
+      if (index === -1) return summaries as SessionSummary[];
+      const existing = summaries[index]!;
+      if (!(mutation.updatedAt > existing.updatedAt)) return summaries as SessionSummary[];
+      const next = [...summaries];
+      next[index] = { ...existing, updatedAt: mutation.updatedAt };
+      return next;
+    }
+    case "engaged": {
+      const index = summaries.findIndex((summary) => summary.sessionId === mutation.sessionId);
+      if (index === -1) return summaries as SessionSummary[];
+      const existing = summaries[index]!;
+      if (!existing.blank) return summaries as SessionSummary[];
+      const next = [...summaries];
+      next[index] = { ...existing, blank: false };
+      return next;
+    }
   }
 }
 

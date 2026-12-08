@@ -3,6 +3,7 @@
  * into a Web settings section and backed by the Web client channel instead of
  * the console server.
  */
+import type { ReleaseAnnouncement } from "@codexhost/shared-contracts";
 import { createConsoleConnectionDiagnostics } from "./console/connection-diagnostics.js";
 import consoleComponentsCss from "./console/components.css";
 import usageCss from "./console/usage/usage.css";
@@ -13,15 +14,25 @@ import { installIdleReleasePreferenceSync } from "./renderer-idle-release-prefer
 import { createRendererModelClient, type RendererModelClient } from "./renderer-model-client.js";
 import coloredBrandCss from "./renderer-brand-mark.css";
 import accountsCss from "./settings/accounts.css";
+import delegationCss from "./settings/delegation.css";
 import { RendererSettingsPageScope, type RendererSettingsPageDefinition } from "./settings/core.js";
 import { mountIdleReleaseControls } from "./settings/idle-release-controls.js";
+import { preferenceId } from "./settings/preference-ui.js";
 import {
   resolveRendererSettingsLocale,
   rendererSettingsMessages,
   type RendererSettingsMessages,
 } from "./settings/localization.js";
 import { createDefaultRendererSettingsPages } from "./settings/pages.js";
-import type { RendererConnectionDiagnostics } from "./settings/connections-page.js";
+import {
+  openReleaseAnnouncementDialog,
+  type ReleaseAnnouncementDialogHandle,
+} from "./settings/release-announcement-dialog.js";
+import {
+  requestConnectionsPageFocus,
+  type RendererConnectionDiagnostics,
+} from "./settings/connections-page.js";
+import type { CliInstallationCache } from "./settings/cli-installation-cache.js";
 import settingsCss from "./settings/shell.css";
 import tailwindCss from "./settings/tailwind.css";
 import { webRequestManager } from "./web-request-manager.js";
@@ -33,12 +44,22 @@ const WEB_LAYOUT_CSS = `.settings-page { background: transparent; overflow: visi
 interface WebSettingsMountOptions {
   locale: string;
   colorScheme: "light" | "dark";
+  subscribeInspectionChanged?: (listener: (harnessId?: string) => void) => () => void;
+  installationCache?: CliInstallationCache;
 }
 
 let sharedConnectionDiagnostics: RendererConnectionDiagnostics | null = null;
+let sharedInstallationCache: CliInstallationCache | undefined;
 
-function getWebConnectionDiagnostics(client: RendererModelClient): RendererConnectionDiagnostics {
-  sharedConnectionDiagnostics ??= createConsoleConnectionDiagnostics(client);
+function getWebConnectionDiagnostics(
+  client: RendererModelClient,
+  subscribeInspectionChanged: WebSettingsMountOptions["subscribeInspectionChanged"],
+): RendererConnectionDiagnostics {
+  sharedConnectionDiagnostics ??= createConsoleConnectionDiagnostics(
+    client,
+    subscribeInspectionChanged,
+    () => sharedInstallationCache,
+  );
   return sharedConnectionDiagnostics;
 }
 
@@ -49,11 +70,28 @@ function resourcesPage(
 ): RendererSettingsPageDefinition {
   return {
     id: "resources",
-    label: messages.idleReleaseSection,
-    icon: "settings",
+    label: messages.resourcesTitle,
+    icon: "sliders",
     mount(context) {
+      const document = context.content.ownerDocument;
+      const header = document.createElement("header");
+      header.className = "settings-resources-header";
+      const headerCopy = document.createElement("div");
+      const heading = document.createElement("h1");
+      heading.id = preferenceId("resources-heading");
+      heading.className = "settings-section-label";
+      heading.textContent = messages.resourcesTitle;
+      const description = document.createElement("p");
+      description.className = "settings-page-description";
+      description.textContent = messages.resourcesDescription;
+      headerCopy.append(heading, description);
+      header.append(headerCopy);
+      context.content.append(header);
+
       const idleRelease = installIdleReleasePreferenceSync(window);
-      const disposeControls = mountIdleReleaseControls(context, messages, () => client);
+      const disposeControls = mountIdleReleaseControls(context, messages, () => client, {
+        headingTarget: { header, headingId: heading.id },
+      });
       const preferences = installRendererHarnessPreferenceSync(window);
       preferences.connect("local", client);
       idleRelease.connect(client);
@@ -66,7 +104,28 @@ function resourcesPage(
   };
 }
 
+let cachedSettingsSheet: CSSStyleSheet | undefined;
+function getWebSettingsStyleSheet(): CSSStyleSheet {
+  if (!cachedSettingsSheet) {
+    cachedSettingsSheet = new CSSStyleSheet();
+    cachedSettingsSheet.replaceSync(
+      `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${delegationCss}\n${consoleComponentsCss}\n${usageCss}\n${coloredBrandCss}\n${WEB_LAYOUT_CSS}`,
+    );
+  }
+  return cachedSettingsSheet;
+}
+
 function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptions): () => void {
+  if (options.installationCache) {
+    sharedInstallationCache = options.installationCache;
+  }
+  if (pageId === "connections") {
+    const win = window as unknown as { __codexhostPendingConnectionsFocus?: string };
+    if (typeof win.__codexhostPendingConnectionsFocus === "string") {
+      requestConnectionsPageFocus(win.__codexhostPendingConnectionsFocus);
+      delete win.__codexhostPendingConnectionsFocus;
+    }
+  }
   const messages = rendererSettingsMessages(resolveRendererSettingsLocale([options.locale]));
   const manager = webRequestManager();
   const modelClient = createRendererModelClient([manager]);
@@ -77,21 +136,50 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
     { migrateLegacy: false },
   );
   const updateClient = {
+    ...(modelClient.getGitHubStarStatus && {
+      getGitHubStarStatus: modelClient.getGitHubStarStatus,
+    }),
+    ...(modelClient.starGitHubRepository && {
+      starGitHubRepository: modelClient.starGitHubRepository,
+    }),
     checkUpdate: () => modelClient.checkUpdate(),
     startUpdate: () => modelClient.startUpdate(),
     readUpdateStatus: () => modelClient.readUpdateStatus(),
+    getMacOsSigningStatus: () => modelClient.getMacOsSigningStatus?.() ?? Promise.resolve(null),
+    setupMacOsSigning: () => {
+      if (!modelClient.setupMacOsSigning) {
+        return Promise.reject(new Error("macOS local signing is unavailable"));
+      }
+      return modelClient.setupMacOsSigning();
+    },
+    removeMacOsSigning: () => {
+      if (!modelClient.removeMacOsSigning) {
+        return Promise.reject(new Error("macOS local signing is unavailable"));
+      }
+      return modelClient.removeMacOsSigning();
+    },
+    getReleaseAnnouncement: (params?: { manual?: boolean }) =>
+      modelClient.getReleaseAnnouncement?.(params) ?? Promise.resolve(null),
   };
   const page = [
     ...createDefaultRendererSettingsPages(
       messages,
       () => updateClient,
-      () => getWebConnectionDiagnostics(modelClient),
+      () => getWebConnectionDiagnostics(modelClient, options.subscribeInspectionChanged),
       () => modelClient,
       () => null,
       null,
       () => null,
       () => null,
       (method, params) => manager.sendRequest(method, params),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => modelClient,
+      undefined,
+      () => modelClient,
     ),
     resourcesPage(messages, modelClient),
   ].find((candidate) => candidate.id === pageId);
@@ -99,11 +187,7 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
 
   host.style.colorScheme = options.colorScheme;
   const shadow = host.shadowRoot ?? host.attachShadow({ mode: "open" });
-  const sheet = new CSSStyleSheet();
-  sheet.replaceSync(
-    `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${consoleComponentsCss}\n${usageCss}\n${coloredBrandCss}\n${WEB_LAYOUT_CSS}`,
-  );
-  shadow.adoptedStyleSheets = [sheet];
+  shadow.adoptedStyleSheets = [getWebSettingsStyleSheet()];
   const content = document.createElement("div");
   content.className = "settings-page__content";
   const root = document.createElement("div");
@@ -134,6 +218,49 @@ function mount(pageId: string, host: HTMLElement, options: WebSettingsMountOptio
   };
 }
 
+interface WebReleaseAnnouncementOptions {
+  locale: string;
+  colorScheme: "light" | "dark";
+  onClose?: () => void;
+}
+
+interface WebReleaseAnnouncementControl {
+  setColorScheme(colorScheme: "light" | "dark"): void;
+  dispose(): void;
+}
+
+function openReleaseAnnouncement(
+  announcement: ReleaseAnnouncement,
+  options: WebReleaseAnnouncementOptions,
+): WebReleaseAnnouncementControl | null {
+  const handle: ReleaseAnnouncementDialogHandle | null = openReleaseAnnouncementDialog({
+    announcement,
+    locale: resolveRendererSettingsLocale([options.locale]),
+    ownerDocument: document,
+    colorScheme: options.colorScheme,
+    ...(options.onClose ? { onClose: options.onClose } : {}),
+  });
+  if (!handle) return null;
+  return {
+    setColorScheme(colorScheme) {
+      handle.setColorScheme(colorScheme);
+    },
+    dispose() {
+      handle.dispose();
+    },
+  };
+}
+
 (
-  window as unknown as { __codexhostWebSettingsV1?: { mount: typeof mount } }
-).__codexhostWebSettingsV1 = { mount };
+  window as unknown as {
+    __codexhostWebSettingsV1?: {
+      mount: typeof mount;
+      openReleaseAnnouncement: typeof openReleaseAnnouncement;
+      focusConnectionsAgent: typeof requestConnectionsPageFocus;
+    };
+  }
+).__codexhostWebSettingsV1 = {
+  mount,
+  openReleaseAnnouncement,
+  focusConnectionsAgent: requestConnectionsPageFocus,
+};

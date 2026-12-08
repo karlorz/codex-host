@@ -1,12 +1,16 @@
-import type { ChildProcess } from "node:child_process";
+import { spawnSync, type ChildProcess } from "node:child_process";
+import type * as childProcess from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import { EventEmitter } from "node:events";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 
 import { describe, expect, it, vi } from "vitest";
 import WebSocket, { WebSocketServer } from "ws";
 
+import { killDeepSeekProcessTree } from "../../src/executable.js";
 import {
   ModernRemoteConnection,
   type ModernRemoteConnectionDependencies,
@@ -19,6 +23,16 @@ import {
   parseSessionCookie,
   redactModernCredential,
 } from "../../src/modern/wire.js";
+
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof childProcess>()),
+  spawnSync: vi.fn(),
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...original, rm: vi.fn(original.rm) };
+});
 
 const TOKEN = "A".repeat(43);
 const AUTHORITY = "127.0.0.1:4567";
@@ -253,6 +267,66 @@ function harness(
 }
 
 describe("DeepSeek Harness Modern Web Remote connection", () => {
+  it("clears incomplete environments after failed revocation and rejects failed cleanup", async () => {
+    const environment = {
+      CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:1234",
+      CODEXHOST_RUNTIME_TOKEN: "cht_old-thread.synthetic",
+      CODEXHOST_THREAD_ID: "old-thread",
+      CODEXHOST_CLI_PATH: "/fixture/cli",
+    };
+    type Binding = {
+      sessionId: string;
+      environment: Record<string, string> | null;
+    };
+    const updates: Binding[] = [];
+    let rejectRevocation = false;
+    const fetch = vi.fn<ModernRemoteConnectionDependencies["fetch"]>((_url, init) => {
+      if (init.method === "GET") {
+        return Promise.resolve(authResponse());
+      }
+      const request = JSON.parse(String(init.body)) as {
+        rpcId: string;
+        payload: { args: Binding };
+      };
+      updates.push(request.payload.args);
+      if (request.payload.args.environment === null && rejectRevocation) {
+        return Promise.resolve(jsonResponse({ error: "unavailable" }, 503));
+      }
+      return Promise.resolve(
+        jsonResponse({
+          type: "server-response",
+          rpcId: request.rpcId,
+          result: { ok: true },
+        }),
+      );
+    });
+    const { connection } = harness(fetch, {
+      connectionOptions: { delegationBridge: true, environment },
+    });
+    const sessionId = "reused-session";
+    try {
+      await connection.setSessionEnvironment(sessionId, environment);
+      expect(updates).toEqual([{ sessionId, environment }]);
+
+      rejectRevocation = true;
+      await expect(connection.setSessionEnvironment(sessionId)).rejects.toMatchObject({
+        code: "unavailable",
+      });
+      await expect(
+        connection.setSessionEnvironment(sessionId, { CODEXHOST_THREAD_ID: "new-thread" }),
+      ).rejects.toMatchObject({ code: "unavailable" });
+
+      rejectRevocation = false;
+      for (const incomplete of [{}, { CODEXHOST_THREAD_ID: "new-thread" }]) {
+        updates.length = 0;
+        await connection.setSessionEnvironment(sessionId, incomplete);
+        expect(updates).toEqual([{ sessionId, environment: null }]);
+      }
+    } finally {
+      await connection.close();
+    }
+  });
+
   it("flushes a Session through authenticated HEAD without reading or downloading its archive", async () => {
     const cancelled = vi.fn();
     const response = new Response(new ReadableStream({ cancel: cancelled }), {
@@ -1029,6 +1103,31 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
     expect(setup.killProcessTree).toHaveBeenCalledOnce();
   });
 
+  it("does not start a process when closed during delegation bridge preparation", async () => {
+    const setup = harness(vi.fn(), {
+      child: fakeChild({ exitOnTerm: false }),
+      closeTimeoutMs: 1,
+      killProcessTree: () => {
+        throw new Error("Tree termination failed");
+      },
+      connectionOptions: {
+        delegationBridge: true,
+        environment: {
+          CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:1234",
+          CODEXHOST_RUNTIME_TOKEN: "cht_thread.synthetic",
+        },
+      },
+    });
+
+    const connecting = setup.connection.connect();
+    const closing = setup.connection.close();
+    const [connected, closed] = await Promise.allSettled([connecting, closing]);
+
+    expect(setup.spawn).not.toHaveBeenCalled();
+    expect(connected).toMatchObject({ status: "rejected", reason: { code: "cancelled" } });
+    expect(closed).toMatchObject({ status: "fulfilled" });
+  });
+
   it("rejects close when the managed process survives tree termination", async () => {
     const child = fakeChild({ exitOnTerm: false });
     const { connection, killProcessTree } = harness(
@@ -1042,7 +1141,36 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
 
     await connection.connect();
     await expect(connection.close()).rejects.toMatchObject({ code: "unavailable" });
+    expect(connection.processStopped).toBe(false);
     expect(killProcessTree).toHaveBeenCalledOnce();
+  });
+
+  it("confirms process stop even when delegation file cleanup fails", async () => {
+    const { connection, spawn } = harness(
+      vi.fn(() => Promise.resolve(authResponse())),
+      {
+        connectionOptions: {
+          delegationBridge: true,
+          environment: {
+            CODEXHOST_RUNTIME_ENDPOINT: "http://127.0.0.1:1234",
+            CODEXHOST_RUNTIME_TOKEN: "test-runtime",
+          },
+        },
+      },
+    );
+    await connection.connect();
+    const args = spawn.mock.calls[0]![1];
+    expect(args).toContain("--patch");
+    const patchPath = args[args.indexOf("--patch") + 1]!;
+    const cleanupError = new Error("Temporary directory removal failed");
+    vi.mocked(rm).mockRejectedValueOnce(cleanupError);
+    try {
+      await expect(connection.close()).rejects.toBe(cleanupError);
+      expect(connection.processStopped).toBe(true);
+      await expect(connection.close()).rejects.toBe(cleanupError);
+    } finally {
+      await rm(path.dirname(patchPath), { recursive: true, force: true });
+    }
   });
 
   it("builds the complete Windows shim invocation only after appending Web arguments", async () => {
@@ -1126,6 +1254,34 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
     expect(setup.killProcessTree).toHaveBeenCalledOnce();
   });
 
+  it("rejects Windows managed cleanup when the wrapper exits and taskkill returns 128", async () => {
+    vi.stubEnv("SystemRoot", String.raw`C:\Windows`);
+    vi.mocked(spawnSync).mockReturnValueOnce({ status: 128, signal: null } as ReturnType<
+      typeof spawnSync
+    >);
+    try {
+      const child = fakeChild({ exitOnTerm: false });
+      Object.assign(child, { pid: 1234 });
+      const { connection } = harness(
+        vi.fn(() => Promise.resolve(authResponse())),
+        {
+          child,
+          command: "dsh.cmd",
+          platform: "win32",
+          killProcessTree: killDeepSeekProcessTree,
+        },
+      );
+      await connection.connect();
+
+      Object.assign(child, { exitCode: 1 });
+      child.emit("exit", 1, null);
+
+      await expect(connection.close()).rejects.toMatchObject({ code: "unavailable" });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("validates the exact authority cookie name and attributes", () => {
     expect(parseSessionCookie(authResponse().headers, AUTHORITY)).toBe(COOKIE);
     const wrongLifetime = sessionCookie(AUTHORITY, {
@@ -1152,6 +1308,25 @@ describe("DeepSeek Harness Modern Web Remote connection", () => {
         "invalid session cookie",
       );
     }
+  });
+
+  it("accepts a dsh-purge port-less cookie name only for the same host", () => {
+    const portlessName = `dsh-auth-${createHash("sha256")
+      .update(AUTHORITY.replace(/:[0-9]+$/u, ""))
+      .digest("base64url")}`;
+    const portlessCookie = SET_COOKIE.replace(COOKIE_NAME, portlessName);
+    expect(parseSessionCookie(new Headers({ "set-cookie": portlessCookie }), AUTHORITY)).toBe(
+      portlessCookie.split(";")[0],
+    );
+    const otherHostName = `dsh-auth-${createHash("sha256")
+      .update("127.0.0.2")
+      .digest("base64url")}`;
+    expect(() =>
+      parseSessionCookie(
+        new Headers({ "set-cookie": SET_COOKIE.replace(COOKIE_NAME, otherHostName) }),
+        AUTHORITY,
+      ),
+    ).toThrow("invalid session cookie");
   });
 
   it("validates Modern endpoint segments without inventing a fixed depth", () => {

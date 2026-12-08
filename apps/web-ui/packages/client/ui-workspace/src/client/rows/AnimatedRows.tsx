@@ -1,10 +1,20 @@
 /** React-commit-driven movement and entry/exit fades for the sidebar's keyed rows. */
-import { Component, createRef, type ReactNode } from "react";
+import { Component, createRef, type ReactNode, type RefObject, type UIEventHandler } from "react";
 import css from "./AnimatedRows.module.css";
 import { navigateSidebar, syncSidebarTabStop } from "./sidebar-keyboard.ts";
 
 const ROW_FADE_MS = 100;
 const ROW_GLIDE_MS = 200;
+/** Skip full-list FLIP measurement when the list is large or a batch expansion changes many rows at once. */
+export const MAX_FLIP_ANIMATED_ROWS = 80;
+export const MAX_FLIP_DELTA_ROWS = 24;
+
+export function shouldAnimateFlip(previousCount: number, nextCount: number): boolean {
+  return (
+    Math.max(previousCount, nextCount) <= MAX_FLIP_ANIMATED_ROWS &&
+    Math.abs(nextCount - previousCount) <= MAX_FLIP_DELTA_ROWS
+  );
+}
 
 interface AnimatedRowsProps {
   children: ReactNode;
@@ -15,6 +25,8 @@ interface AnimatedRowsProps {
   ready: boolean;
   /** Changes that replace the view or reveal hidden rows settle immediately. */
   resetKey: string;
+  scrollRef?: RefObject<HTMLDivElement>;
+  onScroll?: UIEventHandler<HTMLDivElement>;
 }
 
 interface RowPosition {
@@ -26,6 +38,11 @@ interface RowPosition {
 interface RowSnapshot {
   positions: Map<string, RowPosition>;
   removed: Map<string, RowPosition>;
+  /** Viewport-space top of the anchor row before the commit, used to cancel scroll drift. */
+  anchorViewportTop: number;
+  anchorKey: string | null;
+  /** False before the first interaction or under prefers-reduced-motion: scroll still compensates, motion does not run. */
+  animate: boolean;
 }
 
 function sameRows(previous: AnimatedRowsProps, next: AnimatedRowsProps): boolean {
@@ -51,10 +68,14 @@ function intersects(row: DOMRect, viewport: DOMRect): boolean {
  */
 export class AnimatedRows extends Component<AnimatedRowsProps> {
   private armed = false;
-  private readonly list = createRef<HTMLDivElement>();
+  private readonly localList = createRef<HTMLDivElement>();
   private readonly overlay = createRef<HTMLDivElement>();
   private readonly movements = new Map<HTMLElement, Animation>();
   private readonly exits = new Map<string, { element: HTMLElement; animation: Animation }>();
+
+  private get list(): RefObject<HTMLDivElement> {
+    return this.props.scrollRef ?? this.localList;
+  }
 
   override componentDidMount(): void {
     syncSidebarTabStop(this.list.current);
@@ -63,20 +84,39 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
   override getSnapshotBeforeUpdate(previous: AnimatedRowsProps): RowSnapshot | null {
     const list = this.list.current;
     if (
-      !this.armed ||
       sameRows(previous, this.props) ||
       previous.resetKey !== this.props.resetKey ||
       !previous.ready ||
       !this.props.ready ||
-      list === null ||
-      typeof list.animate !== "function" ||
-      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      list === null
     )
       return null;
 
+    // Scroll compensation is decoupled from the motion effects: it also runs
+    // before the first interaction, under prefers-reduced-motion, and above the
+    // FLIP size threshold, where a height change above the viewport would
+    // otherwise jump the list because native scroll anchoring is disabled for
+    // the browser's own drift.
+    const animate =
+      this.armed &&
+      typeof list.animate === "function" &&
+      shouldAnimateFlip(previous.rowKeys.length, this.props.rowKeys.length) &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
     const viewport = list.getBoundingClientRect();
-    const positions = this.readPositions();
     const nextKeys = new Set(this.props.rowKeys);
+    if (!animate) {
+      const anchor = this.findViewportAnchor(list, viewport, nextKeys);
+      return {
+        positions: new Map(),
+        removed: new Map(),
+        anchorViewportTop: anchor?.viewportTop ?? 0,
+        anchorKey: anchor?.key ?? null,
+        animate: false,
+      };
+    }
+
+    const positions = this.readPositions();
     const removed = new Map<string, RowPosition>();
     for (const [key, row] of positions) {
       if (nextKeys.has(key) || !intersects(row.rect, viewport)) continue;
@@ -89,7 +129,24 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
       );
       removed.set(key, { ...row, element: clone });
     }
-    return { positions, removed };
+    // Anchor on the first surviving row that intersects the viewport, so a row
+    // clipped at the top edge can still hold its place and the scroll offset
+    // can be restored before the movement animation reads the new positions.
+    // Rows carrying an in-flight glide are skipped: their rect includes the
+    // animation's transform offset, which would tilt the compensation. Without
+    // this, a height change above the viewport (for example the same thread
+    // expanding in another section) slides every row in view, and WebKit's own
+    // scroll anchoring only sometimes corrects it.
+    let anchorKey: string | null = null;
+    let anchorViewportTop = 0;
+    for (const [key, row] of positions) {
+      if (!nextKeys.has(key) || this.movements.has(row.element)) continue;
+      if (!intersects(row.rect, viewport)) continue;
+      anchorKey = key;
+      anchorViewportTop = row.rect.top - viewport.top;
+      break;
+    }
+    return { positions, removed, anchorViewportTop, anchorKey, animate };
   }
 
   override componentDidUpdate(
@@ -111,6 +168,11 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
     this.cancelMovements();
     const list = this.list.current as HTMLDivElement;
     const overlay = this.overlay.current as HTMLDivElement;
+    this.restoreScroll(snapshot, list);
+    // Without motion (first interaction pending or reduced motion) the scroll
+    // compensation above is the whole job: the rows settle where the commit
+    // and the restored offset put them.
+    if (!snapshot.animate) return;
     const viewport = list.getBoundingClientRect();
     const origin = overlay.getBoundingClientRect();
     const positions = this.readPositions();
@@ -173,6 +235,48 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
     this.clear();
   }
 
+  /**
+   * Re-applies the scroll offset the commit displaced, before the movement
+   * animation reads the new positions. The compensation compares the anchor
+   * row's viewport-space tops on both sides of the commit: the browser may
+   * clamp scrollTop while committing (a collapse can shrink the content below
+   * the current offset), and that clamp already moved the anchor back —
+   * compensating from content coordinates would correct the clamp a second
+   * time and slide the anchor row out of view.
+   */
+  private restoreScroll(snapshot: RowSnapshot, list: HTMLDivElement): void {
+    if (snapshot.anchorKey === null) return;
+    const anchor = list.querySelector<HTMLElement>(
+      `[data-row-key="${CSS.escape(snapshot.anchorKey)}"]`,
+    );
+    if (anchor === null) return;
+    const delta =
+      anchor.getBoundingClientRect().top -
+      list.getBoundingClientRect().top -
+      snapshot.anchorViewportTop;
+    if (delta === 0) return;
+    const max = list.scrollHeight - list.clientHeight;
+    list.scrollTop = Math.min(Math.max(list.scrollTop + delta, 0), max);
+  }
+
+  /** Stop at the first surviving row intersecting the viewport instead of measuring every row in a large list. */
+  private findViewportAnchor(
+    list: HTMLDivElement,
+    viewport: DOMRect,
+    nextKeys: ReadonlySet<string>,
+  ): { key: string; viewportTop: number } | null {
+    const rows = list.querySelectorAll<HTMLElement>("[data-row-key]");
+    for (const element of rows) {
+      const key = element.dataset.rowKey;
+      if (key === undefined || !nextKeys.has(key) || this.movements.has(element)) continue;
+      const rect = element.getBoundingClientRect();
+      if (intersects(rect, viewport)) {
+        return { key, viewportTop: rect.top - viewport.top };
+      }
+    }
+    return null;
+  }
+
   private readPositions(): Map<string, RowPosition> {
     const list = this.list.current as HTMLDivElement;
     const rows = list.querySelectorAll<HTMLElement>("[data-row-key]");
@@ -227,6 +331,7 @@ export class AnimatedRows extends Component<AnimatedRowsProps> {
           className={this.props.className}
           role="tree"
           aria-label={this.props.label}
+          onScroll={this.props.onScroll}
           onKeyDown={navigateSidebar}
           onFocusCapture={() => syncSidebarTabStop(this.list.current)}
           onPointerDownCapture={() => {

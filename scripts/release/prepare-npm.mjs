@@ -25,6 +25,7 @@ import {
   stageAndValidateVoiceReleaseArtifacts,
 } from "./voice-release-artifacts.mjs";
 import { linuxGlibcCargoArguments, stripLinuxDebugInfo } from "./linux-glibc.mjs";
+import { MACOS_SHELL_BUNDLE_PATHS, stageMacosShellBundle } from "./macos-shell-bundle.mjs";
 import { hostReleaseTarget, npmReleaseUsage, releaseTargetForHost } from "./targets.mjs";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
@@ -201,8 +202,26 @@ export function npmReleaseBuildCommands(
         "codexhost-shim",
         "--package",
         "codexhost-updater",
+        ...(target.hostPlatform === "win32" ? ["--package", "codexhost-screenshot"] : []),
       ],
     },
+    ...(target.hostPlatform !== "linux"
+      ? [
+          {
+            label: "Desktop shell release build",
+            command: "cargo",
+            args: [
+              "build",
+              "--manifest-path",
+              "apps/desktop-shell/src-tauri/Cargo.toml",
+              "--release",
+              "--locked",
+              "--target",
+              target.rustTarget,
+            ],
+          },
+        ]
+      : []),
   ];
 }
 
@@ -263,7 +282,7 @@ export function npmPackageOs(target) {
 }
 
 export function npmPackageCpu(target) {
-  const architecture = target.packageArchitecture ?? target.installerArchitecture;
+  const architecture = target.installerArchitecture;
   if (architecture === "arm64") return ["arm64"];
   if (architecture === "x64") return ["x64"];
   throw new Error(`unsupported npm package architecture: ${architecture}`);
@@ -276,12 +295,20 @@ export function expectedNpmPackagePaths(target) {
     "README.md",
     `bin/codexhost${target.executableSuffix}`,
     `libexec/codexhost-shim${target.executableSuffix}`,
-    ...(target.hostPlatform === "win32" ? ["libexec/codexhost-node-repl.exe"] : []),
+    ...(target.hostPlatform === "win32"
+      ? ["libexec/codexhost-node-repl.exe", "libexec/codexhost-screenshot.exe"]
+      : []),
+    ...(target.hostPlatform === "darwin"
+      ? MACOS_SHELL_BUNDLE_PATHS
+      : target.hostPlatform !== "linux"
+        ? [`libexec/codexhost-shell${target.executableSuffix}`]
+        : []),
     `libexec/codexhost-updater${target.executableSuffix}`,
     "app/codexhost-distribution.json",
     "app/console-server.mjs",
     "app/console-web.js",
     "app/desktop-controller.mjs",
+    "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
     "app/cpa-live-voice-hook.js",
@@ -543,12 +570,20 @@ const npmCliPath =
   homebrewNpmCliPath(process.execPath) ??
   pathNpmCliPath();
 if (!npmCliPath) fail("could not locate the npm CLI used to update this global installation");
+const resolvedLocale =
+  process.env.LC_ALL ??
+  process.env.LC_MESSAGES ??
+  process.env.LANG ??
+  Intl.DateTimeFormat().resolvedOptions().locale;
 const updateEnvironment = {
   ...process.env,
   CODEXHOST_NPM_NODE_PATH: process.execPath,
   CODEXHOST_NPM_CLI_PATH: path.resolve(npmCliPath),
   CODEXHOST_NPM_LAUNCHER_PATH: fileURLToPath(import.meta.url),
   CODEXHOST_NPM_PACKAGE_ROOT: packageRoot,
+  ...(resolvedLocale && !process.env.CODEXHOST_UI_LOCALE
+    ? { CODEXHOST_UI_LOCALE: resolvedLocale }
+    : {}),
 };
 // A managed SSH installation deliberately exports these variables from the
 // remote login profile so stock Codex can enter the remote Host. When this npm
@@ -576,10 +611,18 @@ let brokerArguments = null;
 let delegationArguments = null;
 let consoleArguments = null;
 if (userArguments.length === 0) {
-  launchArguments = ["launch"];
+  launchArguments = [];
 } else if (userArguments[0] === "launch" || userArguments[0] === "restart") {
   launchArguments = userArguments;
-} else if (userArguments[0] === "inspect" || userArguments[0] === "status" || userArguments[0] === "autostart") {
+} else if (
+  userArguments[0] === "inspect" ||
+  userArguments[0] === "status" ||
+  userArguments[0] === "autostart" ||
+  userArguments[0] === "shortcut" ||
+  userArguments[0] === "macos-signing" ||
+  userArguments[0] === "app" ||
+  userArguments[0] === "launch-prefs"
+) {
   launchArguments = userArguments;
 } else if (userArguments[0] === "web" || userArguments[0] === "stop") {
   launchArguments = [userArguments[0], "--node", process.execPath, "--host-runtime", hostRuntime,
@@ -606,6 +649,7 @@ if (userArguments.length === 0) {
   userArguments[0] === "delegate" ||
   userArguments[0] === "thread" ||
   userArguments[0] === "enroll" ||
+  userArguments[0] === "role" ||
   userArguments[0] === "client" ||
   userArguments[0] === "events"
 ) {
@@ -617,16 +661,20 @@ if (userArguments.length === 0) {
       "usage:",
       "  codexhost",
       "  codexhost --version",
+      "  codexhost app [--onboarding]",
+      "  codexhost launch-prefs get [--json] | set <native-shell|codex-desktop>",
       "  codexhost inspect",
       "  codexhost web [--host address] [--port port] [--public-url url] [--trusted-proxy addresses]",
       "  codexhost stop",
       "  codexhost status",
       "  codexhost autostart on|off|status",
+      "  codexhost shortcut install|remove|status [--json]",
+      "  codexhost macos-signing status|setup|remove [--app <path>] [--json]",
       "  codexhost console",
       "  codexhost update",
       "  codexhost restart",
       "  codexhost launch [launcher options]",
-      "  codexhost remote install|start|stop|status|uninstall",
+      "  codexhost remote install|start|stop|restart|status|uninstall",
       "  codexhost broker install|status|stop|uninstall",
       "  codexhost host ensure|stop [--data directory]",
       "  codexhost host info [--refresh true|false]",
@@ -636,6 +684,7 @@ if (userArguments.length === 0) {
       "  codexhost delegate start ...",
       "  codexhost thread send|cancel|read|wait|watch|watches|list|file ...",
       "  codexhost enroll [--client <id>]|status|revoke ...",
+      "  codexhost role list|check ...",
       "  codexhost client add|list|remove ...",
       "  codexhost events [--after <id>] [--limit <n>] [--follow true|false]",
       "",
@@ -737,7 +786,14 @@ if (consoleArguments !== null) {
   // those plugin factories; Claude Code keeps the legacy unlabelled invocation.
   // Install only registers them: the remote Host starts a broker on demand for an
   // installed Harness and the broker exits when idle.
-  const nativeBrokerHarnessIds = ["claude-code", "codebuddy", "workbuddy", "cursor-cli"];
+  const nativeBrokerHarnessIds = [
+    "claude-code",
+    "antigravity",
+    "codebuddy",
+    "workbuddy",
+    "workbuddy-cn",
+    "cursor-cli",
+  ];
   const runNativeBroker = (command) => {
     let index = 0;
     let firstFailure = 0;
@@ -823,7 +879,11 @@ if (consoleArguments !== null) {
     }
     process.exit(code ?? 1);
   });
-} else if (launchArguments?.[0] === "launch" || launchArguments?.[0] === "restart") {
+} else if (
+  launchArguments.length === 0 ||
+  launchArguments[0] === "launch" ||
+  launchArguments[0] === "restart"
+) {
   // The Launcher prints "ready" once the Desktop, Controller, and Host chain
   // are up, then detaches from the terminal to keep supervising. Windows
   // command hosts may clean up a completed command's process tree, so keep the
@@ -928,6 +988,7 @@ codexhost stop
 codexhost remote install
 codexhost remote start
 codexhost remote stop
+codexhost remote restart
 codexhost remote status
 codexhost remote uninstall
 codexhost broker status
@@ -1067,6 +1128,7 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
         "app/console-server.mjs",
         "app/console-web.js",
         "app/desktop-controller.mjs",
+        "app/desktop-mcp-client.mjs",
         "app/renderer-extension.js",
         "app/cpa-live-voice-hook.js",
         "app/overlay-voice-bootstrap.js",
@@ -1217,6 +1279,12 @@ export async function prepareNpmPackage({
       "npm Desktop tool proxy",
       true,
     );
+    await copyReleaseFile(
+      path.join(rustOutput, "codexhost-screenshot.exe"),
+      path.join(packageRoot, "libexec", "codexhost-screenshot.exe"),
+      "npm Desktop screenshot helper",
+      true,
+    );
   }
   await copyReleaseFile(
     path.join(rustOutput, `codexhost-updater${target.executableSuffix}`),
@@ -1224,6 +1292,32 @@ export async function prepareNpmPackage({
     "npm Updater",
     true,
   );
+  if (target.hostPlatform !== "linux") {
+    const shellOutput = path.join(
+      root,
+      "apps",
+      "desktop-shell",
+      "src-tauri",
+      "target",
+      target.rustTarget,
+      "release",
+    );
+    if (target.hostPlatform === "darwin") {
+      await stageMacosShellBundle({
+        sourceExecutable: path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+        iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
+        destinationRoot: packageRoot,
+        version,
+      });
+    } else {
+      await copyReleaseFile(
+        path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
+        path.join(packageRoot, "libexec", `codexhost-shell${target.executableSuffix}`),
+        "npm Desktop shell",
+        true,
+      );
+    }
+  }
   if (target.hostPlatform === "linux") stripLinuxDebugInfo({ packageRoot });
 
   await runCommand(

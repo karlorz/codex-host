@@ -50,7 +50,7 @@ Catalog reads never open or resume a Session:
 - `codexhost/harness/commands/inspect { harnessId, cwd? }` serves a draft before its Thread exists. Without `cwd` it returns the static Adapter metadata. With `cwd` it returns, in order: the live catalog of a loaded Session of the same Harness and workspace (for example the draft's own prewarmed Session), the workspace's cached live catalog, then the static metadata.
 - `codexhost/thread/commands/inspect { threadId }` returns the loaded Session's `session.commands.list()` when that Session is already loaded and reports live entries, and otherwise falls back like the draft read for the Thread's workspace. A listing failure or a read past the Host's one-second inspection deadline also falls back. The Renderer uses it for existing Threads and refreshes it whenever the Composer `#` menu opens.
 
-For Harnesses whose Adapter sets `liveCommandCatalog: true`, inspection results carry `source`: `live` when they include what a native Session reported for the workspace, `static` when they are the Adapter built-ins only. Other Harnesses leave `source` unset.
+For Harnesses whose Adapter sets `liveCommandCatalog: true`, inspection results carry `source`: `live` once a native Session has reported its catalog for the workspace (even if filtering leaves only the Adapter's built-ins), and `static` before a live report arrives. Sessions whose built-ins are invariant may also expose `session.commands.staticCatalog` so built-in command admission does not wait for live catalog scanning. Other Harnesses leave `source` unset.
 
 Every live result is remembered in memory per Harness and workspace (at most 64 workspaces, least recently used first out), so a new draft in a workspace that already had a running Session shows its project commands. The cache never crosses workspaces and never survives a Host restart; the Host never starts a native process to fill it.
 
@@ -59,6 +59,8 @@ A draft's workspace reaches the Host only through Desktop's `thread/start` prewa
 When the result is `static`, the `#` menu adds a hint under the commands that the project's commands load after a message is sent. The hint shows on a bare `#` even when no command is listed, and is dropped once the query matches nothing.
 
 The Composer `#` menu is the single command surface; it has no Harness-specific catalog branches. The command (⌘) button is its discoverable entry: hovering explains the `#` trigger, and clicking types `#` at the caret (spaced from a preceding word) to open the menu. The button holds the Harness command catalog the menu reads.
+
+`#` opens at the start of the text, after whitespace, or directly after CJK ideographs, kana, the prolonged sound mark `ー` and CJK or fullwidth punctuation, because Chinese and Japanese put no spaces between words; the fullwidth `＃` works the same way (`renderer-reference-trigger.ts`). Latin letters, digits, Hangul and ASCII punctuation before it keep `#` as text (`C#`, `issue#12`, `/#anchor`, `&#39;`), as does a leading digit (`#123`). Inside rich-text code, or after an unclosed fence or inline code span in the same text node, `#` stays text.
 
 - Selecting `/compact` or an `argumentMode: "none"` command executes it directly through `codexhost/thread/command/execute` with no text arguments, leaving the current draft and attachments untouched, even when the Harness supports optional compaction instructions. Direct commands execute only when a Thread exists; otherwise they are disabled with an explanation.
 - Selecting another text command inserts a native Composer mention chip in place of `#query` (`subagent://codexhost-command.<name>`), because literal `/command` text opens Desktop's own `/` menu. When Desktop's Composer controller is unavailable, the invocation is prefixed in the editor instead. On External Thread `turn/start` and `turn/steer` the Host restores the first chip to a leading `/command arguments` before the same catalog matching and command execution; other command chips are dropped. Only separators adjacent to removed chips are normalized; internal argument spaces, tabs and indentation are preserved. Steering retains the existing stop-then-start sequence, duplicate-message receipts and response-before-event ordering. Cancellation during command discovery prevents the replacement command from starting.
@@ -93,7 +95,7 @@ Live commands are filtered by a blocklist, never an allowlist. `COMMON_EXCLUDED_
 | CodeBuddy | ACP `available_commands_update` | `_meta.type: "skill"` | its own reviewed list |
 | Cursor CLI | ACP push | none for live entries (common list applies to every ACP name). Curated built-in `/goal` is a skill | `update-cli-config` |
 | Qoder | SDK or ACP push | none (common list applies to every entry) | — |
-| Antigravity | ACP `available_commands_update` | none (common list applies to every entry) | — |
+| Antigravity | ACP `available_commands_update` | local `SKILL.md` frontmatter `(name, normalizedDescription)` match across workspace/user/built-in Antigravity roots (ACP entries carry no `_meta`; invalid/empty descriptions and non-local skills are kept conservatively, preserving same-name commands with distinct descriptions) | — |
 | Hermes | Gateway `slash.exec` / `session.compress` verified command set | none (common list applies to every entry) | — |
 
 WorkBuddy, DeepSeek Harness and OpenCode deliberately keep static catalogs. Qwen Code has no native command catalog; its Adapter omits the `commands` capability.
@@ -197,12 +199,20 @@ local Thread or draft workspace, independently of native command discovery. The
 DSH bounded path index provides recursive fuzzy matching and directory navigation;
 selection inserts canonical `@path` text without reading contents or starting a Thread.
 
-`ChHarnessCommands` forwards the public catalog unchanged
-through `codexhost/thread/commands/inspect`; execution addresses the stable command ID
-through `codexhost/thread/command/execute`. It first confirms an existing local external
-Thread and direct input eligibility. Unbound drafts, child/read-only Threads and official
-Codex/remote sources do not gain discovery. Reads never create or resume a Session, and
-Web does not expose `codexhost/harness/commands/inspect` or extend the client allowlist.
+Web reads the native command catalog through `codexhost/thread/commands/inspect` and
+executes direct commands by stable ID through `codexhost/thread/command/execute`.
+Both local and Peer Threads can use their Harness's catalog, including official Codex.
+For a Peer Thread, catalog reads and execution go to the owning Peer's Client Channel;
+there is no Hub-local fallback. Child/read-only Threads and archived Peer Threads cannot
+use this command path. Legacy SSH and Remote Control do not have a Peer Client Channel
+and do not support direct command execution. Catalog reads never create or resume a Session.
+
+One exception: an official Codex draft has no Thread, so Web asks
+`codexhost/harness/commands/inspect { harnessId: "codex", cwd }` (the only draft-level
+catalog on the client allowlist) for its workspace's native Skills. The Host calls the
+official `skills/list` for that `cwd` without starting a Thread, and returns Skills
+only, because `/compact` and `/review` need a Thread. A draft without a workspace gets
+an empty catalog. Other Harnesses' drafts keep using the Skill library.
 
 Each menu opening refreshes the Thread catalog; search filters that snapshot locally.
 Thread and connection generations fence late results. A static source has an explicit
@@ -212,7 +222,10 @@ Invocation collisions with interface commands disable only the conflicting nativ
 
 Menu `/compact` and `argumentMode: "none"` selections execute without draft arguments,
 attachment submission, stopping or queueing. Busy/offline/in-flight requests disable direct
-execution. `accepted` means admission only; native progress and outcomes use the existing
+execution, and execution revalidates the selected ID against the current catalog. Web also
+lists the `/permission <mode>` interface command for editable Peer Threads;
+execution requires an online Peer and a selectable native mode. Unsubmitted Peer drafts do not list it.
+`accepted` means admission only; native progress and outcomes use the existing
 Thread projection. An uncertain write is never retried automatically. Other text selections
 insert an editable reference showing the native invocation, using the public
 `subagent://codexhost-command.<name>` carrier and the existing reference codec. Text, other

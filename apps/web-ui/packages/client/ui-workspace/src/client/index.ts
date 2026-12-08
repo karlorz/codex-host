@@ -15,6 +15,7 @@
  * its relative time and its trailing status line. Export discipline:
  * packages/client/AGENTS.md.
  */
+import { writeClipboard } from "@deepseek-ai/dsh-client-ui-primitives";
 import type {} from "@deepseek-ai/dsh-client-product-analytics/client";
 import type { Context } from "@deepseek-ai/cordis";
 import type { RemoteHostFacts } from "@deepseek-ai/dsh-api-remotes/client";
@@ -23,6 +24,7 @@ import type {
   IWorkspaces,
   SessionActivity,
   WorkspaceArchiveError,
+  WorkspaceId,
   WorkspaceSnapshot,
 } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
@@ -39,9 +41,16 @@ import type {} from "@deepseek-ai/dsh-client-ui-layout/client";
 // Type-only: pulls the Session root standard-hook merge.
 import type {} from "@deepseek-ai/dsh-client-ui-session/client";
 import {
+  type ArchiveChildrenInjected,
+  type ArchiveChildrenRequest,
   type ArchiveSessionInjected,
   type CopySessionLinkInjected,
+  type CopyWorkingDirectoryInjected,
+  type DeleteSessionDialogInjected,
+  type DeleteSessionInjected,
+  type DeleteSessionRequest,
   type ForkSessionInjected,
+  type MarkSessionUnreadInjected,
   menuOpenStateFactory,
   type PinSessionInjected,
   type SessionArchiveConfirmInjected,
@@ -61,13 +70,55 @@ import { registerWorkspacePreferences } from "./workspace-preferences.ts";
 import { createWorkspaceViewStore } from "./stores.ts";
 import { WorkspaceBrowser } from "./rows/WorkspaceBrowser.tsx";
 import {
+  emptySectionHiddenReason,
+  loadHostScopeFilter,
+  saveHostScopeFilter,
+  selectHostScope,
+  type HostScopeFilterState,
+} from "./rows/host-scope-filter.ts";
+import {
   ArchiveSessionMenuItem,
   ArchiveSessionRowButton,
   SessionArchiveConfirmDialog,
 } from "./session-actions/ArchiveSession.tsx";
+import { ArchiveChildrenDialog } from "./session-actions/ArchiveChildrenDialog.tsx";
+import { DeleteSessionDialog, DeleteSessionMenuItem } from "./session-actions/DeleteSession.tsx";
 import { derive } from "./session-actions/derived.ts";
+import {
+  MoveThreadSectionDialog,
+  MoveThreadSectionDownMenuItem,
+  MoveThreadSectionMenuItem,
+  MoveThreadSectionUpMenuItem,
+  RemoveFromThreadSectionMenuItem,
+  type ThreadSectionMenuInjected,
+  type ThreadSectionMoveInjected,
+  type ThreadSectionMoveRequest,
+} from "./session-actions/MoveThreadSection.tsx";
+import { createSectionMoveCoordinator } from "./rows/section-dnd.ts";
+import {
+  MoveThreadProjectDialog,
+  MoveThreadProjectMenuItem,
+  type ThreadProjectMenuInjected,
+  type ThreadProjectMoveInjected,
+  type ThreadProjectMoveRequest,
+} from "./session-actions/MoveThreadProject.tsx";
+import {
+  createProjectMoveCoordinator,
+  ProjectMoveError,
+  sessionHasThreadTreeParent,
+} from "./session-actions/project-move.ts";
+import {
+  ManageThreadSectionDialog,
+  type ThreadSectionManageInjected,
+  type ThreadSectionManageRequest,
+} from "./session-actions/ManageThreadSection.tsx";
 import { ForkSessionMenuItem } from "./session-actions/ForkSession.tsx";
+import {
+  MarkChildThreadsReadMenuItem,
+  MarkSessionUnreadMenuItem,
+} from "./session-actions/MarkSessionUnread.tsx";
 import { CopySessionLinkMenuItem } from "./session-actions/CopySessionLink.tsx";
+import { CopyWorkingDirectoryMenuItem } from "./session-actions/CopyWorkingDirectory.tsx";
 import {
   threadReferenceOf,
   threadReferenceUri,
@@ -78,13 +129,18 @@ import { RowActionToast } from "./session-actions/RowActionToast.tsx";
 import { WorkspacePicker } from "./WorkspacePicker.tsx";
 import { en, zh, type WorkspaceKey } from "./locales.ts";
 import {
-  isLocalThreadTreeMember,
+  archiveCandidates,
+  deleteCandidates,
   runningSubagentsInThreadSubtree,
-  runningThreadSubtree,
 } from "./thread-tree-catalog.ts";
 
 export { ReferenceSessionMenuItem } from "./session-actions/ReferenceSession.tsx";
-export type { StartSessionOptions, UiWorkspace } from "./navigation.ts";
+export type {
+  SessionCreationFailureReason,
+  SessionCreationState,
+  StartSessionOptions,
+  UiWorkspace,
+} from "./navigation.ts";
 export type {
   DirectoryFlowOwnerProps,
   DirectoryFlowSlotName,
@@ -94,11 +150,16 @@ export type {
   RowToast,
   ReferenceSessionInjected,
   SessionDraftReference,
+  SessionOpenOptions,
   SessionRenameTarget,
   SessionRowOwnerProps,
   UseMenuOpenState,
   WorkspaceBrowserInjected,
   SessionRowScheduleOwnerProps,
+  SidebarGroupListStatus,
+  SidebarGroupRoomItem,
+  SidebarGroupRowOwnerProps,
+  SidebarGroupSectionOwnerProps,
   WorkspaceBrowserProps,
   WorkspacePickerInjected,
   WorkspacePickerProps,
@@ -137,10 +198,12 @@ const NS = "workspace";
 export const inject = [
   "slots",
   "sessions",
+  "uiSession",
   "workspaces",
   "locale",
   "remote",
   "remote.directoryPicker",
+  "remote.session",
   "layout",
   "shortcuts",
   "configForms",
@@ -185,6 +248,7 @@ export function apply(ctx: Context): void {
     sessions,
     viewInstance.actions,
     notify,
+    ctx.remote.session,
   );
   const workspacePreferences = registerWorkspacePreferences(ctx);
   registerRecentNavigation(ctx, uiWorkspace, workspacePreferences);
@@ -212,7 +276,28 @@ export function apply(ctx: Context): void {
     subscribe: (listener) => ctx.on("connection/reset", listener),
   };
   const pickerFlowSource = flowSource("conversation.hero.workspace.directoryFlow");
-  const openSession: WorkspaceBrowserInjected["open"] = (sessionId) => {
+  const openSession: WorkspaceBrowserInjected["open"] = (sessionId, options) => {
+    if (options?.split === true) {
+      const conversation = ctx.get("conversation");
+      const maxPanes = conversation?.splitMaxPanes?.getSnapshot() ?? 1;
+      const session = sessions.list.getSnapshot().byId[sessionId];
+      const archived = workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId);
+      const alreadyVisible =
+        (session?.retainedBy.mainView ?? 0) > 0 ||
+        ((session?.retainedBy as { readonly splitPane?: number } | undefined)?.splitPane ?? 0) > 0;
+      if (
+        conversation?.openSessionInSplit !== undefined &&
+        maxPanes >= 2 &&
+        !archived &&
+        session !== undefined &&
+        !session.blank &&
+        !alreadyVisible
+      ) {
+        ctx.layout.selectPanel(null);
+        conversation.openSessionInSplit(sessionId, "split-right");
+        return;
+      }
+    }
     uiWorkspace.openSession(sessionId);
   };
   // Registry-global sets as Sets, rebuilt only when the Workspace snapshot changes.
@@ -230,6 +315,8 @@ export function apply(ctx: Context): void {
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, (state) => state.renameTarget);
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null);
+  const archiveChildrenRequest = createSnapshotStore<ArchiveChildrenRequest | null>(null);
+  const deleteRequest = createSnapshotStore<DeleteSessionRequest | null>(null);
   const requestSessionRename = shortcutControls.rename;
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
@@ -245,6 +332,151 @@ export function apply(ctx: Context): void {
     );
     if (!result.ok) throw new Error(result.error.message);
   };
+  const nativeThreadIds = derive(
+    sessions.list,
+    (snapshot) =>
+      new Set(
+        Object.values(snapshot.byId)
+          .filter(
+            (row) =>
+              !row.blank &&
+              row.origin !== "subagent" &&
+              !row.projectionValues?.remoteHost &&
+              Boolean(row.projectionValues?.harnessIdentity?.id),
+          )
+          .map((row) => row.id),
+      ),
+  );
+  const threadSectionMove = createSnapshotStore<ThreadSectionMoveRequest | null>(null);
+  const scopedSessionIdsStore = createSnapshotStore<ReadonlySet<SessionId> | null>(null);
+  const hostScopeFilterStore = createSnapshotStore<HostScopeFilterState>(loadHostScopeFilter());
+  const setHostScopeFilter: WorkspaceBrowserInjected["setHostScopeFilter"] = (next) => {
+    const resolved = typeof next === "function" ? next(hostScopeFilterStore.getSnapshot()) : next;
+    hostScopeFilterStore.set(resolved);
+    saveHostScopeFilter(resolved);
+  };
+  const archivedFilterSource = derive(
+    viewInstance,
+    (snapshot) => snapshot.archivedFilter ?? "default",
+  );
+  const sectionMoveCoordinator = createSectionMoveCoordinator({
+    execute: (sessionId, sectionId, beforeSessionId, expectedSourceSectionId) => {
+      if (!workspaces.moveSessionToSection)
+        return Promise.reject(new Error("Section moves are unavailable"));
+      return workspaces.moveSessionToSection(
+        sessionId,
+        sectionId,
+        beforeSessionId,
+        expectedSourceSectionId,
+      );
+    },
+    onError: (reason) => {
+      notify({
+        kind: "sectionMoveFailed",
+        message: reason instanceof Error ? reason.message : String(reason),
+      });
+    },
+    onUnknown: () => notify({ kind: "sectionMoveUnknown" }),
+    isBusy: (sessionId) => projectMoveCoordinator.isMoving(sessionId),
+  });
+  const threadSectionMenu = (): ThreadSectionMenuInjected => ({
+    hooks: {
+      nativeThreads: nativeThreadIds,
+      sectionWorkspace: workspaces.list,
+      sectionSessions: sessions.list,
+      scopedSessionIds: scopedSessionIdsStore,
+      archivedFilter: archivedFilterSource,
+      movingSectionSessions: sectionMoveCoordinator.movingSessionIds,
+    },
+    requestMove: (request) => threadSectionMove.set(request),
+    moveSession: (payload) => sectionMoveCoordinator.move(payload),
+  });
+  const threadSectionDialog = (): ThreadSectionMoveInjected => ({
+    hooks: {
+      threadSectionMove,
+      sectionWorkspace: workspaces.list,
+      movingSectionSessions: sectionMoveCoordinator.movingSessionIds,
+    },
+    dismiss: () => threadSectionMove.set(null),
+    move: (payload) => sectionMoveCoordinator.move(payload, { notifyOnError: false }),
+  });
+  // A project move is the Thread's Codex `projectId`; the Host persists it before the
+  // Workspace stream re-lists the Thread under its new project.
+  const threadProjectMove = createSnapshotStore<ThreadProjectMoveRequest | null>(null);
+  const projectMoveCoordinator = createProjectMoveCoordinator({
+    placement: () => workspaces.list.getSnapshot(),
+    assign: (sessionId, workspaceId) => workspaces.insertSessionBefore(workspaceId, sessionId),
+    leaveSection: (sessionId, sectionId) => {
+      if (!workspaces.moveSessionToSection)
+        return Promise.reject(new Error("Section moves are unavailable"));
+      return workspaces.moveSessionToSection(sessionId, null, undefined, sectionId);
+    },
+    isBusy: (sessionId) => sectionMoveCoordinator.isMoving(sessionId),
+    isTreeChild: (sessionId) =>
+      sessionHasThreadTreeParent(sessions.list.getSnapshot().byId[sessionId]?.projectionValues),
+  });
+  const moveProjectAndReport = async (sessionId: SessionId, workspaceId: WorkspaceId) => {
+    const outcome = await projectMoveCoordinator.move(sessionId, workspaceId);
+    if (outcome === "sectionUnknown")
+      notify({ kind: "projectMoveFailed", stage: "unknown", message: "" });
+    return outcome;
+  };
+  const moveSessionToProject = (sessionId: SessionId, workspaceId: WorkspaceId): void => {
+    moveProjectAndReport(sessionId, workspaceId).catch((reason: unknown) => {
+      notify({
+        kind: "projectMoveFailed",
+        stage: reason instanceof ProjectMoveError ? reason.stage : "assign",
+        message: reason instanceof Error ? reason.message : String(reason),
+      });
+    });
+  };
+  const threadProjectMenu = (): ThreadProjectMenuInjected => ({
+    hooks: {
+      nativeThreads: nativeThreadIds,
+      projectWorkspace: workspaces.list,
+      projectSessions: sessions.list,
+      movingProjectSessions: projectMoveCoordinator.movingSessionIds,
+    },
+    requestMove: (request) => threadProjectMove.set(request),
+  });
+  const threadProjectDialog = (): ThreadProjectMoveInjected => ({
+    hooks: {
+      threadProjectMove,
+      projectWorkspace: workspaces.list,
+      movingProjectSessions: projectMoveCoordinator.movingSessionIds,
+    },
+    dismiss: () => threadProjectMove.set(null),
+    move: moveProjectAndReport,
+  });
+  const threadSectionManage = createSnapshotStore<ThreadSectionManageRequest | null>(null);
+  const threadSectionManageDialog = (): ThreadSectionManageInjected => ({
+    hooks: { threadSectionManage },
+    dismiss: () => threadSectionManage.set(null),
+    createSection: async (name) => {
+      if (!workspaces.createThreadSection) throw new Error("Section management is unavailable");
+      const result = await workspaces.createThreadSection(name);
+      if (result.status !== "unknown" && !result.syncPending) {
+        const reason = emptySectionHiddenReason(
+          hostScopeFilterStore.getSnapshot(),
+          workspaces.list.getSnapshot().items,
+          viewInstance.getSnapshot().archivedFilter ?? "default",
+        );
+        if (reason !== null) {
+          notify({ kind: "sectionCreatedHidden", name, reason });
+        }
+      }
+      return result;
+    },
+    updateSection: async (sectionId, name) => {
+      if (!workspaces.updateThreadSection) throw new Error("Section management is unavailable");
+      return workspaces.updateThreadSection(sectionId, name);
+    },
+    deleteSection: async (sectionId) => {
+      if (!workspaces.deleteThreadSection) throw new Error("Section management is unavailable");
+      return workspaces.deleteThreadSection(sectionId);
+    },
+    notifySyncPending: () => notify({ kind: "sectionSyncPending" }),
+  });
   const pinInjected = (): PinSessionInjected => ({
     hooks: { pinned: pinnedSet, archived: archivedSet },
     // Pin failures surface as a notice: nothing else on the surface moves, so
@@ -266,57 +498,133 @@ export function apply(ctx: Context): void {
       });
     },
   });
+  const runArchive = async (
+    sessionId: SessionId,
+    children: readonly SessionId[],
+    stopActivity = false,
+  ): Promise<void> => {
+    await uiWorkspace.archiveSession(sessionId, { stopActivity });
+    const archived = workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId);
+    let failedChildren = 0;
+    for (const child of children) {
+      if (workspaces.list.getSnapshot().archivedSessionIds.includes(child)) continue;
+      try {
+        const list = sessions.list.getSnapshot();
+        if (list.byId[child]?.running || runningSubagentsInThreadSubtree(list, child, []).length)
+          throw new Error("Child Session is active");
+        await uiWorkspace.archiveSession(child);
+      } catch {
+        failedChildren++;
+      }
+    }
+    notify(
+      archived
+        ? { kind: stopActivity ? "stoppedAndArchived" : "archived", sessionId, failedChildren }
+        : { kind: "deleted", ...(failedChildren > 0 ? { failedChildren } : {}) },
+    );
+  };
+  const requestArchive = (sessionId: SessionId, children: readonly SessionId[]): void => {
+    const list = sessions.list.getSnapshot();
+    const summary = list.byId[sessionId];
+    const displayTitle = summary?.displayTitle ?? sessionId;
+    const subagents = runningSubagentsInThreadSubtree(list, sessionId, []);
+    if (summary?.running || subagents.length > 0) {
+      archiveRequest.set({
+        sessionId,
+        displayTitle,
+        children,
+        activity: subagents.length ? [{ kind: "subagent", items: subagents }] : [],
+        ...(summary?.running ? { runningThreads: [{ id: sessionId, title: displayTitle }] } : {}),
+      });
+      return;
+    }
+    void runArchive(sessionId, children).catch((reason: unknown) => {
+      const activity = activeSessionRefusal(reason);
+      if (activity !== undefined) {
+        archiveRequest.set({ sessionId, displayTitle, activity, children });
+      } else {
+        notify({
+          kind: "archiveFailed",
+          message: reason instanceof Error ? reason.message : String(reason),
+        });
+      }
+    });
+  };
   const archiveInjected = (): ArchiveSessionInjected => ({
     hooks: { archived: archivedSet },
-    // Archive preserves the log and the account position, so a quiet Session
-    // needs no confirmation; the notice offers undo and the archived filter.
-    // The Host's refusal for running work is the one case that asks first:
-    // the confirmation names that work and offers to stop it.
     archiveSession: (sessionId) => {
       const list = sessions.list.getSnapshot();
-      const summary = list.byId[sessionId];
-      const runningThreads = runningThreadSubtree(list, sessionId);
-      const subagents = runningSubagentsInThreadSubtree(list, sessionId);
-      if (isLocalThreadTreeMember(summary) && (runningThreads.length > 0 || subagents.length > 0)) {
-        archiveRequest.set({
-          sessionId,
-          displayTitle: summary?.displayTitle ?? sessionId,
-          activity: subagents.length === 0 ? [] : [{ kind: "subagent", items: subagents }],
-          runningThreads,
-        });
+      const children = archiveCandidates(list, sessionId, archivedSet.getSnapshot());
+      if (!children.length) {
+        requestArchive(sessionId, []);
         return;
       }
-      uiWorkspace
-        .archiveSession(sessionId)
-        .then(() => {
-          notify({ kind: "archived", sessionId });
-        })
-        .catch((reason: unknown) => {
-          const activity = activeSessionRefusal(reason);
-          if (activity === undefined) {
-            notify({
-              kind: "archiveFailed",
-              message: reason instanceof Error ? reason.message : String(reason),
-            });
-            return;
-          }
-          const displayTitle =
-            sessions.list.getSnapshot().byId[sessionId]?.displayTitle ?? sessionId;
-          archiveRequest.set({ sessionId, displayTitle, activity });
-        });
+      archiveChildrenRequest.set({
+        sessionId,
+        title: list.byId[sessionId]?.displayTitle ?? sessionId,
+        children,
+      });
     },
     unarchiveSession,
   });
   installWorkspaceShortcuts(ctx, uiWorkspace, shortcutControls, archiveInjected().archiveSession);
+  const chooseArchiveScope = (): ArchiveChildrenInjected => ({
+    hooks: { archiveChildrenRequest },
+    dismiss: () => archiveChildrenRequest.set(null),
+    choose(request, includeChildren) {
+      if (archiveChildrenRequest.getSnapshot() !== request) return;
+      archiveChildrenRequest.set(null);
+      requestArchive(
+        request.sessionId,
+        includeChildren ? request.children.map(({ id }) => id) : [],
+      );
+    },
+  });
   const archiveConfirmInjected = (): SessionArchiveConfirmInjected => ({
     hooks: { archiveRequest },
     settleSessionArchive: () => {
       archiveRequest.set(null);
     },
-    stopAndArchiveSession: async (sessionId) => {
-      await uiWorkspace.archiveSession(sessionId, { stopActivity: true });
-      notify({ kind: "stoppedAndArchived", sessionId });
+    stopAndArchiveSession: (sessionId, children = []) => runArchive(sessionId, children, true),
+  });
+  const deleteInjected = (): DeleteSessionInjected => ({
+    requestSessionDelete: (sessionId) => {
+      const list = sessions.list.getSnapshot();
+      const summary = list.byId[sessionId];
+      deleteRequest.set({
+        sessionId,
+        title: summary?.displayTitle ?? sessionId,
+        running: summary?.running === true,
+        children: deleteCandidates(list, sessionId),
+      });
     },
+  });
+  const deleteDialogInjected = (): DeleteSessionDialogInjected => ({
+    hooks: { deleteRequest },
+    dismiss: () => {
+      deleteRequest.set(null);
+    },
+    deleteSession: async (request, includeChildren) => {
+      let failedChildren = 0;
+      if (includeChildren) {
+        for (const child of request.children) {
+          try {
+            await uiWorkspace.deleteSession(child.id);
+          } catch {
+            failedChildren++;
+          }
+        }
+      }
+      await uiWorkspace.deleteSession(request.sessionId);
+      notify({
+        kind: "deleted",
+        ...(failedChildren > 0 ? { failedChildren } : {}),
+      });
+    },
+  });
+  const markUnreadInjected = (): MarkSessionUnreadInjected => ({
+    hooks: { archived: archivedSet },
+    markCompletionUnread: (sessionId) => ctx.uiSession.markCompletionUnread(sessionId),
   });
   const forkInjected = (): ForkSessionInjected => ({
     forkSession: (sessionId) => {
@@ -337,19 +645,23 @@ export function apply(ctx: Context): void {
         });
     },
   });
+  const copyWorkingDirectory = (cwd: string): void => {
+    if (cwd.trim() === "") return;
+    void writeClipboard(cwd).then((copied) => {
+      notify({ kind: copied ? "workingDirectoryCopied" : "workingDirectoryCopyFailed" });
+    });
+  };
+  const copyWorkingDirectoryInjected = (): CopyWorkingDirectoryInjected => ({
+    copyWorkingDirectory,
+  });
   const copySessionLinkInjected = (): CopySessionLinkInjected => ({
     copySessionLink: (sessionId) => {
       const session = sessions.list.getSnapshot().byId[sessionId];
       const reference = session === undefined ? undefined : threadReferenceOf(session);
       if (reference === undefined) return;
-      void (async () => {
-        try {
-          await navigator.clipboard.writeText(threadReferenceUri(reference));
-          notify({ kind: "sessionLinkCopied" });
-        } catch {
-          notify({ kind: "sessionLinkCopyFailed" });
-        }
-      })();
+      void writeClipboard(threadReferenceUri(reference)).then((copied) => {
+        notify({ kind: copied ? "sessionLinkCopied" : "sessionLinkCopyFailed" });
+      });
     },
   });
   const renameInjected = (): RenameSessionInjected => ({ requestSessionRename });
@@ -367,14 +679,29 @@ export function apply(ctx: Context): void {
     showArchived: () => {
       viewInstance.actions.setArchivedFilter("show");
     },
+    revealCreatedSection: (reason) => {
+      if (reason === "remoteHost" || reason === "remoteHostAndArchivedOnly") {
+        setHostScopeFilter((prev) => selectHostScope(prev, "all"));
+      }
+      if (reason === "archivedOnly" || reason === "remoteHostAndArchivedOnly") {
+        viewInstance.actions.setArchivedFilter("default");
+      }
+    },
   });
   const browserInjected = (): WorkspaceBrowserInjected => ({
     // Explicit group actions keep their target; unscoped New Session inherits
     // the current Session Workspace before the recent-Workspace fallback.
-    startSession: (workspaceId) => {
-      uiWorkspace.startSession(workspaceId);
+    startSession: (workspaceId, options) => {
+      uiWorkspace.startSession(workspaceId, options);
     },
     open: openSession,
+    prewarmSession: (sessionId) => {
+      uiWorkspace.prewarmSession(sessionId);
+    },
+    cancelPrewarmSession: () => {
+      uiWorkspace.cancelPrewarmSession();
+    },
+    copyWorkingDirectory,
     markCompletionsRead: (sessionIds) => {
       ctx.get("uiSession")?.markCompletionsRead(sessionIds);
     },
@@ -382,14 +709,19 @@ export function apply(ctx: Context): void {
     refreshSessions: () => {
       void sessions.refresh();
     },
-    loadMoreSessions: () => {
-      void sessions.loadMore();
+    loadMoreSessions: (workspaceId) => {
+      void sessions.loadMore(workspaceId);
+    },
+    loadMoreChildren: (parentSessionId, limit) => {
+      void sessions.loadMoreChildren?.(parentSessionId, limit);
     },
     searchResultLimit: sessions.searchResultLimit,
     requestSessionRename,
     notifyArchivedNotOpenable: () => {
       notify({ kind: "archivedNotOpenable" });
     },
+    setWorkspacePinned: workspaces.setWorkspacePinned?.bind(workspaces),
+    moveWorkspaceToSection: workspaces.moveWorkspaceToSection?.bind(workspaces),
     renameWorkspace: async (workspaceId, title) => {
       await workspaces.rename(workspaceId, title);
     },
@@ -403,6 +735,20 @@ export function apply(ctx: Context): void {
       await uiWorkspace.unarchiveSession(sessionId);
     },
     createWorkspace: (input) => workspaces.create(input),
+    requestManageThreadSection:
+      workspaces.createThreadSection &&
+      workspaces.updateThreadSection &&
+      workspaces.deleteThreadSection
+        ? (request) => threadSectionManage.set(request)
+        : undefined,
+    moveSessionToSection: workspaces.moveSessionToSection
+      ? (payload) => sectionMoveCoordinator.move(payload)
+      : undefined,
+    moveSessionToProject,
+    setScopedSessionIds: (ids) => {
+      scopedSessionIdsStore.set(ids);
+    },
+    setHostScopeFilter,
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,
     closeAddWorkspace: shortcutControls.closeAdd,
@@ -416,6 +762,11 @@ export function apply(ctx: Context): void {
       hostInfo,
       workspaceShortcuts: shortcutControls.state,
       shortcuts: ctx.shortcuts.catalog,
+      nativeThreads: nativeThreadIds,
+      movingSectionSessions: sectionMoveCoordinator.movingSessionIds,
+      groupRooms: uiWorkspace.groupRooms,
+      groupListStatus: uiWorkspace.groupListStatus,
+      hostScopeFilter: hostScopeFilterStore,
     },
   });
   const pickerInjected = (): WorkspacePickerInjected => ({
@@ -441,7 +792,10 @@ export function apply(ctx: Context): void {
             },
           },
           "sidebar.workspaces.session.row.action": { kind: "list", scope: "root" },
+          "sidebar.workspaces.groups.section": { kind: "single", scope: "root" },
+          "sidebar.workspaces.groups.row": { kind: "single", scope: "root" },
           "sidebar.session.row.identity": { kind: "list", scope: "root" },
+          "sidebar.session.row.titlePrefix": { kind: "list", scope: "root" },
           "sidebar.session.row.leading": { kind: "list", scope: "root" },
           "sidebar.session.row.hover": { kind: "list", scope: "root" },
         },
@@ -470,12 +824,81 @@ export function apply(ctx: Context): void {
     yield ctx.slots.register(
       {
         name: "sidebar.workspaces.session.menu.item",
+        id: "move-to-project",
+        order: 140,
+        locale: NS,
+        inject: threadProjectMenu,
+      },
+      MoveThreadProjectMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "move-to-section",
+        order: 150,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      MoveThreadSectionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "remove-from-section",
+        order: 155,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      RemoveFromThreadSectionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "move-section-up",
+        order: 160,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      MoveThreadSectionUpMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "move-section-down",
+        order: 165,
+        locale: NS,
+        inject: threadSectionMenu,
+      },
+      MoveThreadSectionDownMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
         id: "rename",
         order: 200,
         locale: NS,
         inject: renameInjected,
       },
       RenameSessionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "mark-as-unread",
+        order: 250,
+        locale: NS,
+        inject: markUnreadInjected,
+      },
+      MarkSessionUnreadMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "mark-children-as-read",
+        order: 260,
+        locale: NS,
+      },
+      MarkChildThreadsReadMenuItem,
     );
     yield ctx.slots.register(
       {
@@ -500,12 +923,32 @@ export function apply(ctx: Context): void {
     yield ctx.slots.register(
       {
         name: "sidebar.workspaces.session.menu.item",
+        id: "copy-working-directory",
+        order: 360,
+        locale: NS,
+        inject: copyWorkingDirectoryInjected,
+      },
+      CopyWorkingDirectoryMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
         id: "archive",
         order: 400,
         locale: NS,
         inject: archiveInjected,
       },
       ArchiveSessionMenuItem,
+    );
+    yield ctx.slots.register(
+      {
+        name: "sidebar.workspaces.session.menu.item",
+        id: "delete",
+        order: 500,
+        locale: NS,
+        inject: deleteInjected,
+      },
+      DeleteSessionMenuItem,
     );
   });
   ctx.slots.inject("sidebar.workspaces.session.row.action", function* () {
@@ -536,6 +979,33 @@ export function apply(ctx: Context): void {
     yield ctx.slots.register(
       {
         name: "shell.overlay",
+        id: "workspace.move-to-section",
+        locale: NS,
+        inject: threadSectionDialog,
+      },
+      MoveThreadSectionDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
+        id: "workspace.move-to-project",
+        locale: NS,
+        inject: threadProjectDialog,
+      },
+      MoveThreadProjectDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
+        id: "workspace.manage-thread-section",
+        locale: NS,
+        inject: threadSectionManageDialog,
+      },
+      ManageThreadSectionDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
         id: "workspace.session-rename",
         locale: NS,
         inject: renameDialogInjected,
@@ -550,6 +1020,24 @@ export function apply(ctx: Context): void {
         inject: archiveConfirmInjected,
       },
       SessionArchiveConfirmDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
+        id: "workspace.archive-children",
+        locale: NS,
+        inject: chooseArchiveScope,
+      },
+      ArchiveChildrenDialog,
+    );
+    yield ctx.slots.register(
+      {
+        name: "shell.overlay",
+        id: "workspace.delete-session",
+        locale: NS,
+        inject: deleteDialogInjected,
+      },
+      DeleteSessionDialog,
     );
     // The toast shares the browser's viewing store: it reads the archived
     // filter to drop the archived notice's filter action once rows are visible.

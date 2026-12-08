@@ -5,6 +5,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 import {
+  PEER_DELEGATION_CHANNEL_METHOD,
+  PEER_WATCH_NUDGE_METHOD,
   clientChannelCursorSchema,
   clientChannelResponseSchema,
   clientSnapshotRequestSchema,
@@ -12,7 +14,12 @@ import {
   type ClientThreadSnapshot,
   type ClientChannelResponse,
   CLIENT_REQUEST_LIMIT_BYTES,
+  AGENT_ROLES_CAPABILITY,
+  GROUP_ROOMS_CAPABILITY,
+  GROUP_TURN_NOTIFICATIONS_CAPABILITY,
+  THREAD_SECTION_CAPABILITY,
 } from "@codexhost/shared-contracts";
+import type { JsonValue } from "@codexhost/protocol-core";
 import type { ClientChannelEvents } from "./client-channel-events.js";
 import { ClientChannelRequestError } from "./client-channel-error.js";
 import { WebSocket, WebSocketServer } from "ws";
@@ -23,6 +30,7 @@ export interface ClientChannelTarget {
   readonly clientEvents: ClientChannelEvents;
   handleClientRequest(method: string, params: unknown): Promise<unknown>;
   clientSnapshot(threadId: string, options?: ClientSnapshotOptions): Promise<ClientThreadSnapshot>;
+  followNativeThread?(threadId: string): (() => void) | undefined;
   respondClient(input: ClientChannelResponse): Promise<{ resolved: boolean }>;
 }
 async function body(request: IncomingMessage): Promise<Record<string, unknown>> {
@@ -47,13 +55,22 @@ export async function startClientChannelServer(options: {
   environment: NodeJS.ProcessEnv;
   directory?: string;
   owner?: "service";
-  shutdown?: { runningTasks(): number; stop(): void };
+  shutdown?: { runningTasks(): number; stop(): void; isStopping?(): boolean };
+  /** When provided, advertises `capabilities.peerDelegation=1` and routes internal peer delegation exclusively here. */
+  peerDelegation?: (params: unknown) => Promise<{ result: JsonValue }>;
+  /** When provided, routes internal remote-peer watch nudges from A-side Web server exclusively here. */
+  peerWatchNudge?: (params: unknown) => Promise<{ result: JsonValue }> | { result: JsonValue };
+  nativeSession?: (streams: RemoteAppServerSessionStreams) => RemoteAppServerSession;
   externalSession?: (streams: RemoteAppServerSessionStreams) => RemoteAppServerSession;
   desktopSession?: (
     streams: RemoteAppServerSessionStreams,
     request: IncomingMessage,
   ) => RemoteAppServerSession;
 }) {
+  const followNativeThread =
+    options.owner === "service"
+      ? options.target.followNativeThread?.bind(options.target)
+      : undefined;
   const token = randomBytes(32).toString("hex");
   const authorized = (request: IncomingMessage): boolean => {
     const auth = request.headers.authorization;
@@ -69,6 +86,14 @@ export async function startClientChannelServer(options: {
       });
       response.end(JSON.stringify(value));
     };
+    const heartbeatUntilClose = (unsubscribe: () => void) => {
+      const heartbeat = setInterval(() => response.write("\n"), 15_000);
+      heartbeat.unref();
+      response.once("close", () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      });
+    };
     void (async () => {
       if (!authorized(request)) {
         reply(401, { error: { code: -32001, message: "Unauthorized" } });
@@ -82,6 +107,11 @@ export async function startClientChannelServer(options: {
               sequence: Number(url.searchParams.get("after")),
             })
           : undefined;
+        const supportsSections = url.searchParams.get(THREAD_SECTION_CAPABILITY) === "1";
+        const supportsGroups = url.searchParams.get(GROUP_ROOMS_CAPABILITY) === "1";
+        const supportsRoles = url.searchParams.get(AGENT_ROLES_CAPABILITY) === "1";
+        const supportsGroupTurnNotifications =
+          url.searchParams.get(GROUP_TURN_NOTIFICATIONS_CAPABILITY) === "1";
         response.writeHead(200, {
           "content-type": "application/x-ndjson",
           "cache-control": "no-store",
@@ -91,15 +121,32 @@ export async function startClientChannelServer(options: {
             response.destroy();
             throw new Error("Slow client detached");
           }
-          response.write(JSON.stringify(event) + "\n");
+          // A legacy client still needs to advance past hidden capability-gated sequences.
+          const hidden =
+            (event.type === "sections-changed" && !supportsSections) ||
+            (event.type === "groups-changed" && !supportsGroups) ||
+            (event.type === "roles-changed" && !supportsRoles) ||
+            (event.type === "group-turn-notification" && !supportsGroupTurnNotifications);
+          const frame = hidden
+            ? { type: "hello", version: 1, cursor: event.cursor, reset: true }
+            : event;
+          response.write(JSON.stringify(frame) + "\n");
         }, after);
-        const heartbeat = setInterval(() => response.write("\n"), 15_000);
-        heartbeat.unref();
-        response.on("close", () => {
-          clearInterval(heartbeat);
-          remove();
-        });
+        heartbeatUntilClose(remove);
         return;
+      }
+      if (request.method === "GET" && url.pathname === "/v1/follow" && followNativeThread) {
+        const threadId = url.searchParams.get("threadId");
+        if (!threadId) {
+          reply(400, { error: { code: -32602, message: "threadId is required" } });
+          return;
+        }
+        const unfollow = followNativeThread(threadId);
+        if (unfollow) {
+          heartbeatUntilClose(unfollow);
+          response.writeHead(200, { "cache-control": "no-store" }).flushHeaders();
+          return;
+        }
       }
       if (request.method !== "POST") {
         reply(404, { error: { code: -32601, message: "Not found" } });
@@ -113,9 +160,23 @@ export async function startClientChannelServer(options: {
         reply(200, { result: { stopping: true, runningTasks } });
         return;
       }
-      if (url.pathname === "/v1/rpc" && typeof input.method === "string")
-        reply(200, await options.target.handleClientRequest(input.method, input.params));
-      else if (url.pathname === "/v1/snapshot" && typeof input.threadId === "string") {
+      if (url.pathname === "/v1/rpc" && typeof input.method === "string") {
+        if (input.method === PEER_DELEGATION_CHANNEL_METHOD) {
+          if (options.peerDelegation) {
+            reply(200, await options.peerDelegation(input.params));
+          } else {
+            reply(200, { error: { code: -32601, message: "Client method is not available" } });
+          }
+        } else if (input.method === PEER_WATCH_NUDGE_METHOD) {
+          if (options.peerWatchNudge) {
+            reply(200, await options.peerWatchNudge(input.params));
+          } else {
+            reply(200, { error: { code: -32601, message: "Client method is not available" } });
+          }
+        } else {
+          reply(200, await options.target.handleClientRequest(input.method, input.params));
+        }
+      } else if (url.pathname === "/v1/snapshot" && typeof input.threadId === "string") {
         const { threadId, ...snapshotOptions } = clientSnapshotRequestSchema.parse(input);
         reply(200, { result: await options.target.clientSnapshot(threadId, snapshotOptions) });
       } else if (url.pathname === "/v1/respond")
@@ -137,22 +198,31 @@ export async function startClientChannelServer(options: {
   const desktop = new WebSocketServer({ noServer: true, maxPayload: 128 * 1024 * 1024 });
   const desktopSessions = new Set<ReturnType<typeof attachRemoteAppServerSession>>();
   let closing: Promise<void> | undefined;
+  const routes = new Map<string, typeof options.desktopSession>([
+    ["/v1/desktop", options.desktopSession],
+    ["/v1/external", options.externalSession],
+    ["/v1/native", options.nativeSession],
+  ]);
   server.on("upgrade", (request, socket, head) => {
-    const session =
-      request.url === "/v1/external"
-        ? options.externalSession
-        : request.url === "/v1/desktop"
-          ? options.desktopSession
-          : undefined;
-    if (closing || !session || !authorized(request)) {
+    const session = routes.get(request.url ?? "");
+    if (!authorized(request)) {
       socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    if (!session) {
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+      return;
+    }
+    if (closing || options.shutdown?.isStopping?.()) {
+      socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n");
       return;
     }
     desktop.handleUpgrade(request, socket, head, (connection) => {
       try {
         const binding = attachRemoteAppServerSession({
           socket: connection,
-          framing: "ndjson",
+          framing: request.url === "/v1/native" ? "messages" : "ndjson",
+          drainInputOnDisconnect: request.url !== "/v1/native",
           diagnosticOutput: process.stderr,
           createSession: (streams) => session(streams, request),
         });
@@ -190,6 +260,15 @@ export async function startClientChannelServer(options: {
     token,
     startedAt: Date.now(),
     epoch: options.target.clientEvents.epoch,
+    ...(followNativeThread || options.peerDelegation || options.nativeSession
+      ? {
+          capabilities: {
+            ...(followNativeThread ? { nativeThreadFollow: 1 as const } : {}),
+            ...(options.peerDelegation ? { peerDelegation: 1 as const } : {}),
+            ...(options.nativeSession ? { threadReferenceContext: 1 as const } : {}),
+          },
+        }
+      : {}),
   };
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 });

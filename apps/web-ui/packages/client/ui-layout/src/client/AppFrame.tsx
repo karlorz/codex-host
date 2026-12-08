@@ -43,6 +43,7 @@ import { DocumentTitle } from "./DocumentTitle.tsx";
 import type { RightbarOwnerProps } from "./index.ts";
 import { bindPhoneRightbarMotion } from "./phone-rightbar-motion.ts";
 import { usePhoneDrawerMotion } from "./use-phone-drawer-motion.ts";
+import type { MainPanelId } from "./service.ts";
 import type { createLayoutStore } from "./stores.ts";
 import css from "./AppFrame.module.css";
 
@@ -263,7 +264,9 @@ export function AppFrame({
     : layoutInfo.sidebar === 0
       ? SIDEBAR_DEFAULT
       : layoutInfo.sidebar;
-  const rightbarPreference = layoutInfo.rightbar ?? viewport * RIGHTBAR_DEFAULT_RATIO;
+  const rightbarPreference =
+    layoutInfo.rightbar ??
+    (layoutInfo.rightbarDefault === "min" ? RIGHTBAR_MIN : viewport * RIGHTBAR_DEFAULT_RATIO);
   // Desktop reopen controls occupy the frame's shell.leading seat (macOS) or
   // the Windows caption row; neither platform keeps an icon rail.
   const darwin = document.documentElement.dataset.platform === "darwin";
@@ -289,12 +292,15 @@ export function AppFrame({
   colsRef.current = cols;
   const rightbarWidth = useRef(normal.rightbar);
   rightbarWidth.current = normal.rightbar;
+  const rightbarSlot = useRef<MainPanelId | null>(layoutInfo.rightbarSlot);
+  rightbarSlot.current = layoutInfo.rightbarSlot;
 
   // The drag base is the rendered width captured at drag start (grabbing a
   // concession-clamped panel must not jump back to the stored preference);
   // it stays frozen for the whole gesture so dx deltas do not compound.
   const sidebarBase = useRef(0);
   const rightbarBase = useRef(0);
+  const rightbarDragSlot = useRef<MainPanelId | null>(null);
   // Track-level transitions pause for the whole gesture: eased tracks would
   // detach the column edge from the pointer (AppFrame.module.css).
   const [dragging, setDragging] = useState(false);
@@ -315,9 +321,9 @@ export function AppFrame({
     previousViewport.current = viewport;
     if (previousToggle.current === trackToggle) return;
     previousToggle.current = trackToggle;
-    if (viewportChanged) return;
+    if (viewportChanged || phone) return;
     setAnimating((token) => token + 1);
-  }, [trackToggle, viewport]);
+  }, [trackToggle, viewport, phone]);
   useEffect(() => {
     if (animating === 0) return;
     const frame = frameRef.current;
@@ -351,11 +357,12 @@ export function AppFrame({
   );
   const onRightbarStart = useCallback(() => {
     rightbarBase.current = rightbarWidth.current;
+    rightbarDragSlot.current = rightbarSlot.current;
     setDragging(true);
   }, []);
   const onRightbarDrag = useCallback(
     (dx: number) => {
-      actions.setRightbar(rightbarBase.current - dx);
+      actions.setRightbar(rightbarBase.current - dx, rightbarDragSlot.current);
     },
     [actions],
   );
@@ -372,13 +379,15 @@ export function AppFrame({
       ? 0
       : clampWidth(rightbarPreference, RIGHTBAR_MIN, viewport * RIGHTBAR_MAX_RATIO);
   const drawerWidth = Math.min(320, Math.round(viewport * 0.86));
+  const effectiveSidebarCollapsed = phone ? false : sidebarCollapsed;
+  const effectiveSidebarWidth = phone ? drawerWidth - 12 : cols.sidebar;
   const sidebar = useMemo(
     () =>
       renderSlot("sidebar", {
-        collapsed: phone ? false : sidebarCollapsed,
-        width: phone ? drawerWidth - 12 : cols.sidebar,
+        collapsed: effectiveSidebarCollapsed,
+        width: effectiveSidebarWidth,
       }),
-    [renderSlot, sidebarCollapsed, cols.sidebar, phone, drawerWidth],
+    [renderSlot, effectiveSidebarCollapsed, effectiveSidebarWidth],
   );
   // Close the phone drawer once the user opens a session from it.
   const currentSessionId = useSessions(
@@ -404,7 +413,9 @@ export function AppFrame({
   const leading = useMemo(() => renderSlot("shell.leading", {}), [renderSlot]);
   // Phone presentation stays intact until the drawer finishes its visible exit.
   const sidebarHidden = phone ? !drawerPresent : sidebarCollapsed;
-  const leadingMounted = (darwin || phone) && sidebarHidden;
+  // On phone, the drawer overlays the leading button (z-index 41 vs 15), so keeping
+  // leadingSeat mounted avoids a blank flicker while the drawer slides closed.
+  const leadingMounted = phone || (darwin && sidebarHidden);
   const gridSidebar = phone ? 0 : cols.sidebar;
 
   const frame = (
@@ -425,6 +436,7 @@ export function AppFrame({
       data-rightbar-instant={layoutInfo.rightbarInstant || undefined}
       data-dragging={dragging || undefined}
       data-animating={animating > 0 || undefined}
+      data-cx-region="app"
     >
       <DocumentTitle productTitle={productTitle} />
       {phone ? (
@@ -478,6 +490,7 @@ export function AppFrame({
             viewportWidth: viewport,
             bindSwipeNavigation,
             canShow: normal.rightbar > 0,
+            trackedCenterWidth: normal.center,
           })}
         </RightbarColumn>
       </>
@@ -504,6 +517,7 @@ export function AppFrame({
       )}
       {layoutInfo.rightbarShown && !layoutInfo.rightbarFullscreen && normal.rightbar > 0 && (
         <DragHandle
+          key={layoutInfo.rightbarSlot === null ? "default" : `panel:${layoutInfo.rightbarSlot}`}
           side="rightbar"
           left={viewport - normal.rightbar}
           onStart={onRightbarStart}

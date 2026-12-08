@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import {
   harnessIdSchema,
   type HarnessPluginDescriptor,
@@ -11,7 +12,10 @@ import type { RendererAgent } from "../src/agent-selection-state.js";
 import type { RendererModelClient } from "../src/renderer-model-client.js";
 import { RendererMethodUnavailableError } from "../src/renderer-request-sender.js";
 import {
+  BrowserSidebarAgentIconDom,
+  BrowserSidebarAgentIconRow,
   installRendererSidebarAgentIcons,
+  SIDEBAR_AGENT_ICON_ATTRIBUTE,
   draftIdFromSidebarRowElement,
   rendererAgentForThreadOwnership,
   threadIdFromSidebarRowElement,
@@ -49,6 +53,12 @@ class FakeRow implements SidebarAgentIconRow {
 
   threadId(): string | null {
     return this.id;
+  }
+
+  path: string | null = null;
+
+  placeholderPath(): string | null {
+    return this.path;
   }
 
   draftId(): string | null {
@@ -97,6 +107,7 @@ function clientWith(
 ): RendererModelClient {
   return {
     forkThread: vi.fn(),
+    handoffThread: vi.fn(),
     inspectHarness: vi.fn(),
     inspectThread: vi.fn(),
     inspectHarnessCommands: vi.fn(),
@@ -163,6 +174,165 @@ describe("Renderer sidebar Agent ownership", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
+
+  it("checks SSH path rows only after native ownership and rechecks them on closure", async () => {
+    const host = "remote-ssh-discovered:test";
+    const agents = ["codex", "claude-code", "deepseek-harness"] as const;
+    const rows = agents.map(() => new FakeRow(crypto.randomUUID(), null, host));
+    for (const row of rows) row.path = "/workspace";
+    const dom = new FakeDom(rows);
+    const client = clientWith(async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => {
+        const agent = agents[rows.findIndex((row) => row.id === threadId)];
+        return !agent || agent === "codex"
+          ? { threadId, owner: "codex" as const }
+          : { threadId, owner: "external" as const, harnessId: harnessIdSchema.parse(agent) };
+      }),
+    }));
+    const checkRemotePlaceholder = vi.fn();
+    const icons = installRendererSidebarAgentIcons({
+      dom,
+      getClient: () => client,
+      checkRemotePlaceholder,
+    });
+    try {
+      await vi.waitFor(() => expect(checkRemotePlaceholder).toHaveBeenCalledTimes(1));
+      const native = rows[0];
+      if (!native?.id) throw new Error("Missing test thread");
+      expect(checkRemotePlaceholder).toHaveBeenCalledWith(host, native.id, "/workspace");
+      icons.remoteThreadClosed(host, native.id);
+      await vi.waitFor(() => expect(checkRemotePlaceholder).toHaveBeenCalledTimes(2));
+      expect(rows.map((row) => row.agent)).toEqual(agents);
+    } finally {
+      icons.dispose();
+    }
+  });
+
+  it("rechecks a closed SSH path row even while the Composer still knows its Agent", async () => {
+    const host = "remote-ssh-discovered:test";
+    const id = crypto.randomUUID();
+    const row = new FakeRow(id, null, host);
+    const duplicate = new FakeRow(id, null, host);
+    row.path = "/workspace";
+    let external = true;
+    const client = clientWith(async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) =>
+        external
+          ? { threadId, owner: "external", harnessId: harnessIdSchema.parse("claude-code") }
+          : { threadId, owner: "codex" },
+      ),
+    }));
+    const checkRemotePlaceholder = vi.fn();
+    const icons = installRendererSidebarAgentIcons({
+      dom: new FakeDom([duplicate, row]),
+      getLocalAgent: () => "claude-code",
+      getClient: () => client,
+      checkRemotePlaceholder,
+    });
+    try {
+      expect(row.agent).toBe("claude-code");
+      await settle();
+      expect(checkRemotePlaceholder).not.toHaveBeenCalled();
+      external = false;
+      icons.remoteThreadClosed(host, id);
+      expect(row.agent).toBe("claude-code");
+      await vi.waitFor(() =>
+        expect(checkRemotePlaceholder).toHaveBeenCalledWith(host, id, "/workspace"),
+      );
+    } finally {
+      icons.dispose();
+    }
+  });
+
+  it("checks a late path on settled ownership and bounds retries after a failed check", async () => {
+    vi.useFakeTimers();
+    const host = "remote-ssh-discovered:test";
+    const row = new FakeRow(crypto.randomUUID(), null, host);
+    const dom = new FakeDom([row]);
+    const client = clientWith(async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => ({ threadId, owner: "codex" })),
+    }));
+    const checkRemotePlaceholder = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValue(undefined);
+    const icons = installRendererSidebarAgentIcons({
+      dom,
+      getClient: () => client,
+      checkRemotePlaceholder,
+    });
+    try {
+      await vi.runAllTimersAsync();
+      const ownershipRequests = vi.mocked(client.listThreadOwnership).mock.calls.length;
+      row.path = "/workspace";
+      dom.change();
+      await vi.runAllTimersAsync();
+      expect(checkRemotePlaceholder).toHaveBeenCalledTimes(2);
+      dom.change();
+      await vi.runAllTimersAsync();
+      expect(checkRemotePlaceholder).toHaveBeenCalledTimes(2);
+      checkRemotePlaceholder.mockRejectedValue(new Error("still offline"));
+      row.path = "/another";
+      dom.change();
+      await vi.runAllTimersAsync();
+      expect(checkRemotePlaceholder).toHaveBeenCalledTimes(4);
+      checkRemotePlaceholder.mockResolvedValue(undefined);
+      dom.change();
+      await vi.runAllTimersAsync();
+      expect(checkRemotePlaceholder).toHaveBeenCalledTimes(5);
+      dom.change();
+      await vi.runAllTimersAsync();
+      expect(checkRemotePlaceholder).toHaveBeenCalledTimes(5);
+      expect(client.listThreadOwnership).toHaveBeenCalledTimes(ownershipRequests);
+    } finally {
+      icons.dispose();
+      vi.useRealTimers();
+    }
+  });
+  it.each([
+    ["button", "data-interactive-row-button"],
+    ["a", "data-interactive-row-link"],
+  ])(
+    "puts the icon in the native leading position for a title %s",
+    async (tag, interactiveAttribute) => {
+      const row = document.createElement("div");
+      row.setAttribute("data-app-action-sidebar-thread-row", "");
+      row.setAttribute("data-app-action-sidebar-thread-id", "local:client-new-thread:fixture");
+      row.setAttribute("data-app-action-sidebar-thread-host-id", "local");
+      row.innerHTML = `
+      <div style="display: flex">
+        <div style="display: flex; align-items: center; gap: 0.5rem">
+          <div data-thread-title-trigger style="display: flex; gap: 0.5rem">
+            <${tag} ${interactiveAttribute} style="display: flex">
+              <span data-thread-title>Long thread title</span>
+            </${tag}>
+          </div>
+        </div>
+        <span role="status"></span>
+      </div>`;
+      document.body.append(row);
+      const titleTrigger = row.querySelector("[data-thread-title-trigger]");
+      const action = row.querySelector(`[${interactiveAttribute}]`);
+      const status = row.querySelector('[role="status"]');
+      const control = installRendererSidebarAgentIcons({
+        getClient: () => null,
+        getLocalAgent: () => "codex",
+      });
+      try {
+        await settle();
+
+        const icon = row.querySelector(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`);
+        expect(icon).not.toBeNull();
+        expect(icon?.nextElementSibling).toBe(titleTrigger);
+        expect(action?.firstElementChild?.matches("[data-thread-title]")).toBe(true);
+        expect(titleTrigger?.parentElement?.nextElementSibling).toBe(status);
+      } finally {
+        control.dispose();
+        row.remove();
+      }
+      expect(row.querySelector(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`)).toBeNull();
+    },
+  );
 
   it("resolves the draft key separately from the Fiber conversation identity", () => {
     const attributes = {
@@ -874,5 +1044,87 @@ describe("Renderer sidebar Agent ownership", () => {
         harnessId: FUTURE_HARNESS_ID,
       }),
     ).toBe("future-agent");
+  });
+
+  it("skips getComputedStyle on unchanged rows, batches reads before writes, and ignores own icon mutations", async () => {
+    const buildRow = (id: string) => {
+      const rowEl = document.createElement("div");
+      rowEl.setAttribute("data-app-action-sidebar-thread-row", "");
+      rowEl.setAttribute("data-app-action-sidebar-thread-id", `local:${id}`);
+      rowEl.setAttribute("data-app-action-sidebar-thread-host-id", "local");
+      const content = document.createElement("div");
+      content.style.display = "flex";
+      const trigger = document.createElement("div");
+      trigger.setAttribute("data-thread-title-trigger", "");
+      const button = document.createElement("button");
+      button.setAttribute("data-interactive-row-button", "");
+      const title = document.createElement("span");
+      title.setAttribute("data-thread-title", "");
+      title.textContent = id;
+      button.append(title);
+      trigger.append(button);
+      content.append(trigger);
+      rowEl.append(content);
+      document.body.append(rowEl);
+      return { rowEl, trigger };
+    };
+
+    const rowA = buildRow("client-new-thread:a");
+    const rowB = buildRow("client-new-thread:b");
+    const events: string[] = [];
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    const computedSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+      events.push("read");
+      return origGetComputedStyle(el, pseudo);
+    });
+    const origBefore = Element.prototype.before;
+    const beforeSpy = vi.spyOn(Element.prototype, "before").mockImplementation(function (
+      this: Element,
+      ...nodes: (Node | string)[]
+    ) {
+      events.push("write");
+      return origBefore.apply(this, nodes);
+    });
+
+    const dom = new BrowserSidebarAgentIconDom(document.body);
+    const observedChanges = vi.fn();
+    const stopObserve = dom.observe(observedChanges);
+    const control = installRendererSidebarAgentIcons({
+      getClient: () => null,
+      getLocalAgent: () => "codex",
+      dom,
+    });
+    try {
+      const firstWrite = events.indexOf("write");
+      const lastRead = events.lastIndexOf("read");
+      expect(firstWrite).toBeGreaterThan(0);
+      expect(lastRead).toBeLessThan(firstWrite);
+
+      // Re-rendering unchanged rows hits the fast-path with zero getComputedStyle calls.
+      const callsBeforeRescan = computedSpy.mock.calls.length;
+      const browserRowA = new BrowserSidebarAgentIconRow(rowA.rowEl);
+      browserRowA.render("codex");
+      const callsAfterWarm = computedSpy.mock.calls.length;
+      expect(callsAfterWarm).toBeGreaterThan(callsBeforeRescan);
+      browserRowA.render("codex");
+      expect(computedSpy.mock.calls.length).toBe(callsAfterWarm);
+
+      // Own icon insertions/removals must not re-trigger the sidebar observer.
+      await settle();
+      expect(observedChanges).not.toHaveBeenCalled();
+
+      // External removal of the icon (e.g. by React re-render) must still trigger self-healing.
+      rowA.rowEl.querySelector(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`)?.remove();
+      await settle();
+      expect(observedChanges).toHaveBeenCalled();
+      expect(rowA.rowEl.querySelector(`[${SIDEBAR_AGENT_ICON_ATTRIBUTE}]`)).not.toBeNull();
+    } finally {
+      stopObserve();
+      control.dispose();
+      computedSpy.mockRestore();
+      beforeSpy.mockRestore();
+      rowA.rowEl.remove();
+      rowB.rowEl.remove();
+    }
   });
 });

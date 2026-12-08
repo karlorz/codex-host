@@ -408,11 +408,24 @@ describe("npm package release", () => {
       "TypeScript build",
       "Renderer build",
       "Rust release build",
+      "Desktop shell release build",
     ]);
-    expect(commands.at(-1).args).toContain("codexhost-launcher");
-    expect(commands.at(-1).args).toContain("codexhost-shim");
-    expect(commands.at(-1).args).toContain("codexhost-updater");
-    expect(commands.at(-1).args).not.toContain("codexhost-platform");
+    const rust = commands.find((command) => command.label === "Rust release build");
+    expect(rust.args).toContain("codexhost-launcher");
+    expect(rust.args).toContain("codexhost-shim");
+    expect(rust.args).toContain("codexhost-updater");
+    expect(rust.args).not.toContain("codexhost-screenshot");
+    expect(rust.args).not.toContain("codexhost-platform");
+    const windowsRust = npmReleaseBuildCommands(
+      releaseTarget("windows-x64"),
+      "win32",
+      { npm_execpath: "C:\\node\\npm-cli.js" },
+      "C:\\node\\node.exe",
+    ).find((command) => command.label === "Rust release build");
+    expect(windowsRust.args).toContain("codexhost-screenshot");
+    const shell = commands.find((command) => command.label === "Desktop shell release build");
+    expect(shell.args).toContain("apps/desktop-shell/src-tauri/Cargo.toml");
+    expect(shell.args).toContain("aarch64-apple-darwin");
   });
 
   it("links Linux native binaries at the glibc baseline instead of the build host's glibc", () => {
@@ -420,13 +433,17 @@ describe("npm package release", () => {
       ["linux-x64", "x86_64-unknown-linux-gnu.2.28"],
       ["linux-arm64", "aarch64-unknown-linux-gnu.2.28"],
     ]) {
-      const rust = npmReleaseBuildCommands(releaseTarget(targetName)).at(-1);
+      const commands = npmReleaseBuildCommands(releaseTarget(targetName));
+      expect(commands.map((command) => command.label)).not.toContain("Desktop shell release build");
+      const rust = commands.at(-1);
       expect(rust.command).toBe("cargo");
       expect(rust.args[0]).toBe("zigbuild");
       expect(rust.args).toContain(rustTarget);
       expect(rust.args).toContain("codexhost-updater");
     }
-    const macos = npmReleaseBuildCommands(releaseTarget("macos-arm64")).at(-1);
+    const macos = npmReleaseBuildCommands(releaseTarget("macos-arm64")).find(
+      (command) => command.label === "Rust release build",
+    );
     expect(macos.args.slice(0, 3)).toEqual(["build", "--target", "aarch64-apple-darwin"]);
   });
 
@@ -593,14 +610,16 @@ describe("npm package release", () => {
     expect(source.match(/\n {2}printStarPrompt\(\);/gu)).toHaveLength(1);
   });
 
-  it("injects package resources when the user runs codexhost with no args", () => {
+  it("routes bare codexhost to the default launcher chooser and injects resources for explicit launch", () => {
     const source = createNpmBinLauncherSource({ version: "0.1.0" });
     expect(source).toContain('"darwin-arm64": "@karlorz/codexhost-cli-darwin-arm64"');
     expect(source).toContain('"linux-x64": "@karlorz/codexhost-cli-linux-x64"');
     expect(source).toContain('"linux-arm64": "@karlorz/codexhost-cli-linux-arm64"');
     expect(source).toContain("require.resolve");
     expect(source).toContain("--omit=optional");
-    expect(source).toContain('launchArguments = ["launch"]');
+    expect(source).toContain("launchArguments = []");
+    expect(source).toContain('userArguments[0] === "app"');
+    expect(source).toContain('userArguments[0] === "launch-prefs"');
     expect(source).toContain('extras.push("--node", process.execPath)');
     expect(source).toContain('extras.push("--shim", shim)');
     expect(source).toContain('extras.push("--host-runtime", hostRuntime)');
@@ -609,6 +628,9 @@ describe("npm package release", () => {
     expect(source).toContain(
       'if (launchArguments?.[0] === "launch" || launchArguments?.[0] === "restart")',
     );
+    expect(source).toContain("launchArguments.length === 0 ||");
+    expect(source).toContain('launchArguments[0] === "launch" ||');
+    expect(source).toContain('launchArguments[0] === "restart"');
     expect(source).toContain('userArguments[0] === "remote"');
     expect(source).toContain('userArguments[0] === "broker"');
     expect(source).toContain("brokerArguments = userArguments.slice(1)");
@@ -620,8 +642,10 @@ describe("npm package release", () => {
     expect(source).toContain('userArguments[0] === "delegate"');
     expect(source).toContain('userArguments[0] === "thread"');
     expect(source).toContain('userArguments[0] === "enroll"');
+    expect(source).toContain('userArguments[0] === "role"');
     expect(source).toContain('userArguments[0] === "client"');
     expect(source).toContain('userArguments[0] === "events"');
+    expect(source).toContain("codexhost role list|check ...");
     expect(source).toContain('userArguments[0] === "console"');
     expect(source).toContain('[consoleServer, userArguments[0] === "update" ? "update" : "open"]');
     expect(source).toContain('"--codexhost-delegation-cli"');
@@ -681,6 +705,8 @@ describe("npm package release", () => {
     ["host", "-h"],
     ["host", "help"],
     ["project", "list", "--query", "bat"],
+    ["role", "list", "--format", "json"],
+    ["role", "check", "architect"],
     ["thread", "file", "thread-id", "--path", "outputs/result.png"],
   ])("routes discovery, file reads and help through the npm CLI: %j", async (...args) => {
     const { result, calls } = await runGeneratedWrapperLifecycle("darwin", args, [0]);
@@ -765,8 +791,10 @@ describe("npm package release", () => {
   ];
   const brokerHarnessArguments = [
     [],
+    ["--harness", "antigravity"],
     ["--harness", "codebuddy"],
     ["--harness", "workbuddy"],
+    ["--harness", "workbuddy-cn"],
     ["--harness", "cursor-cli"],
   ];
 
@@ -776,7 +804,7 @@ describe("npm package release", () => {
       const { result, calls } = await runGeneratedWrapperLifecycle(
         "darwin",
         ["remote", command],
-        [0, 0, 0, 0, 0],
+        [0, ...brokerHarnessArguments.map(() => 0)],
       );
 
       expect(result.status, result.stderr).toBe(0);
@@ -790,22 +818,25 @@ describe("npm package release", () => {
     const { result, calls } = await runGeneratedWrapperLifecycle(
       "darwin",
       ["remote", "install"],
-      [0, 0, 5, 6, 0],
+      [0, 0, 5, 6, 0, 0],
     );
 
     expect(result.status).toBe(5);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(1 + brokerHarnessArguments.length);
   });
 
   it("reports a macOS broker status failure after remote status succeeds", async () => {
     const { result, calls } = await runGeneratedWrapperLifecycle(
       "darwin",
       ["remote", "status"],
-      [0, 0, 9, 0, 0],
+      [0, 0, 9, 0, 0, 0],
     );
 
     expect(result.status).toBe(9);
-    expect(calls).toHaveLength(5);
+    expect(calls).toHaveLength(1 + brokerHarnessArguments.length);
+    expect(calls.slice(1).map((call) => call.args)).toEqual(
+      brokerHarnessArguments.map((harness) => ["broker", "status", ...harness, ...brokerTail]),
+    );
     for (const call of calls.slice(1)) {
       expect(call.args.slice(0, 2)).toEqual(["broker", "status"]);
       expect(call.stdoutFd).toBe(2);
@@ -821,6 +852,16 @@ describe("npm package release", () => {
 
     expect(result.status, result.stderr).toBe(0);
     expect(calls).toHaveLength(1);
+  });
+
+  it.each(["darwin", "linux"])("forwards remote restart on %s", async (platform) => {
+    const { result, calls } = await runGeneratedWrapperLifecycle(
+      platform,
+      ["remote", "restart"],
+      [0],
+    );
+    expect(result.status, result.stderr).toBe(0);
+    expect(calls.map((call) => call.args.slice(1, 3))).toEqual([["--codexhost-remote", "restart"]]);
   });
 
   it.each(["darwin", "linux"])(
@@ -1114,10 +1155,26 @@ describe("npm package release", () => {
       expect(paths).not.toContain("runtime/node");
       expect(paths).toContain("bin/codexhost");
       expect(paths).toContain("libexec/codexhost-shim");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/Info.plist");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/MacOS/CodexHost");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/PkgInfo");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/Resources/AppIcon.icns");
+      expect(paths).toContain("libexec/CodexHost.app/Contents/_CodeSignature/CodeResources");
+      expect(paths).not.toContain("libexec/codexhost-shell");
       expect(expectedNpmPackagePaths(releaseTarget("windows-x64"))).toContain(
         "libexec/codexhost-node-repl.exe",
       );
+      expect(expectedNpmPackagePaths(releaseTarget("windows-x64"))).toContain(
+        "libexec/codexhost-screenshot.exe",
+      );
+      expect(expectedNpmPackagePaths(releaseTarget("windows-x64"))).toContain(
+        "libexec/codexhost-shell.exe",
+      );
+      expect(expectedNpmPackagePaths(releaseTarget("linux-x64"))).not.toContain(
+        "libexec/codexhost-shell",
+      );
       expect(paths).not.toContain("libexec/codexhost-node-repl");
+      expect(paths).not.toContain("libexec/codexhost-screenshot");
       expect(paths).toContain("libexec/codexhost-updater");
       expect(paths).toContain("app/codexhost-distribution.json");
       expect(paths).toContain("app/voice-profile-pins.json");

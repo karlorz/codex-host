@@ -10,7 +10,26 @@
  */
 import type { BoundActions, HostObservable } from "@deepseek-ai/dsh-client-ui-slots";
 import type { Branded } from "@deepseek-ai/dsh-brand";
-import type { createLayoutStore } from "./stores.ts";
+import type { createLayoutStore, RightbarDefaultWidth } from "./stores.ts";
+
+const MAIN_PANEL_STORAGE_KEY = "codexhost.web.mainPanel";
+
+function readMainPanel(): MainPanelId | undefined {
+  try {
+    return (sessionStorage.getItem(MAIN_PANEL_STORAGE_KEY) || undefined) as MainPanelId | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveMainPanel(panelId: MainPanelId | null): void {
+  try {
+    if (panelId === null) sessionStorage.removeItem(MAIN_PANEL_STORAGE_KEY);
+    else sessionStorage.setItem(MAIN_PANEL_STORAGE_KEY, panelId);
+  } catch {
+    // Navigation remains available when browser storage is restricted.
+  }
+}
 
 /** Identity shared by a sidebar panel entry and its main-slot occupant. */
 export type MainPanelId = Branded<"MainPanelId">;
@@ -51,11 +70,24 @@ export interface ILayout {
   openRightbar(track: boolean, fullscreen: boolean): void;
   /** Report the right panel as hidden: no track, no handle. */
   closeRightbar(): void;
+  /**
+   * Register a custom main panel's default rightbar width policy (with its own
+   * saved drag width separate from the Conversation).
+   * @param panelId - main panel key opting into a custom default rightbar width.
+   * @param defaultWidth - `"min"` opens at `RIGHTBAR_MIN`; `"default"` uses 45% of the frame.
+   * @returns a disposer that removes the registration.
+   */
+  registerPanelRightbarDefault(
+    panelId: MainPanelId,
+    defaultWidth: RightbarDefaultWidth,
+  ): () => void;
 }
 
 /** Cross-plugin panel-action face (ctx.layout). */
 export class LayoutController implements ILayout {
   private navigation = new AbortController();
+  private pendingPanelId = readMainPanel();
+  private readonly panelRightbarDefaults = new Map<MainPanelId, symbol>();
 
   /**
    * @param panels - actions of the instance shared with the root entry.
@@ -73,8 +105,22 @@ export class LayoutController implements ILayout {
     if (panelId !== null && !this.hasMainPanel(panelId)) {
       throw new Error(`layout.selectPanel: main panel "${panelId}" is not registered`);
     }
+    this.pendingPanelId = undefined;
     this.navigation.abort();
     this.panels.selectPanel(panelId);
+    saveMainPanel(panelId);
+  }
+
+  /** Restore a saved page when its plugin registers; discard a page that is unloaded. */
+  retainMainPanels(panelIds: readonly string[]): void {
+    if (this.pendingPanelId !== undefined && panelIds.includes(this.pendingPanelId)) {
+      // Startup Session restoration keeps running underneath the selected page.
+      this.panels.selectPanel(this.pendingPanelId);
+      this.pendingPanelId = undefined;
+    }
+    const previous = this.panelInfo.getSnapshot().activePanelId;
+    this.panels.retainMainPanels(panelIds);
+    if (previous !== this.panelInfo.getSnapshot().activePanelId) saveMainPanel(null);
   }
 
   /** @returns the new pending navigation's cancellation signal. */
@@ -87,6 +133,7 @@ export class LayoutController implements ILayout {
   /** Invalidate pending navigations when the layout owner is unloaded. */
   dispose(): void {
     this.navigation.abort();
+    this.panelRightbarDefaults.clear();
   }
 
   /** Toggle the sidebar panel (closed ⟷ contract default width). */
@@ -102,5 +149,20 @@ export class LayoutController implements ILayout {
   /** Report the right panel as hidden: no track, no handle. */
   closeRightbar(): void {
     this.panels.closeRightbar();
+  }
+
+  /** Register a main panel's default rightbar width policy and isolated width preference. */
+  registerPanelRightbarDefault(
+    panelId: MainPanelId,
+    defaultWidth: RightbarDefaultWidth,
+  ): () => void {
+    const token = Symbol("panelRightbarDefault");
+    this.panelRightbarDefaults.set(panelId, token);
+    this.panels.setPanelRightbarDefault(panelId, defaultWidth);
+    return () => {
+      if (this.panelRightbarDefaults.get(panelId) !== token) return;
+      this.panelRightbarDefaults.delete(panelId);
+      this.panels.setPanelRightbarDefault(panelId, null);
+    };
   }
 }

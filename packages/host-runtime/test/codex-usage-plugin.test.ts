@@ -1,7 +1,7 @@
 import { appendFile, cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { USAGE_STATISTICS_METHOD } from "@codexhost/shared-contracts";
 import { loadHarnessPlugins } from "../src/harness-plugin-loader.js";
 import { ModelPriceCatalog } from "../src/model-prices.js";
@@ -347,6 +347,67 @@ it("subscribes internally despite Desktop raw defaults, preserving its notificat
     expect(usage).toMatchObject({
       result: { usage: { outputTokensPerSecond: expect.any(Number) } },
     });
+  } finally {
+    fixture.host.close();
+    await stopFixture(fixture);
+  }
+});
+
+it("meters a native thread created through the shared Host client channel", async () => {
+  const fixture = createFixture({
+    externalOnly: true,
+    accountControl: {
+      currentAccountId: () => null,
+      snapshot: () => ({
+        version: 2,
+        currentAccountId: null,
+        phase: "unavailable",
+        revision: 0,
+        accounts: [],
+      }),
+    },
+    pluginDirectory: plugins,
+    environment: { CODEX_HOME: home },
+  });
+  const emit = (method: string, params: Record<string, unknown>) =>
+    writeRequest(fixture.official.stdout, { method, params: { threadId: thread, ...params } });
+  try {
+    const creating = fixture.host.handleClientRequest("thread/start", { cwd: home });
+    const init = await readJsonLine(fixture.official.stdin, 4000);
+    writeRequest(fixture.official.stdout, { id: requiredMessageId(init), result: {} });
+    expect(await readJsonLine(fixture.official.stdin)).toMatchObject({ method: "initialized" });
+    const start = await readJsonLine(fixture.official.stdin);
+    writeRequest(fixture.official.stdout, {
+      id: requiredMessageId(start),
+      result: { thread: { id: thread } },
+    });
+    await creating;
+    expect(start).toMatchObject({
+      method: "thread/start",
+      params: { experimentalRawEvents: true },
+    });
+    emit("turn/started", { turn: { id: "t" } });
+    emit("item/agentMessage/delta", { turnId: "t", delta: "hello" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    emit("rawResponse/completed", { turnId: "t", responseId: "r", usage: { outputTokens: 46 } });
+    emit("turn/completed", { turn: { id: "t" } });
+    await vi.waitFor(
+      async () => {
+        expect(
+          await fixture.host.handleClientRequest("codexhost/thread/usage/inspect", {
+            threadId: thread,
+          }),
+        ).toMatchObject({
+          result: {
+            usage: {
+              outputTokensPerSecond: expect.any(Number),
+              sessionOutputTokensPerSecond: expect.any(Number),
+            },
+          },
+        });
+      },
+      { timeout: 5_000 },
+    );
   } finally {
     fixture.host.close();
     await stopFixture(fixture);

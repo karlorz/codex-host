@@ -31,7 +31,7 @@ import {
 } from "./pi-message-item-id.js";
 import { piAssistantPhase, piAssistantWasAborted } from "./pi-assistant-outcome.js";
 import { PiSubagents } from "./pi-subagents.js";
-import { encodePiModelRef, type PiNativeModelRef } from "./pi-model-catalog.js";
+import { createPiModelIndex, type PiNativeModelRef } from "./pi-model-catalog.js";
 import { piHistoryNotices, type PiProgressMessage } from "./pi-progress.js";
 import { piToolCommand } from "./pi-tool-command.js";
 
@@ -43,6 +43,7 @@ export interface PiSessionHistory {
 export interface PiHistoryState {
   sessionId: string;
   model: PiNativeModelRef | null;
+  models?: readonly PiNativeModelRef[];
   /** Session cwd for file change paths; snapshots used only for Turn identity omit it. */
   cwd?: string;
 }
@@ -123,6 +124,35 @@ function message(entry: PiEntry): Record<string, unknown> | null {
 function messageRole(entry: PiEntry): string | null {
   const value = message(entry)?.role;
   return typeof value === "string" ? value : null;
+}
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number") {
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+  }
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined;
+  }
+  return undefined;
+}
+
+function entryTimestampRange(
+  entries: readonly PiEntry[],
+): { startedAtMs: number; completedAtMs: number } | undefined {
+  const lastAssistantIndex = entries.findLastIndex((entry) => messageRole(entry) === "assistant");
+  const bounded = lastAssistantIndex >= 0 ? entries.slice(0, lastAssistantIndex + 1) : entries;
+  let startedAtMs: number | undefined;
+  let completedAtMs: number | undefined;
+  for (const entry of bounded) {
+    const ts = parseTimestampMs(message(entry)?.timestamp) ?? parseTimestampMs(entry.timestamp);
+    if (ts === undefined) continue;
+    startedAtMs ??= ts;
+    completedAtMs = Math.max(completedAtMs ?? startedAtMs, startedAtMs, ts);
+  }
+  return startedAtMs !== undefined && completedAtMs !== undefined
+    ? { startedAtMs, completedAtMs }
+    : undefined;
 }
 
 function itemId(entryId: string, kind: string, ordinal: number) {
@@ -422,6 +452,11 @@ export function mapPiSnapshot(
   const turns: HostThreadSnapshot["turns"] = [];
   const starts = turnStarts(active);
   const byIndex = new Map(starts.map((start, ordinal) => [start.index, ordinal]));
+  const models = createPiModelIndex([
+    ...(state.models ?? []),
+    ...(state.model ? [state.model] : []),
+    ...active.map(modelChange).filter((model) => model !== null),
+  ]);
   let effectiveModel = state.model;
   for (let index = 0; index < active.length;) {
     const model = modelChange(active[index] as PiEntry);
@@ -453,13 +488,15 @@ export function mapPiSnapshot(
       checkpointId: user.id,
       formatVersion: 1,
     }) as NativeCheckpointRef;
+    const timing = entryTimestampRange(entries);
     turns.push({
       nativeTurnRef,
       ...(!next || messageRole(next.entry) === "user" ? { checkpoint } : {}),
+      ...(timing ? timing : {}),
       input: messageRole(user) === "user" ? [{ type: "text", text: userText }] : [],
       items: snapshotItems(entries, identities, notices, outcome, subagents, state.cwd),
       outcome,
-      ...(effectiveModel ? { model: encodePiModelRef(effectiveModel) } : {}),
+      ...(effectiveModel ? { model: models.ref(effectiveModel) } : {}),
     });
     for (const entry of entries) {
       const changed = modelChange(entry);

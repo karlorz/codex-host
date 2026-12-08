@@ -33,11 +33,15 @@ import {
   type HostItemId,
   type HostTurnId,
   type JsonValue,
-  type NativeTurnRef,
 } from "@codexhost/shared-contracts";
 import { createTwoFilesPatch } from "diff";
 
 import type { AntigravityAcpConfigOption, AntigravityAcpEvent } from "./acp-types.js";
+import type { NativeCompactionEvent, NativeReplayEvent } from "./native-replay.js";
+import {
+  isDiscoveredAntigravitySkill,
+  type DiscoveredAntigravitySkills,
+} from "./skill-discovery.js";
 import { ANTIGRAVITY_COMMAND_CATALOG } from "./slash-commands.js";
 import {
   compactToolName,
@@ -324,6 +328,7 @@ interface ToolState {
   event: ToolEvent;
   item: HostItem | null;
   snapshot?: HostItemSnapshot;
+  detached?: boolean;
   diffItem?: Extract<HostItem, { type: "fileChange" }>;
   diffSnapshot?: HostItemSnapshot;
 }
@@ -560,7 +565,7 @@ export class AntigravityToolTracker {
 
   finishPending(outcome: HostItemOutcome): void {
     for (const state of this.#tools.values()) {
-      if (state.snapshot) continue;
+      if (state.snapshot || state.detached) continue;
       if (state.item?.type === "subagentDelegation")
         state.item = {
           ...state.item,
@@ -577,6 +582,42 @@ export class AntigravityToolTracker {
       this.#complete(state, outcome);
     }
   }
+
+  detachPending(pendingToolCallIds: ReadonlySet<string> = new Set()): Set<string> {
+    const detached = new Set<string>();
+    for (const state of this.#tools.values()) {
+      if (
+        state.snapshot ||
+        state.detached ||
+        (state.item?.type !== "commandExecution" &&
+          !(
+            state.item?.type === "toolExecution" &&
+            (state.item.toolName === "ask_question" ||
+              pendingToolCallIds.has(state.event.toolCallId))
+          ))
+      )
+        continue;
+      state.detached = true;
+      detached.add(state.event.toolCallId);
+      this.#emit({ type: "item.detached", turnId: this.options.turnId, itemId: state.item.itemId });
+      if (state.diffItem && !state.diffSnapshot)
+        this.#emit({
+          type: "item.detached",
+          turnId: this.options.turnId,
+          itemId: state.diffItem.itemId,
+        });
+    }
+    return detached;
+  }
+
+  finishDetached(outcome: HostItemOutcome): void {
+    for (const state of this.#tools.values()) {
+      if (!state.detached || state.snapshot) continue;
+      this.#complete(state, outcome);
+      state.detached = false;
+    }
+  }
+
   completedSnapshots(): HostItemSnapshot[] {
     return [...this.#tools.values()].flatMap((state) => [
       ...(state.snapshot ? [state.snapshot] : []),
@@ -585,46 +626,63 @@ export class AntigravityToolTracker {
   }
 }
 
+export function compactionItemId(stepIndex: number): HostItemId {
+  return hostItemIdSchema.parse(`checkpoint-${stepIndex}`);
+}
+
+export function compactionOutcome(event: NativeCompactionEvent): HostItemOutcome {
+  if (event.status === "succeeded") return succeeded;
+  return {
+    status: "failed",
+    error: {
+      code: "nativeFailure",
+      message: event.error ?? "Antigravity context compaction failed",
+      retryable: false,
+    },
+  };
+}
+
 export function projectReplayedEventsToTurns(params: {
   nativeSessionId: string;
   cwd: string;
-  events: readonly AntigravityAcpEvent[];
-  knownTurnRefs?: readonly NativeTurnRef[];
+  events: readonly NativeReplayEvent[];
+  eventTimestamps?: readonly (number | undefined)[];
   outputLimit?: number;
 }): HostTurnSnapshot[] {
   const turns: HostTurnSnapshot[] = [];
-  const usedTurnKeys = new Set(params.knownTurnRefs?.map(({ nativeTurnKey }) => nativeTurnKey));
-  let active: { turn: HostTurnSnapshot; tracker: AntigravityToolTracker } | undefined;
+  const sessionRef = {
+    harnessId: "antigravity",
+    nativeSessionId: params.nativeSessionId,
+    formatVersion: 1,
+  };
+  const turnRef = (nativeTurnKey: string) =>
+    nativeTurnRefSchema.parse({ ...sessionRef, nativeTurnKey });
+  const checkpoint = (checkpointId: string) =>
+    nativeCheckpointRefSchema.parse({ ...sessionRef, checkpointId });
+  let active:
+    { turnId: HostTurnId; turn: HostTurnSnapshot; tracker: AntigravityToolTracker } | undefined;
   let userRun = false;
   let textItem: HostItemSnapshot | undefined;
+  let reply: HostItemSnapshot | undefined;
   let sequence = 0;
-  const begin = () => {
+  let nativeTurnIndex: number | undefined;
+  const begin = (boundary?: number, wakeStep?: number) => {
     active?.tracker.finishPending({
       status: "cancelled",
       reason: "No terminal tool status in native history",
     });
-    const index = turns.length;
-    const turnId = hostTurnIdSchema.parse(`turn-${index}`);
-    let nativeTurnKey = params.knownTurnRefs?.[index]?.nativeTurnKey;
-    if (nativeTurnKey === undefined) {
-      let n = index;
-      nativeTurnKey = `turn-${n}`;
-      while (usedTurnKeys.has(nativeTurnKey)) nativeTurnKey = `turn-${++n}`;
-      usedTurnKeys.add(nativeTurnKey);
-    }
+    const checkpointId =
+      wakeStep !== undefined
+        ? `wake-${wakeStep}`
+        : boundary === undefined
+          ? undefined
+          : `turn-${boundary}`;
+    // Unanchored history has neither a live Turn identity nor a fork boundary.
+    const nativeTurnKey = checkpointId ?? `replay-${turns.length}`;
+    const turnId = hostTurnIdSchema.parse(nativeTurnKey);
     const turn: HostTurnSnapshot = {
-      nativeTurnRef: nativeTurnRefSchema.parse({
-        harnessId: "antigravity",
-        nativeSessionId: params.nativeSessionId,
-        nativeTurnKey,
-        formatVersion: 1,
-      }),
-      checkpoint: nativeCheckpointRefSchema.parse({
-        harnessId: "antigravity",
-        nativeSessionId: params.nativeSessionId,
-        checkpointId: `turn-${index}`,
-        formatVersion: 1,
-      }),
+      nativeTurnRef: turnRef(nativeTurnKey),
+      ...(checkpointId !== undefined ? { checkpoint: checkpoint(checkpointId) } : {}),
       input: [],
       items: [],
       outcome: { status: "unknown", reason: "Native history does not include prompt stop reasons" },
@@ -638,6 +696,8 @@ export function projectReplayedEventsToTurns(params: {
       ...(params.outputLimit !== undefined ? { outputLimit: params.outputLimit } : {}),
       emit(event) {
         if (event.type === "item.started") {
+          textItem = undefined;
+          reply = undefined;
           positions.set(event.item.itemId, turn.items.length);
           turn.items.push({ item: event.item, outcome: succeeded });
         } else if (event.type === "item.completed") {
@@ -647,19 +707,56 @@ export function projectReplayedEventsToTurns(params: {
       },
     });
     textItem = undefined;
-    active = { turn, tracker };
+    reply = undefined;
+    nativeTurnIndex = boundary;
+    active = { turnId, turn, tracker };
     return active;
   };
-  for (const event of params.events) {
-    if (event.type === "user.text") {
-      const { turn } = !active || !userRun ? begin() : active;
+  const observeTurnTime = (
+    turn: HostTurnSnapshot,
+    event: NativeReplayEvent,
+    eventIndex: number,
+  ) => {
+    const ts =
+      params.eventTimestamps?.[eventIndex] ??
+      (event.type === "history.autonomous" ? event.createdAtMs : undefined);
+    if (ts === undefined || !Number.isFinite(ts) || ts < 0) return;
+    const ms = Math.floor(ts);
+    turn.startedAtMs ??= ms;
+    turn.completedAtMs =
+      turn.completedAtMs === undefined
+        ? Math.max(turn.startedAtMs, ms)
+        : Math.max(turn.completedAtMs, turn.startedAtMs, ms);
+  };
+  for (const [eventIndex, event] of params.events.entries()) {
+    if (event.type === "history.reply-boundary") {
+      if (reply?.item.type === "agentMessage" && reply.item.text.trim()) {
+        reply.item.phase = "final_answer";
+      }
+      textItem = undefined;
+      reply = undefined;
+    } else if (event.type === "history.autonomous") {
+      const started = begin(undefined, event.stepIndex);
+      observeTurnTime(started.turn, event, eventIndex);
+      userRun = false;
+    } else if (event.type === "user.text") {
+      const { turn } = !active || !userRun ? begin(event.nativeTurnIndex) : active;
+      observeTurnTime(turn, event, eventIndex);
+      if (event.nativeTurnIndex !== undefined && event.nativeTurnIndex !== nativeTurnIndex) {
+        // Consecutive unanswered inputs form one Turn at the last native boundary.
+        nativeTurnIndex = event.nativeTurnIndex;
+        const key = `turn-${nativeTurnIndex}`;
+        turn.nativeTurnRef = turnRef(key);
+        turn.checkpoint = checkpoint(key);
+      }
       const previous = turn.input[0];
       if (previous) previous.text += event.text;
       else turn.input.push({ type: "text", text: event.text });
       userRun = true;
       textItem = undefined;
     } else if (event.type === "agent.text" || event.type === "agent.thought") {
-      const { turn } = active ?? begin();
+      const { turn, turnId } = active ?? begin();
+      observeTurnTime(turn, event, eventIndex);
       userRun = false;
       const type = event.type === "agent.text" ? "agentMessage" : "reasoning";
       if (textItem?.item.type === type) textItem.item.text += event.text;
@@ -667,18 +764,28 @@ export function projectReplayedEventsToTurns(params: {
         textItem = {
           item: {
             type,
-            itemId: hostItemIdSchema.parse(`turn-${turns.length - 1}-item-${sequence++}`),
+            itemId: hostItemIdSchema.parse(`${turnId}-item-${sequence++}`),
             text: event.text,
           },
           outcome: succeeded,
         };
         turn.items.push(textItem);
       }
+      if (type === "agentMessage") reply = textItem;
     } else if (event.type === "tool.call" || event.type === "tool.update") {
-      const { tracker } = active ?? begin();
+      const current = active ?? begin();
+      observeTurnTime(current.turn, event, eventIndex);
+      userRun = false;
+      current.tracker.handleToolEvent(event);
+    } else if (event.type === "history.compaction") {
+      const { turn } = active ?? begin();
+      observeTurnTime(turn, event, eventIndex);
       userRun = false;
       textItem = undefined;
-      tracker.handleToolEvent(event);
+      turn.items.push({
+        item: { type: "contextCompaction", itemId: compactionItemId(event.stepIndex) },
+        outcome: compactionOutcome(event),
+      });
     }
   }
   active?.tracker.finishPending({
@@ -690,6 +797,11 @@ export function projectReplayedEventsToTurns(params: {
 
 export function buildLiveCommandCatalog(
   commands: readonly AvailableCommand[],
+  options?: { discoveredSkills?: DiscoveredAntigravitySkills },
 ): HarnessCommandCatalog {
-  return mergeLiveHarnessCommands(ANTIGRAVITY_COMMAND_CATALOG, "antigravity.", commands);
+  const discoveredSkills = options?.discoveredSkills;
+  const filtered = discoveredSkills
+    ? commands.filter((command) => !isDiscoveredAntigravitySkill(command, discoveredSkills))
+    : commands;
+  return mergeLiveHarnessCommands(ANTIGRAVITY_COMMAND_CATALOG, "antigravity.", filtered);
 }

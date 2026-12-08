@@ -38,6 +38,7 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
   node,
   openFile,
   forkAt,
+  handoffAt,
   loadTurnDiffs,
   renderSlot,
   t,
@@ -101,6 +102,7 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
         t={t}
         useProjection={useProjection}
         loadTurnDiffs={loadTurnDiffs}
+        openFile={openFile}
       />
       {tail}
       <MessageIconActions
@@ -109,23 +111,36 @@ export const TurnTailNodeView = memo(function TurnTailNodeView({
         clock="end"
         // The branch action owns boundary resolution: it sends the real
         // turn/end seq it already has, and the Host cuts exactly there.
-        onBranch={() => {
-          if (forking.current || !historyReady) return;
-          forking.current = true;
-          setForkPending(true);
-          setForkError(undefined);
-          void forkAt(data.seq)
-            .catch((error: unknown) => {
-              setForkError(error instanceof Error ? error.message : String(error));
-            })
-            .finally(() => {
-              forking.current = false;
-              setForkPending(false);
-            });
-        }}
+        onBranch={
+          forkAt === undefined
+            ? undefined
+            : () => {
+                if (forking.current || !historyReady) return;
+                forking.current = true;
+                setForkPending(true);
+                setForkError(undefined);
+                void forkAt(data.seq)
+                  .catch((error: unknown) => {
+                    setForkError(error instanceof Error ? error.message : String(error));
+                  })
+                  .finally(() => {
+                    forking.current = false;
+                    setForkPending(false);
+                  });
+              }
+        }
         branchUnavailable={
           !historyReady || forkPending || data.branchUnavailable || hasLaterChatNode
         }
+        onHandoff={
+          handoffAt === undefined
+            ? undefined
+            : () => {
+                if (!historyReady) return;
+                handoffAt(data.seq);
+              }
+        }
+        handoffUnavailable={!historyReady || data.branchUnavailable || hasLaterChatNode}
         className={css.actions}
         extraActions={assistantActions}
         t={t}

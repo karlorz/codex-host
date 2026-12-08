@@ -18,14 +18,24 @@ import {
   type ThreadReference,
 } from "@deepseek-ai/dsh-client-ui-conversation/thread-reference";
 
-import { buildThreadTree, type ThreadTreeInfo } from "./thread-tree.ts";
+import { buildThreadTree, pruneThreadTree, type ThreadTreeInfo } from "./thread-tree.ts";
 
 /** Only the shared external catalog advertises this capability; absence is unsupported. */
 declare module "@deepseek-ai/dsh-session-projection/types" {
   interface SessionProjectionMap {
     threadReference: { hostId: string; threadId?: string } | null;
     threadTreeParent: string | null;
-    remoteHost: { hostId: string; displayName: string; state: string } | null;
+    threadTreeDescendantCount?: number | null;
+    archiveForkParent: string | null;
+    remoteHost: {
+      hostId: string;
+      displayName: string;
+      state: string;
+      color?: string;
+      filePreview?: boolean;
+      workspaceFiles?: boolean;
+      officePreview?: boolean;
+    } | null;
   }
 }
 
@@ -47,7 +57,7 @@ export function owningGroupKey(workspaces: readonly WorkspaceView[], sessionId: 
 
 /** Pending interaction kinds with dedicated Workspace-row presentation. */
 export type SessionPendingInteractionStatus = "approval" | "plan-review" | "question";
-type SessionStatuses = SessionStatusSnapshot;
+export type SessionStatuses = SessionStatusSnapshot;
 
 function mainSessionId(list: SessionListState): SessionId | undefined {
   return Object.values(list.byId).find((session) => (session.retainedBy.mainView ?? 0) > 0)?.id;
@@ -56,6 +66,8 @@ function mainSessionId(list: SessionListState): SessionId | undefined {
 /** One Session row, with optional display-tree lineage in sidebar lists. */
 export interface SessionNode {
   tree?: ThreadTreeInfo<SessionNode>;
+  /** Authoritative unarchived recursive descendant count from server-side full lineage. */
+  serverDescendantCount?: number;
   remote?: WorkspaceView["remote"];
   id: SessionId;
   reference?: ThreadReference | undefined;
@@ -97,6 +109,8 @@ export interface GroupNode {
   expanded: boolean;
   /** The group contains the selected session (active folder tint; supplied here so the renderer never scans). */
   containsCurrent: boolean;
+  /** Activity of every unarchived Thread in the group, at any depth, also while it is folded. */
+  activity: ThreadTreeInfo<SessionNode>["activity"];
   /** Visible session rows (empty while the group is folded). */
   sessions: readonly SessionNode[];
 }
@@ -129,8 +143,18 @@ export interface SearchResultSet {
 /** Viewing state consumed by the derivation. */
 export interface TreeView {
   expandedGroups: readonly string[];
-  /** Omit active pins when a separate Pinned section renders them. Membership is unchanged. */
+  /**
+   * Omit active pins from Workspace groups and sectioned rows everywhere when
+   * dedicated sections render them; Recents keeps pinned rows in recency order.
+   * Membership is unchanged.
+   */
   excludePinned?: boolean;
+  /**
+   * Omit non-pinned hidden group member sessions from Workspace groups while
+   * keeping Recents unfiltered so `recentSidebarWindow` can derive group order
+   * and activity from all members.
+   */
+  hiddenSessionIds?: ReadonlySet<string>;
 }
 
 interface Group {
@@ -248,6 +272,38 @@ export function pinCurrentBlank(
   return [currentBlank, ...order.filter((id) => id !== currentBlank)];
 }
 
+/** Apply a visible drop to the complete account without removing hidden members. */
+export function sessionDragOrder(
+  order: readonly SessionId[],
+  rows: readonly SessionNode[],
+  drag: { readonly sessionId: SessionNode["id"]; readonly pinned: boolean },
+  over: { readonly id: SessionNode["id"]; readonly half: "before" | "after" },
+  partitionByPinned = true,
+): SessionId[] | undefined {
+  const source = rows.find((row) => row.id === drag.sessionId);
+  const target = rows.find((row) => row.id === over.id);
+  if (
+    source === undefined ||
+    target === undefined ||
+    source.blank ||
+    (partitionByPinned && (source.pinned !== drag.pinned || target.pinned !== drag.pinned)) ||
+    source.id === target.id ||
+    !order.includes(source.id)
+  )
+    return;
+  const section = partitionByPinned ? rows.filter((row) => row.pinned === drag.pinned) : rows;
+  const sourceIndex = section.findIndex((row) => row.id === source.id);
+  const withoutSource = section.filter((row) => row.id !== source.id);
+  const insertAt =
+    withoutSource.findIndex((row) => row.id === target.id) + (over.half === "after" ? 1 : 0);
+  if (insertAt === sourceIndex) return;
+  const next = order.filter((id) => id !== source.id);
+  const targetIndex = next.indexOf(target.id);
+  if (targetIndex === -1) return;
+  next.splice(targetIndex + (over.half === "after" ? 1 : 0), 0, source.id);
+  return pinCurrentBlank(next, rows.find((row) => row.blank)?.id);
+}
+
 /**
  * Archived-row visibility choice: the default hides archived rows, `show`
  * mixes them into their kept slots, and `only` restricts the view (and
@@ -285,6 +341,7 @@ function sessionVisible(
 export interface SessionRowState {
   /** Registry-global pin ids; pinned rows lead their section in the local order. */
   pinnedSessionIds: readonly SessionId[];
+  sectionedSessionIds?: ReadonlySet<SessionId>;
   /** Archive set; members keep their slots and show grayed while visible. */
   archivedSessionIds: readonly SessionId[];
   /** Archived-row visibility choice applied to lists and search alike. */
@@ -318,6 +375,12 @@ function sessionTitle(session: SessionSummary): string {
   return session.blank ? "" : (session.title?.trim() ?? "");
 }
 
+/** Parse a Workspace creation timestamp, treating invalid or epoch-zero placeholders as absent. */
+function parseCreatedAt(createdAt: string): number | undefined {
+  const ts = Date.parse(createdAt);
+  return Number.isFinite(ts) && ts > 0 ? ts : undefined;
+}
+
 /** Build one group without projecting session lineage into presentation. */
 function buildGroup(
   key: string,
@@ -333,8 +396,8 @@ function buildGroup(
 
 /**
  * Group Sessions by Workspace: one group per caller-ordered entity, with
- * members resolved from caller-ordered sessionIds. Recents follows with all
- * visible Sessions, newest first, independently of Workspace membership.
+ * members resolved from caller-ordered sessionIds. Recents follows the general
+ * catalog, newest first.
  */
 function groupByWorkspace(
   list: SessionListState,
@@ -342,6 +405,8 @@ function groupByWorkspace(
   archived: ReadonlySet<SessionId>,
   archivedFilter: ArchivedFilter,
 ): Group[] {
+  const workspaceOnly = new Set(list.workspaceOnlyIds);
+  const workspaceHistoryMembers = new Set<SessionId>();
   const groups: Group[] = [];
   for (const workspace of workspaces) {
     const members: SessionSummary[] = [];
@@ -350,6 +415,7 @@ function groupByWorkspace(
       if (summary === undefined) continue; // account may lead the list pull; the row appears when the summary lands
       if (!sessionVisible(summary, archived, archivedFilter)) continue;
       members.push(summary);
+      if (workspaceOnly.has(id)) workspaceHistoryMembers.add(id);
     }
     // The archived-only view lists archives, not the Workspace inventory, so
     // a Workspace without archived Sessions contributes no group.
@@ -359,14 +425,17 @@ function groupByWorkspace(
         workspace.workspaceId,
         workspace.workspaceId,
         workspace.path,
-        Date.parse(workspace.createdAt),
+        parseCreatedAt(workspace.createdAt),
         workspace.title,
         members,
         workspace.remote,
       ),
     );
   }
-  const recent = orderByRecency(list.ids, list.byId)
+  const recent = orderByRecency(
+    list.ids.filter((id) => !workspaceHistoryMembers.has(id)),
+    list.byId,
+  )
     .map((id) => list.byId[id])
     .filter(
       (s): s is SessionSummary => s !== undefined && sessionVisible(s, archived, archivedFilter),
@@ -412,10 +481,16 @@ export function sessionActivity(
 ): Pick<SessionNode, "pendingInteraction" | "running" | "runningSubagentCount" | "completed"> {
   const status = statuses.get(summary.id);
   const pendingInteraction = visiblePendingKind(status?.pendingInteraction?.kind);
+  const running = status?.running ?? summary.running;
+  const runningSubagentCount = runningChildCount(list, summary.id, statuses);
   return {
-    running: status?.running ?? summary.running,
-    runningSubagentCount: runningChildCount(list, summary.id, statuses),
-    completed: status?.completionUnread === true,
+    running,
+    runningSubagentCount,
+    completed:
+      !running &&
+      runningSubagentCount === 0 &&
+      status?.pendingInteraction === undefined &&
+      status?.completionUnread === true,
     ...(pendingInteraction === undefined ? {} : { pendingInteraction }),
   };
 }
@@ -426,7 +501,19 @@ function sessionNode(
   statuses: SessionStatuses,
   pinned: ReadonlySet<SessionId>,
   archived: ReadonlySet<SessionId>,
+  includeServerDescendantCount: boolean,
 ): SessionNode {
+  const activity = sessionActivity(s, list, statuses);
+  const isArchived = archived.has(s.id);
+  const rawServerCount = s.projectionValues?.threadTreeDescendantCount;
+  const serverDescendantCount =
+    includeServerDescendantCount &&
+    !isArchived &&
+    typeof rawServerCount === "number" &&
+    Number.isFinite(rawServerCount) &&
+    rawServerCount > 0
+      ? Math.floor(rawServerCount)
+      : undefined;
   return {
     id: s.id,
     reference: threadReferenceOf(s),
@@ -434,25 +521,33 @@ function sessionNode(
     title: sessionTitle(s),
     ...(s.cwd === undefined ? {} : { cwd: s.cwd }),
     blank: s.blank,
-    ...sessionActivity(s, list, statuses),
-    pinned: !archived.has(s.id) && pinned.has(s.id),
-    archived: archived.has(s.id),
+    ...activity,
+    completed: !isArchived && activity.completed,
+    pinned: !isArchived && pinned.has(s.id),
+    archived: isArchived,
     updatedAt: s.updatedAt,
+    ...(serverDescendantCount === undefined ? {} : { serverDescendantCount }),
   };
 }
 
-/** Local delegation parent, independent of native Subagent lineage and unavailable on remote rows. */
+/** Same-host delegation parent, independent of native Subagent lineage. */
 export function threadTreeParentOf(
   summary: SessionSummary,
   list?: SessionListState,
 ): string | null {
-  if (summary.projectionValues?.remoteHost) return null;
   const parentId = summary.projectionValues?.threadTreeParent ?? null;
-  const parent = parentId === null ? undefined : list?.byId[SessionId(parentId)];
-  if (parent?.projectionValues?.remoteHost) return null;
-  const host = summary.projectionValues?.threadReference?.hostId;
-  const parentHost = parent?.projectionValues?.threadReference?.hostId;
-  return host !== undefined && parentHost !== undefined && host !== parentHost ? null : parentId;
+  if (parentId === null) return null;
+  const parent = list?.byId[SessionId(parentId)];
+  if (parent === undefined) return null;
+  const host =
+    summary.projectionValues?.threadReference?.hostId ??
+    summary.projectionValues?.remoteHost?.hostId ??
+    "local";
+  const parentHost =
+    parent.projectionValues?.threadReference?.hostId ??
+    parent.projectionValues?.remoteHost?.hostId ??
+    "local";
+  return host === parentHost ? parentId : null;
 }
 
 /** Build once across Workspaces so children follow their root's group. */
@@ -460,21 +555,29 @@ export function deriveThreadForest(
   list: SessionListState,
   rowState: SessionRowState,
   statuses: SessionStatuses,
+  hiddenSessionIds?: ReadonlySet<string>,
 ): SessionNode[] {
   const archived = new Set(rowState.archivedSessionIds);
   const pinned = new Set(rowState.pinnedSessionIds);
+  const includeServerDescendantCount = rowState.archivedFilter !== "only";
   const rows = visibleSessionIds(
     list,
     rowState.archivedSessionIds,
     rowState.archivedFilter,
   ).flatMap((id) => {
     const summary = list.byId[id];
-    return summary === undefined ? [] : [sessionNode(summary, list, statuses, pinned, archived)];
+    return summary === undefined
+      ? []
+      : [sessionNode(summary, list, statuses, pinned, archived, includeServerDescendantCount)];
   });
-  return buildThreadTree(rows, (row) => {
+  const forest = buildThreadTree(rows, (row) => {
+    if (rowState.sectionedSessionIds?.has(row.id)) return null;
     const summary = list.byId[row.id];
     return summary === undefined ? null : threadTreeParentOf(summary, list);
   });
+  return hiddenSessionIds && hiddenSessionIds.size > 0
+    ? pruneThreadTree(forest, (node) => !node.pinned && hiddenSessionIds.has(node.id))
+    : forest;
 }
 
 /**
@@ -499,27 +602,53 @@ export function deriveGroups(
   rowState: SessionRowState,
   statuses: SessionStatuses,
   view: TreeView,
+  precomputedRoots?: ReadonlyMap<SessionId, SessionNode>,
 ): GroupNode[] {
   const archived = new Set(rowState.archivedSessionIds);
   const pinned = new Set(rowState.pinnedSessionIds);
   const expandedGroups = new Set(view.expandedGroups);
   const current = mainSessionId(list);
-  const roots = new Map(
-    deriveThreadForest(list, rowState, statuses).map((node) => [node.id, node]),
-  );
+  const roots =
+    precomputedRoots ??
+    new Map(deriveThreadForest(list, rowState, statuses).map((node) => [node.id, node]));
+  const workspaceRoots =
+    view.hiddenSessionIds && view.hiddenSessionIds.size > 0
+      ? new Map(
+          pruneThreadTree(
+            [...roots.values()],
+            (node) => !node.pinned && view.hiddenSessionIds!.has(node.id),
+          ).map((node) => [node.id, node]),
+        )
+      : roots;
   const groups: GroupNode[] = [];
   for (const g of groupByWorkspace(list, workspaces, archived, rowState.archivedFilter)) {
     const expanded = expandedGroups.has(g.key);
+    const isRecent = g.key === UNGROUPED_KEY;
+    const groupRoots = isRecent ? roots : workspaceRoots;
     const members = g.sessions.flatMap((session) => {
-      const root = roots.get(session.id);
-      return root === undefined || (view.excludePinned && root.pinned) ? [] : [root];
+      const root = groupRoots.get(session.id);
+      return root === undefined ||
+        (view.excludePinned &&
+          ((!isRecent && root.pinned) || rowState.sectionedSessionIds?.has(root.id)))
+        ? []
+        : [root];
     });
-    if (g.key === UNGROUPED_KEY)
+    if (isRecent)
       members.sort(
         (a, b) =>
           (b.tree?.updatedAt ?? b.updatedAt) - (a.tree?.updatedAt ?? a.updatedAt) ||
           a.id.localeCompare(b.id),
       );
+    const activity = { running: 0, pendingInteraction: 0, completed: 0 };
+    for (const node of members) {
+      if (node.archived) continue;
+      activity.running +=
+        Number(node.running || node.runningSubagentCount > 0) + (node.tree?.activity.running ?? 0);
+      activity.pendingInteraction +=
+        Number(node.pendingInteraction !== undefined) +
+        (node.tree?.activity.pendingInteraction ?? 0);
+      activity.completed += Number(node.completed) + (node.tree?.activity.completed ?? 0);
+    }
     groups.push({
       key: g.key,
       workspaceId: g.workspaceId,
@@ -529,12 +658,17 @@ export function deriveGroups(
       remote: g.remote,
       sessionCount: members.length,
       expanded,
+      activity,
       containsCurrent: members.some(
         (node) =>
           node.id === current ||
           (current !== undefined && node.tree?.descendantIds.includes(current)),
       ),
-      sessions: expanded ? sectionMembers(members, pinned, archived) : [],
+      sessions: expanded
+        ? isRecent && view.excludePinned
+          ? members
+          : sectionMembers(members, pinned, archived)
+        : [],
     });
   }
   return groups;
@@ -576,30 +710,43 @@ export function visibleSessionIds(
 }
 
 /**
- * Derive flat rows from the browser's complete ordered Session ids, with
- * pinned rows fronted ahead of the supplied order.
+ * Derive flat rows from the browser's complete ordered Session ids, optionally
+ * fronting pinned rows ahead of the supplied order.
  * @param list - sessions list snapshot used to select the ids.
  * @param sessionIds - complete account members in the selected order, including hidden archives.
  * @param rowState - registry-global pin and archive sets plus the archived filter.
  * @param statuses - unified UI status by Session.
- * @returns flat rows in sectioned order with current status indicators.
+ * @param precomputedRoots - optional precomputed display-tree root map.
+ * @param options - pass `floatPinned: false` to keep supplied order when a dedicated Pinned section renders pins.
+ * @returns flat rows in the selected order with current status indicators.
  */
 export function deriveFlat(
   list: SessionListState,
   sessionIds: readonly SessionId[],
   rowState: SessionRowState,
   statuses: SessionStatuses,
+  precomputedRoots?: ReadonlyMap<SessionId, SessionNode>,
+  options?: {
+    readonly floatPinned?: boolean;
+    readonly hiddenSessionIds?: ReadonlySet<string>;
+  },
 ): SessionNode[] {
+  if (sessionIds.length === 0) return [];
   const archived = new Set(rowState.archivedSessionIds);
   const pinned = new Set(rowState.pinnedSessionIds);
-  const roots = new Map(
-    deriveThreadForest(list, rowState, statuses).map((node) => [node.id, node]),
-  );
+  const roots =
+    precomputedRoots ??
+    new Map(
+      deriveThreadForest(list, rowState, statuses, options?.hiddenSessionIds).map((node) => [
+        node.id,
+        node,
+      ]),
+    );
   const members = sessionIds.flatMap((id) => {
     const node = roots.get(id);
     return node === undefined ? [] : [node];
   });
-  return sectionMembers(members, pinned, archived);
+  return options?.floatPinned === false ? members : sectionMembers(members, pinned, archived);
 }
 
 /**

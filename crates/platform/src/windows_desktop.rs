@@ -115,16 +115,8 @@ impl PackageEnvironment {
         })
     }
 
-    fn disable(&mut self) -> Result<(), windows::core::Error> {
-        if self.armed {
-            if let Err(error) = unsafe { self.settings.DisableDebugging(&self.package_full_name) }
-                && !is_absent_debug_registration(&error)
-            {
-                return Err(error);
-            }
-            self.armed = false;
-        }
-        Ok(())
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
@@ -136,6 +128,22 @@ impl Drop for PackageEnvironment {
     }
 }
 
+fn disable_package_environment(package_full_name: &str) -> Result<(), PlatformError> {
+    let _apartment = ComApartment::initialize()?;
+    let settings: IPackageDebugSettings =
+        unsafe { CoCreateInstance(&PackageDebugSettings, None, CLSCTX_INPROC_SERVER) }
+            .map_err(|error| windows_error("cannot initialize AppX package environment", error))?;
+    if let Err(error) = unsafe { settings.DisableDebugging(&HSTRING::from(package_full_name)) }
+        && !is_absent_debug_registration(&error)
+    {
+        return Err(PlatformError::Invalid(format!(
+            "cannot remove the temporary AppX environment: {}",
+            debug_cleanup_failure_warning(error.code().0 as u32)
+        )));
+    }
+    Ok(())
+}
+
 enum WindowsDesktopBacking {
     Child(Child),
     Activated(Owned<HANDLE>),
@@ -145,6 +153,7 @@ pub struct WindowsDesktopProcess {
     process_id: u32,
     process: WindowsDesktopBacking,
     status: Option<ExitStatus>,
+    packaged_environment: Option<String>,
 }
 
 impl WindowsDesktopProcess {
@@ -153,7 +162,15 @@ impl WindowsDesktopProcess {
             process_id: child.id(),
             process: WindowsDesktopBacking::Child(child),
             status: None,
+            packaged_environment: None,
         }
+    }
+
+    pub fn finish_packaged_activation(&mut self) -> Result<(), PlatformError> {
+        let Some(package_full_name) = self.packaged_environment.take() else {
+            return Ok(());
+        };
+        disable_package_environment(&package_full_name)
     }
 
     #[must_use]
@@ -206,6 +223,7 @@ impl WindowsDesktopProcess {
     }
 
     pub fn kill(&mut self) -> io::Result<()> {
+        let _ = self.finish_packaged_activation();
         if let WindowsDesktopBacking::Child(child) = &mut self.process {
             return child.kill();
         }
@@ -214,6 +232,12 @@ impl WindowsDesktopProcess {
         };
         unsafe { TerminateProcess(**process, 1) }
             .map_err(|error| io::Error::other(format!("cannot terminate Desktop: {error}")))
+    }
+}
+
+impl Drop for WindowsDesktopProcess {
+    fn drop(&mut self) {
+        let _ = self.finish_packaged_activation();
     }
 }
 
@@ -394,14 +418,13 @@ pub fn activate_packaged_desktop(
     }
     .map_err(|error| windows_error("cannot activate Codex Desktop AppX package", error))?;
     let desktop = ActivatedProcessGuard::new(supervise_desktop(activation_process_id)?);
-    wait_for_desktop_root(activation_process_id, Duration::from_secs(5))?;
-    let desktop = desktop.disarm();
-    // Desktop already owns the verified live root. A leftover debug
-    // registration is observable; it is not a reason to terminate Desktop.
-    // Drop retries DisableDebugging while `armed` remains set.
-    if let Err(error) = package_environment.disable() {
-        eprintln!("{}", debug_cleanup_failure_warning(error.code().0 as u32));
-    }
+    wait_for_desktop_root(activation_process_id, Duration::from_secs(15))?;
+    let mut desktop = desktop.disarm();
+    // Keep the temporary AppX debugging environment active until the Launcher
+    // observes the Host chain (or drops this process) so early Electron/Store
+    // relaunches during cold boot do not lose CODEX_CLI_PATH.
+    package_environment.disarm();
+    desktop.packaged_environment = Some(package_full_name.to_owned());
     Ok(desktop)
 }
 
@@ -422,6 +445,7 @@ pub fn supervise_desktop(process_id: u32) -> Result<WindowsDesktopProcess, Platf
         process_id,
         process: WindowsDesktopBacking::Activated(unsafe { Owned::new(process) }),
         status: None,
+        packaged_environment: None,
     })
 }
 

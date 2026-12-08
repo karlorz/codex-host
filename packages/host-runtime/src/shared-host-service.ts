@@ -2,6 +2,7 @@ import { writeFile, rename, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { discoverHostClientChannel, isHostClientChannelOnline } from "@codexhost/desktop-control";
 import { AppServerHost } from "./app-server-host.js";
@@ -9,10 +10,13 @@ import { createProductionExternalThreadStore } from "./external-thread-repositor
 import { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
 import { hasLauncherManagedUpdateRuntime, prepareDelegationRuntime } from "./run-host-runtime.js";
 import { createHostUpdateCoordinator } from "./update-coordinator.js";
+import { HostReleaseAnnouncement } from "./release-announcement.js";
+import { HostProductTelemetry } from "./product-telemetry.js";
 import { prepareLocalCodex } from "./native-account-host.js";
 import { startClientChannelServer } from "./client-channel-server.js";
 import { startConsoleControlServer } from "./console-control-server.js";
 import { SharedThreadOwner } from "./shared-thread-owner.js";
+import { nativeRelaySession } from "./native-relay.js";
 import { sharedHostDesktop } from "./shared-host-desktop.js";
 import type { DelegationControlRegistration } from "./delegation-types.js";
 import { watchRemoteListenerSupervisor } from "./remote-listener-supervisor.js";
@@ -24,6 +28,7 @@ import {
 } from "./remote-control-app-server.js";
 import { createRemoteAppServerWebSocketListener } from "./remote-app-server.js";
 import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js";
+import { HarnessAvailabilityCache } from "./availability-cache.js";
 
 /** Rust owns the process tree. This owner outlives every Web/Desktop connection. */
 export async function runSharedHostService(
@@ -78,9 +83,9 @@ export async function runSharedHostService(
     if (!response.ok) throw new Error("Host did not confirm shutdown; do not retry automatically");
     const { result } = (await response.json()) as { result: { runningTasks?: number } };
     process.stdout.write(
-      result.runningTasks === undefined
-        ? "Shared Host stopped\n"
-        : `Shared Host stopped; interrupted ${result.runningTasks} running task(s)\n`,
+      typeof result.runningTasks === "number" && result.runningTasks > 0
+        ? `Shared Host stopped; interrupted ${result.runningTasks} running task(s)\n`
+        : "Shared Host stopped\n",
     );
     return 0;
   }
@@ -137,11 +142,14 @@ export async function runSharedHostService(
         let delegation: DelegationControlRegistration | undefined;
         const installed = installedHarnessPluginOptions(hostEnvironment, false, runtimeUrl);
         const runtimePath = hostEnvironment.CODEXHOST_HOST_RUNTIME_PATH;
+        let runningTasksCount = (): number => 0;
         const updateCoordinator =
           runtimePath && hasLauncherManagedUpdateRuntime(hostEnvironment, runtimePath)
             ? createHostUpdateCoordinator({
                 hostRuntimePath: runtimePath,
                 environment: hostEnvironment,
+                runningTaskCount: () => runningTasksCount(),
+                background: { enabled: true },
               })
             : undefined;
         const consoleEntry =
@@ -151,7 +159,21 @@ export async function runSharedHostService(
           hostEnvironment.CODEXHOST_REMOTE_SSH_MANAGED !== "1"
             ? consoleEntrypoint(runtimePath)
             : null;
-        if (consoleEntry) usageStatistics.warm();
+        const releaseAnnouncement = new HostReleaseAnnouncement(
+          fileURLToPath(runtimeUrl),
+          hostEnvironment,
+        );
+        const productTelemetry = new HostProductTelemetry({
+          runtimePath: fileURLToPath(runtimeUrl),
+          environment: hostEnvironment,
+        });
+        if (hostEnvironment.CODEXHOST_REMOTE_SSH_MANAGED === "1") {
+          productTelemetry.recordSurface("ssh-remote");
+        }
+        productTelemetry.start();
+        const availabilityCache = new HarnessAvailabilityCache(
+          path.join(env.CODEXHOST_DATA_DIR, "cache", "harness-availability-v1.json"),
+        );
         const host = new AppServerHost({
           stockCodexPath: values["stock-codex"] ?? "",
           arguments: [],
@@ -164,9 +186,13 @@ export async function runSharedHostService(
           mappingStore: store,
           closeMappingStoreOnExit: false,
           officialRuntimeScope: official.officialRuntimeScope,
+          codexRuntimeControl: official.codexRuntimeControl,
           accountControl: official.accountControl,
           modelPrices: prices,
           usageStatistics,
+          releaseAnnouncement,
+          productTelemetry,
+          availabilityCache,
           ...(updateCoordinator ? { updateCoordinator } : {}),
           ...installed,
           ...(values.plugins
@@ -186,6 +212,11 @@ export async function runSharedHostService(
             return registry.register(api, { ...extras, harnessCatalog: true });
           },
         });
+        runningTasksCount = () =>
+          new Set([
+            ...official.officialRuntimeScope.owner.activeThreadIds,
+            ...[host, ...desktops].flatMap((owner) => owner.runningThreadIds()),
+          ]).size + (host.hostExtensions?.activeOperationCount() ?? 0);
         const running = host.run();
         let stopping = false;
         const stop = () => {
@@ -201,9 +232,14 @@ export async function runSharedHostService(
           stockCodex: values["stock-codex"] ?? "",
           official,
           owner,
+          sharedExternalStoreOwner: host.sharedExternalStoreOwner(),
+          hostExtensions: host.hostExtensions,
           store,
           prices,
           enrollment,
+          releaseAnnouncement,
+          productTelemetry,
+          availabilityCache,
           ...(updateCoordinator ? { updateCoordinator } : {}),
           delegation: () => delegation,
           register: (
@@ -226,32 +262,32 @@ export async function runSharedHostService(
           channel = await startClientChannelServer({
             environment: env,
             owner: "service",
-            externalSession: (streams) => {
-              if (stopping) throw new Error("Shared Host is stopping");
-              return owner.createSession(streams);
-            },
+            nativeSession: (streams) => nativeRelaySession(official.officialRuntimeScope, streams),
+            externalSession: (streams) => owner.createSession(streams),
             shutdown: {
-              runningTasks: () =>
-                new Set([host, ...desktops].flatMap((owner) => owner.runningThreadIds())).size,
+              isStopping: () => stopping,
+              runningTasks: () => runningTasksCount(),
               stop,
             },
-            desktopSession: (streams, request) => {
-              if (stopping) throw new Error("Shared Host is stopping");
-              return sharedHostDesktop(desktopOptions, streams, request);
-            },
+            desktopSession: (streams, request) =>
+              sharedHostDesktop(desktopOptions, streams, request),
             target: {
               clientEvents: host.clientEvents,
               handleClientRequest: (method, params) => host.handleClientRequest(method, params),
               clientSnapshot: (id, snapshotOptions) => host.clientSnapshot(id, snapshotOptions),
+              followNativeThread: (id) => host.followNativeThread(id),
               respondClient: (input) => host.respondClient(input),
             },
+            peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
+            peerWatchNudge: (params) => registry.handlePeerWatchNudgeChannelRequest(params),
           });
           console = await startConsoleControlServer({
             environment: env,
             target: {
               clientEvents: host.clientEvents,
               handleConsoleRequest: (method, params) =>
-                (method.startsWith("codexhost/update/")
+                (method.startsWith("codexhost/update/") ||
+                method.startsWith("codexhost/extensions/")
                   ? host
                   : ([...desktops].at(-1) ?? host)
                 ).handleConsoleRequest(method, params),
@@ -269,6 +305,9 @@ export async function runSharedHostService(
           await ready("ready\n");
           return await running;
         } finally {
+          await availabilityCache.flush();
+          productTelemetry.close();
+          updateCoordinator?.dispose?.();
           supervisor.close();
           process.removeListener("SIGTERM", stop);
           process.removeListener("SIGINT", stop);

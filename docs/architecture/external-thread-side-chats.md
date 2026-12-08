@@ -6,9 +6,10 @@ Desktop 打开侧边聊天时，先用 `thread/fork` 从主对话 Fork 出子 Th
 
 | 请求 | Host 行为 |
 | --- | --- |
-| `thread/fork` + `attachToSource` | 按原有方式 Fork 来源的 Native Session，并记录 `attachedToThreadId` 和继承的 Turn 数。与官方一致：来源须为分页历史，不能与 `ephemeral` 同时使用。来源本身是临时 Thread 时同样拒绝。 |
+| `thread/fork` + `attachToSource` | 按原有方式 Fork 来源的 Native Session，并记录 `attachedToThreadId` 和继承的 Turn 数。与官方一致：来源须为分页历史，不能与 `ephemeral` 同时使用。来源本身是临时 Thread 时同样拒绝。与官方一致，挂靠 Fork 不发 `thread/started`，否则 Desktop 会把侧边聊天当普通对话列在侧边栏。 |
 | `thread/inject_items` | 只接受纯文本的 user message，文本暂存在 Thread 记录中，由下一个 Turn 带入，最多暂存 64 条，超过时报错并保留原有暂存。其他条目返回 `-32602`，Subagent Thread 返回 `-32076`。 |
-| `thread/list` | 带 `attachedToThreadId` 时只返回挂在该 Thread 下的侧边聊天。其他列表不含侧边聊天，带 `includeAttachedThreads` 的搜索除外。`attachedToThreadId` 不能与 `parentThreadId`、`ancestorThreadId` 同时使用。 |
+| `thread/list` | 带 `attachedToThreadId` 时只返回挂在该 Thread 下的侧边聊天。其他列表不含挂靠的侧边聊天，带 `includeAttachedThreads` 的搜索除外。`attachedToThreadId` 不能与 `parentThreadId`、`ancestorThreadId` 同时使用。 |
+| `codexhost/thread/catalog/read` | Web 目录与 Desktop 侧边栏一样，不列出临时侧边聊天（`ephemeral: true`），归档 ID 列表也不包含这些 Thread。Native Session 可用时，仍可通过 `thread/read` 按 ID 直接读取。 |
 | `thread/read`、`thread/turns/list`、`thread/items/list` | 侧边聊天带 `attachedToThreadId`，只列出自己的 Turn，预览也取自己的第一条用户消息；继承的 Turn 留在 Native Session 中作为上下文。 |
 | `thread/rollback` | 侧边聊天只能回退自己的 Turn，会越过继承历史时返回 `-32602`。 |
 | `thread/delete` | 与官方一致，来源还有侧边聊天时拒绝删除，Desktop 会先删除侧边聊天。未完成的 Fork 不在列表中，不阻止删除。 |
@@ -28,6 +29,11 @@ Desktop 打开侧边聊天时不指定边界 Turn：持久侧边聊天带 `attac
 - 来源还没有完成任何 Turn 时，用来源 Harness 新开 Native Session，沿用来源当前的 Model、Thinking 和权限模式，不继承历史。
 
 ## 边界
+
+- Desktop 扩展打开已保存的侧边聊天时，读取 `attachedToThreadId` 并导航到来源的 `#sidechat=<id>` 标签页；普通委派 Thread 和没有挂靠关系的 Fork 仍打开自己的页面。
+- 持久侧边聊天发起委派后，Desktop 的树订阅快照将委派子 Thread 的显示父节点投影到已确认的可见来源，避免扩展为隐藏侧聊生成重复的虚拟根节点。投影只改变显示关系，存储中的挂靠关系和真实委派父节点、按需读取的树保持不变，子 Thread 沿用自己的 ID 和原生未读状态。
+- 投影不为无法确认的来源、循环挂靠或超过 16 层的挂靠链生成父子边，也不生成重映射后成环的父子边。普通委派链不受此挂靠深度限制。
+- 官方 Codex 来源以匹配的线程读取或已观察到的官方事件为准。Desktop 订阅期间，暂时失败的官方读取会在退避到期后重试，明确返回未找到的读取在当前运行时世代内结束。
 
 - 其他 Fork 行为不变：边界 Turn 没有 Native Checkpoint 时返回 `-32080`。最后一个完成的 Turn 没有 Native Checkpoint 时，侧边聊天同样返回 `-32080`。
 - 新增的记录字段读取失败时按缺省处理，不隔离整个 Thread。旧版 Host 会保留这些字段，但会把侧边聊天显示在普通列表中。

@@ -34,8 +34,9 @@ import type { ComposerKeyboard } from "../contract/draft-editor.ts";
 import type { InputSubmitMode } from "../contract/composer-submission.ts";
 import type { PopupDismissFace } from "./facade.ts";
 import { SessionInputShell } from "./facade.ts";
+import type { PendingDraftBuffer } from "./pending-draft.ts";
 import { reportMessageSubmission } from "./submission-analytics.ts";
-import { readConversationDraft } from "../stores.ts";
+import { readConversationDraft, writeConversationDraft } from "../stores.ts";
 
 /** Structural command face for per-session popup resolution. */
 interface CommandFace {
@@ -56,6 +57,7 @@ interface ConversationAttachmentFace {
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal?: AbortSignal,
+    onRequestId?: (requestId: string) => void,
   ): Promise<SubmitOutcome>;
   serializeDraftAttachments(
     attachmentIds: readonly DraftAttachmentId[],
@@ -74,6 +76,7 @@ export class InputHub implements SessionInputResolver {
   constructor(
     private readonly rootCtx: Context,
     private readonly t: TranslateNS<"conversation">,
+    private readonly pendingDraft?: PendingDraftBuffer,
   ) {}
 
   /**
@@ -148,6 +151,31 @@ export class InputHub implements SessionInputResolver {
     return this.shellFor(binding).requestDraftInitialization(options);
   }
 
+  adoptPendingDraft(
+    binding: SessionBinding,
+    options?: DraftInitializationOptions,
+  ): DraftInitializationResult {
+    if (this.sessions().binding(binding.sessionId) !== binding) {
+      throw new Error("conversation.input.adoptPendingDraft requires a retained Session binding");
+    }
+    const pending = this.pendingDraft?.take();
+    const shell = this.shellFor(binding);
+    if (options !== undefined) {
+      if (pending?.modified) {
+        return shell.requestDraftInitialization({
+          prompt: pending.text,
+          clearPreviousDraft: true,
+        });
+      }
+      return shell.requestDraftInitialization(options);
+    }
+    if (pending !== undefined && pending.text !== "") {
+      shell.setDraft(pending.text);
+      return "applied";
+    }
+    return "preserved";
+  }
+
   /**
    * Resolve the resident shell for an already-retained, addressable Session binding.
    * Draft import completes before return. The Session scope owns input listeners,
@@ -191,9 +219,10 @@ export class InputHub implements SessionInputResolver {
       },
       inputTriggers: () => this.controller(actx),
       popup: () => this.popup(actx),
+      events: binding.eventSource,
       inbox: session.projections.faceOf("inbox") as ObservableSnapshot<InboxState | undefined>,
-      defaultSink: (text, attachmentIds, mode, signal) =>
-        this.sink(session, text, attachmentIds, mode, signal),
+      defaultSink: (text, attachmentIds, mode, signal, onRequestId) =>
+        this.sink(session, text, attachmentIds, mode, signal, onRequestId),
       steerQueue: () => {
         void this.steerQueue(session, shell);
       },
@@ -215,6 +244,14 @@ export class InputHub implements SessionInputResolver {
           this.t("command.attachmentsUnsupported", {
             command: token.trim().replace(/^\//u, ""),
           }),
+      },
+      fallbackPersistDraft: (draft) => {
+        writeConversationDraft(binding.sessionId, draft);
+      },
+      retainSession: () => {
+        const sessions = this.sessions();
+        const target = sessions.subagentAddress?.(binding.sessionId) ?? binding.sessionId;
+        return sessions.retain(target, { source: "controllerOperation" });
       },
     });
     this.shells.set(binding, shell);
@@ -322,9 +359,10 @@ export class InputHub implements SessionInputResolver {
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal: AbortSignal,
+    onRequestId?: (requestId: string) => void,
   ): Promise<SubmitOutcome> {
     if (text === "" && attachmentIds.length === 0) return Promise.resolve({ kind: "success" });
-    return this.conversation().sendSession(session, text, attachmentIds, mode, signal);
+    return this.conversation().sendSession(session, text, attachmentIds, mode, signal, onRequestId);
   }
 
   /**

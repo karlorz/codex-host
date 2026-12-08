@@ -1,13 +1,29 @@
 import type * as ChildProcess from "node:child_process";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn as rawSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { Readable } from "node:stream";
 import { TransformStream } from "node:stream/web";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { ClientSideConnection } from "@agentclientprotocol/sdk";
+import type { HostEvent } from "@codexhost/harness-adapter";
+import { hostTurnIdSchema } from "@codexhost/shared-contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AntigravityAcpTransport } from "../src/acp-transport.js";
+import { AntigravityAdapter } from "../src/antigravity-adapter.js";
 import { resolveAntigravityExecutable } from "../src/command.js";
 import type { AntigravityAcpEvent, AntigravityActivePromptHandler } from "../src/acp-types.js";
+import {
+  answerStep,
+  createNativeHistoryDatabase,
+  runField,
+  systemStep,
+  textField,
+  userStep,
+} from "../../../../tests/fixtures/antigravity/native-history-fixture.js";
+import { bytes } from "../../../../tests/fixtures/antigravity/native-timing-fixture.js";
 
 const fixture = vi.hoisted(() => ({
   children: [] as ChildProcessWithoutNullStreams[],
@@ -18,8 +34,12 @@ const send = (value, written) => process.stdout.write(JSON.stringify({jsonrpc:'2
 const result = (id, value) => send({id, result:value});
 const update = (update, sessionId='native', written) => send({method:'session/update',params:{sessionId,update}}, written);
 let promptId;
+let orphanPid;
 const replies={};
-if (scenario === 'wait-term') setInterval(() => {}, 1000);
+if (scenario === 'wait-term' || scenario === 'orphan-hang') setInterval(() => {}, 1000);
+if (scenario === 'orphan-eof') {
+  process.stdin.on('end', () => process.exit(0));
+}
 readline.createInterface({input:process.stdin}).on('line', (line) => {
   const req=JSON.parse(line);
   if (!req.method) { replies[req.id] = req.result; return; }
@@ -32,7 +52,18 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
       setTimeout(() => process.stderr.write('super-secret-token\\n'), 10);
       return setTimeout(() => process.exit(9), 30);
     }
-    return result(req.id,{protocolVersion:1,agentCapabilities:{loadSession:true},_meta:{params:req.params,args:process.argv.slice(1),pid:process.pid}});
+    if (scenario === 'orphan-hang' || scenario === 'orphan-eof' || scenario === 'orphan-crash') {
+      const sub = require('node:child_process').spawn(
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)'],
+        { stdio: 'ignore' },
+      );
+      orphanPid = sub.pid;
+      if (scenario === 'orphan-crash') {
+        setTimeout(() => process.exit(1), 25);
+      }
+    }
+    return result(req.id,{protocolVersion:1,agentCapabilities:{loadSession:true},_meta:{params:req.params,args:process.argv.slice(1),pid:process.pid,orphanPid}});
   }
   if (req.method === 'session/new') {
     if (scenario === 'session-auth') return send({id:req.id,error:{code:-32000,message:'Credentials needed'}});
@@ -50,12 +81,56 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
     return result(req.id,{configOptions:[{id:'replies',name:'Replies',currentValue:JSON.stringify(replies),options:[]}]});
   }
   if (req.method === 'session/prompt') {
+    const previousPromptId = promptId;
     promptId=req.id;
+    if (scenario === 'steer') {
+      if (previousPromptId === undefined) {
+        update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'first'}});
+        return;
+      }
+      result(previousPromptId,{stopReason:'end_turn',usage:{inputTokens:10,outputTokens:5,cachedReadTokens:0,cachedWriteTokens:0,thoughtTokens:0,totalTokens:15}});
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'second'}});
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'timer-done'}});
+      result(req.id,{stopReason:'end_turn',usage:{inputTokens:20,outputTokens:8,cachedReadTokens:0,cachedWriteTokens:0,thoughtTokens:0,totalTokens:28}});
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'after-all'}});
+      return;
+    }
+    if (scenario === 'steer-chain') {
+      const text = req.params.prompt[0]?.text ?? '';
+      if (previousPromptId !== undefined) {
+        result(previousPromptId,{stopReason:'end_turn',usage:{inputTokens:5,outputTokens:2,totalTokens:7}});
+      }
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
+      if (text === 'C') {
+        send({id:'permission',method:'session/request_permission',params:{sessionId:'native',toolCall:{toolCallId:'shell',name:'run_command',kind:'execute',args:{command:'pwd'}},options:[{optionId:'allow',name:'Allow',kind:'allow_once'}]}});
+        setTimeout(() => result(req.id,{stopReason:'end_turn',usage:{inputTokens:6,outputTokens:3,totalTokens:9}}), 40);
+      }
+      return;
+    }
     if (scenario === 'exit-prompt') return setTimeout(() => process.exit(8), 10);
     if (scenario === 'stall-prompt' || scenario === 'close-stalled') return;
+    if (scenario === 'same-write-permission') {
+      return process.stdout.write([
+        {id:req.id,result:{stopReason:'end_turn'}},
+        {id:'late',method:'session/request_permission',params:{sessionId:'native',toolCall:{toolCallId:'late',name:'run_command'},options:[{optionId:'deny',name:'Deny',kind:'reject_once'}]}},
+      ].map(value => JSON.stringify({jsonrpc:'2.0',...value})+'\\n').join(''));
+    }
+    if (scenario === 'same-write-tail') {
+      const chunk = (sessionUpdate, text) => ({method:'session/update',params:{sessionId:'native',update:{sessionUpdate,content:{type:'text',text}}}});
+      return process.stdout.write([
+        chunk('agent_message_chunk','answer'),
+        {id:req.id,result:{stopReason:'end_turn'}},
+        chunk('agent_thought_chunk','T1'),
+        chunk('agent_message_chunk','A1'),
+      ].map(value => JSON.stringify({jsonrpc:'2.0',...value})+'\\n').join(''));
+    }
     if (scenario === 'drained-prompt') {
       update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'A'.repeat(512 * 1024)}},'native',() => process.stderr.write('prompt-flushed\\n'));
       return result(req.id,{stopReason:'end_turn'});
+    }
+    if (scenario === 'post-prompt-callback') {
+      result(req.id,{stopReason:'end_turn'});
+      return setTimeout(() => send({id:'permission-after-prompt',method:'session/request_permission',params:{sessionId:'native',toolCall:{toolCallId:'after-prompt',name:'run_command'},options:[{optionId:'allow',name:'Allow',kind:'allow_once'}]}}),10);
     }
     if (scenario === 'callbacks' || scenario === 'prompt-ends' || scenario === 'answer-callbacks') {
       send({id:'permission',method:'session/request_permission',params:{sessionId:'native',toolCall:{toolCallId:'shell',name:'run_command',kind:'execute',args:{command:'pwd'}},options:[{optionId:'session',name:'Session',kind:'allow_session'},{optionId:'deny',name:'Deny',kind:'reject_once'}]}});
@@ -73,9 +148,13 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
     return;
   }
   if (req.method === 'session/close') {
+    process.stderr.write('session-close-sent\\n');
     update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'late-close-notification'}});
     if (scenario === 'close-stalled') return;
     return result(req.id,{});
+  }
+  if (req.method === 'antigravity/idle-notify' && !req.id) {
+    return update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'background note'}});
   }
 });
 `,
@@ -170,6 +249,57 @@ describe("native ACP stdio transport", () => {
     await value.close();
     expect(child?.signalCode).toBe("SIGTERM");
   });
+  it.skipIf(process.platform === "win32")(
+    "spawns in an isolated POSIX process group and reaps orphan grandchildren on both hang and stdin EOF",
+    async () => {
+      for (const scenario of ["orphan-hang", "orphan-eof"] as const) {
+        const value = transport(scenario);
+        const initialized = await value.initialize();
+        expect(vi.mocked(rawSpawn).mock.calls.at(-1)?.[2]).toMatchObject({ detached: true });
+        const orphanPid = Number((initialized._meta as { orphanPid?: unknown })?.orphanPid);
+        expect(Number.isInteger(orphanPid) && orphanPid > 0).toBe(true);
+        expect(() => process.kill(orphanPid, 0)).not.toThrow();
+
+        await value.close();
+        expect(() => process.kill(orphanPid, 0)).toThrow(
+          expect.objectContaining({ code: "ESRCH" }),
+        );
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "reaps orphan grandchildren when the child crashes before close() is called",
+    async () => {
+      const onFault = vi.fn();
+      const value = transport("orphan-crash", { onFault });
+      const initialized = await value.initialize();
+      const child = fixture.children.at(-1);
+      const orphanPid = Number((initialized._meta as { orphanPid?: unknown })?.orphanPid);
+      expect(Number.isInteger(orphanPid) && orphanPid > 0).toBe(true);
+      expect(() => process.kill(orphanPid, 0)).not.toThrow();
+
+      await vi.waitFor(() => expect(child?.exitCode).toBe(1));
+      await vi.waitFor(() => expect(onFault).toHaveBeenCalledOnce());
+      await value.close();
+      expect(() => process.kill(orphanPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+    },
+  );
+  it("preserves non-detached child.kill behavior on Windows", async () => {
+    const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const killSpy = vi.spyOn(process, "kill");
+    try {
+      const value = transport("wait-term");
+      await open(value);
+      expect(vi.mocked(rawSpawn).mock.calls.at(-1)?.[2]).toMatchObject({ detached: false });
+      const child = fixture.children.at(-1);
+      await value.close();
+      expect(child?.signalCode).toBe("SIGTERM");
+      expect(killSpy.mock.calls.some(([pid]) => typeof pid === "number" && pid < 0)).toBe(false);
+    } finally {
+      killSpy.mockRestore();
+      platformSpy.mockRestore();
+    }
+  });
   it("initializes once with elicitation only and launches the correct flags", async () => {
     const value = transport("normal", { skipPermissions: true });
     const [first, second] = await Promise.all([value.initialize(), value.initialize()]);
@@ -183,13 +313,12 @@ describe("native ACP stdio transport", () => {
     });
     expect(value.skipPermissions).toBe(true);
   });
-  it("creates sessions with system append, roots, tier and queued commands", async () => {
+  it("creates sessions with roots, tier and queued commands without custom agent systemPrompt metadata", async () => {
     const value = transport();
     const { opened } = await value.openSession({
       kind: "create",
       cwd: "/repo",
       additionalDirectories: ["/extra"],
-      systemPromptAppend: "Be concise",
     });
     expect(value.sessionId).toBe("native");
     expect(opened.tier).toEqual({ id: "pro", name: "Pro", upgradeUri: "https://example.com" });
@@ -198,7 +327,6 @@ describe("native ACP stdio transport", () => {
         cwd: "/repo",
         mcpServers: [],
         additionalDirectories: ["/extra"],
-        _meta: { antigravity: { systemPrompt: { append: "Be concise" } } },
       },
     ]);
     const sessionEvents: AntigravityAcpEvent[] = [];
@@ -214,7 +342,6 @@ describe("native ACP stdio transport", () => {
       kind: "create",
       cwd: "/repo",
       additionalDirectories: [],
-      systemPromptAppend: "",
     });
     expect(opened.models?.availableModels.map(({ name }) => JSON.parse(name))).toEqual([
       {
@@ -283,6 +410,72 @@ describe("native ACP stdio transport", () => {
       }),
       { type: "agent.text", text: JSON.stringify(parts) },
     ]);
+  });
+  it("projects chunks following a prompt response in the same write after Turn completion", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "agy-acp-tail-"));
+    const adapter = new AntigravityAdapter({
+      environment: { HOME: home, USERPROFILE: home, AGY_TEST_SCENARIO: "same-write-tail" },
+    });
+    try {
+      const db = await createNativeHistoryDatabase(home, "native");
+      try {
+        userStep(db, 0, "hello", "user");
+        answerStep(db, 1, "answer", "user");
+        systemStep(db, 2, "wake");
+        db.prepare("INSERT INTO steps VALUES (3, 15, 3, ?)").run(
+          Buffer.concat([
+            runField("wake"),
+            bytes(20, Buffer.concat([textField(3, "T1"), textField(1, "A1")])),
+          ]),
+        );
+      } finally {
+        db.close();
+      }
+      const opened = await adapter.open({ kind: "create", cwd: home });
+      if (!opened.ok) throw new Error(opened.error.message);
+      const events: HostEvent[] = [];
+      void (async () => {
+        for await (const output of opened.value.outputs)
+          if (output.kind === "event") events.push(output.event);
+      })();
+      const turnId = hostTurnIdSchema.parse("same-write-tail");
+      expect(
+        await opened.value.execute({
+          type: "turn.start",
+          turnId,
+          input: [{ type: "text", text: "hello" }],
+        }),
+      ).toMatchObject({ ok: true });
+      await vi.waitFor(() =>
+        expect(events.filter((event) => event.type === "turn.autonomous.completed")).toHaveLength(
+          1,
+        ),
+      );
+      const completedIndex = events.findIndex((event) => event.type === "turn.completed");
+      expect(completedIndex).toBeGreaterThanOrEqual(0);
+      expect(events.filter((event) => event.type === "item.updated")).toMatchObject([
+        { update: { text: "answer" } },
+      ]);
+      expect(events.slice(completedIndex + 1)).toContainEqual(
+        expect.objectContaining({
+          type: "turn.autonomous.completed",
+          snapshot: expect.objectContaining({
+            input: [],
+            items: [
+              expect.objectContaining({
+                item: expect.objectContaining({ type: "reasoning", text: "T1" }),
+              }),
+              expect.objectContaining({
+                item: expect.objectContaining({ type: "agentMessage", text: "A1" }),
+              }),
+            ],
+          }),
+        }),
+      );
+    } finally {
+      await adapter.close();
+      await rm(home, { recursive: true, force: true });
+    }
   });
   it.each(["auth-code", "auth-text"])("normalizes %s authentication failures", async (scenario) => {
     const value = transport(scenario);
@@ -377,6 +570,62 @@ describe("native ACP stdio transport", () => {
     await value.cancel();
     expect((await pending).stopReason).toBe("cancelled");
   });
+  it("cancels a permission request sent in the same write after the prompt response", async () => {
+    const value = transport("same-write-permission");
+    await open(value);
+    const onPermission = vi.fn(handler().onPermission);
+    const prompt = ClientSideConnection.prototype.prompt;
+    // Keep the real SDK dispatching wire messages, but hold its prompt result
+    // until the callback reply so prompt()'s cleanup cannot mask the race.
+    const { promise, resolve } = Promise.withResolvers<undefined>();
+    using sdkPrompt = vi.spyOn(ClientSideConnection.prototype, "prompt");
+    sdkPrompt.mockImplementation(async function (this: ClientSideConnection, params) {
+      const response = await prompt.call(this, params);
+      await promise;
+      return response;
+    });
+    const pending = value.prompt([], { ...handler(), onPermission });
+    try {
+      await vi.waitFor(async () =>
+        expect((await replies(value)).late).toEqual({ outcome: { outcome: "cancelled" } }),
+      );
+      expect(onPermission).not.toHaveBeenCalled();
+    } finally {
+      resolve(undefined);
+      await pending;
+    }
+    expect((await pending).stopReason).toBe("end_turn");
+  });
+  it("routes a permission that arrives after prompt returns to the session handler", async () => {
+    const value = transport("post-prompt-callback");
+    await open(value);
+    const permission = vi.fn<AntigravityActivePromptHandler["onPermission"]>(async () => ({
+      outcome: { outcome: "cancelled" },
+    }));
+    const sessionPermission = vi.fn<AntigravityActivePromptHandler["onPermission"]>(async () => ({
+      outcome: { outcome: "selected", optionId: "allow" },
+    }));
+    value.setSessionInteractionHandler({
+      onPermission: sessionPermission,
+      onElicitation: handler().onElicitation,
+    });
+    await expect(
+      value.prompt([], { ...handler(), onPermission: permission }),
+    ).resolves.toMatchObject({
+      stopReason: "end_turn",
+    });
+    await vi.waitFor(() => expect(sessionPermission).toHaveBeenCalledOnce());
+    expect(permission).not.toHaveBeenCalled();
+    expect(sessionPermission.mock.calls[0]?.[0]).toMatchObject({
+      sessionId: "native",
+      toolCall: { toolCallId: "after-prompt" },
+    });
+    await vi.waitFor(async () =>
+      expect(await replies(value)).toMatchObject({
+        "permission-after-prompt": { outcome: { outcome: "selected", optionId: "allow" } },
+      }),
+    );
+  });
   it.each(["cancel", "prompt-end", "close"])(
     "cleans pending callbacks on %s even when Host handlers never resolve",
     async (ending) => {
@@ -449,6 +698,16 @@ describe("native ACP stdio transport", () => {
     await value.close();
     expect(await pending).toContain("closed");
   });
+  it("closes via stdin EOF without sending session/close", async () => {
+    const stderr: string[] = [];
+    const value = transport("ok");
+    await open(value);
+    const child = fixture.children.at(-1);
+    expect(child).toBeDefined();
+    child?.stderr.on("data", (chunk: Buffer) => stderr.push(chunk.toString()));
+    await value.close();
+    expect(stderr.join("")).not.toContain("session-close-sent");
+  });
   it("requires a session ID for resume and prohibits overlapping sessions/prompts", async () => {
     const value = transport("stall-prompt");
     await expect(value.openSession({ kind: "resume", cwd: "/repo" })).rejects.toThrow(
@@ -459,6 +718,105 @@ describe("native ACP stdio transport", () => {
     const pending = value.prompt([], handler()).catch(() => undefined);
     await expect(value.prompt([], handler())).rejects.toThrow("already active");
     await value.close();
+    await pending;
+  });
+  it("routes idle agent output without an active prompt to the session handler", async () => {
+    const value = transport();
+    await open(value);
+    const events: AntigravityAcpEvent[] = [];
+    value.setSessionEventHandler((event) => events.push(event));
+    const child = fixture.children.at(-1);
+    child?.stdin.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "antigravity/idle-notify",
+        params: {},
+      }) + "\n",
+    );
+    await vi.waitFor(() =>
+      expect(events).toContainEqual({ type: "agent.text", text: "background note" }),
+    );
+  });
+  it("keeps prompt-time output on the active handler", async () => {
+    const value = transport();
+    await open(value);
+    const sessionEvents: AntigravityAcpEvent[] = [];
+    const promptEvents: AntigravityAcpEvent[] = [];
+    value.setSessionEventHandler((event) => sessionEvents.push(event));
+    await value.prompt([], handler(promptEvents));
+    expect(promptEvents).toContainEqual({ type: "agent.text", text: expect.any(String) });
+    expect(sessionEvents).not.toContainEqual(expect.objectContaining({ type: "agent.text" }));
+  });
+  it("keeps the active prompt handler open across a steered concurrent session/prompt", async () => {
+    const value = transport("steer");
+    await open(value);
+    const sessionEvents: AntigravityAcpEvent[] = [];
+    const promptEvents: AntigravityAcpEvent[] = [];
+    const onResponse = vi.fn();
+    value.setSessionEventHandler((event) => sessionEvents.push(event));
+    const first = value.prompt([{ type: "text", text: "A" }], {
+      ...handler(promptEvents),
+      onResponse,
+    });
+    await vi.waitFor(() =>
+      expect(promptEvents).toContainEqual({ type: "agent.text", text: "first" }),
+    );
+    const second = value.steer([{ type: "text", text: "B" }]);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toMatchObject({ stopReason: "end_turn", usage: { totalTokens: 15 } });
+    expect(secondResult).toMatchObject({ stopReason: "end_turn", usage: { totalTokens: 28 } });
+    expect(onResponse).toHaveBeenCalledTimes(1);
+    expect(promptEvents.filter((event) => event.type === "agent.text")).toEqual([
+      { type: "agent.text", text: "first" },
+      { type: "agent.text", text: "second" },
+      { type: "agent.text", text: "timer-done" },
+    ]);
+    await vi.waitFor(() =>
+      expect(sessionEvents).toContainEqual({ type: "agent.text", text: "after-all" }),
+    );
+    expect(() => value.steer([{ type: "text", text: "after-response" }])).toThrow(
+      "No steerable ACP prompt is active",
+    );
+  });
+  it("handles consecutive steers, callbacks on later prompts, and rejects steer after cancel", async () => {
+    const value = transport("steer-chain");
+    await open(value);
+    const promptEvents: AntigravityAcpEvent[] = [];
+    const onResponse = vi.fn();
+    const onPermission = vi.fn<AntigravityActivePromptHandler["onPermission"]>(async () => ({
+      outcome: { outcome: "selected" as const, optionId: "allow" },
+    }));
+    const first = value.prompt([{ type: "text", text: "A" }], {
+      ...handler(promptEvents),
+      onResponse,
+      onPermission,
+    });
+    await vi.waitFor(() => expect(promptEvents).toContainEqual({ type: "agent.text", text: "A" }));
+    const second = value.steer([{ type: "text", text: "B" }]);
+    await first;
+    await vi.waitFor(() => expect(promptEvents).toContainEqual({ type: "agent.text", text: "B" }));
+    const third = value.steer([{ type: "text", text: "C" }]);
+    await second;
+    await vi.waitFor(() => expect(onPermission).toHaveBeenCalledOnce());
+    expect((await third).stopReason).toBe("end_turn");
+    expect(onResponse).toHaveBeenCalledTimes(1);
+    expect(promptEvents.filter((event) => event.type === "agent.text")).toEqual([
+      { type: "agent.text", text: "A" },
+      { type: "agent.text", text: "B" },
+      { type: "agent.text", text: "C" },
+    ]);
+
+    const stalled = transport("stall-prompt");
+    await open(stalled);
+    const pending = stalled
+      .prompt([{ type: "text", text: "wait" }], handler())
+      .catch(() => undefined);
+    await delay(10);
+    await stalled.cancel();
+    expect(() => stalled.steer([{ type: "text", text: "after-cancel" }])).toThrow(
+      "No steerable ACP prompt is active",
+    );
+    await stalled.close();
     await pending;
   });
 });

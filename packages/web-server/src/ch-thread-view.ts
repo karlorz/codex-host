@@ -1,18 +1,42 @@
 /** In-memory projection of the CH protocol onto the existing Web UI wire format. */
+import { createHash } from "node:crypto";
 import {
   REASONING_TRANSCRIPT_COMMAND,
+  WEB_ACTIVE_TURN_PROJECTION,
+  clientItemTruncationSchema,
+  measureTruncatedDiffStats,
+  webToolOutputPreviews,
+  type THREAD_STEER_STRICT_TARGET_FIELD,
   type ClientFileOperation,
+  type ClientItemTruncation,
+  type ClientTruncatedDiffStats,
   type ClientThreadImportSource,
+  type ThreadRoleSnapshot,
   type ClientThreadSnapshot,
   type WebFileDiff,
+  type WebToolOutputPreview,
+  type WebToolOutputReference,
   type WebTurnFileSummary,
 } from "@codexhost/shared-contracts";
+import { externalImportHistoryItems } from "./ch-external-import-history.ts";
+import { nativeHeartbeatText } from "./native-heartbeat.ts";
 import { conversationItems } from "./ch-file-operations.ts";
 import { SessionLog, type ProjectionListener } from "./session-log.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
-import { summarizeTurnDiffs } from "./ch-turn-changes.ts";
+import { threadRecencyMs } from "./ch-thread-time.ts";
+import { summarizeTurnDiffs, type SummarizableFileDiff } from "./ch-turn-changes.ts";
 import { RpcError } from "./transport.ts";
+import { localImagePath } from "./native-user-input.ts";
 import {
+  HOST_TRUNCATED_VERSION_PREFIX,
+  TOOL_OUTPUT_LIMIT,
+  TOOL_OUTPUT_PREVIEW,
+  compactLogToolOutputs,
+  previewToolText,
+  resolveToolOutput,
+} from "./tool-output.ts";
+import {
+  MAX_TOOL_TEXT,
   TurnProjector,
   diffTexts,
   type HostFileChange,
@@ -43,18 +67,24 @@ export interface ChThread {
   id: string;
   cwd: string;
   modelProvider: string;
+  archived?: boolean;
   workspaceKind?: "projectless";
   projectId?: string | null;
   name?: string | null | undefined;
   preview?: string | undefined;
   createdAt: number;
   updatedAt: number;
+  recencyAt?: number | null | undefined;
   status: { type: string };
   turns: ChTurn[];
   historyMode?: "legacy" | "paginated";
   parentThreadId?: string | null;
+  forkedFromId?: string | null;
   canAcceptDirectInput?: boolean;
+  [THREAD_STEER_STRICT_TARGET_FIELD]?: boolean;
   codexhostImportSource?: ClientThreadImportSource | undefined;
+  /** Role identity copied when the Thread started; the Role itself may later change or vanish. */
+  roleSnapshot?: ThreadRoleSnapshot | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -74,15 +104,39 @@ function fileChangeDiff(value: Record<string, unknown>): string {
   return "";
 }
 
-function hostFileChanges(value: unknown): HostFileChange[] {
+function truncatedDiffStatsByIndex(
+  truncation: ClientItemTruncation | undefined,
+): Map<number, ClientTruncatedDiffStats> | undefined {
+  if (!truncation) return undefined;
+  let byIndex: Map<number, ClientTruncatedDiffStats> | undefined;
+  for (const field of truncation.fields) {
+    if (
+      field.diffStats &&
+      field.path.length === 3 &&
+      field.path[0] === "changes" &&
+      typeof field.path[1] === "number" &&
+      (field.path[2] === "diff" || field.path[2] === "unifiedDiff")
+    ) {
+      byIndex ??= new Map();
+      byIndex.set(field.path[1], field.diffStats);
+    }
+  }
+  return byIndex;
+}
+
+function hostFileChanges(value: unknown, truncation?: ClientItemTruncation): HostFileChange[] {
   if (!Array.isArray(value)) return [];
+  const statsByIndex = truncatedDiffStatsByIndex(truncation);
   const changes: HostFileChange[] = [];
-  for (const candidate of value) {
+  for (let index = 0; index < value.length; index += 1) {
+    const candidate = value[index];
     if (!isRecord(candidate)) continue;
+    const truncatedStats = statsByIndex?.get(index);
     changes.push({
       path: typeof candidate.path === "string" ? candidate.path : "",
       kind: fileChangeKind(candidate.kind),
       unifiedDiff: fileChangeDiff(candidate),
+      ...(truncatedStats ? { truncatedStats } : {}),
     });
   }
   return changes;
@@ -105,15 +159,115 @@ function mcpResultText(item: ChItem): string {
     .join("\n");
 }
 
-function itemOf(item: ChItem, reasoningPreviewIds: ReadonlySet<string>): HostItem | undefined {
+/** Stable identity for one native imageView observation within a Thread. */
+export function imageViewProjectionKey(turnId: string, itemId: string): string {
+  return JSON.stringify([turnId, itemId]);
+}
+
+/** Encode a local image path for a Markdown destination without changing its path semantics. */
+function markdownImageDestination(path: string): string {
+  return encodeURI(path.replace(/\\/gu, "/")).replace(
+    /[()<>#?]/gu,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+/** Escape a local filename for the image's Markdown alt text. */
+function markdownImageAlt(path: string): string {
+  const name = path.split(/[\\/]/u).pop() ?? "image";
+  return name.replace(/[\\[\]]/gu, (character) => `\\${character}`);
+}
+
+function isFinalAgentPhase(value: unknown): boolean {
+  return value === "final" || value === "final_answer";
+}
+
+function agentItemText(item: ChItem): string {
+  const text = item.codexhostNativeText ?? item.text;
+  return typeof text === "string" && text.trim() ? text : "";
+}
+
+function isSynchronousToolItem(item: ChItem): boolean {
+  return item.type !== "agentMessage" && item.type !== "userMessage" && item.type !== "reasoning";
+}
+
+function isReasoningTranscriptTwin(
+  item: ChItem,
+  reasoningPreviewIds: ReadonlySet<string>,
+): boolean {
+  return (
+    item.type === "commandExecution" &&
+    item.command === REASONING_TRANSCRIPT_COMMAND &&
+    reasoningPreviewIds.has(`${item.id}-summary`)
+  );
+}
+
+/** Include every explicit final and the last unmarked reply before each later user steer. */
+function finalAssistantItemIds(
+  items: readonly ChItem[],
+  reasoningPreviewIds: ReadonlySet<string>,
+): string[] {
+  const selected = new Set<number>();
+  let candidate: number | null = null;
+  let blocked = false;
+  let segmentHasFinal = false;
+  const flush = () => {
+    if (!segmentHasFinal && candidate !== null && !blocked) selected.add(candidate);
+    candidate = null;
+    blocked = false;
+    segmentHasFinal = false;
+  };
+  for (const [index, item] of items.entries()) {
+    if (isReasoningTranscriptTwin(item, reasoningPreviewIds)) continue;
+    if (item.type === "userMessage") {
+      flush();
+      continue;
+    }
+    if (item.type === "agentMessage") {
+      const text = agentItemText(item);
+      if (isFinalAgentPhase(item.phase)) {
+        segmentHasFinal = true;
+        if (text && typeof item.id === "string") selected.add(index);
+      } else if (item.phase === undefined || item.phase === null) {
+        if (text) {
+          candidate = index;
+          blocked = false;
+        }
+      } else if (candidate !== null) {
+        blocked = true;
+      }
+      continue;
+    }
+    if (candidate !== null && isSynchronousToolItem(item)) blocked = true;
+  }
+  flush();
+  return [...selected]
+    .sort((left, right) => left - right)
+    .map((index) => items[index]?.id)
+    .filter((id): id is string => typeof id === "string");
+}
+
+function itemOf(
+  item: ChItem,
+  reasoningPreviewIds: ReadonlySet<string>,
+  projectImage: (path: string, projectionKey: string) => unknown,
+  projectionKey: string,
+  projectText: (text: string) => string,
+): HostItem | undefined {
   const itemId = item.id;
   switch (item.type) {
+    case "plan":
+      if (typeof item.text !== "string" || !item.text.trim()) return undefined;
+      return { type: "agentMessage", itemId, text: projectText(item.text) };
     case "agentMessage":
       return {
         type: "agentMessage",
         itemId,
         // Web resolves Markdown paths itself; Desktop media escaping is not its wire format.
-        text: String(item.codexhostNativeText ?? item.text ?? ""),
+        text: projectText(String(item.codexhostNativeText ?? item.text ?? "")),
+        ...(item.phase === "commentary" || item.phase === "final_answer" || item.phase === "final"
+          ? { phase: item.phase }
+          : {}),
       };
     case "reasoning":
       return {
@@ -124,7 +278,8 @@ function itemOf(item: ChItem, reasoningPreviewIds: ReadonlySet<string>): HostIte
           ...(Array.isArray(item.content) ? item.content : []),
         ]
           .filter((value) => typeof value === "string")
-          .join("\n"),
+          // Each summary part is its own Markdown paragraph block.
+          .join("\n\n"),
       };
     case "commandExecution":
       // Codex Desktop receives each Host Reasoning Item twice: a `reasoning`
@@ -133,11 +288,7 @@ function itemOf(item: ChItem, reasoningPreviewIds: ReadonlySet<string>): HostIte
       // command can make a late arrival absorb the final answer into a tool Step.
       // Require the exact preview pair so a Harness command literally named
       // `thinking` remains a genuine command.
-      if (
-        item.command === REASONING_TRANSCRIPT_COMMAND &&
-        reasoningPreviewIds.has(`${itemId}-summary`)
-      )
-        return undefined;
+      if (isReasoningTranscriptTwin(item, reasoningPreviewIds)) return undefined;
       return {
         type: "commandExecution",
         itemId,
@@ -162,6 +313,19 @@ function itemOf(item: ChItem, reasoningPreviewIds: ReadonlySet<string>): HostIte
         toolName: "web_search",
         arguments: { query: String(item.query ?? "") },
       };
+    case "imageView": {
+      // Native ImageView carries only a local path. Prefer a durable attachment
+      // so consecutive images share Web's existing assistant-image gallery.
+      const path = typeof item.path === "string" ? localImagePath(item.path) : undefined;
+      if (path === undefined) return undefined;
+      const attachment = projectImage(path, projectionKey);
+      if (attachment !== undefined) return { type: "imageView", itemId, attachment };
+      return {
+        type: "agentMessage",
+        itemId,
+        text: `![${markdownImageAlt(path)}](${markdownImageDestination(path)})`,
+      };
+    }
     case "dynamicToolCall":
       return {
         type: "toolExecution",
@@ -176,7 +340,7 @@ function itemOf(item: ChItem, reasoningPreviewIds: ReadonlySet<string>): HostIte
       return {
         type: "fileChange",
         itemId,
-        changes: hostFileChanges(item.changes),
+        changes: hostFileChanges(item.changes, itemTruncation(item)),
       };
     case "contextCompaction":
       return { type: "contextCompaction", itemId };
@@ -214,21 +378,177 @@ function outcome(turn: ChTurn): TurnOutcomeShape {
       : { status: "succeeded" };
 }
 
+interface TurnView {
+  readonly turn: number;
+  projector: TurnProjector | undefined;
+  items: Map<string, HostItem>;
+  itemFingerprints: Map<string, string>;
+  userMessages: Map<string, string>;
+  started: Set<string>;
+  completed: Set<string>;
+  imageViewPaths: Map<string, string | undefined>;
+  imageViewAttachments: Map<string, unknown>;
+  fileChangeSummary?: WebTurnFileSummary[];
+  done: boolean;
+}
+
+function itemFingerprint(item: HostItem): string {
+  return createHash("sha256").update(JSON.stringify(item)).digest("hex");
+}
+
+const SNAPSHOT_OUTPUT_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  commandExecution: ["aggregatedOutput"],
+  fileChange: ["changes"],
+  mcpToolCall: ["result", "error"],
+  dynamicToolCall: ["contentItems"],
+};
+
+function truncateSnapshotValue(
+  value: unknown,
+  path: Array<string | number>,
+  fields: ClientItemTruncation["fields"],
+  itemType: string,
+  parentRecord?: Record<string, unknown>,
+): unknown {
+  if (typeof value === "string") {
+    if (value.length <= TOOL_OUTPUT_LIMIT) return value;
+    const isFileChangeDiff =
+      itemType === "fileChange" &&
+      path.length === 3 &&
+      path[0] === "changes" &&
+      typeof path[1] === "number" &&
+      (path[2] === "diff" || path[2] === "unifiedDiff");
+    fields.push({
+      path,
+      originalLength: value.length,
+      ...(isFileChangeDiff
+        ? { diffStats: measureTruncatedDiffStats(value, parentRecord?.kind) }
+        : {}),
+    });
+    return previewToolText(value);
+  }
+  if (Array.isArray(value))
+    return value.map((entry, index) =>
+      truncateSnapshotValue(entry, [...path, index], fields, itemType),
+    );
+  if (isRecord(value))
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [
+        key,
+        truncateSnapshotValue(entry, [...path, key], fields, itemType, value),
+      ]),
+    );
+  return value;
+}
+
+function itemTruncation(item: ChItem): ClientItemTruncation | undefined {
+  const parsed = clientItemTruncationSchema.safeParse(item.codexhostTruncated);
+  return parsed.success && parsed.data.fields.length > 0 ? parsed.data : undefined;
+}
+
+function normalizeSnapshotItem(item: ChItem): {
+  item: ChItem;
+  truncation: ClientItemTruncation | undefined;
+} {
+  const keys = SNAPSHOT_OUTPUT_FIELDS[item.type];
+  if (!keys || item.status === "inProgress") return { item, truncation: undefined };
+  const existing = itemTruncation(item);
+  if (existing) return { item, truncation: existing };
+  const fields: ClientItemTruncation["fields"] = [];
+  const next: ChItem = { ...item };
+  for (const key of keys) {
+    if (key in next) next[key] = truncateSnapshotValue(next[key], [key], fields, item.type);
+  }
+  if (!fields.length) return { item, truncation: undefined };
+  const truncation = { fields };
+  return { item: { ...next, codexhostTruncated: truncation }, truncation };
+}
+
+function hostTruncatedToolVersion(item: ChItem): string | undefined {
+  const keys = SNAPSHOT_OUTPUT_FIELDS[item.type];
+  if (!keys) return undefined;
+  const { item: normalized, truncation } = normalizeSnapshotItem(item);
+  if (!truncation) return undefined;
+  const outputs = Object.fromEntries(
+    keys.filter((key) => key in normalized).map((key) => [key, normalized[key]]),
+  );
+  const digest = createHash("sha256")
+    .update(JSON.stringify({ type: item.type, outputs, fields: truncation.fields }))
+    .digest("hex");
+  return `${HOST_TRUNCATED_VERSION_PREFIX}${digest}`;
+}
+
+function compactItemToolOutput(item: ChItem): ChItem {
+  switch (item.type) {
+    case "commandExecution": {
+      if (
+        typeof item.aggregatedOutput === "string" &&
+        item.aggregatedOutput.length > TOOL_OUTPUT_PREVIEW
+      )
+        return { ...item, aggregatedOutput: previewToolText(item.aggregatedOutput) };
+      return item;
+    }
+    case "mcpToolCall": {
+      let next: ChItem | undefined;
+      if (
+        isRecord(item.error) &&
+        typeof item.error.message === "string" &&
+        item.error.message.length > TOOL_OUTPUT_PREVIEW
+      ) {
+        next = { ...item, error: { ...item.error, message: previewToolText(item.error.message) } };
+      }
+      if (isRecord(item.result)) {
+        const resultText = mcpResultText(item);
+        const rawLength = JSON.stringify(item.result).length;
+        if (resultText.length > TOOL_OUTPUT_PREVIEW || rawLength > TOOL_OUTPUT_PREVIEW) {
+          next = {
+            ...(next ?? item),
+            result: { content: [{ type: "text", text: previewToolText(resultText) }] },
+          };
+        }
+      }
+      return next ?? item;
+    }
+    case "dynamicToolCall": {
+      if (item.result === undefined && item.contentItems === undefined) return item;
+      const serialized = JSON.stringify(item.result ?? item.contentItems ?? {});
+      if (serialized.length <= TOOL_OUTPUT_PREVIEW) return item;
+      const next: ChItem = { ...item, result: previewToolText(serialized) };
+      delete next.contentItems;
+      return next;
+    }
+    default:
+      return item;
+  }
+}
+
+function compactTurnToolOutputs(turn: ChTurn): ChTurn {
+  let changed = false;
+  const items = turn.items.map((item) => {
+    const compacted = compactItemToolOutput(item);
+    if (compacted !== item) changed = true;
+    return compacted;
+  });
+  return changed ? { ...turn, items } : turn;
+}
+
+export interface ChThreadViewOptions {
+  /** Compact settled tool output text across memory layers once a Turn finishes. */
+  compactToolOutputs?: boolean;
+  /** Re-read one native Turn on demand when `session/toolOutput` hits a compacted entry. */
+  loadTurn?: (turnId: string) => Promise<ChTurn | undefined>;
+  /** Rewrite projected text fields (for example translating peer thread links). */
+  projectText?: ((text: string) => string) | undefined;
+}
+
 /** The journal is a disposable rendering buffer; every authoritative value remains in CH. */
 export class ChThreadView {
   readonly log: SessionLog;
-  private turns = new Map<
-    string,
-    {
-      projector: TurnProjector;
-      items: Map<string, HostItem>;
-      userMessages: Map<string, string>;
-      started: Set<string>;
-      completed: Set<string>;
-      done: boolean;
-    }
-  >();
+  private turns = new Map<string, TurnView>();
   private readonly liveOutput = new Map<string, string>();
+  private readonly compactToolOutputs: boolean;
+  private readonly loadTurn: ((turnId: string) => Promise<ChTurn | undefined>) | undefined;
+  private readonly projectText: (text: string) => string;
   private retired = false;
   retire(): void {
     this.retired = true;
@@ -244,8 +564,14 @@ export class ChThreadView {
     private turnStart = 0,
     sequenceStart = 0,
     hasEarlier: () => boolean = () => false,
-    private readonly projectInput: (content: unknown[]) => unknown[] = (content) => content,
+    protected readonly projectInput: (content: unknown[]) => unknown[] = (content) => content,
+    private readonly projectImage: (path: string, projectionKey: string) => unknown = () =>
+      undefined,
+    options?: ChThreadViewOptions,
   ) {
+    this.compactToolOutputs = options?.compactToolOutputs === true;
+    this.loadTurn = options?.loadTurn;
+    this.projectText = options?.projectText ?? ((text) => text);
     const published = new Map<string, string>();
     this.log = new SessionLog(
       {
@@ -274,6 +600,65 @@ export class ChThreadView {
     );
   }
 
+  private turnIdForRenderTurn(renderTurn: number): string | undefined {
+    for (const [id, view] of this.turns) if (view.done && view.turn === renderTurn) return id;
+    return undefined;
+  }
+
+  private projectTurnToolOutput(turn: ChTurn, callId: string, part: number): string | undefined {
+    const temp = new ChThreadView(
+      { ...this.thread, turns: [] },
+      this.harnessId,
+      () => {},
+      0,
+      0,
+      () => false,
+    );
+    temp.update({ ...this.thread, turns: [turn] });
+    for (const event of temp.log.events) {
+      if (event.type !== "tool/result") continue;
+      const data = event.data as {
+        message?: {
+          source?: { callId?: unknown };
+          content?: Array<{ type?: string; text?: unknown }>;
+        };
+      };
+      if (String(data.message?.source?.callId) !== callId) continue;
+      const block = data.message?.content?.[part];
+      return block?.type === "text" && typeof block.text === "string" ? block.text : undefined;
+    }
+    return undefined;
+  }
+
+  /** Resolve full tool output for a verified reference, reloading the Turn from Host when compacted. */
+  async readToolOutput(ref: WebToolOutputReference): Promise<{ text: string }> {
+    this.ensureCurrent();
+    const loadTurn = this.loadTurn;
+    const isHostTruncated = ref.version.startsWith(HOST_TRUNCATED_VERSION_PREFIX);
+    return resolveToolOutput(
+      this.log,
+      ref,
+      loadTurn
+        ? async (target) => {
+            this.ensureCurrent();
+            const turnId = this.turnIdForRenderTurn(target.turn);
+            if (!turnId) return undefined;
+            const fresh = await loadTurn(turnId);
+            this.ensureCurrent();
+            if (!fresh || fresh.id !== turnId) return undefined;
+            if (isHostTruncated) {
+              const freshItem = this.displayItems(fresh).find((item) => item.id === target.callId);
+              if (!freshItem || hostTruncatedToolVersion(freshItem) !== target.version) {
+                return undefined;
+              }
+            }
+            return this.projectTurnToolOutput(fresh, target.callId, target.part);
+          }
+        : undefined,
+      isHostTruncated ? { allowHostTruncatedVersion: true } : undefined,
+    );
+  }
+
   /** Resolve a Web turn/end coordinate to its canonical CH Turn, including prepended pages. */
   forkTurnId(atSeq?: number): string | undefined {
     this.ensureCurrent();
@@ -283,8 +668,7 @@ export class ChThreadView {
         : this.log.events.find((event) => event.seq === atSeq && event.type === "turn/end");
     if (!end) return undefined;
     const turn = (end.data as { turn: number }).turn;
-    for (const [id, view] of this.turns) if (view.done && view.projector.turn === turn) return id;
-    return undefined;
+    return this.turnIdForRenderTurn(turn);
   }
 
   /** Exact user/message coordinate of the settled native tail, never a Web Turn number. */
@@ -305,7 +689,7 @@ export class ChThreadView {
     let currentTurn: number | undefined;
     for (const event of this.log.events) {
       if (event.type === "turn/start") currentTurn = (event.data as { turn: number }).turn;
-      if (currentTurn === view.projector.turn && event.type === "user/message")
+      if (currentTurn === view.turn && event.type === "user/message")
         return { seq: event.seq, turnId: turn.id, input: userMessageContent(messages[0]) };
     }
   }
@@ -326,24 +710,33 @@ export class ChThreadView {
       0,
       () => false,
       this.projectInput,
+      this.projectImage,
+      { projectText: this.projectText },
     );
     page.update({ ...this.thread, turns });
     this.log.prepend(page.log.events);
     for (const [id, view] of page.turns) this.turns.set(id, view);
     this.turnStart = start;
-    this.thread.turns = [...turns, ...this.thread.turns];
+    const storedTurns = this.compactToolOutputs
+      ? turns.map((turn) => compactTurnToolOutputs(turn))
+      : turns;
+    this.thread.turns = [...storedTurns, ...this.thread.turns];
+    if (this.compactToolOutputs) compactLogToolOutputs(this.log);
     this.publishMessageTimes();
     this.publishFileChanges();
   }
 
-  update(thread: ChThread): void {
+  update(thread: ChThread, activeTurnId?: string | null): void {
     this.ensureCurrent();
+    const existingTurns = new Map(this.thread.turns.map((turn) => [turn.id, turn]));
+    const projectionsByTurn = new Map<string, ReadonlyMap<string, HostItem | undefined>>();
     // The journal is append-only. Same-Turn input can append in place; input
     // replacement or insertion before displayed output needs a fresh history view.
     for (const turn of thread.turns) {
       const view = this.turns.get(turn.id);
       if (!view) continue;
-      const items = conversationItems(turn);
+      if (view.done && turn === existingTurns.get(turn.id)) continue;
+      const items = this.displayItems(turn);
       const ids = new Set(items.map((item) => item.id));
       const users = items.filter((item) => item.type === "userMessage");
       const published = [...view.started];
@@ -351,9 +744,16 @@ export class ChThreadView {
       const reasoningPreviewIds = new Set(
         items.filter((item) => item.type === "reasoning").map((item) => item.id),
       );
+      for (const item of items) {
+        if (item.type !== "imageView" || !view.imageViewPaths.has(item.id)) continue;
+        const path = typeof item.path === "string" ? localImagePath(item.path) : undefined;
+        if (view.imageViewPaths.get(item.id) !== path)
+          throw new RpcError("host/items-replaced", "CH replaced already projected Items.");
+      }
       const projections = new Map(
-        items.map((item) => [item.id, itemOf(item, reasoningPreviewIds)]),
+        items.map((item) => [item.id, this.projectItem(turn.id, item, view, reasoningPreviewIds)]),
       );
+      projectionsByTurn.set(turn.id, projections);
       const retained = items.filter((item) => {
         const projected = projections.get(item.id);
         return (
@@ -375,9 +775,12 @@ export class ChThreadView {
           (users.length !== view.userMessages.size ||
             items.some((item) => {
               const projected = projections.get(item.id);
+              const comparable = projected
+                ? this.comparableItemFingerprint(turn.id, item, view, reasoningPreviewIds)
+                : undefined;
               return (
-                projected &&
-                (JSON.stringify(projected) !== JSON.stringify(view.items.get(item.id)) ||
+                comparable !== undefined &&
+                (comparable !== view.itemFingerprints.get(item.id) ||
                   (typeof item.status === "string" &&
                     ["completed", "failed", "declined", "interrupted"].includes(item.status) &&
                     !view.completed.has(item.id)))
@@ -393,16 +796,149 @@ export class ChThreadView {
     this.log.setProjection("codexhostImportSource", thread.codexhostImportSource ?? null);
     this.log.setProjection("sessionListMetadata", {
       blank: thread.turns.length === 0,
-      lastPromptAt: thread.updatedAt * 1000,
+      lastPromptAt: threadRecencyMs(thread),
     });
     try {
-      this.projectTurns(thread);
+      this.projectTurns(thread, projectionsByTurn);
     } finally {
       this.log.clock = undefined;
     }
+    if (this.compactToolOutputs) {
+      this.thread.turns = this.thread.turns.map((turn) =>
+        this.turns.get(turn.id)?.done ? compactTurnToolOutputs(turn) : turn,
+      );
+      compactLogToolOutputs(this.log);
+    }
+    this.log.setProjection(
+      WEB_ACTIVE_TURN_PROJECTION,
+      activeTurnId !== undefined
+        ? activeTurnId
+        : thread.status.type === "active"
+          ? (thread.turns.findLast((turn) => !finished(turn.status))?.id ?? null)
+          : null,
+    );
     this.log.setProjection("codexhostToolOutput", Object.fromEntries(this.liveOutput));
     this.publishMessageTimes();
     this.publishFileChanges();
+  }
+
+  private comparableItemFingerprint(
+    turnId: string,
+    item: ChItem,
+    view: TurnView,
+    reasoningPreviewIds: ReadonlySet<string>,
+  ): string | undefined {
+    const compacted = compactItemToolOutput(normalizeSnapshotItem(item).item);
+    const projected = this.projectItem(turnId, compacted, view, reasoningPreviewIds);
+    return projected ? itemFingerprint(projected) : undefined;
+  }
+
+  private applyHostTruncatedPreviews(items: readonly ChItem[], renderTurn: number): void {
+    const truncatedByCallId = new Map<
+      string,
+      { item: ChItem; truncation: ClientItemTruncation; version: string }
+    >();
+    for (const item of items) {
+      if (
+        item.type !== "commandExecution" &&
+        item.type !== "mcpToolCall" &&
+        item.type !== "dynamicToolCall"
+      )
+        continue;
+      const truncation = itemTruncation(item);
+      const version = truncation ? hostTruncatedToolVersion(item) : undefined;
+      if (truncation && version) truncatedByCallId.set(item.id, { item, truncation, version });
+    }
+    if (truncatedByCallId.size === 0) return;
+    for (let index = this.log.events.length - 1; index >= 0; index -= 1) {
+      const event = this.log.events[index];
+      if (!event) continue;
+      if (event.type === "turn/start" && (event.data as { turn?: number }).turn === renderTurn)
+        break;
+      if (event.type !== "tool/result") continue;
+      const data = event.data as {
+        turn?: number;
+        message?: {
+          source?: { callId?: unknown };
+          content?: Array<{ type: string; text?: string }>;
+        };
+        meta?: unknown;
+      };
+      if (data.turn !== renderTurn || !data.message?.content) continue;
+      const callId = String(data.message.source?.callId ?? "");
+      const match = truncatedByCallId.get(callId);
+      if (!match || webToolOutputPreviews(data.meta).length > 0) continue;
+      const firstBlock = data.message.content[0];
+      if (!firstBlock || firstBlock.type !== "text") continue;
+      const rawPreview =
+        match.item.type === "commandExecution"
+          ? String(match.item.aggregatedOutput ?? "")
+          : (firstBlock.text ?? "");
+      const preview = previewToolText(rawPreview);
+      const originalChars = Math.min(
+        MAX_TOOL_TEXT,
+        match.truncation.fields.reduce((sum, field) => sum + field.originalLength, 0),
+      );
+      const previews: WebToolOutputPreview[] = [
+        {
+          reference: {
+            sessionId: this.log.header.id,
+            epoch: this.log.epoch,
+            turn: renderTurn,
+            seq: event.seq,
+            callId,
+            part: 0,
+            version: match.version,
+          },
+          length: originalChars,
+          bytes: Math.max(Buffer.byteLength(preview, "utf8"), originalChars),
+        },
+      ];
+      const meta = isRecord(data.meta) ? data.meta : {};
+      const content = [{ ...firstBlock, text: preview }, ...data.message.content.slice(1)];
+      this.log.events[index] = {
+        ...event,
+        data: {
+          ...data,
+          message: { ...data.message, content },
+          meta: { ...meta, codexhostOutput: previews },
+        },
+      };
+    }
+  }
+
+  private projectItem(
+    turnId: string,
+    item: ChItem,
+    view: TurnView,
+    reasoningPreviewIds: ReadonlySet<string>,
+  ): HostItem | undefined {
+    return itemOf(
+      item,
+      reasoningPreviewIds,
+      (path, projectionKey) => {
+        if (item.type === "imageView" && view.imageViewPaths.has(item.id)) {
+          if (view.imageViewAttachments.has(item.id)) return view.imageViewAttachments.get(item.id);
+          const previous = view.items.get(item.id);
+          return previous?.type === "imageView" ? previous.attachment : undefined;
+        }
+        return this.projectImage(path, projectionKey);
+      },
+      imageViewProjectionKey(turnId, item.id),
+      this.projectText,
+    );
+  }
+
+  private displayItems(turn: ChTurn): ChItem[] {
+    const items = conversationItems(turn);
+    if (this.harnessId !== "codex") return items;
+    return externalImportHistoryItems(turn, items).map((item) => {
+      if (item.type !== "agentMessage" || (item.phase != null && item.phase !== "final_answer"))
+        return item;
+      const original = String(item.codexhostNativeText ?? item.text ?? "");
+      const text = nativeHeartbeatText(original, finished(turn.status));
+      return text === original ? item : { ...item, text, codexhostNativeText: text };
+    });
   }
 
   private publishMessageTimes(): void {
@@ -417,7 +953,7 @@ export class ChThreadView {
           const end = nativeTime(turn.completedAt);
           return [
             [
-              view.projector.turn,
+              view.turn,
               {
                 start: start ?? null,
                 end: end !== undefined && (start === undefined || end >= start) ? end : null,
@@ -432,17 +968,48 @@ export class ChThreadView {
   /** Resolve only this view's displayed Turn coordinate; never a different Session's Turn. */
   turnDiffs(turn: number, path?: string): WebFileDiff[] {
     this.ensureCurrent();
-    const native = this.thread.turns.find(
-      (item) => this.turns.get(item.id)?.projector.turn === turn,
-    );
+    const native = this.thread.turns.find((item) => this.turns.get(item.id)?.turn === turn);
     if (!native) throw new RpcError("session/diff-not-found", "This Turn is not loaded.");
-    const diffs = this.fileDiffs(native);
+    const diffs = this.fileDiffs(native).map(({ path: filePath, oldText, newText }) => ({
+      path: filePath,
+      oldText,
+      newText,
+    }));
     return path === undefined ? diffs : diffs.filter((diff) => diff.path === path);
   }
 
-  private fileDiffs(turn: ChTurn): WebFileDiff[] {
+  async turnDiffsAsync(turn: number, path?: string): Promise<WebFileDiff[]> {
+    this.ensureCurrent();
+    const native = this.thread.turns.find((item) => this.turns.get(item.id)?.turn === turn);
+    if (!native) throw new RpcError("session/diff-not-found", "This Turn is not loaded.");
+    const hasTruncatedFileChange = native.items.some(
+      (item) => item.type === "fileChange" && itemTruncation(item) !== undefined,
+    );
+    if (hasTruncatedFileChange && this.loadTurn) {
+      const fresh = await this.loadTurn(native.id);
+      this.ensureCurrent();
+      if (fresh && fresh.id === native.id) {
+        const diffs = this.fileDiffs(fresh).map(({ path: filePath, oldText, newText }) => ({
+          path: filePath,
+          oldText,
+          newText,
+        }));
+        return path === undefined ? diffs : diffs.filter((diff) => diff.path === path);
+      }
+    }
+    const diffs = this.fileDiffs(native).map(({ path: filePath, oldText, newText }) => ({
+      path: filePath,
+      oldText,
+      newText,
+    }));
+    return path === undefined ? diffs : diffs.filter((diff) => diff.path === path);
+  }
+
+  private fileDiffs(turn: ChTurn): SummarizableFileDiff[] {
     return turn.items.flatMap((item) =>
-      item.type === "fileChange" ? hostFileChanges(item.changes).map(diffTexts) : [],
+      item.type === "fileChange"
+        ? hostFileChanges(item.changes, itemTruncation(item)).map(diffTexts)
+        : [],
     );
   }
 
@@ -455,21 +1022,24 @@ export class ChThreadView {
         this.thread.turns.flatMap((turn) => {
           const view = this.turns.get(turn.id);
           if (!view) return [];
-          return [
-            [
-              view.projector.turn,
-              summarizeTurnDiffs(this.fileDiffs(turn), previous?.[view.projector.turn]),
-            ],
-          ];
+          if (view.done && view.fileChangeSummary !== undefined) {
+            return [[view.turn, view.fileChangeSummary]];
+          }
+          const summary = summarizeTurnDiffs(this.fileDiffs(turn), previous?.[view.turn]);
+          if (view.done) view.fileChangeSummary = summary;
+          return [[view.turn, summary]];
         }),
       ),
     );
   }
 
-  private projectTurns(thread: ChThread): void {
+  private projectTurns(
+    thread: ChThread,
+    projections?: ReadonlyMap<string, ReadonlyMap<string, HostItem | undefined>>,
+  ): void {
     let previousEnd = thread.createdAt * 1000;
     for (const turn of thread.turns) {
-      const items = conversationItems(turn);
+      const items = this.displayItems(turn);
       let view = this.turns.get(turn.id);
       const complete = finished(turn.status);
       const start = nativeTime(turn.startedAt) ?? (complete ? previousEnd : Date.now());
@@ -499,24 +1069,29 @@ export class ChThreadView {
           );
         } else projector.beginAutonomous([]);
         view = {
+          turn: projector.turn,
           projector,
           items: new Map(),
+          itemFingerprints: new Map(),
           userMessages: new Map(opening ? [[opening.id, userMessageIdentity(opening)]] : []),
           started: new Set(opening ? [opening.id] : []),
           completed: new Set(),
+          imageViewPaths: new Map(),
+          imageViewAttachments: new Map(),
           done: false,
         };
         this.turns.set(turn.id, view);
       }
       if (!complete) this.log.clock = undefined;
-      if (view.done) continue;
+      const projector = view.projector;
+      if (view.done || !projector) continue;
       const reasoningPreviewIds = new Set(
         items.filter((item) => item.type === "reasoning").map((item) => item.id),
       );
       for (const item of items) {
         if (item.type === "userMessage") {
           if (!view.userMessages.has(item.id)) {
-            view.projector.steer(
+            projector.steer(
               this.projectInput(userMessageContent(item)),
               typeof item.clientId === "string" ? item.clientId : undefined,
             );
@@ -525,7 +1100,21 @@ export class ChThreadView {
           }
           continue;
         }
-        const projected = itemOf(item, reasoningPreviewIds);
+        const imagePath =
+          item.type === "imageView" && typeof item.path === "string"
+            ? localImagePath(item.path)
+            : undefined;
+        if (
+          item.type === "imageView" &&
+          view.imageViewPaths.has(item.id) &&
+          view.imageViewPaths.get(item.id) !== imagePath
+        )
+          throw new RpcError("host/items-replaced", "CH replaced already projected Items.");
+        const cached = projections?.get(turn.id);
+        const projected = cached?.has(item.id)
+          ? cached.get(item.id)
+          : this.projectItem(turn.id, item, view, reasoningPreviewIds);
+        if (item.type === "imageView") view.imageViewPaths.set(item.id, imagePath);
         if (!projected) continue;
         if (view.completed.has(item.id)) continue;
         const old = view.items.get(item.id);
@@ -534,9 +1123,9 @@ export class ChThreadView {
           // DSH diff cards read the first tool/call arguments. Start only once a
           // path exists so an empty CH fileChange does not freeze file_path: "".
           if (projected.type === "fileChange" && !hasFileChangePath(projected)) continue;
-          view.projector.itemStarted(projected);
+          projector.itemStarted(projected);
           if (projected.type === "commandExecution" && projected.output)
-            view.projector.itemUpdated(item.id, { type: "output.append", text: projected.output });
+            projector.itemUpdated(item.id, { type: "output.append", text: projected.output });
           view.started.add(item.id);
         } else if (
           (projected.type === "agentMessage" || projected.type === "reasoning") &&
@@ -545,7 +1134,7 @@ export class ChThreadView {
           projected.text.startsWith(old.text)
         ) {
           const text = projected.text.slice(old.text.length);
-          if (text) view.projector.itemUpdated(item.id, { type: "text.append", text });
+          if (text) projector.itemUpdated(item.id, { type: "text.append", text });
         } else if (
           (projected.type === "agentMessage" || projected.type === "reasoning") &&
           old !== undefined &&
@@ -563,9 +1152,9 @@ export class ChThreadView {
           const output = projected.output ?? "";
           if (output.startsWith(old.output ?? "")) {
             const text = output.slice((old.output ?? "").length);
-            if (text) view.projector.itemUpdated(item.id, { type: "output.append", text });
+            if (text) projector.itemUpdated(item.id, { type: "output.append", text });
           } else
-            view.projector.itemUpdated(item.id, {
+            projector.itemUpdated(item.id, {
               type: "output.replace",
               output: { content: [{ type: "text", text: output }] },
             });
@@ -574,15 +1163,15 @@ export class ChThreadView {
           old?.type === "fileChange" &&
           JSON.stringify(old.changes) !== JSON.stringify(projected.changes)
         ) {
-          view.projector.itemUpdated(item.id, {
+          projector.itemUpdated(item.id, {
             type: "fileChanges.replace",
             changes: projected.changes,
           });
         }
         view.items.set(item.id, projected);
-        // CH publishes a web search Item only once it has succeeded; it carries no status.
+        // CH publishes these display Items only once they have succeeded; they carry no status.
         const itemOutcome: HostItemOutcome | undefined =
-          item.status === "completed" || item.type === "webSearch"
+          item.status === "completed" || item.type === "webSearch" || item.type === "imageView"
             ? { status: "succeeded" }
             : item.status === "failed"
               ? {
@@ -609,10 +1198,10 @@ export class ChThreadView {
           projected.type === "fileChange" && turn.codexhostFileOperations === undefined;
         if (itemOutcome && (!legacySummary || complete)) {
           if (!view.started.has(item.id)) {
-            view.projector.itemStarted(projected);
+            projector.itemStarted(projected);
             view.started.add(item.id);
           }
-          view.projector.itemCompleted(projected, itemOutcome);
+          projector.itemCompleted(projected, itemOutcome);
           view.completed.add(item.id);
         }
       }
@@ -620,13 +1209,32 @@ export class ChThreadView {
         this.log.clock = () => end;
         for (const item of view.items.values())
           if (!view.completed.has(item.itemId))
-            view.projector.itemCompleted(item, { status: "succeeded" });
-        // Protocol Core already resolves native and inferred phases for Desktop and Web.
+            projector.itemCompleted(item, { status: "succeeded" });
+        // Use the phase supplied by the Host or recovered for converted history.
         const answer = items.findLast(
           (item) => item.type === "agentMessage" && item.phase === "final_answer",
         );
-        view.projector.finish(outcome(turn), answer?.id ?? null);
+        const finalItemIds = finalAssistantItemIds(items, reasoningPreviewIds);
+        if (finalItemIds.length > 0)
+          projector.finish(outcome(turn), finalItemIds.at(-1)!, finalItemIds);
+        else projector.finish(outcome(turn), answer?.id ?? null);
+        this.applyHostTruncatedPreviews(items, view.turn);
         view.done = true;
+        for (const [itemId, item] of view.items) {
+          if (item.type === "imageView") view.imageViewAttachments.set(itemId, item.attachment);
+        }
+        for (const rawItem of items) {
+          if (rawItem.type === "userMessage") continue;
+          const comparable = this.comparableItemFingerprint(
+            turn.id,
+            rawItem,
+            view,
+            reasoningPreviewIds,
+          );
+          if (comparable !== undefined) view.itemFingerprints.set(rawItem.id, comparable);
+        }
+        view.items.clear();
+        view.projector = undefined;
       }
     }
   }

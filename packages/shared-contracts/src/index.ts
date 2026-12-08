@@ -7,13 +7,23 @@ export * from "./external-clients.js";
 export * from "./external-mcp-map.js";
 export * from "./grok-computer-use.js";
 export * from "./client-channel.js";
+export * from "./native-codex-goal.js";
 export * from "./thread-catalog.js";
+export * from "./thread-tree-watch.js";
+export * from "./desktop-extensions.js";
+export * from "./web-native-extensions.js";
+export * from "./host-extensions.js";
+export * from "./extension-services.js";
+export * from "./host-extension-management.js";
+export * from "./host-extension-ranking.js";
 export * from "./thread-archive-confirm.js";
 export * from "./voice.js";
 export * from "./skills.js";
+export * from "./dropped-folders.js";
 export * from "./skill-reference.js";
 export * from "./web-access-tokens.js";
 export * from "./delegation-read.js";
+export * from "./peer-delegation.js";
 export * from "./credential-imports.js";
 export * from "./harness-display-settings.js";
 export * from "./harness-preferences.js";
@@ -23,8 +33,15 @@ export * from "./model-price-overrides.js";
 export * from "./usage-statistics.js";
 export * from "./thread-prewarm.js";
 export * from "./thread-questions.js";
+export * from "./thread-handoff.js";
+export * from "./agent-role.js";
+export * from "./group-chat.js";
 export * from "./web.js";
+export * from "./web-git.js";
 export * from "./web-tool-output.js";
+export * from "./desktop-shell.js";
+export * from "./telemetry.js";
+export * from "./github-star.js";
 export {
   CONSOLE_HOST_METHODS,
   CONSOLE_OPEN_METHOD,
@@ -38,6 +55,7 @@ export {
 } from "./console.js";
 import { WORKSPACE_CONTRACT_VERSION } from "./version.js";
 export {
+  IDLE_RELEASE_MAX_IDLE_SESSIONS_DEFAULT,
   IDLE_RELEASE_SETTINGS_METHOD,
   IDLE_RELEASE_TIMEOUT_MINUTES_MAX,
   IDLE_RELEASE_TIMEOUT_MINUTES_MIN,
@@ -109,6 +127,7 @@ export type {
 } from "./harness-plugins.js";
 export * from "./harness-launch-settings.js";
 export * from "./harness-installation.js";
+export * from "./codex-engine.js";
 export { codexhostErrorSchema } from "./errors.js";
 export {
   codexAccountUsageParamsSchema,
@@ -195,6 +214,7 @@ export type {
   HarnessPermissionModeId,
   ThreadPermissionModeSelectParams,
 } from "./harness-permission-modes.js";
+export { HARNESS_TRANSPORT_MODEL_ID_MAX_LENGTH } from "./harness-route-limit.js";
 export {
   HARNESS_MODEL_LABEL_MAX_LENGTH,
   HARNESS_MODEL_REF_MAX_LENGTH,
@@ -203,10 +223,21 @@ export {
   harnessConfigurationStateSchema,
   harnessInspectParamsSchema,
   harnessInspectionSchema,
+  HARNESS_INSPECTION_CHANGED_METHOD,
+  harnessInspectionChangedParamsSchema,
   harnessModelCatalogSchema,
   catalogModelForRef,
   harnessModelRefIdSchema,
   harnessModelRefSchema,
+  harnessModelServiceTierSchema,
+  isKnownHarnessDefaultModel,
+  sameHarnessModelRef,
+  harnessModelRefKey,
+  harnessModelRefFromKey,
+  parseRoleModelRef,
+  formatRoleModel,
+  roleModelToSelectionKey,
+  selectionKeyToRoleModel,
   harnessModelSchema,
   harnessModelSelectionStateSchema,
   harnessPermissionModeScopeSchema,
@@ -214,6 +245,7 @@ export {
   harnessSessionCapabilitiesSchema,
   harnessThinkingOptionIdSchema,
   harnessThinkingOptionSchema,
+  harnessThinkingOptionsScopeSchema,
   harnessWebUiCapabilitySchema,
   harnessWebUiOpenParamsSchema,
   harnessWebUiOpenResultSchema,
@@ -227,6 +259,8 @@ export {
   threadSteeringInspectParamsSchema,
   threadSteeringInspectResultSchema,
   THREAD_STEER_DELIVERY_PARAM,
+  THREAD_STEER_STRICT_TARGET_PARAM,
+  THREAD_STEER_STRICT_TARGET_FIELD,
   THREAD_STEERING_CONTEXT_PARAM,
   threadSteeringContextSchema,
   threadSteerDeliverySchema,
@@ -239,11 +273,13 @@ export type {
   HarnessModel,
   HarnessModelCatalog,
   HarnessModelRef,
+  HarnessModelServiceTier,
   HarnessModelSelectionState,
   HarnessPermissionModeScope,
   HarnessSessionCapabilities,
   HarnessThinkingOption,
   HarnessThinkingOptionId,
+  HarnessThinkingOptionsScope,
   HarnessWebUiCapability,
   HarnessWebUiOpenParams,
   HarnessWebUiOpenResult,
@@ -339,18 +375,28 @@ export type {
   NativeTurnRefV1,
 } from "./native-refs.js";
 export {
+  MACOS_SIGNING_REMOVE_METHOD,
+  MACOS_SIGNING_SETUP_METHOD,
+  MACOS_SIGNING_STATUS_METHOD,
   UPDATE_ERROR_MAX_LENGTH,
   UPDATE_SEMVER_PATTERN,
+  macosLocalSigningStatusSchema,
+  updateBackgroundDownloadSchema,
+  updateBackgroundPhaseSchema,
   updateCheckResultSchema,
   updateEmptyParamsSchema,
   updateInstallationSchema,
   updatePhaseSchema,
   updateSemanticVersionSchema,
   updateStartResultSchema,
+  npmDownloadProgressSchema,
   updateStatusResultSchema,
   updateStatusSchema,
 } from "./updates.js";
 export type {
+  MacOsLocalSigningStatus,
+  UpdateBackgroundDownload,
+  UpdateBackgroundPhase,
   UpdateCheckResult,
   UpdateInstallation,
   UpdatePhase,
@@ -358,6 +404,25 @@ export type {
   UpdateStatus,
   UpdateStatusResult,
 } from "./updates.js";
+export {
+  RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD,
+  RELEASE_ANNOUNCEMENT_GET_METHOD,
+  RELEASE_ANNOUNCEMENT_MAX_THEMES,
+  releaseAnnouncementAcknowledgeParamsSchema,
+  releaseAnnouncementContentSchema,
+  releaseAnnouncementGetParamsSchema,
+  releaseAnnouncementGetResultSchema,
+  releaseAnnouncementSchema,
+  releaseAnnouncementThemeSchema,
+} from "./release-announcement.js";
+export type {
+  ReleaseAnnouncement,
+  ReleaseAnnouncementAcknowledgeParams,
+  ReleaseAnnouncementContent,
+  ReleaseAnnouncementGetParams,
+  ReleaseAnnouncementGetResult,
+  ReleaseAnnouncementTheme,
+} from "./release-announcement.js";
 export { WORKSPACE_CONTRACT_VERSION } from "./version.js";
 
 export const workspaceContractVersionSchema = z.literal(WORKSPACE_CONTRACT_VERSION);
@@ -369,14 +434,20 @@ export const packageMetadata = {
 
 export {
   DELEGATION_MENTION_PATH_PREFIX,
+  REMOTE_DELEGATION_MENTION_PATH_PREFIX,
   HARNESS_COMMAND_MENTION_PATH_PREFIX,
   delegationMentionPath,
+  remoteDelegationMentionPath,
+  ROLE_DELEGATION_MENTION_PATH_PREFIX,
+  roleDelegationMentionPath,
   harnessCommandMentionPath,
+  harnessCommandReferences,
   restoreHarnessCommandMentions,
   formatDelegationMentionLink,
   stripDelegationMentions,
   type DelegationMention,
   type DelegationMentionRewrite,
+  type HarnessCommandReference,
 } from "./delegation-mention.js";
 
 export { desktopImageAttachmentPaths } from "./desktop-attachments.js";
@@ -401,6 +472,7 @@ export {
   parseAnnotatedMessage,
   responseAnnotationIndex,
   responseAnnotationsOf,
+  splitAnnotatedMessage,
   type ParsedAnnotatedMessage,
   type ResponseAnnotation,
 } from "./response-annotation.js";
@@ -431,6 +503,7 @@ export {
 } from "./remote-connections.js";
 
 export {
+  THREAD_NAME_AUTO_SOURCE_PARAM,
   threadTitleInputSchema,
   threadTitleResultSchema,
   type ThreadTitleInput,
@@ -457,19 +530,192 @@ export {
   type WebUiExtensionsState,
 } from "./web-ui-extensions.js";
 export {
+  queueReorderItemIdsSchema,
+  remoteDeliveryReplySchema,
+  remoteQueueSnapshotSchema,
   remoteSessionOperationSchema,
   remoteSessionRequestBytes,
   REMOTE_CONTROLLER_REQUEST_MAX_BYTES,
+  REMOTE_IDENTITY_MAX_LENGTH,
+  type RemoteDeliveryReply,
+  type RemoteQueueSnapshot,
   type RemoteSessionOperation,
 } from "./remote-sessions.js";
+export {
+  REMOTE_PEER_HOST_ID_PREFIX,
+  REMOTE_PEER_ID_PATTERN,
+  REMOTE_PEERS_METHODS,
+  REMOTE_PEERS_CHANGED_EVENT,
+  REMOTE_PEERS_SSH_AUTH_PROMPT_EVENT,
+  REMOTE_PEER_COLORS,
+  defaultRemotePeerColor,
+  resolveRemotePeerColor,
+  remotePeerHostId,
+  peerIdFromRemoteHostId,
+  remotePeerIdSchema,
+  remotePeerNodeIdSchema,
+  remotePeerHostIdSchema,
+  remotePeerTransportKindSchema,
+  remotePeerSshAuthModeSchema,
+  remotePeerSshConfigSchema,
+  remotePeerSshSummarySchema,
+  remotePeerColorSchema,
+  remotePeerStateSchema,
+  remotePeerShareOriginKindSchema,
+  remotePeerShareOriginSchema,
+  remotePeerSummarySchema,
+  remotePeerListResultSchema,
+  remotePeerAddParamsSchema,
+  remotePeerIntroducedSshTargetSchema,
+  remotePeerSshPrepareParamsSchema,
+  remotePeerSshPrepareResultSchema,
+  remotePeerIntroduceParamsSchema,
+  remotePeerIntroduceResultSchema,
+  remotePeerPairingStatusSchema,
+  remotePeerPairingStepSchema,
+  remotePeerPairingReportSchema,
+  remotePeerBroadcastModeSchema,
+  remotePeerSyncLinkModeSchema,
+  remotePeerSyncLinkSchema,
+  REMOTE_PEER_SYNC_LINKS_MAX_BATCH,
+  remotePeerSyncLinksParamsSchema,
+  remotePeerSyncMeshParamsSchema,
+  remotePeerEnableRelayParamsSchema,
+  remotePeerEnableRelayResultSchema,
+  remotePeerUpdateParamsSchema,
+  remotePeerIdParamsSchema,
+  remotePeerRemoveResultSchema,
+  remotePeerTestParamsSchema,
+  remotePeerTestProjectSchema,
+  remotePeerTestResultSchema,
+  remotePeerCapabilitiesSchema,
+  remotePeerManifestProjectSchema,
+  remotePeerManifestSchema,
+  REMOTE_PEER_UPLOAD_SCOPE_PATTERN,
+  REMOTE_PEER_FILE_PROXY_PATH,
+  remotePeerHarnessIconPath,
+  remotePeerWorkspaceId,
+  remotePeerHarnessPresentationPath,
+  remotePeerPromptParamsSchema,
+  remotePeerUploadResultSchema,
+  remotePeerGroupUploadResultSchema,
+  remotePeerPromptResultSchema,
+  remotePeerDirectoryEntrySchema,
+  remotePeerListDirsParamsSchema,
+  remotePeerListDirsResultSchema,
+  remotePeerCreateDirParamsSchema,
+  remotePeerCreateDirResultSchema,
+  remotePeerCreateWorkspaceParamsSchema,
+  remotePeerRenameWorkspaceParamsSchema,
+  remotePeerDeleteWorkspaceParamsSchema,
+  remotePeerWorkspaceMutationResultSchema,
+  DELEGATION_REMOTE_HOSTS_METHOD,
+  DELEGATION_HOST_HARNESSES_METHOD,
+  delegationRemoteHostsParamsSchema,
+  delegationRemoteHostOptionSchema,
+  delegationRemoteHostsResultSchema,
+  delegationHostHarnessesParamsSchema,
+  delegationHostHarnessOptionSchema,
+  delegationHostHarnessesResultSchema,
+  sshConfigHostEntrySchema,
+  remotePeerListSshConfigHostsResultSchema,
+  remotePeerSshConnectParamsSchema,
+  remotePeerSshTestResultSchema,
+  remotePeerSshInstallResultSchema,
+  remotePeerSshAuthPromptSchema,
+  remotePeerSshRespondAuthParamsSchema,
+  remotePeerUpgradePhaseSchema,
+  remotePeerUpgradePathSchema,
+  remotePeerUpgradeNpmProgressSchema,
+  remotePeerUpgradeStateSchema,
+  remotePeerSelfUpdateRequestSchema,
+  remotePeerSelfUpdateResponseSchema,
+  remotePeerSelfUpdateStatusResponseSchema,
+  remotePeerUpgradeParamsSchema,
+  remotePeerUpgradeResultSchema,
+  parseStrictSemver,
+  compareParsedSemver,
+  formatRemotePeerVersion,
+  isRemotePeerVersionOutdated,
+  isRemotePeerUpgradeActivePhase,
+  type ParsedStrictSemver,
+  type RemotePeerUpgradePhase,
+  type RemotePeerUpgradePath,
+  type RemotePeerUpgradeState,
+  type RemotePeerSelfUpdateRequest,
+  type RemotePeerSelfUpdateResponse,
+  type RemotePeerSelfUpdateStatusResponse,
+  type RemotePeerUpgradeParams,
+  type RemotePeerUpgradeResult,
+  type RemotePeerCapabilities,
+  type RemotePeerColor,
+  type RemotePeerTransportKind,
+  type RemotePeerSshAuthMode,
+  type RemotePeerSshConfig,
+  type RemotePeerSshSummary,
+  type RemotePeerState,
+  type RemotePeerShareOriginKind,
+  type RemotePeerShareOrigin,
+  type RemotePeerSummary,
+  type RemotePeerListResult,
+  type RemotePeerAddParams,
+  type RemotePeerIntroducedSshTarget,
+  type RemotePeerSshPrepareParams,
+  type RemotePeerSshPrepareResult,
+  type RemotePeerIntroduceParams,
+  type RemotePeerIntroduceResult,
+  type RemotePeerPairingStatus,
+  type RemotePeerPairingStep,
+  type RemotePeerPairingReport,
+  type RemotePeerBroadcastMode,
+  type RemotePeerSyncLinkMode,
+  type RemotePeerSyncLink,
+  type RemotePeerSyncLinksParams,
+  type RemotePeerSyncMeshParams,
+  type RemotePeerEnableRelayParams,
+  type RemotePeerEnableRelayResult,
+  type RemotePeerUpdateParams,
+  type RemotePeerIdParams,
+  type RemotePeerRemoveResult,
+  type RemotePeerTestParams,
+  type RemotePeerTestProject,
+  type RemotePeerTestResult,
+  type RemotePeerManifestProject,
+  type RemotePeerManifest,
+  type RemotePeerPromptParams,
+  type RemotePeerUploadResult,
+  type RemotePeerGroupUploadResult,
+  type RemotePeerPromptResult,
+  type RemotePeerDirectoryEntry,
+  type RemotePeerListDirsParams,
+  type RemotePeerListDirsResult,
+  type RemotePeerCreateDirParams,
+  type RemotePeerCreateDirResult,
+  type RemotePeerCreateWorkspaceParams,
+  type RemotePeerRenameWorkspaceParams,
+  type RemotePeerDeleteWorkspaceParams,
+  type RemotePeerWorkspaceMutationResult,
+  type DelegationRemoteHostsParams,
+  type DelegationRemoteHostOption,
+  type DelegationRemoteHostsResult,
+  type DelegationHostHarnessesParams,
+  type DelegationHostHarnessOption,
+  type DelegationHostHarnessesResult,
+  type SshConfigHostEntry,
+  type RemotePeerListSshConfigHostsResult,
+  type RemotePeerSshConnectParams,
+  type RemotePeerSshTestResult,
+  type RemotePeerSshInstallResult,
+  type RemotePeerSshAuthPrompt,
+  type RemotePeerSshRespondAuthParams,
+} from "./remote-peers.js";
 
 export * from "./voice-settings.js";
 
 export * from "./background-activity.js";
 export {
-  encodeOfficialCodexModelRef,
-  decodeOfficialCodexModelRef,
-  decodeOfficialCodexModelSelection,
-  canonicalizeOfficialCodexModelRef,
-  OFFICIAL_CODEX_MODEL_REF_PREFIX,
+  officialCodexModelRef,
+  officialCodexModelSelection,
+  normalizeOfficialCodexModelRef,
 } from "./official-codex-model-ref.js";
+export { desktopProjectDefinitions, desktopProjectPathKey } from "./desktop-project-definitions.js";

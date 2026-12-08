@@ -44,15 +44,17 @@ type: warning
 
 Console 是仅本机访问的诊断和管理网页，默认端口 `4399`，可由 `codexhost console` 打开。总览的“打开 Web”和“远程访问”按钮通过同一安装的 Launcher `web` 命令确保服务运行，并在默认浏览器打开登录链接，不依赖 Desktop；“远程访问”附带 `--connect-devices`，直接定位到 Web 的连接设备设置页。连接设备页从 Web 的就绪记录读取登录入口和访问状态，再用该入口向本机 Web 请求设备令牌（令牌不在就绪记录里）。监管进程退出后留下的同一安装 Web 会在这次打开时被替换，而不是一直显示未运行。`codexhost web` 打开的是独立会话 Web，首次默认监听 `127.0.0.1:4400`，需要访问令牌，可用于手机连接；Host 和 Web 脱离终端运行，关闭页面不停止服务。无 Desktop 时 `codexhost` 改为打开会话 Web，不把 Console 当作聊天界面。命令和安装包路径见[独立 Web 应用](../product/standalone-web.md#安装版后台-web)。
 
-`codexhost status` 只读查看后台 Host/Web 的状态、版本、Web 地址及自启状态；`codexhost stop` 依次停止托管 GUI、Web、Host、远程服务、Broker 和 Console，报告被中断的任务数，会话数据保留。自启项用 `codexhost autostart on|off|status` 管理，停止服务不关闭自启，也不撤销 Tailscale Serve。
+如果控制台已启动但默认浏览器打不开，错误提示会给出实际的本机地址，可复制到浏览器手动打开。
+
+`codexhost status` 只读查看后台 Host/Web 的状态、版本、Web 地址及自启状态；`codexhost stop` 依次停止原生桌面壳（`codexhost-shell`）、托管 GUI、Web、Host、远程服务、Broker 和 Console，报告被中断的任务数，会话数据保留。桌面默认启动形态由 `$CODEXHOST_DATA_DIR/launch-preferences-v1.json` 记录，也可通过 `codexhost app [--onboarding]` 或 `codexhost launch-prefs get|set` 直接拉起原生桌面壳或调整默认启动方式。自启项用 `codexhost autostart on|off|status` 管理，停止服务不关闭自启，也不撤销 Tailscale Serve。
 
 ## 打开方式
 
 控制台随 codexhost 启动：
 
-| 启动方式 | 行为 |
-|---|---|
-| 安装包（macOS 打开应用、Windows 开始菜单） | 默认在浏览器打开控制台总览，再启动 Desktop；启动失败或注入持续失败时另外打开总览查看原因 |
+| 启动方式                                                    | 行为                                                                                                                                                                                                                                       |
+| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 安装包（macOS 打开应用、Windows 开始菜单）                  | 正常启动时在后台准备控制台而不自动弹出浏览器页签；仅在启动失败或注入持续失败时打开总览救援页，仍可通过托盘菜单或 `codexhost console` 按需打开                                                                                              |
 | 终端（npm 的 `codexhost`、`codexhost launch`、`npm start`） | 不打开浏览器；成功和失败都输出 `codexhost console: http://127.0.0.1:4399/`，Web 就绪时另输出 `codexhost web: <登录链接>`，与 `codexhost web` 的登录链接一致。`CODEXHOST_WEB_SERVICE=0` 或 Web 未就绪时省略 Web 行，不改变 Desktop 启动结果 |
 
 控制台在校验 Shim、Host Runtime、Desktop Controller 和 Renderer 等 Codex 启动资源之前启动；这些文件缺失时，仍能提供故障恢复入口。npm 包装脚本将这部分校验交给 Launcher，不提前拦截。Launcher、Node 和控制台自身文件仍须可用，端口占用等控制台自身故障不保证能打开网页；命令参数解析失败也不进入启动流程。
@@ -63,11 +65,11 @@ Launcher 在打开控制台之前先写入 `starting` 启动记录（`finishedAt
 
 设置 `CODEXHOST_CONSOLE=0` 可关闭控制台的启动、打开和地址输出，不影响 Web 的启用设置与地址输出。其他打开方式：
 
-| 方式 | 说明 |
-|---|---|
-| `codexhost console` | 安装包与 npm 均可用 |
-| Windows 开始菜单 | “codexhost console” 快捷方式 |
-| Codex 设置页 | “关于”页的“打开控制台”，通过本地 Host 的 `codexhost/console/open` 打开；远程 Host 不支持 |
+| 方式                | 说明                                                                                     |
+| ------------------- | ---------------------------------------------------------------------------------------- |
+| `codexhost console` | 安装包与 npm 均可用                                                                      |
+| Windows 开始菜单    | “codexhost console” 快捷方式                                                             |
+| Codex 设置页        | “关于”页的“打开控制台”，通过本地 Host 的 `codexhost/console/open` 打开；远程 Host 不支持 |
 
 地址为 `http://127.0.0.1:4399/`。命令只复用安装、构建版本和数据目录均一致的控制台；若端口上的控制台属于另一份安装（例如 npm 与安装包并存），或使用不同的 `CODEXHOST_DATA_DIR`，先让旧实例退出再以当前配置启动。控制台不需要登录，直接访问即可。
 
@@ -75,9 +77,9 @@ Launcher 在打开控制台之前先写入 `starting` 启动记录（`finishedAt
 
 ### 从源码重启
 
-在仓库根目录执行 `npm start` 重启共享 Host 和 Desktop，执行 `npm start web` 重启共享 Host 和对应 Web 开发服务；两者都会中断 Host 上正在运行的任务，另一端已打开的界面按既有机制重连。无需额外的 Host 开发命令。
+`npm start` rebuilds and restarts the development Desktop interface; `npm start web` rebuilds and restarts the development Web interface. Both reuse an unchanged shared Host. A changed Host restarts automatically when the other interface is closed; when it is open, an interactive prompt defaults to keeping the existing Host. Non-interactive runs keep that Host and warn. `--restart-host` and `--keep-host` explicitly choose the behavior. Restarting Host interrupts its running tasks.
 
-两个入口都在构建成功、产物验证后调用原生 Launcher 的 `host restart`，在同一数据目录的生命周期锁内等待旧进程树退出，再启动当前构建并等待就绪。构建失败或产物缺失不会停止旧 Host，Host 重启失败则不继续启动界面。`--no-build` 只跳过构建，仍重启 Host 和对应界面，不重放中断的任务。
+The decision follows a successful build and artifact verification. When a restart is selected, the native Launcher uses the data directory's lifecycle lock, waits for the old process tree to exit, then starts the current build and waits for readiness. `--no-build` reuses artifacts and applies the same restart decision. Production rollout remains operator-owned; development tests use [isolated instances](isolated-dev-test.md).
 
 Desktop 使用 `CODEXHOST_DATA_DIR`，默认 `~/.codexhost`。Web 使用 `--ch-data` 或 `--ch-control-directory` 对应的 Host 数据目录，默认同为 `~/.codexhost`；Web 自身的 `--data` 不改变 Host 位置。Web 只停止相同工作树、相同端口且进程身份匹配的旧开发服务，不关闭 Desktop；其他端口或工作树的服务保持运行。Web 开发重启要求本地共享 Host，旧 CDP 接入请直接使用打包版 preview 入口。
 
@@ -95,11 +97,11 @@ Windows 卸载程序在删除安装文件前调用安装内的 `codexhost stop`�
 
 均位于数据目录（`CODEXHOST_DATA_DIR`，未设置时为 `~/.codexhost`）：
 
-| 文件 | 写入方 | 内容 |
-|---|---|---|
-| `diagnostics/launcher-startup-v1.json` | Launcher | 最近 10 次启动的阶段时间线、Codex 版本、结果与错误 |
+| 文件                                     | 写入方             | 内容                                                                                                  |
+| ---------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------- |
+| `diagnostics/launcher-startup-v1.json`   | Launcher           | 最近 10 次启动的阶段时间线、Codex 版本、结果与错误                                                    |
 | `diagnostics/desktop-controller-v1.json` | Desktop Controller | Renderer 注入状态：注入中 / 正常 / 失败、当前失败原因、失败次数，以及恢复后仍保留的上次失败原因与时间 |
-| `logs/host-runtime-*.log` | Host Runtime | 见 [`host-runtime-log.md`](host-runtime-log.md) |
+| `logs/host-runtime-*.log`                | Host Runtime       | 见 [`host-runtime-log.md`](host-runtime-log.md)                                                       |
 
 目录权限 `0700`，文件 `0600`（权限位按平台支持生效）。写入失败不影响启动。
 
@@ -153,32 +155,42 @@ Launcher 启动的本地 Host Runtime 在 `127.0.0.1` 的随机端口开放控�
 - 选择器与连接页只排列实际发现的插件。默认顺序为 Pi → Claude Code → DeepSeek → OpenCode → Grok → OMP → Antigravity → Kiro → CodeBuddy → WorkBuddy → Cursor → Hermes → Qoder → Qoder CN → Kimi → ZCode；名单外的新插件按显示名称排序追加，同名按插件 ID 排序。Codex 始终固定在选择器主区首位；此名单仅用于展示，不注册插件，也不改变动态发现机制。
 - Web 离线插件页不提供排序操作，排序需要运行中的 Host。此设置只影响展示，不改变 Harness 是否启用或可用。
 
+## Desktop 扩展
+
+将你信任的扩展目录（包含 `manifest.json`、脚本和可选样式）复制到 `$CODEXHOST_DATA_DIR/desktop-extensions/`（默认 `~/.codexhost/desktop-extensions/`），然后在 **Desktop 扩展** 页启用。扩展以受信任代码运行，不是沙箱；POSIX 上目录和文件必须属于当前用户，不能允许同组或其他用户写入。复制目录不会自动启用它，也不影响 Harness 插件。
+
+页面显示保存的选择和实际运行状态。若没有连接到 Desktop，选择仍可保存，下次 Controller 就绪时生效。同一槽位只能由一个扩展占用，冲突时 Console 会指出占用者。扩展文件损坏、不兼容，或改动过期的启用选择时，页面会显示原因。
+
+如果扩展导致侧栏无法操作，可在 Console 选择 **禁用全部并重载 Desktop**。即使 Host 不可用也能保存该操作；Controller 连接到 Desktop 后执行重载。此操作可能丢失当前窗口中未保存的界面状态。
+
 ## 更新
 
 Production rollout policy: publish a tagged GitHub Release on `karlorz/codex-host`, then let the operator initiate the in-app upgrade from this Console. Agents do not start production updates, install local builds over production bundles, copy development assets into them, stop production or restart it. The user-initiated updater performs any required stop/install/restart at the operator's chosen time. Development and testing use [isolated profiles and instances](isolated-dev-test.md); release publication and update discovery do not authorize installation. See [fork update channels](fork-versioning.md#npm-and-in-app-updates).
 
-更新页面展示当前服务实例启动或从活动更新锁恢复的任务状态。重新启动后，恢复最近一次更新在过去 24 小时内结束的结果；存在 `serviceStopOutput` 时，以纯文本显示 Host 停止时报告的被中断任务数。超过 24 小时的历史任务不恢复；没有停止输出的失败结果仍保留，避免部分停止失败后重连丢失结果。恢复的结果每次读取均检查时限，不无限期缓存；当前实例启动或从活动锁接管的任务仍可保留本次结果。页面刷新可继续查看同一任务；重试切换到新任务。历史状态文件按原有保留策略清理。
+更新页面展示当前服务实例启动或从活动更新锁恢复的任务状态。重新启动后，恢复最近一次更新在过去 24 小时内结束的结果；仅在更新失败且存在 `serviceStopOutput` 时，以纯文本显示 Host 停止输出（更新成功时不展示）。超过 24 小时的历史任务不恢复；没有停止输出的失败结果仍保留，避免部分停止失败后重连丢失结果。恢复的结果每次读取均检查时限，不无限期缓存；当前实例启动或从活动锁接管的任务仍可保留本次结果。页面刷新可继续查看同一任务；重试切换到新任务。历史状态文件按原有保留策略清理。
 
-共享 Host 为 Web、Desktop 和 Console 提供同一份更新协调器。后台检查和下载不停止服务；原生 Host 监管进程接管同一份已准备请求，在受监管的 Node 子进程树外启动 Updater。Updater 校验所有者身份并确认全局更新锁已转移给自身后，通过当前安装的旧 Launcher `stop-for-update` 依次停止受管理 GUI、Web 和 Host，再安装。安装阶段其他客户端不能重新拉起服务；Updater 的恢复进程可以启动目标服务。请求使用明确的数据目录，停止和恢复都拒绝接管另一安装的运行服务。
+共享 Host 为 Web、Desktop 和 Console 提供同一份更新协调器。对于打包安装，共享 Host 还会按周期静默检查更新并在独立的 `staged/` 目录与 `staging-v1.lock` 中预下载安装包或预热 npm 缓存，不触碰 `active-update-v1.lock`、`request-v1.json` 和 `status-v1.json`，也不会自动停止服务。静默预下载完成后，设置入口与更新页提示「重启以更新」，点击后直接复用已校验的安装包或已验证配置摘要与 `_cacache` 内容的 npm 缓存；若暂存包缺失、损坏、npm 缓存被清理或全局 npm 配置已变化，则自动回退到在线下载。静默下载失败时不隐藏有新版本提示，自动重试达到上限后在更新页展示失败原因、重试入口及手动更新命令 / Release 链接，且不污染 `status-v1.json`。点击更新或重试前会重新读取当前活跃任务数（涵盖原生 Codex 与外部 Harness），存在运行中任务时先弹出二次确认再交接。原生 Host 监管进程接管同一份已准备请求，在受监管的 Node 子进程树外启动 Updater。Updater 校验所有者身份并确认全局更新锁已转移给自身后，通过当前安装的旧 Launcher `stop-for-update` 依次停止受管理 GUI、Web 和 Host，再安装。安装阶段其他客户端不能重新拉起服务；Updater 的恢复进程可以启动目标服务。请求使用明确的数据目录，停止和恢复都拒绝接管另一安装的运行服务。
 
-npm 的 Launcher 和 Node 分别来自更新请求的平台包根目录与 `node_path`；Windows 安装包从安装根目录的 `bin` 和 `runtime` 定位；macOS 的 Launcher 位于 `.app/Contents/MacOS/codexhost`，Node 位于 `.app/Contents/Resources/runtime/node`。Host `--stop` 的标准输出作为不透明文本保存在更新状态中，不由 Rust 解析任务数。更新后按原使用方式恢复：纯 Web 只恢复后台 Host 和 Web；受管理 GUI 在线时恢复 GUI 并沿用 Web 的启用设置。恢复检查服务的版本、运行入口、进程身份和监听状态。GUI 恢复由 Launcher 先确保共享 Host 运行，再启动 Desktop，因此不依赖 LaunchServices 保留父子进程关系。
+macOS 和 Linux 上，`stop` 和更新停服由仍在运行的 Launcher 停止其托管进程，兼容有 Launcher 的 v1 实例。新版生成的孤儿只有在原 Launcher 和 Desktop 均已退出，并确认安装、数据目录和端点身份后，才通过本地鉴权通道自行退出；不向孤儿 PID 发送信号。
+
+如果升级前已留下没有归属记录的 v1 Controller，需要一次性手动恢复：先完全退出 Codex Desktop，再用 `lsof -nP -iTCP:<提示中的端口> -sTCP:LISTEN` 找到监听 PID，用 `ps -ww -p <PID> -o command=` 检查命令。仅当命令是旧安装的 Node `desktop-controller.mjs` 且 `--attachment-port` 与提示一致时，才在进程管理器中退出该进程或执行 `kill -TERM <PID>`，然后重试。不要终止无法辨认的监听进程。
+
+npm 的 Launcher 和 Node 分别来自更新请求的平台包根目录与 `node_path`；Windows 安装包从安装根目录的 `bin` 和 `runtime` 定位；macOS 的 Launcher 位于 `.app/Contents/MacOS/codexhost`，Node 位于 `.app/Contents/Resources/runtime/node`；Linux 压缩包从解压目录的 `bin` 和 `runtime` 定位，更新时整体替换该目录，失败则恢复原目录。Host `--stop` 的标准输出作为不透明文本保存在更新状态中，不由 Rust 解析任务数。更新后按原使用方式恢复：纯 Web 只恢复后台 Host 和 Web；受管理 GUI 在线时恢复 GUI 并沿用 Web 的启用设置。恢复检查服务的版本、运行入口、进程身份和监听状态。GUI 恢复由 Launcher 先确保共享 Host 运行，再启动 Desktop，因此不依赖 LaunchServices 保留父子进程关系。
 
 停止服务后安装或启动失败时，Updater 尝试一次恢复同一安装，更新状态保持失败并附带恢复结果；不保证损坏的安装可以回滚。会话记录保留，被中断任务不自动继续。浏览器在更新期间断线时有界重试状态查询，不重发开始更新；10 分钟内无法确认结果时显示未知，不推断安装失败。
 
-`codexhost update` 提供不打开浏览器的终端入口，适用于 npm、macOS DMG 和 Windows 安装包。命令检查最新 Release，已是最新版本时成功退出。有可用 Host 时，验证它属于当前安装后复用 Host 的更新接口；不同安装或缺少安装身份的旧 Host 会被明确拒绝。终端显示请求已接受不代表安装已经完成，应查看重连后的更新状态和当前版本。
+`codexhost update` 提供不打开浏览器的终端入口，适用于 npm、macOS DMG、Windows 安装包和 Linux 压缩包。命令检查最新 Release，已是最新版本时成功退出。有可用 Host 时，验证它属于当前安装后复用 Host 的更新接口；不同安装或缺少安装身份的旧 Host 会被明确拒绝。终端显示请求已接受不代表安装已经完成，应查看重连后的更新状态和当前版本。
 
-没有可用 Host 时，Console/CLI 使用独立更新流程，下载、准备后等待 Updater 校验进程身份并确认就绪，转移更新锁，再退出；Updater 等发起进程退出后安装。没有安装 Desktop 时恢复 Web，否则沿用 Desktop 启动方式。创建子进程或获得 PID 不代表交接成功；启动报错、提前退出或交接超时都会报告失败。源码构建和 Linux 非 npm 安装不支持自更新。
+下载期间，npm 显示已下载到缓存的包数，安装包显示已下载体积、总体积和百分比。缺少总体积时只显示已下载体积。下载完成后，后台 Updater 继续安装和重启。
+
+没有可用 Host 时，Console/CLI 使用独立更新流程，下载、准备后等待 Updater 校验进程身份并确认就绪，转移更新锁，再退出；Updater 等发起进程退出后安装。没有安装 Desktop 时恢复 Web，否则沿用 Desktop 启动方式。创建子进程或获得 PID 不代表交接成功；启动报错、提前退出或交接超时都会报告失败。源码构建不支持自更新。
 
 - Windows 安装包更新以 `/DIR` 固定当前安装目录，启动安装器前由 Updater 关闭仍从该安装目录运行的 Launcher、内置 Node（包括独立控制台）、Shim 和 node_repl 包装器，规则与下文的覆盖安装相同；npm 更新前关闭仍从该平台包运行的 codexhost 可执行文件，不关闭共享的系统 Node。安装器和 npm 的输出分别写入本次更新目录的 `installer.log`、`npm-install.log`。失败时保留手动更新入口。
-- npm 安装保留 Node、npm CLI、wrapper 和平台包根目录的绝对路径，后台 Host 不依赖后来连接的 Desktop 提供安装信息。路径必须属于当前 Host 安装。
+- npm 安装保留 Node、npm CLI、wrapper 和平台包根目录的绝对路径。Updater 在交接并停止服务之前执行 `npm root --global`，确认平台包位于该全局目录下的 CLI 子目录，或作为独立全局包安装。使用其他 npm 全局目录的安装会在交接前被拒绝。更新时在同一条 npm 命令中显式安装同版本的 CLI 和本机平台包，让平台包下载或解包失败时 npm 返回错误并恢复旧安装。平台包可能移到全局目录。Updater 校验新位置的 `codexhost-distribution.json` 后，用实际加载的平台包路径重启服务。远程 SSH Host 的更新仍使用更新前的平台包路径。
+- npm 安装的更新以 GitHub Release 决定提供哪个版本，再从 npm CLI 所在目录以全局模式执行 `npm view`、`npm cache add`、prefix 校验与安装，统一使用用户和全局 npm 配置（含镜像、代理和缓存）。更新固定预热使用的 registry、cache 和 prefix，并在停服前验证配置未变化；更新请求（`request-v1.json`）只保存配置摘要的哈希。`npm view` 用于确认 CLI 和本机平台包的该版本都已可装，才显示更新按钮和“有新版本”提示；镜像尚未同步时设置页说明需等待同步，查询失败时报告错误。确认可装的结果在 Host 内保留，未同步的结果 5 分钟后重新查询。点击更新后，更新管理器在交接前用 `npm cache add` 把两个包下载并校验到 npm 缓存，失败则不停止任何服务；Updater 停止服务后以 `--prefer-offline` 从缓存安装。
+- Windows 安装包自动更新在同卷的相邻目录保留完整旧安装。安装命令或新版元数据校验失败时，Updater 恢复备份并验证旧版本，再按旧版本检查服务就绪。回滚校验失败时停止自动启动，并在更新状态中列出备份位置。安装和所需服务全部就绪后清理备份。
+- 如果更新前运行了 Desktop Shell，Updater 等待目标安装的新 Shell 发布就绪记录，再写入成功状态。服务和 Shell 重启诊断分别写入 `restart-service.log`、`desktop-shell-restart.log`。
 - 检查、准备或交接失败时 CLI 返回非零退出码；安装后的最终结果保留在本地状态文件中。
-
-- codexhost 运行中：通过 Host 的更新流程检查与安装，与 Codex 设置页一致。macOS 和 Windows 上 Host 只准备更新，由 Launcher 拉起 Updater 并在确认交接后关闭 Desktop；Windows 的 Host Runtime 位于 Shim 的随关闭终止 Job 中，由它拉起的 Updater 会随 Desktop 一起被终止。
-- Windows 安装包更新以 `/DIR` 固定当前安装目录，启动安装器前由 Updater 先关闭仍从该安装目录运行的 Launcher、内置 Node（包括独立控制台）、Shim 和 node_repl 包装器，规则与下文的覆盖安装相同，因此不依赖目标版本安装器是否自带关闭步骤；npm 更新前关闭仍从该平台包运行的 codexhost 可执行文件，不关闭共享的系统 Node。安装器和 npm 的输出分别写入本次更新目录的 `installer.log`、`npm-install.log`。失败时不自动回滚，更新页保留手动更新入口。
-- codexhost 未运行：控制台下载并准备更新，拉起 Updater 并等待身份校验后的就绪确认才退出；Updater 等待控制台进程退出，再按原流程安装并重新启动 codexhost。
-- Windows 手动安装包使用 Windows Restart Manager 关闭占用本安装包文件的 codexhost Runtime/Launcher 进程，并且不会重新启动旧的控制台；这样直接运行下载的安装包时不需要先手动结束 codexhost。
-- npm 安装需通过 npm 命令启动的控制台（`codexhost`、`codexhost console`，或 Codex 设置页）才能更新，因为更新需要 npm 路径环境变量。
-- 源码构建不支持在控制台更新。
 
 ### Windows 安装包覆盖安装
 
@@ -197,4 +209,6 @@ codexhost 未运行时，“连接”页列出已安装的插件（读取 `manif
 
 ## 其他命令
 
-`codexhost inspect --json` 输出 Codex Desktop 安装信息与 Launcher 运行状态；未找到 Codex Desktop 时在 `desktopError` 中说明，不以失败退出。
+- `codexhost inspect --json` 输出 Codex Desktop 安装信息与 Launcher 运行状态；未找到 Codex Desktop 时在 `desktopError` 中说明，不以失败退出。
+- `codexhost app [--onboarding]` 启动独立 Tauri v2 原生桌面壳（可选展示启动选择页）；无图形会话且未指定 `--onboarding` 时回退到后台 Web，写入 `$CODEXHOST_DATA_DIR/desktop-shell-ready.json`（`0600`）。桌面壳按规范化数据目录单实例：同一目录再次启动只激活已有窗口并保留其当前页面（会话、加载页或选择页），带 `--onboarding` 时也仅在窗口闲置（在选择页交给官方 Codex Desktop 后没有加载页面，与官方客户端是否仍在运行无关）时显示选择页；托盘「打开启动引导页」可随时切到选择页。不同数据目录可同时运行。
+- `codexhost launch-prefs get --json` 与 `codexhost launch-prefs set --surface <native-shell|codex-desktop> [--onboarding-completed true|false]` 读取或保存桌面默认启动方式（`$CODEXHOST_DATA_DIR/launch-preferences-v1.json`，`0600`）。

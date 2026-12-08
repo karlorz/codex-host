@@ -47,7 +47,7 @@ export class AntigravityTransportError extends Error {
       case "unsupported":
         return "unsupported";
       case "unavailable":
-        return "nativeFailure";
+        return "unavailable";
     }
   }
 }
@@ -99,7 +99,7 @@ export interface AntigravityAcpSessionOpenResult {
 }
 
 export type AntigravityAcpEvent =
-  | { type: "user.text"; text: string }
+  | { type: "user.text"; text: string; nativeTurnIndex?: number }
   | { type: "agent.text"; text: string }
   | { type: "agent.thought"; text: string }
   | {
@@ -152,7 +152,14 @@ export type AntigravityPromptInputPart =
   { type: "text"; text: string } | { type: "image"; mimeType: string; data: string };
 
 export interface AntigravityActivePromptHandler {
+  /** Called at the last in-flight prompt's wire response, before subsequent idle events. */
+  onResponse?(): void;
   onEvent(event: AntigravityAcpEvent): void;
+  onPermission(request: RequestPermissionRequest): Promise<RequestPermissionResponse>;
+  onElicitation(request: CreateElicitationRequest): Promise<CreateElicitationResponse>;
+}
+
+export interface AntigravitySessionInteractionHandler {
   onPermission(request: RequestPermissionRequest): Promise<RequestPermissionResponse>;
   onElicitation(request: CreateElicitationRequest): Promise<CreateElicitationResponse>;
 }
@@ -163,7 +170,6 @@ export interface AntigravityOpenAcpSessionInput {
   kind: "create" | "resume";
   sessionId?: string;
   cwd: string;
-  systemPromptAppend?: string;
   additionalDirectories?: string[];
 }
 
@@ -182,6 +188,7 @@ export interface AntigravityAcpTransportLike {
   readonly isClosed: boolean;
   readonly skipPermissions: boolean;
   setSessionEventHandler(handler: AntigravitySessionEventHandler | null): void;
+  setSessionInteractionHandler(handler: AntigravitySessionInteractionHandler | null): void;
   initialize(): Promise<InitializeResponse>;
   openSession(input: AntigravityOpenAcpSessionInput): Promise<{
     opened: AntigravityAcpSessionOpenResult;
@@ -192,6 +199,7 @@ export interface AntigravityAcpTransportLike {
     parts: readonly AntigravityPromptInputPart[],
     handler: AntigravityActivePromptHandler,
   ): Promise<AntigravityPromptResult>;
+  steer(parts: readonly AntigravityPromptInputPart[]): Promise<AntigravityPromptResult>;
   cancel(): Promise<void>;
   closeSession(): Promise<void>;
   close(): Promise<void>;

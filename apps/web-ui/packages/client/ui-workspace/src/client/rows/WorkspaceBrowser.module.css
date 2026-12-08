@@ -24,6 +24,8 @@
 }
 
 .iconButton {
+  position: relative;
+  isolation: isolate;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -31,11 +33,29 @@
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: var(--dsw-radius-sm);
+  border-radius: 50%;
+  corner-shape: round;
   padding: 0;
   background: transparent;
   cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
+  color: color-mix(in srgb, var(--dsw-alias-label-secondary) 82%, transparent);
+  transition: color 140ms ease;
+}
+
+.iconButton::before,
+.searchButton::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: transparent;
+  pointer-events: none;
+  z-index: -1;
+  transition: background-color 140ms ease;
 }
 
 /* The action cluster animates its width and the search pill rounds its corners,
@@ -49,7 +69,56 @@
 }
 
 .iconButton:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.iconButton:hover::before {
   background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.activityButton {
+  position: relative;
+}
+
+.activityButtonActive {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.activityButtonActive::before {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+}
+
+.activityButtonActive:hover {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+.activityButtonActive:hover::before {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 18%, transparent);
+}
+
+.activityIconWrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+}
+
+.activityDot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 1.5px var(--dsw-specific-sidebar-fill);
+  pointer-events: none;
+}
+
+.activityDot[data-attention="pending"] {
+  background: var(--dsw-alias-state-warn-primary);
 }
 
 /* View-options dropdown card: labels are short, so a content-sized card reads
@@ -78,6 +147,7 @@
 .root:not(.rail) .sectionHeader {
   margin-top: 2px;
   margin-right: -4px;
+  margin-bottom: 4px;
 }
 
 .sectionLabel {
@@ -108,13 +178,40 @@
   transition-delay: 0s, 0s, 0s, 0s, 180ms;
 }
 
+.activitySlot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+  max-width: 28px;
+  overflow: hidden;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    max-width 180ms var(--ds-ease-in-out),
+    margin-right 180ms var(--ds-ease-in-out),
+    opacity 120ms var(--ds-ease-in-out),
+    transform 180ms var(--ds-ease-in-out),
+    visibility 0s linear;
+}
+
+.activitySlotHidden {
+  max-width: 0;
+  margin-left: 0;
+  margin-right: -4px;
+  opacity: 0;
+  transform: translateX(-4px);
+  visibility: hidden;
+  pointer-events: none;
+  transition-delay: 0s, 0s, 0s, 0s, 180ms;
+}
+
 .searchSlot {
   flex: 1;
   max-width: 28px;
   min-width: 0;
   display: flex;
   align-items: center;
-  margin-left: auto;
   padding-left: 0;
   box-sizing: border-box;
   transition:
@@ -132,7 +229,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  max-width: 60px;
+  max-width: 96px;
   opacity: 1;
   overflow: hidden;
   visibility: visible;
@@ -189,6 +286,8 @@
 }
 
 .searchButton {
+  position: relative;
+  isolation: isolate;
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -196,11 +295,13 @@
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: var(--dsw-radius-sm);
+  border-radius: 50%;
+  corner-shape: round;
   padding: 0;
   background: transparent;
   cursor: pointer;
-  color: inherit;
+  color: color-mix(in srgb, var(--dsw-alias-label-secondary) 82%, transparent);
+  transition: color 140ms ease;
 }
 
 .searchExpanded .searchButton {
@@ -209,10 +310,14 @@
 }
 
 .searchButton:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.searchButton:hover::before {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.searchExpanded .searchButton:hover {
+.searchExpanded .searchButton:hover::before {
   background: transparent;
 }
 
@@ -280,7 +385,16 @@
   height: 36px;
   /* Rail hovers share the shell rail's 12px rounding. */
   border-radius: var(--dsw-radius-md);
+  corner-shape: var(--dsw-corner-shape);
   color: var(--dsw-alias-label-primary);
+}
+
+.rail .iconButton::before,
+.rail .searchButton::before {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--dsw-radius-md);
+  corner-shape: var(--dsw-corner-shape);
 }
 
 .rail .search {
@@ -300,15 +414,13 @@
   width: 36px;
   height: 36px;
   border-radius: var(--dsw-radius-md);
+  corner-shape: var(--dsw-corner-shape);
   color: var(--dsw-alias-label-primary);
-}
-
-.rail .searchButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
 }
 
 /* List seat: always mounted so the shell foot never moves. */
 .listArea {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -319,6 +431,45 @@
   /* The list remains the scroll clip. This seat stays visible so the
      absolutely positioned first-boundary marker can occupy the header gap. */
   overflow: visible;
+}
+
+/* When HostScopeTabBar sits between .sectionHeader and .listArea, its
+   underline tab bar already separates the fixed controls from the list. */
+.root:not(.rail) .sectionHeader + .listArea {
+  padding-top: 6px;
+}
+
+/* Hairline separator between the fixed sidebar controls and the scrolling list. */
+.root:not(.rail) .sectionHeader + .listArea::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: calc(4px - var(--dsh-sidebar-inline-padding));
+  right: 0;
+  height: 1px;
+  background: color-mix(in srgb, var(--dsw-alias-border-l3) 38%, transparent);
+  pointer-events: none;
+}
+
+:global(body[data-ds-dark-theme]) .root:not(.rail) .sectionHeader + .listArea::before {
+  background: color-mix(in srgb, var(--dsw-alias-border-l3) 34%, transparent);
+}
+
+@media (min-resolution: 2dppx) {
+  .root:not(.rail) .sectionHeader + .listArea::before {
+    background: color-mix(in srgb, var(--dsw-alias-border-l3) 56%, transparent);
+    transform: scaleY(0.5);
+    transform-origin: top;
+  }
+
+  :global(body[data-ds-dark-theme]) .root:not(.rail) .sectionHeader + .listArea::before {
+    background: color-mix(in srgb, var(--dsw-alias-border-l3) 48%, transparent);
+  }
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .sectionHeader + .listArea::before {
+  left: 4px;
+  right: var(--dsh-session-list-edge-inset);
 }
 
 .rail .listArea {
@@ -349,7 +500,7 @@
 }
 
 /* Translucent sidebars must not end in an opaque fill gradient. */
-:global([data-platform="darwin"]) .fade,
+:global([data-platform="darwin"]:not([data-tauri-shell])) .fade,
 :global([data-phone-drawer]) .fade,
 :global(body[data-codexhost-wallpaper]) .fade {
   display: none;
@@ -374,8 +525,14 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  /* Row movement above the viewport is compensated in AnimatedRows before
+     its animation reads positions; the browser's own scroll anchoring would
+     apply a second, late correction (and WebKit applies it unreliably). */
+  overflow-anchor: none;
   overscroll-behavior-y: contain;
   scroll-padding-block: 8px;
+  --dsh-scrollbar-width: var(--dsh-session-list-scrollbar-width);
+  --dsh-scrollbar-track-margin: 6px;
   margin-left: -4px;
   margin-right: var(--dsh-session-list-scrollbar-offset);
   padding-left: 4px;
@@ -390,10 +547,34 @@
 }
 
 .flatList > * + *,
+.flatUnsectioned > * + *,
+.flatRows > * + *,
 .searchTree > [role="treeitem"] + [role="treeitem"],
 .groupSection > * + *,
 .groupSessions > * + * {
   margin-top: 2px;
+}
+
+.unsectionedZone {
+  border-radius: var(--dsw-radius-sm);
+}
+
+.unsectionedDropTarget {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);
+}
+
+.projectDropTarget {
+  border-radius: var(--dsw-radius-sm);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, transparent);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);
+}
+
+.unsectionedDropHint {
+  padding: 6px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
 }
 
 .searchStatus {
@@ -546,7 +727,14 @@
   padding-inline-start: calc(8px + var(--dsh-workspace-indent, 0px));
 }
 
-.sessionOverflowButton:hover {
+@media (hover: hover) {
+  .sessionOverflowButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+.sessionOverflowButton:active {
   background: var(--dsw-alias-interactive-bg-hover);
   color: var(--dsw-alias-label-secondary);
 }
@@ -557,13 +745,85 @@
 }
 
 @media (hover: none), (pointer: coarse) {
-  .sessionOverflowButton,
-  .root:not(.rail) .iconButton {
+  .sessionOverflowButton {
     min-height: 44px;
+  }
+  .root:not(.rail) .iconButton,
+  .root:not(.rail) .searchButton {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .root:not(.rail) .sectionNewSessionButton,
+  .rail .sectionNewSessionButton {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .root:not(.rail) .activitySlot:not(.activitySlotHidden) {
+    max-width: 36px;
+  }
+  .root:not(.rail) .searchSlot {
+    max-width: 36px;
+  }
+  .root:not(.rail) .searchSlotExpanded {
+    max-width: 100%;
+  }
+  .root:not(.rail) .search {
+    height: 36px;
+  }
+  .root:not(.rail) .headerActions:not(.headerActionsHidden) {
+    max-width: 120px;
   }
   .root:not(.rail) .sectionHeader {
     height: 44px;
   }
+  .searchInput,
+  .renameInput {
+    font-size: 16px;
+  }
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .sectionHeader {
+  height: 44px;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .iconButton,
+:global([data-phone-drawer]) .root:not(.rail) .searchButton {
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .sectionNewSessionButton,
+:global([data-phone-drawer]) .rail .sectionNewSessionButton {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .activitySlot:not(.activitySlotHidden) {
+  max-width: 36px;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .searchSlot {
+  max-width: 36px;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .searchSlotExpanded {
+  max-width: 100%;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .search {
+  height: 36px;
+}
+
+:global([data-phone-drawer]) .root:not(.rail) .headerActions:not(.headerActionsHidden) {
+  max-width: 120px;
 }
 
 .empty {
@@ -599,6 +859,22 @@
   color: var(--dsw-alias-link);
 }
 
+.filterEmptyHint {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 12px;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.filterEmptyHint .emptyAction {
+  font-size: 12px;
+  line-height: 18px;
+}
+
 /* Rename dialog form (same figma dialog family as the create modals). */
 .renameInput {
   box-sizing: border-box;
@@ -617,6 +893,87 @@
 
 .renameInput:disabled {
   color: var(--dsw-alias-label-dimmed);
+}
+
+.defaultHarnessOptions {
+  display: flex;
+  flex-direction: column;
+}
+
+.defaultHarnessOptions > [role="radiogroup"] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.defaultHarnessOption {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 28px;
+  font-size: 14px;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+
+.defaultHarnessOption input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--dsw-alias-label-primary);
+}
+
+.defaultHarnessOptionText {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.defaultHarnessOptionTitle {
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+.defaultHarnessOptionDesc {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.defaultHarnessTrigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  margin-left: 26px;
+  width: calc(100% - 26px);
+  text-align: start;
+  cursor: pointer;
+}
+
+.defaultHarnessTrigger:focus-visible {
+  outline: 2px solid var(--dsw-alias-label-secondary);
+  outline-offset: 2px;
+}
+
+.defaultHarnessTrigger > :is(svg, img) {
+  flex: none;
+}
+
+.defaultHarnessTrigger > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.defaultHarnessMenu {
+  width: min(332px, calc(100vw - 64px));
 }
 
 .renameError {
@@ -640,6 +997,8 @@
 .archiveActivity {
   margin: 0 0 8px;
   padding-left: 18px;
+  max-height: 220px;
+  overflow-y: auto;
   font-size: 13px;
   line-height: 20px;
   color: var(--dsw-alias-label-primary);
@@ -661,6 +1020,7 @@
 
   .search,
   .sectionLabel,
+  .activitySlot,
   .searchSlot,
   .searchInput,
   .headerActions {

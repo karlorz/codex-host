@@ -1,4 +1,5 @@
-import { memo, useCallback, useMemo } from "react";
+import { memo, useCallback, useMemo, useRef } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import type { InjectFace } from "@deepseek-ai/dsh-client-ui-slots";
 import type {
   ChatNodeViewProps,
@@ -6,8 +7,15 @@ import type {
   TurnTailOwnerProps,
 } from "../contract/slots.ts";
 import { AssistantMarkdown } from "./AssistantMarkdown.tsx";
+import { ResponseAnnotationMarks } from "./ResponseAnnotationMarks.tsx";
 import { annotationLabels } from "../markdown-labels.ts";
-import type { MarkdownResponseAnnotations } from "@deepseek-ai/dsh-client-ui-primitives";
+import { clampMultiClickSelection } from "./response-selection.ts";
+import {
+  isInsideAnnotationMark,
+  selectionAnswerClassName,
+  type MarkdownFileMentions,
+  type MarkdownResponseAnnotations,
+} from "@deepseek-ai/dsh-client-ui-primitives";
 
 type AssistantNodeViewProps = ChatNodeViewProps<"assistant-step"> &
   InjectFace<PresentationInjected>;
@@ -23,10 +31,14 @@ export const AssistantNodeView = memo(function AssistantNodeView({
   renderMessageImages,
   fileMentions,
   responseAnnotations,
+  useInput,
+  inputActions,
   usePresentation,
   t,
 }: AssistantNodeViewProps) {
   const data = node.data;
+  const answer = useRef<HTMLDivElement>(null);
+  const answerKey = JSON.stringify([node.key, groupPart ?? null]);
   const turn =
     node.location.kind === "turn" || node.location.kind === "step" ? node.location.turn : undefined;
   const tail = useTurnData("turn-tail");
@@ -39,10 +51,27 @@ export const AssistantNodeView = memo(function AssistantNodeView({
     () => (owner === undefined ? undefined : fileMentions(owner)),
     [fileMentions, owner],
   );
+  // Harness file citations open through the view's own openFile, independent
+  // of the Turn-tail mention vocabulary: a citation names the file it read.
+  const fileCitations = useMemo<MarkdownFileMentions | undefined>(() => {
+    if (openFile === undefined) return undefined;
+    return {
+      resolve: (path: string) => {
+        if (path.trim() === "") return undefined;
+        return {
+          open: () => {
+            void openFile(path);
+          },
+          label: path,
+          title: path,
+        };
+      },
+    };
+  }, [openFile]);
   const reasoningHidden =
     turnProcess !== undefined &&
     turnProcess.foldable &&
-    turnProcess.spec.answerStep === data.step &&
+    turnProcess.spec.answerSteps.includes(data.step) &&
     turnProcess.spec.inlineReasoning &&
     !turnProcess.open;
   const revealProcess = useCallback(() => {
@@ -58,10 +87,18 @@ export const AssistantNodeView = memo(function AssistantNodeView({
     }),
     [citationLabels, responseAnnotations],
   );
+  const onAnswerClick = useCallback((event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.detail >= 2 && answer.current !== null) {
+      clampMultiClickSelection(answer.current, isInsideAnnotationMark);
+    }
+  }, []);
   return (
     <div
-      data-selection-answer=""
+      ref={answer}
+      className={selectionAnswerClassName}
+      data-selection-answer={answerKey}
       data-selection-answer-streaming={data.status === "running" || undefined}
+      onClick={onAnswerClick}
     >
       <AssistantMarkdown
         blocks={data.blocks}
@@ -74,9 +111,19 @@ export const AssistantNodeView = memo(function AssistantNodeView({
         usePresentation={usePresentation}
         revealProcess={revealProcess}
         mentions={mentions}
+        fileCitations={fileCitations}
         responseAnnotations={citations}
         t={t}
       />
+      {data.status !== "running" && (
+        <ResponseAnnotationMarks
+          answer={answer}
+          answerKey={answerKey}
+          useInput={useInput}
+          inputActions={inputActions}
+          labels={citationLabels}
+        />
+      )}
     </div>
   );
 });

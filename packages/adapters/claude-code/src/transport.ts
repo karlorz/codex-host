@@ -1,5 +1,6 @@
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 
+import type { ClaudePromptCacheTtlSeconds } from "./claude-prompt-cache.js";
 import type { ClaudeUsageRecord } from "./claude-usage.js";
 import type {
   HarnessAccountSnapshot,
@@ -16,12 +17,19 @@ import type { ClaudePermissionMode } from "./permission-modes.js";
 export type ClaudeUserContent = SDKUserMessage["message"]["content"];
 
 export type ClaudeTransportFailureKind =
-  "authentication" | "cancellationUnproven" | "native" | "protocol" | "textConflict";
+  | "authentication"
+  | "billing"
+  | "cancellationUnproven"
+  | "native"
+  | "protocol"
+  | "quotaExhausted"
+  | "rateLimited"
+  | "textConflict";
 
 export type ClaudeTransportTurnResult =
   | { status: "succeeded" }
   | { status: "cancelled"; reason: string }
-  | { status: "failed"; kind: ClaudeTransportFailureKind };
+  | { status: "failed"; kind: ClaudeTransportFailureKind; resetsAtUnix?: number };
 
 export interface ClaudeQuestionOption {
   label: string;
@@ -93,6 +101,7 @@ export interface ClaudeLastRequestUsage {
   outputTokens: number;
   cacheCreationInputTokens: number;
   cacheReadInputTokens: number;
+  promptCacheTtlSeconds?: ClaudePromptCacheTtlSeconds;
 }
 
 export type ClaudeTurnEvent =
@@ -104,6 +113,8 @@ export type ClaudeTurnEvent =
   | { type: "text.delta"; messageId: string; delta: string }
   | { type: "reasoning.delta"; messageId: string; delta: string }
   | { type: "reasoning.completed"; messageId: string }
+  /** User-facing commentary. Complete-only narration did not open a live Reasoning Item. */
+  | { type: "narration.completed"; messageId: string; text: string; completeOnly?: true }
   | {
       type: "message.completed";
       messageId: string;
@@ -211,7 +222,11 @@ export type ClaudeTurnEvent =
       reason: "responded" | "cancelled" | "superseded";
     }
   /** One finished native model request, for Host usage metering. */
-  | { type: "usage.request"; record: ClaudeUsageRecord }
+  | {
+      type: "usage.request";
+      record: ClaudeUsageRecord;
+      promptCacheTtlSeconds?: ClaudePromptCacheTtlSeconds;
+    }
   | {
       type: "usage.result";
       totalCostUsd?: number;
@@ -403,6 +418,7 @@ export interface ClaudeAdapterDependencies {
     sourceSessionId: string;
   }): Promise<{ sessionId: string }>;
   getSessionInfo(input: { sessionId: string }): Promise<{ cwd?: string } | undefined>;
+  inspectCustomProviderAccounts?(signal?: AbortSignal): Promise<readonly HarnessAccountSnapshot[]>;
   inspectInstallation(): void;
   /** Null means the native transcript is absent, not a successfully read empty history. */
   readSessionMessages(input: { cwd: string; sessionId: string }): Promise<unknown[] | null>;

@@ -6,7 +6,7 @@
  * sections. A section may carry one `action` at the row's end — its own button,
  * not part of the fold gesture.
  */
-import type { ReactNode } from "react";
+import type { DragEventHandler, ReactNode } from "react";
 import { IconChevronDownOutlineRegular, Tooltip } from "@deepseek-ai/dsh-client-ui-primitives";
 import clsx from "clsx";
 import css from "./SectionHeading.module.css";
@@ -33,8 +33,19 @@ export interface SectionHeadingProps {
   onToggle?: () => void;
   /** Row key; required while foldable. */
   rowKey?: string;
+  /** Optional inline trailing control rendered at the row's end without folding the section. */
+  trailing?: ReactNode;
+  /** Drop a dragged project on this section, including while it is folded. */
+  projectDrop?:
+    { active: boolean; hover: () => void; leave: () => void; drop: () => void } | undefined;
   /** Section action rendered at the row's end. */
   action?: SectionAction;
+  /** Highlight the heading as an active section drop target during desktop dragover. */
+  dropTarget?: boolean;
+  /** Optional dragover handler when this heading accepts section drops. */
+  onDragOver?: DragEventHandler<HTMLDivElement>;
+  /** Optional drop handler when this heading accepts section drops. */
+  onDrop?: DragEventHandler<HTMLDivElement>;
 }
 
 /**
@@ -48,8 +59,14 @@ export function SectionHeading({
   expanded,
   onToggle,
   rowKey,
+  trailing,
   action,
+  projectDrop,
+  dropTarget = false,
+  onDragOver,
+  onDrop,
 }: SectionHeadingProps) {
+  const activeProjectDrop = onDragOver || onDrop ? undefined : projectDrop;
   const foldable = expanded !== undefined && onToggle !== undefined && rowKey !== undefined;
   const content = (
     <>
@@ -61,11 +78,21 @@ export function SectionHeading({
           size={12}
         />
       )}
+      {trailing !== undefined && (
+        <span
+          className={css.trailing}
+          onClick={(event) => {
+            event.stopPropagation();
+          }}
+        >
+          {trailing}
+        </span>
+      )}
       {action !== undefined && (
         <Tooltip label={action.label} portal>
           <button
             type="button"
-            className={css.action}
+            className={clsx(css.action, trailing !== undefined && css.actionAfterTrailing)}
             aria-label={action.label}
             onClick={(event) => {
               event.stopPropagation();
@@ -78,14 +105,55 @@ export function SectionHeading({
       )}
     </>
   );
-  if (!foldable) return <div className={css.heading}>{content}</div>;
+  if (!foldable) {
+    return (
+      <div
+        className={clsx(css.heading, dropTarget && css.dropTarget)}
+        data-section-drop-target={dropTarget || undefined}
+        onDragOver={onDragOver}
+        onDrop={onDrop}
+      >
+        {content}
+      </div>
+    );
+  }
   return (
     <div
-      className={css.heading}
+      className={clsx(css.heading, dropTarget && css.dropTarget)}
       role="treeitem"
       tabIndex={-1}
       data-row-key={rowKey}
+      data-section-drop-target={dropTarget || undefined}
       aria-label={label}
+      data-project-drop-active={activeProjectDrop?.active || undefined}
+      onDragOver={
+        activeProjectDrop
+          ? (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              event.dataTransfer.dropEffect = "move";
+              activeProjectDrop.hover();
+            }
+          : onDragOver
+      }
+      onDragLeave={
+        activeProjectDrop &&
+        ((event) => {
+          if (!(
+            event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)
+          ))
+            activeProjectDrop.leave();
+        })
+      }
+      onDrop={
+        activeProjectDrop
+          ? (event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              activeProjectDrop.drop();
+            }
+          : onDrop
+      }
       aria-expanded={expanded}
       onClick={onToggle}
     >

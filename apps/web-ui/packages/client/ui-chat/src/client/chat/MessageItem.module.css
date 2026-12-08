@@ -59,10 +59,118 @@
   word-break: break-word;
 }
 
+.bubbleCollapsible {
+  /* Shared toggle height keeps a collapsed bubble's outer box at 240px
+     (10 top + (220 - H) content + 4 gap + H toggle + 6 bottom) across initial
+     and settled renders. */
+  --dsh-bubble-toggle-height: max(26px, calc(26px + var(--dsh-content-font-delta-secondary, 0px)));
+  padding-bottom: 6px;
+}
+
+.bubbleContent {
+  min-width: 0;
+}
+
+.bubbleContentCollapsed {
+  max-height: 220px;
+  overflow: hidden;
+}
+
+.bubbleCollapsible .bubbleContentCollapsed {
+  max-height: calc(220px - var(--dsh-bubble-toggle-height));
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 36px), transparent);
+}
+
+.bubbleToggleRow {
+  display: flex;
+  justify-content: center;
+  margin-top: 4px;
+}
+
+.bubbleToggleRowExpanded {
+  margin-top: 8px;
+  padding-top: 4px;
+  border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+}
+
+.bubbleToggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  height: var(--dsh-bubble-toggle-height);
+  min-height: 26px;
+  box-sizing: border-box;
+  padding: 3px 10px;
+  border: 0;
+  border-radius: var(--dsw-radius-md, 8px);
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  font-weight: 500;
+  line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+@media (hover: hover) {
+  .bubbleToggle:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-primary);
+  }
+}
+
+.bubbleToggle:active {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.bubbleToggle:focus-visible {
+  outline: 1.5px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-offset: 1px;
+}
+
+.bubbleToggleIcon {
+  flex: none;
+  width: calc(13px + var(--dsh-content-font-delta-secondary, 0px));
+  height: calc(13px + var(--dsh-content-font-delta-secondary, 0px));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bubbleToggle {
+    transition: none;
+  }
+}
+
 :global(body[data-codexhost-wallpaper]) .bubble {
   background: color-mix(in srgb, var(--dsw-specific-bubble) 84%, transparent);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
+}
+
+/* Top-level rows away from the viewport drop the blur; see near-viewport.ts. */
+:global(
+    body[data-codexhost-wallpaper]
+      [data-chat-flow-key]:not([data-chat-flow-key] *, [data-chat-near-viewport])
+  )
+  .bubble {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* Keep the blurred bubble in a stable layer on iOS WebKit. */
+@supports (-webkit-touch-callout: none) {
+  :global(body[data-codexhost-wallpaper]) .userRow {
+    transform: translateZ(0);
+  }
 }
 
 .referenceSummary {
@@ -124,6 +232,16 @@
   backdrop-filter: blur(12px);
 }
 
+:global(
+    body[data-codexhost-wallpaper]
+      [data-chat-flow-key]:not([data-chat-flow-key] *, [data-chat-near-viewport])
+  )
+  .compactionRow:has(.compactionBody)
+  .compactionButton {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* A fenced code block in the summary pins its banner at the scrollport top,
    where this pinned toggle already sits, and the toggle's band covers the
    banner's Copy control. Stop the banner below the toggle instead, on the same
@@ -134,22 +252,29 @@
   top: var(--dsh-compaction-header-height);
 }
 
-/* Pinned, the toggle needs an opaque hover fill: the default translucent hover
-   token below would let the scrolling prose show through the moment the pointer
-   lands on the toggle to collapse it. */
-.compactionRow:has(.compactionBody) .compactionButton:hover {
-  background: var(--dsw-alias-interactive-bg-hover-solid);
+@media (hover: hover) {
+  /* Pinned, the toggle needs an opaque hover fill: the default translucent hover
+     token below would let the scrolling prose show through the moment the pointer
+     lands on the toggle to collapse it. */
+  .compactionRow:has(.compactionBody) .compactionButton:hover {
+    background: var(--dsw-alias-interactive-bg-hover-solid);
+  }
+
+  .compactionButton:hover {
+    color: var(--dsw-alias-label-secondary);
+  }
+
+  .compactionButton:not(:disabled):hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
 }
 
 .compactionButton:not(:disabled) {
   cursor: pointer;
 }
 
-.compactionButton:hover {
+.compactionButton:not(:disabled):active {
   color: var(--dsw-alias-label-secondary);
-}
-
-.compactionButton:not(:disabled):hover {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
@@ -362,13 +487,37 @@
   flex: none;
   align-items: center;
   gap: 10px;
-  width: 240px;
+  width: min(240px, 100%);
+  max-width: 100%;
   min-height: 64px;
+  margin: 0;
   padding: 8px 12px;
   border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.12));
   border-radius: var(--dsw-radius-xl);
   background: var(--dsw-specific-input-major, transparent);
   box-sizing: border-box;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+
+button.fileCard {
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.fileCard:hover {
+    background: color-mix(in srgb, var(--dsw-alias-label-primary) 6%, transparent);
+  }
+}
+
+button.fileCard:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color, currentColor);
+  outline-offset: 2px;
+}
+
+button.fileCard:active {
+  opacity: 0.72;
 }
 
 .fileIcon {

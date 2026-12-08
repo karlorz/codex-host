@@ -1,19 +1,381 @@
 <div align="center">
 
-# CodexHost
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-lockup-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-lockup-light.png" />
+    <img src="docs/imgs/readme-lockup-light.png" alt="CodexHost" width="420" />
+  </picture>
+</p>
 
-**Use 15+ Agents like Claude Code, Pi and Grok inside Codex Desktop, without switching apps**
+<p>
+  <strong>English</strong> ·
+  <a href="docs/project/README.zh-CN.md">简体中文</a> ·
+  <a href="docs/project/README.ko.md">한국어</a>
+</p>
 
-They get the same Diff review, Fork and approvals as Codex, and can hand work to each other.
+<h2>Codex-grade interface. Multi-agent collaboration that just works.</h2>
 
-There is also a **Web app**: the same Codex interface with lower memory use, so you can use every Agent on this computer remotely from your phone or any other computer.
+<p>
+  Bring <b>Codex</b>, <b>Claude Code</b>, <b>Antigravity</b>, <b>Grok</b>, <b>Pi</b>, and 20+ coding agents into one clean interface —<br />
+  parallel cross-agent delegation, multi-agent group chats, and cross-machine task dispatch; ships with a standalone desktop app, optionally enhances official Codex Desktop, and syncs live across desktop, web, and mobile.
+</p>
 
-⭐ If CodexHost is useful to you, please give it a star! ⭐
+<p>
+  <b><a href="#download--install">Download CodexHost</a></b> &nbsp;·&nbsp;
+  <a href="https://chost.dev/en">Website →</a> &nbsp;·&nbsp;
+  <a href="#faq">FAQ</a> &nbsp;·&nbsp;
+  <a href="#微信交流群">微信交流群</a>
+</p>
+
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-hero-en-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-hero-en-light.png" />
+  <img src="docs/imgs/readme-hero-en-light.png" alt="CodexHost desktop workbench and synced Mobile UI showing multi-agent Group Chats, Sidebar Thread Tree, and parallel delegation across Antigravity (Gemini 4 Neon), Claude Code, Codex, and Grok" width="100%" />
+</picture>
+
+</div>
+
+---
+
+> This fork is distributed from [karlorz/codex-host](https://github.com/karlorz/codex-host/releases) and npm `@karlorz/codexhost-cli`. Production upgrades are initiated by the operator in Console. Accepted Desktop voice compatibility and its evidence are tracked in the [voice support matrix](docs/operations/cpa-live-voice-desktop-hook.md) and [Desktop pin](docs/operations/macos-desktop-pin-daily-driver.md).
+
+<a id="sponsors"></a>
+
+<details open>
+<summary><b>Sponsors</b></summary>
+
+<br />
+
+<table>
+<tr>
+<td width="160" align="center"><a href="https://ext-stats.chost.dev/go/vibeapi?src=en"><img src="docs/imgs/sponsors/vibeapi.jpg" alt="VibeAPI" width="145" /></a></td>
+<td>Thanks to <b>VibeAPI</b> for sponsoring CodexHost! Built for developers and teams, VibeAPI provides unified access to Codex, Claude, and leading AI models with a traceable self-managed account pool, 99.9% SLA, 95%+ cache hit rate, 24/7 human support, and enterprise invoicing. <a href="https://ext-stats.chost.dev/go/vibeapi?src=en">Learn more about VibeAPI →</a></td>
+</tr>
+<tr>
+<td width="160" align="center"><a href="https://ext-stats.chost.dev/go/mtnapi?src=en"><img src="docs/imgs/sponsors/mtnapi.png" alt="Mountains API" width="145" /></a></td>
+<td>Thanks to <b>Mountains API</b> for sponsoring CodexHost! Try Mountains API to access ChatGPT models at lower prices. Check in daily to earn credits, and look out for occasional top-up deals. Sign up now and submit a support ticket to claim 1.00 in API credit! <a href="https://ext-stats.chost.dev/go/mtnapi?src=en">Sign up for Mountains API →</a></td>
+</tr>
+</table>
+
+</details>
+
+---
+
+## Core Strengths
+
+<table>
+<tr>
+
+<td width="25%" valign="top">
+
+### Codex-Grade Interface
+
+Clutter-free, ready out of the box, with the same crisp desktop feel as official Codex.
+
+Ships as a lightweight standalone app, enhances official Desktop, and syncs live to Web and mobile.
+
+</td>
+
+<td width="25%" valign="top">
+
+### Cross-Agent Delegation &amp; Auto Report-Back
+
+Type `#` to dispatch parallel subtasks to different agents (each in its own native session) and receive summaries automatically.
+
+Hand off full conversation context to another agent mid-task without losing momentum.
+
+</td>
+
+<td width="25%" valign="top">
+
+### Multi-Agent Group Chats
+
+Pull Codex, Claude Code, Antigravity, Grok, and custom role personas into one room.
+
+Share memory across agents, define clear ownership, and relay work with `@mention`.
+
+</td>
+
+<td width="25%" valign="top">
+
+### Multi-Machine Mesh &amp; Cross-Node Delegation
+
+Link Mac, Linux, and Windows machines in one click so different agents on different machines delegate directly to each other and stream results back.
+
+Approve and steer from your phone anywhere.
+
+</td>
+
+</tr>
+</table>
+
+---
+
+<a id="multi-agent-teamwork"></a>
+
+## Multi-Agent Collaboration: Group Chats, Parallel Delegation & Handoff
+
+Assign each task to the agent that does it best—pull multiple agents and custom roles into one **Group Chat** with shared memory and `@mention` relays, type `#` in any composer to spin up parallel native child sessions that report back automatically, or use **[Cross-Harness Handoff](docs/architecture/cross-harness-handoff.md)** to transfer full conversation context cleanly mid-thread.
 
 <p align="center">
-  <a href="https://pi.dev/"><img alt="Pi" src="https://img.shields.io/badge/Pi-000000?logo=pi&logoColor=white" /></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-groupchat-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-groupchat-en-light.png" />
+    <img src="docs/imgs/readme-feat-groupchat-en-light.png" alt="Multi-Agent Group Chat room combining Antigravity, Claude Code, Codex, Frontend Designer role, and Grok with shared memory and @mention relay" width="100%" />
+  </picture>
+  <sub><b>Multi-Agent Group Chats &amp; Custom Roles</b> — bring different agents and custom role personas into one room with shared memory, clear ownership splits, and direct <code>@mention</code> handoffs.</sub>
+</p>
+
+> *"Have `#claude-code` write the login logic, `#antigravity` design the UI & dark mode, `#grok` check the latest OAuth security docs, and `#codex` review the diff and run unit tests."*
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-hash-menu-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-hash-menu-en-light.png" />
+    <img src="docs/imgs/readme-feat-hash-menu-en-light.png" alt="Type # in the composer to summon all locally detected coding agents for parallel delegation" width="100%" />
+  </picture>
+  <sub><b><code>#</code> Parallel Cross-Agent Delegation</b> — type <code>#</code> to summon any locally available agent and dispatch parallel native child sessions right from the composer, with automatic report-back.</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-handoff-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-handoff-en-light.png" />
+    <img src="docs/imgs/readme-feat-handoff-en-light.png" alt="One-click Cross-Agent Context Handoff modal transferring full conversation context to another agent" width="100%" />
+  </picture>
+  <sub><b>Lossless Cross-Agent Handoff</b> — package conversation context on any turn and switch cleanly to another agent and model.</sub>
+</p>
+
+<details>
+<summary><b>How It Works: Parallel Delegation &amp; Handoff Flow Diagram</b></summary>
+
+<br />
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-diagram-teamwork-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-diagram-teamwork-en-light.svg" />
+    <img src="docs/imgs/readme-diagram-teamwork-en-light.svg" alt="Multi-Agent Parallel Delegation and Lossless Cross-Agent Handoff" width="100%" />
+  </picture>
+</p>
+
+</details>
+
+---
+
+<a id="multi-machine-mesh"></a>
+
+## Multi-Machine Mesh & Cross-Node Delegation
+
+More than viewing another computer remotely — with **one-click bidirectional peering**, your Mac, Linux servers, and Windows rigs form a private collaboration mesh where **different agents on different machines delegate tasks directly to each other** and stream results back automatically.
+
+> *"Coordinate from my Mac, have Claude Code on my Linux server build and run tests, have Grok on my Windows rig verify Windows compatibility, and bring both reports back together."*
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-mesh-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-mesh-en-light.png" />
+    <img src="docs/imgs/readme-feat-mesh-en-light.png" alt="CodexHost Remote Hosts and 4-node bidirectional mesh topology linking Local, Linux GPU Server, Windows Test Rig, and Mac Studio for cross-machine agent delegation" width="100%" />
+  </picture>
+  <sub><b>Live Multi-Machine Connection Topology</b> — link Local, Linux GPU Server, Windows Test Rig, and Mac Studio in one click so agents delegate seamlessly across machines.</sub>
+</p>
+
+- **[Multi-Machine Mesh & Cross-Node Delegation](docs/product/multi-remote-peers.md)**: Bring Macs, Linux servers, and Windows workstations into one unified sidebar over LAN, Tailscale, or encrypted Relay with bidirectional peering.
+- **[Scan-to-Connect Mobile Access](docs/product/web-remote-access.md)**: Connect with zero port forwarding and keep approving or steering from your phone; deploy a **[Self-Hosted Relay](docs/product/self-hosted-relay.md)** whenever compliance requires it.
+- **Local-First Privacy**: Your code, threads, and local CLI credentials stay on your own machines and connect directly to official providers—never proxied through third-party servers.
+
+<details>
+<summary><b>Advanced: SSH Remote &amp; Windows Remote Control</b></summary>
+
+<br />
+
+In addition to one-click peering, you can also reuse official Codex Desktop remote channels to control agents on another machine (both sides must run the same CodexHost version):
+- **macOS / Linux (SSH Remote)**: run `codexhost remote install && codexhost remote start` on the remote host — see [SSH Remote Guide →](docs/platforms/remote/remote-ssh-host.md)
+- **Windows (Remote Control · Experimental)**: reuses official Remote Control pairing without opening public ports — see [Remote Control Guide →](docs/platforms/remote/remote-control-host.md)
+
+</details>
+
+---
+
+<a id="download--install"></a>
+
+## Download & Install
+
+### 1. Installers & Apps (Recommended)
+
+<table>
+<tr>
+<td width="50%" align="center">
+
+[**Fork Downloads →**](https://github.com/karlorz/codex-host/releases)<br /><sub>macOS · Windows · Linux · Android · iOS (PWA)</sub>
+
+</td>
+<td width="50%" align="center">
+
+[**GitHub Releases →**](https://github.com/karlorz/codex-host/releases/latest)<br /><sub>All release binaries · <a href="docs/platforms/linux/linux.md">Linux Guide</a></sub>
+
+</td>
+</tr>
+</table>
+
+> [!NOTE]
+> **macOS manual `.dmg` shows "App can't be verified"**: run `xattr -dr com.apple.quarantine /Applications/codexhost.app`, or click **Open Anyway** in **System Settings → Privacy & Security**.
+> **Keep macOS permissions across updates**: enable **Keep macOS permissions after updates** in **Settings → Updates**.
+
+### 2. npm
+
+```bash
+npm install -g @karlorz/codexhost-cli
+```
+
+```bash
+codexhost          # Launch desktop (standalone app or enhanced official Codex Desktop)
+codexhost app      # Open the lightweight standalone app directly
+codexhost web      # Start local Web UI
+codexhost web pair # Set up remote access on a server or over SSH
+codexhost status   # Check service status
+codexhost update   # Upgrade to the latest release
+codexhost shortcut install|remove|status  # Manage macOS/Windows desktop icon
+codexhost stop     # Stop background services (run before npm reinstall)
+```
+
+<details>
+<summary><b>More troubleshooting (Local Console / Windows portable Codex Desktop)</b></summary>
+
+<br />
+
+- **Launch failed or official Codex Desktop opened without CodexHost**: run `codexhost console` (Windows: Start Menu → `codexhost console`) to open `http://127.0.0.1:4399/` for logs, version detection, and updates.
+- **Windows: portable unpacked Codex Desktop**: set `CODEXHOST_INSTALL_ROOT` to your unpacked directory, exit all running processes, reopen your terminal, and run `codexhost`:
+  ```powershell
+  [Environment]::SetEnvironmentVariable("CODEXHOST_INSTALL_ROOT", "D:\CodexPortable", "User")
+  ```
+
+</details>
+
+---
+
+## One Local Service, Synced Across Every Screen
+
+Start a task on desktop and pick up the exact same conversation on the standalone app, Web, or your phone—all sessions, delegation trees, and approvals stay synced in real time:
+
+<table>
+<tr>
+
+<td width="33%" valign="top">
+
+### Lightweight Standalone App
+
+**Ready out of the box, lighter footprint.**
+
+Native Tauri desktop client for macOS, Windows, and Linux—no official Codex Desktop required.
+
+</td>
+
+<td width="33%" valign="top">
+
+### Official Codex Enhanced
+
+**Keep your habits, multiply your agents.**
+
+Enhances official Codex Desktop non-invasively without modifying its installer—preserving native diff review, worktrees, and approvals.
+
+</td>
+
+<td width="33%" valign="top">
+
+### Web &amp; Mobile
+
+**Stay in reach away from your desk.**
+
+Responsive Web UI paired with the native Android APK and iOS PWA to inspect progress, approve commands, and reply anywhere.
+
+</td>
+
+</tr>
+</table>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-ch-desktop-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-ch-desktop-en-light.png" />
+    <img src="docs/imgs/readme-ch-desktop-en-light.png" alt="Lightweight CodexHost standalone desktop app syncing the exact same sessions, delegation trees, and inline # agent chips" width="100%" />
+  </picture>
+  <sub><b>Lightweight Standalone App</b> — syncs the exact same live sessions, delegation trees, and status as official Codex Desktop.</sub>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-mobile-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-mobile-en-light.png" />
+    <img src="docs/imgs/readme-feat-mobile-en-light.png" alt="CodexHost Mobile UI (Android APK & iOS PWA) syncing workspace delegation trees, live multi-agent replies, and one-tap cross-agent handoff" width="100%" />
+  </picture>
+  <sub><b>Mobile Companion (Android APK / iOS PWA)</b> — browse workspaces &amp; delegation trees, review multi-agent updates, and trigger cross-agent handoffs right from your phone.</sub>
+</p>
+
+<details>
+<summary><b>Architecture Overview (How Clients Share One Local Host)</b></summary>
+
+<br />
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-diagram-arch-en-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-diagram-arch-en-light.svg" />
+    <img src="docs/imgs/readme-diagram-arch-en-light.svg" alt="CodexHost Architecture: One Shared Local Host syncing Standalone App, Official Codex Desktop, Web, and Mobile" width="100%" />
+  </picture>
+</p>
+
+</details>
+
+---
+
+## Native Workbench: Diff Review, Plugins & Usage
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-diff-en-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-diff-en-light.png" />
+    <img src="docs/imgs/readme-feat-diff-en-light.png" alt="Native Git Diff review side-by-side with multi-agent conversation, showing unstaged changes (+604 -12), syntax-highlighted hunks, and changed files tree" width="100%" />
+  </picture>
+  <sub><b>Native Git Diff Review</b> — inspect unstaged changes (<code>+604 -12</code>), changed files tree, and line-by-line hunks right next to active multi-agent sessions, with one-click stage or revert.</sub>
+</p>
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <p><strong>Cross-Client Plugin Marketplace</strong><br /><sub>Install themes, MCP Sync Hub, Sidebar Thread Tree, and Context Insights across both Codex Desktop and CH Web</sub></p>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-plugins-en-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-plugins-en-light.png" />
+        <img src="docs/imgs/readme-feat-plugins-en-light.png" alt="CodexHost Plugin Center Marketplace for Codex Desktop and CH Web" />
+      </picture>
+    </td>
+    <td width="50%" valign="top">
+      <p><strong>Unified Multi-Agent Usage &amp; Cost</strong><br /><sub>Track spend, tokens, cache hit rate, and daily trends across your harnesses — exportable to CSV</sub></p>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/imgs/readme-feat-usage-en-dark.png" />
+        <source media="(prefers-color-scheme: light)" srcset="docs/imgs/readme-feat-usage-en-light.png" />
+        <img src="docs/imgs/readme-feat-usage-en-light.png" alt="Unified multi-agent usage dashboard showing spend, total tokens, cache hit rate, and per-harness breakdown" />
+      </picture>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="supported-agents"></a>
+
+## Supported Agents
+
+Directly reuses the official CLIs and subscriptions already logged in on your machine, keeping full native capabilities—native **Codex** plus **20+ preinstalled coding agents** connected through official SDKs, RPC, or [ACP](https://agentclientprotocol.com/):
+
+<p align="center">
   <a href="https://openai.com/codex/"><img alt="Codex" src="docs/imgs/badge-codex.svg" /></a>
   <a href="https://code.claude.com/docs/en/quickstart"><img alt="Claude Code" src="https://img.shields.io/badge/Claude_Code-D97757?logo=claudecode&logoColor=white" /></a>
+  <a href="https://pi.dev/"><img alt="Pi" src="https://img.shields.io/badge/Pi-000000?logo=pi&logoColor=white" /></a>
   <a href="https://opencode.ai/docs/"><img alt="OpenCode" src="docs/imgs/badge-opencode.svg" /></a>
   <a href="https://grok.com/"><img alt="Grok" src="https://img.shields.io/badge/Grok-000000?logo=x&logoColor=white" /></a>
   <a href="https://github.com/can1357/oh-my-pi"><img alt="Oh My Pi" src="docs/imgs/badge-omp-v5.svg" /></a><br />
@@ -30,309 +392,106 @@ There is also a **Web app**: the same Codex interface with lower memory use, so 
   <a href="https://moonshotai.github.io/kimi-code/"><img alt="Kimi Code" src="docs/imgs/badge-kimi.svg" /></a>
   <a href="https://zcode.z.ai/"><img alt="ZCode" src="docs/imgs/badge-zcode.svg" /></a>
   <a href="docs/harnesses/copilot/copilot-harness-integration.md"><img alt="GitHub Copilot" src="https://img.shields.io/badge/Copilot-181717?logo=githubcopilot&logoColor=white" /></a>
+  <a href="docs/harnesses/doubao/doubao-harness-integration.md"><img alt="Doubao" src="https://img.shields.io/badge/Doubao-3C6CF0" /></a>
 </p>
 
-<p align="center"><a href="https://github.com/karlorz/codex-host/releases"><strong>Download</strong></a> · <a href="#quick-start">Quick Start</a> · <a href="#desktop">Desktop</a> · <a href="#collaboration">Cross-Agent Collaboration</a> · <a href="#join-the-community">微信交流群</a> · <a href="docs/project/README.zh-CN.md">简体中文</a> · <a href="docs/project/README.ko.md">한국어</a></p>
+<p align="center">
+  <a href="docs/harnesses/capability-boundaries.md"><strong>Capability Boundaries →</strong></a> &nbsp;·&nbsp;
+  <a href=".agents/skills/codexhost-add-harness/SKILL.md">Build a custom Harness →</a>
+</p>
 
-<img width="90%" src="docs/imgs/hero-desktop-phone.png" alt="Several Agent sessions and the Diff review panel in Codex Desktop, with the same session open on a phone at the bottom right">
+---
 
-</div>
+<a id="faq"></a>
 
-## Sponsors
-
-<details open>
-<summary>Click to collapse</summary>
-
-<table>
-<tr>
-<td width="180"><a href="https://vibeapi.cc/sign-up?aff=AOYp"><img src="docs/imgs/sponsors/vibeapi.jpg" alt="VibeAPI" width="160"></a></td>
-<td>Thanks to <b>VibeAPI</b> for sponsoring this project! Built for power developers and teams, VibeAPI provides unified access to mainstream AI models, focusing on the Codex and Claude series with a self-managed, traceable account pool. It offers ultra-fast time to first token, 99.9% SLA availability, and cache hit rates of 95%+. Human technical support is available 24/7, with corporate invoicing and enterprise partnerships fully supported. <a href="https://vibeapi.cc/sign-up?aff=AOYp">Grab some cyber goodies →</a></td>
-</tr>
-</table>
-</details>
-
-<a id="quick-start"></a>
-
-## Quick Start
-
-**Option 1: npm** (macOS / Windows / Linux)
-
-```bash
-npm install -g @karlorz/codexhost-cli
-codexhost          # start Codex Desktop
-codexhost web      # start Web and open it in your browser
-codexhost stop     # stop all CodexHost background services
-```
-
-**Option 2: Installer** (macOS / Windows)
-
-Grab the installer for your platform from [Releases](https://github.com/karlorz/codex-host/releases). For Web: open codexhost after installing, then visit http://127.0.0.1:4400 locally.
-
-**Option 3: WinGet** (Windows x64 / ARM64)
-
-Install or upgrade with the same command:
-
-```powershell
-winget install --id BytePioneer-AI.CodexHost --exact
-```
-
-> Linux is supported on x64 and ARM64. See the [Linux guide](docs/platforms/linux/linux.md).
-
-**Upgrade and stop:** run `codexhost update` to upgrade, and `codexhost stop` to stop all background services. Before installing over an existing npm installation, run `codexhost stop` first.
+## FAQ
 
 <details>
-<summary>Installation troubleshooting</summary>
+<summary><b>Do I need official Codex Desktop installed to use CodexHost?</b></summary>
 
-**codexhost does not start, or Codex opens without codexhost features**
-
-Run `codexhost console` (Windows: Start Menu → "codexhost console") to open the local console at `http://127.0.0.1:4399/`. It shows why the last start failed, the Codex Desktop version and Host Runtime logs, and can update codexhost while Codex is not running.
-
-**macOS: "App can't be verified" on first launch**
-
-```bash
-xattr -dr com.apple.quarantine /Applications/codexhost.app
-```
-
-**Windows: using a portable Codex Desktop**
-
-1. Point `CODEXHOST_INSTALL_ROOT` at the folder where you extracted Codex Desktop:
-
-   ```powershell
-   [Environment]::SetEnvironmentVariable("CODEXHOST_INSTALL_ROOT", "D:\CodexPortable", "User")
-   ```
-
-2. Quit Codex Desktop completely, open a new terminal, and run `codexhost`.
-
-</details>
-
-<a id="desktop"></a>
-
-## Use every Agent in Codex Desktop
-
-No more switching apps: **Pi, Claude Code, Grok Build and 15+ other Agents** all run in the same Codex Desktop window. Every session is in the sidebar, and you can switch Agents from the bottom-right of the composer.
-
-https://github.com/user-attachments/assets/c48192d7-23ff-4f6e-b61a-6345a655bb76
-
-<table>
-  <tr>
-    <td width="33%" valign="top">
-      <p><strong>Diff review panel</strong><br /><sub>Every turn summarizes its changes; click Review to open the full Diff</sub></p>
-      <img src="docs/imgs/highlight-diff-review.png" alt="Change summary card in the conversation and the full Diff in the review panel">
-    </td>
-    <td width="33%" valign="top">
-      <p><strong>Fork from any message</strong><br /><sub>Branch in the current workspace, or in a new Worktree for parallel work</sub></p>
-      <img src="docs/imgs/highlight-fork-worktree.png" alt="Menu for creating a branch from a message, in this workspace or a new worktree">
-    </td>
-    <td width="33%" valign="top">
-      <p><strong>Visible Subagents</strong><br /><sub>Each Subagent has its own icon; open its full conversation on the right</sub></p>
-      <img src="docs/imgs/highlight-subagent.png" alt="Status of 4 Subagents in the main conversation, with one opened on the right">
-    </td>
-  </tr>
-</table>
-
-<details>
-<summary>More: tool details, usage, account import, diagram rendering</summary>
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <p><strong>Tool calls and thinking</strong><br /><sub>Expand any edit, command or thinking step to see the details</sub></p>
-      <img src="docs/imgs/highlight-tool-details.png" alt="An expanded edit entry showing the Diff of a newly created file">
-    </td>
-    <td width="50%" valign="top">
-      <p><strong>Usage at a glance</strong><br /><sub>Cache hit rate, cost estimate and context usage, live</sub></p>
-      <img src="docs/imgs/highlight-usage.png" alt="Usage popover: context, cache hit rate, cache reads and writes, total tokens, cost estimate">
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <p><strong>One-click account import</strong><br /><sub>Copy your locally signed-in Codex and Grok credentials to Pi, with live quota</sub></p>
-      <img src="docs/imgs/highlight-account-import.png" alt="Account settings: 5-hour and 7-day remaining quota, and accounts imported into Pi">
-    </td>
-    <td width="50%" valign="top">
-      <p><strong>Better than a terminal</strong><br /><sub>Left: Codex Desktop + Pi renders the Mermaid diagram; right: the Pi TUI only shows the source</sub></p>
-      <img src="docs/imgs/codex-vs-pi-agent-tui.png" alt="Comparison of Mermaid diagram rendering between Pi with Codex Desktop and the Pi Agent TUI">
-    </td>
-  </tr>
-</table>
+No. CodexHost ships with its own lightweight standalone desktop app (macOS, Windows, Linux) plus Web and mobile clients. If you already use official Codex Desktop, CodexHost can also enhance it non-invasively while keeping everything synced in real time.
 
 </details>
 
 <details>
-<summary>Feature support by Agent</summary>
+<summary><b>Is CodexHost free and open source? Does it include model credits?</b></summary>
 
-| Capability | <a href="https://pi.dev/"><img alt="Pi" src="https://img.shields.io/badge/-000000?logo=pi&logoColor=white" /></a> | <a href="https://github.com/can1357/oh-my-pi"><img alt="Oh My Pi" src="docs/imgs/harness-icon-omp-v5.svg" /></a> | <a href="https://code.claude.com/docs/en/quickstart"><img alt="Claude Code" src="https://img.shields.io/badge/-D97757?logo=claudecode&logoColor=white" /></a> | <a href="https://opencode.ai/docs/"><img alt="OpenCode" src="docs/imgs/harness-icon-opencode.svg" /></a> | <a href="https://grok.com/"><img alt="Grok" src="https://img.shields.io/badge/-000000?logo=x&logoColor=white" /></a> | <a href="https://github.com/deepseek-ai/deepseek-harness"><img alt="DSH" src="https://img.shields.io/badge/-4D6BFE?logo=deepseek&logoColor=white" /></a> | <a href="https://antigravity.google/product/antigravity-cli"><img alt="AGY" src="docs/imgs/harness-icon-agy.svg" /></a> | <a href="https://www.codebuddy.cn/home/"><img alt="CodeBuddy" src="docs/imgs/harness-icon-codebuddy.svg" width="24" height="24" /></a> | <a href="https://www.workbuddy.ai/docs/workbuddy/Quickstart"><img alt="WorkBuddy" src="packages/adapters/workbuddy/assets/icon.svg" width="24" height="24" /></a> | <a href="https://cursor.com/docs/cli/overview"><img alt="Cursor" src="docs/imgs/harness-icon-cursor.svg" /></a> | <a href="https://hermes-agent.nousresearch.com/docs"><img alt="Hermes" src="docs/imgs/harness-icon-hermes.svg" /></a> | <a href="https://qoder.com/cli"><img alt="Qoder" src="packages/adapters/qoder/assets/icon.svg" width="28" height="28" /></a> | <a href="https://moonshotai.github.io/kimi-code/"><img alt="Kimi Code" src="packages/adapters/kimi-code/assets/icon.svg" width="28" height="28" /></a> | <a href="docs/harnesses/copilot/copilot-harness-integration.md"><img alt="Copilot" src="packages/adapters/copilot/assets/icon.png" width="28" height="28" /></a> | <a href="https://github.com/QwenLM/qwen-code"><img alt="Qwen Code" src="packages/adapters/qwen-code/assets/icon.svg" width="28" height="28" /></a> | <a href="docs/harnesses/devin/devin-cli-acp-integration.md"><img alt="Devin" src="packages/adapters/devin/assets/icon.svg" width="28" height="28" /></a> |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Streaming responses | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Tool status | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Edit Diff | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ |
-| Questions / cancellation | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — / ✅ |
-| Model / Thinking selection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ / — | ✅ / ◐ |
-| Tool approvals | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Permission modes | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Cross-Agent task collaboration | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ |
-| Usage | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | ✅ | — |
-| Fork | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ◐ | ✅ | — | ◐ |
-| Context compaction | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | ✅ | ✅ | ✅ | ✅ | — | — |
-| Slash commands | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | — | — |
-| Edit previous message | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | — | ◐ |
+Yes, CodexHost is free and open source under LGPL-3.0. It does not bundle accounts or resell credits—it runs the official CLIs and subscriptions you already have logged in on your own machines.
 
 </details>
-
-<a id="collaboration"></a>
-
-## Agents hand work to each other
-
-Type `#` in the chat input, pick an Agent, and hand it a self-contained task:
-
-> Have `#claude-code` review this change on its own and flag any compatibility risks.
->
-> Have `#pi` figure out why this test is flaky.
->
-> Have `#omp` implement this feature while I keep working on the docs.
-
-Every delegated task runs as a separate native session in the target Agent. It shows up in the conversation list, so you can open it anytime to check progress or continue the conversation. When it finishes, the result returns to the session that started it.
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <p><strong>Agents work in parallel</strong><br /><sub>Each in its own session, without interfering</sub></p>
-      <img src="docs/product/images/multi-agent-parallel-sessions.png" alt="Delegated sessions of several Agents running in parallel in the sidebar">
-    </td>
-    <td width="50%" valign="top">
-      <p><strong>Reports back when done</strong><br /><sub>The originating session is notified when a delegated task ends</sub></p>
-      <img src="docs/product/images/multi-agent-completion-notice.png" alt="Notice shown in the originating session after a delegated task completes">
-    </td>
-  </tr>
-</table>
-
-**For developers:** local programs such as terminal scripts, Claude Desktop and always-on bots can also hand tasks to these Agents and wait for results through the `codexhost delegate` / `codexhost thread` commands or MCP. See [external clients](docs/architecture/external-clients.md).
 
 <details>
-<summary><h3 id="remote-harness">Advanced: use Agents on another machine from your local UI</h3></summary>
+<summary><b>Can I use Claude Code, Codex, Antigravity, Grok, and others together?</b></summary>
 
-Tasks run on the other machine while the UI stays in your local Codex Desktop. Both machines need the same CodexHost version.
-
-| Remote machine | How to connect |
-| --- | --- |
-| macOS / Linux | [SSH](#ssh) |
-| Windows | [Remote Control](#remote-control-experimental) (experimental) |
-
-#### SSH
-
-Before you start, add the remote machine in Codex Desktop under **Settings → Connections → SSH**. Your local machine can run macOS, Linux or Windows.
-
-<div align="center">
-  <img width="70%" src="docs/imgs/remote-ssh-connections.png" alt="SSH connections added under Settings → Connections → SSH in Codex Desktop">
-</div>
-
-1. Install and start codexhost on the remote machine:
-
-   ```bash
-   npm install -g @karlorz/codexhost-cli
-   codexhost remote install
-   codexhost remote start
-   codexhost remote status
-   ```
-
-2. On your local machine, launch Codex Desktop through codexhost and open the SSH workspace.
-3. Pick an Agent from the composer's Agent / Model selector.
-
-[SSH setup, diagnostics and uninstall →](docs/platforms/remote/remote-ssh-host.md)
-
-#### Remote Control (Experimental)
-
-Use Agents on a Windows machine from another computer, built on the pairing and sign-in of Codex Desktop's official Remote Control.
-
-Before you start, make sure official Remote Control can already run Codex tasks. No public services or ports are opened, and Agent credentials never leave the Windows machine.
-
-[Remote Control setup, transport boundary and diagnostics →](docs/platforms/remote/remote-control-host.md)
+Yes. Run them side-by-side in one project tree, delegate parallel subtasks across agents with `#` (with automatic report-back), pull multiple agents and custom roles into one Group Chat with `@mention`, or hand off full context mid-conversation.
 
 </details>
 
-<a id="join-the-community"></a>
+<details>
+<summary><b>Can agents on different machines really delegate tasks to each other?</b></summary>
+
+Yes. Once you pair your Mac, Linux servers, and Windows PCs with one-click bidirectional peering, an agent on one machine can delegate tasks directly to any available agent on another machine and receive its report automatically.
+
+</details>
+
+<details>
+<summary><b>Where do my code, sessions, and credentials go?</b></summary>
+
+Everything stays on your own machines. Each agent connects directly to its official provider using your local login—never through a third-party model proxy. Remote access supports LAN, Tailscale, and a self-hosted encrypted Relay.
+
+</details>
+
+<details>
+<summary><b>Which platforms are supported?</b></summary>
+
+Desktop apps for macOS, Windows, and Linux; responsive Web UI; plus native Android APK and iOS PWA to check progress, approve commands, and reply away from your desk.
+
+</details>
+
+---
+
+<a id="微信交流群"></a>
 
 ## 微信交流群
 
-<table align="center">
-  <tr>
-    <td>
-      <strong>微信交流群</strong><br />
-      <sub>Scan the QR code to add me on WeChat (note “CodexHost”) and I will invite you to our WeChat group.</sub>
-      <ul>
-        <li><sub>Get help with installation</sub></li>
-        <li><sub>Share feature ideas and feedback</sub></li>
-        <li><sub>Talk about development</sub></li>
-        <li><sub>For bugs, please open an <strong>issue</strong></sub></li>
-      </ul>
-      <sub><strong>Contributions are welcome.</strong></sub>
-    </td>
-    <td align="center">
-      <img width="230" alt="WeChat contact QR code" src="docs/imgs/wechat-contact-qrcode.jpg" />
-    </td>
-  </tr>
-</table>
+- **微信交流群**：扫码加入微信交流群；也可添加个人微信 `a28417416`（备注「CodexHost」）拉你进群。
+- **GitHub**: Report bugs or request new agent adapters via [Issues](https://github.com/karlorz/codex-host/issues), and share workflows or ideas in [Discussions](https://github.com/karlorz/codex-host/discussions).
+
+<p align="center">
+  <img width="210" alt="WeChat Group QR Code" src="docs/imgs/wechat-group-qrcode.jpg" />
+</p>
 
 <details>
-<summary><h3>Architecture and development</h3></summary>
+<summary><b>Build from Source &amp; Development</b></summary>
 
-#### How it works
+<br />
 
-Most multi-agent clients build their own chat UI and plug Agents in through a common protocol. CodexHost does it differently:
-
-- **Desktop:** extends the official Codex Desktop via CDP / Electron Inspector, with no rebuilt chat UI and no patched installer
-- **Protocol:** a CLI Shim sits in front of the official app-server and passes native Codex requests through untouched
-- **Agents:** each Agent is integrated through its own native interface where one exists (Pi over RPC, Claude Code via the Agent SDK), falling back to [ACP](https://agentclientprotocol.com/) otherwise. Streaming, tool status, diffs, approvals and questions all render in Codex Desktop's native UI
-- **Orchestration:** delegated tasks run as independent native sessions in the target Agent; the caller can wait for the result or let it run in the background
-- **Web:** Desktop and Web connect to the same background Host, so there is one copy of each session, approval and question, and both sides see the same state
-
-#### Development
-
-Please read the [contributing guide](CONTRIBUTING.md) before opening an issue or PR. See [repository maintenance automation](docs/operations/repository-maintenance.md) for PR title labels, CI summaries and pre-release checks.
-
-Requirements: the official Codex Desktop, Node.js 22.19+ or 24, and Rust.
+Requirements: Node.js 22.19+ or 24, Rust (plus official Codex Desktop if developing the enhanced desktop mode). See [CONTRIBUTING.md](CONTRIBUTING.md) and [Repository Maintenance](docs/operations/repository-maintenance.md).
 
 ```bash
 git clone https://github.com/karlorz/codex-host
 cd codex-host
 npm ci
-npm start
+npm run start:app   # Launch standalone Desktop
 ```
 
 | Command | Purpose |
-| --- | --- |
-| `npm start` | Build and start Desktop. |
-| `npm start web` | Build and start Web with Web UI hot reload (default). |
-| `npm start web -- --no-watch` | Build and start Web without hot reload. |
-| `npm stop` | Stop the current user's local codexhost services across worktrees. |
-
-#### Runtime architecture
-
-Using Pi as an example, here is how a single request flows from left to right: Desktop → shared layer → Pi plugin → native process.
-
-<div align="center">
-  <img width="100%" src="docs/imgs/pi-runtime-architecture.png" alt="Runtime architecture using Pi: Desktop to the shared layer, then the Pi plugin and native process">
-</div>
-
-#### Adding a Harness
-
-Most of the work is implementing the plugin's Manifest, factory, Adapter and Session, plus the native communication and translation logic. The Renderer still has some hard-coded wiring, so full Desktop integration takes extra work.
-Tip: point your coding Agent at the in-repo [codexhost-add-harness Skill](.agents/skills/codexhost-add-harness/SKILL.md). It covers plugin structure, the shared Adapter interface, capability implementation and testing requirements.
+| :--- | :--- |
+| `npm run start:app` | Build and launch standalone Desktop |
+| `npm run start:web` | Build and launch standalone Web UI (hot reload enabled) |
+| `npm start` | Build and launch official Codex Desktop enhanced mode |
+| `npm stop` | Stop local codexhost background services for the current user |
 
 </details>
 
-## Acknowledgements
+---
 
-- Thanks to the [LINUX DO](https://linux.do/) community for their ongoing support.
-- Thanks to [Paseo](https://github.com/getpaseo/paseo), whose approach to multi-Harness integration and architecture inspired ours.
-- Thanks to [DSH (DeepSeek Harness)](https://github.com/deepseek-ai/deepseek-harness); CodexHost's Web client is built on DSH Web.
+## Acknowledgements & Contributors
 
-## Contributors
-
-Thanks to everyone who has contributed to CodexHost.
+Thanks to the [LINUX DO](https://linux.do/) community, [Paseo](https://github.com/getpaseo/paseo) (multi-harness architecture inspiration), [DSH (DeepSeek Harness)](https://github.com/deepseek-ai/deepseek-harness) (Web UI foundation), and everyone contributing to CodexHost.
 
 <a href="https://github.com/karlorz/codex-host/graphs/contributors">
-  <img alt="CodexHost contributors" src="https://contrib.rocks/image?repo=karlorz/codex-host" />
+  <img alt="CodexHost Contributors" src="https://contrib.rocks/image?repo=karlorz/codex-host" />
 </a>
 
 ## Star History
@@ -345,3 +504,10 @@ Thanks to everyone who has contributed to CodexHost.
   </picture>
 </a>
 
+## Code Signing Policy
+
+Upstream Windows releases use [SignPath.io](https://signpath.io/) and the [SignPath Foundation](https://signpath.org/). Fork release signing depends on this repository's configured credentials and approvals. See [fork release policy](docs/operations/fork-versioning.md) and [Privacy Policy](docs/PRIVACY.md).
+
+## License
+
+Released under the [LGPL-3.0](LICENSE) License.

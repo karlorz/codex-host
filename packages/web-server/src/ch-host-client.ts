@@ -16,7 +16,35 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  CLIENT_THREAD_SECTION_MUTATIONS,
+  CODEX_INSTALLATION_METHOD,
+  CODEX_INSTALLATION_START_METHOD,
+  CODEX_INSTALLATION_STATUS_METHOD,
+  CODEX_STATUS_METHOD,
+  GROUPS_ADD_MEMBER_METHOD,
+  GROUPS_CANCEL_WAKE_METHOD,
+  GROUPS_CREATE_METHOD,
+  GROUPS_DELETE_METHOD,
+  GROUPS_GET_METHOD,
+  GROUPS_INSPECT_CWD_METHOD,
+  GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
+  GROUPS_LIST_METHOD,
+  GROUPS_POST_MESSAGE_METHOD,
+  GROUPS_READ_MEMORY_METHOD,
+  GROUPS_READ_MESSAGES_METHOD,
+  GROUPS_REBIND_MEMBER_METHOD,
+  GROUPS_REMOVE_MEMBER_METHOD,
+  GROUPS_STOP_METHOD,
+  GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
+  GROUPS_UPDATE_MEMBER_METHOD,
+  GROUPS_UPDATE_MEMORY_METHOD,
+  GROUPS_UPDATE_METHOD,
+  ROLES_DELETE_METHOD,
+  ROLES_GET_METHOD,
+  ROLES_LIST_METHOD,
+  ROLES_SAVE_METHOD,
   THREAD_ARCHIVE_CONFIRM_METHOD,
+  THREAD_HANDOFF_METHOD,
   clientThreadPinsSchema,
   type ClientThreadSnapshot,
   type ClientWorkspaceSnapshot,
@@ -27,16 +55,27 @@ import {
 import { RpcError } from "./transport.ts";
 
 export interface ChHostClient {
-  request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T>;
+  request<T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T>;
   projects(threadIds: string[]): Promise<ChProjectSnapshot>;
   /** Shared Host native sections; returns the confirmed official and External pin order. */
   pins(change?: ChPinChange): Promise<string[]>;
   close(): void;
   readonly realtime?: {
+    followThread?(threadId: string, signal: AbortSignal, onDisconnect: () => void): Promise<void>;
     subscribe(listener: (event: HostClientUpdate) => void, after?: ClientChannelCursor): () => void;
-    request<T = unknown>(method: string, params: Record<string, unknown>): Promise<T>;
+    request<T = unknown>(
+      method: string,
+      params: Record<string, unknown>,
+      timeoutMs?: number,
+    ): Promise<T>;
     snapshot(threadId: string, options?: ClientSnapshotOptions): Promise<ClientThreadSnapshot>;
     respond(input: ClientChannelResponse): Promise<{ resolved: boolean }>;
+    /** True only when the connected Host Runtime descriptor advertises peer delegation support. */
+    peerDelegationSupported?: () => boolean;
   };
 }
 
@@ -46,16 +85,28 @@ export interface ChPinChange {
 }
 
 export interface ChProjectSnapshot {
-  projects: Array<{ id: string; name: string; rootPaths: string[] }>;
+  projects: ClientWorkspaceSnapshot["projects"];
+  nativeProjects?: true | undefined;
   assignments: Record<string, string>;
   projectless: string[];
+  /** Projects in each native custom section, keyed by official section ID; shared Host only. */
+  sectionProjects?: Record<string, string[]> | undefined;
+  /** Projects pinned in Codex Desktop (`pinned-project-ids`), in Desktop order; shared Host only. */
+  pinnedProjects?: string[] | undefined;
 }
 
 const exec = promisify(execFile);
+// Legacy --ch-cdp Desktop RPC allowlist. Voice config/transcription methods MUST stay out of
+// this set so Desktop RPC never forwards plaintext voice API keys to the official Codex app-server.
 const METHODS = new Set([
   THREAD_ARCHIVE_CONFIRM_METHOD,
   "codexhost/thread/tree/read",
   "codexhost/thread/pins/list",
+  "codexhost/thread/sections/list",
+  "codexhost/thread/sections/move",
+  CLIENT_THREAD_SECTION_MUTATIONS.create.method,
+  CLIENT_THREAD_SECTION_MUTATIONS.update.method,
+  CLIENT_THREAD_SECTION_MUTATIONS.delete.method,
   "codexhost/thread/pins/set",
   "codexhost/harness/display-settings/get",
   "codexhost/harness/display-settings/set",
@@ -73,6 +124,7 @@ const METHODS = new Set([
   "codexhost/thread/title/generate",
   "thread/archive",
   "thread/unarchive",
+  "thread/delete",
   "turn/start",
   "turn/interrupt",
   "turn/steer",
@@ -85,6 +137,10 @@ const METHODS = new Set([
   "codexhost/thread/queue/send-now",
   "codexhost/harness/plugins/list",
   "codexhost/harness/inspect",
+  CODEX_STATUS_METHOD,
+  CODEX_INSTALLATION_METHOD,
+  CODEX_INSTALLATION_START_METHOD,
+  CODEX_INSTALLATION_STATUS_METHOD,
   "codexhost/thread/inspect",
   "codexhost/thread/usage/inspect",
   "codexhost/thread/ownership/list",
@@ -93,12 +149,36 @@ const METHODS = new Set([
   "codexhost/thread/thinking/select",
   "codexhost/thread/permission-mode/select",
   "codexhost/thread/commands/inspect",
+  "codexhost/harness/commands/inspect",
   "codexhost/skills/list",
   "codexhost/thread/command/execute",
   "codexhost/thread/fork",
+  THREAD_HANDOFF_METHOD,
   "codexhost/harness/session-import/sources",
   "codexhost/harness/session-import/list",
   "codexhost/harness/session-import/import",
+  ROLES_LIST_METHOD,
+  ROLES_GET_METHOD,
+  ROLES_SAVE_METHOD,
+  ROLES_DELETE_METHOD,
+  GROUPS_LIST_METHOD,
+  GROUPS_GET_METHOD,
+  GROUPS_CREATE_METHOD,
+  GROUPS_UPDATE_METHOD,
+  GROUPS_STOP_METHOD,
+  GROUPS_CANCEL_WAKE_METHOD,
+  GROUPS_DELETE_METHOD,
+  GROUPS_ADD_MEMBER_METHOD,
+  GROUPS_UPDATE_MEMBER_METHOD,
+  GROUPS_REMOVE_MEMBER_METHOD,
+  GROUPS_REBIND_MEMBER_METHOD,
+  GROUPS_POST_MESSAGE_METHOD,
+  GROUPS_READ_MESSAGES_METHOD,
+  GROUPS_READ_MEMORY_METHOD,
+  GROUPS_UPDATE_MEMORY_METHOD,
+  GROUPS_INSPECT_CWD_METHOD,
+  GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
+  GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
 ]);
 
 async function requestPins(
@@ -223,7 +303,14 @@ export class DesktopChHostClient implements ChHostClient {
       if (!storage?.readGlobalState) throw new Error('Native project metadata unavailable');
       const [local, order, assigned, projectlessIds] = await Promise.all(['local-projects','project-order','thread-project-assignments','projectless-thread-ids'].map(key => storage.readGlobalState(key)));
       const ids = ${JSON.stringify(threadIds)};
-      const projects = Object.values(local ?? {}).filter(project => Array.isArray(order) && order.includes(project.id)).map(project => ({id:project.id,name:project.name,rootPaths:project.rootPaths}));
+      const stored = new Map();
+      for (const project of Object.values(local ?? {})) {
+        if (typeof project?.id === 'string' && !stored.has(project.id)) stored.set(project.id, project);
+      }
+      const projects = [...new Set(Array.isArray(order) ? order : [])].flatMap(id => {
+        const project = stored.get(id);
+        return project ? [{id:project.id,name:project.name,rootPaths:project.rootPaths}] : [];
+      });
       return {projects,assignments:Object.fromEntries(ids.flatMap(id => assigned?.[id]?.projectKind === 'local' ? [[id,assigned[id].projectId]] : [])),projectless:ids.filter(id => Array.isArray(projectlessIds) && projectlessIds.includes(id))};
     })()`;
     try {
@@ -300,17 +387,28 @@ export async function createChHostClient(
   }
   const request: ChHostClient["request"] = (method, params) =>
     hostOperation(channel.request(method, params));
+  const realtimeRequest = <T = unknown>(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<T> => hostOperation(channel.request<T>(method, params, timeoutMs));
   return {
     realtime: {
+      followThread: (threadId, signal, onDisconnect) =>
+        channel.followThread(threadId, signal, onDisconnect),
       subscribe: (listener, after) => channel.subscribe(listener, after),
-      request,
+      request: realtimeRequest,
       snapshot: (threadId, options) => hostOperation(channel.snapshot(threadId, options)),
       respond: (input) => hostOperation(channel.respond(input)),
+      peerDelegationSupported: () => channel.peerDelegationSupported,
     },
     request,
     projects: (ids) =>
       endpoint?.owner === "service"
-        ? channel.request<ClientWorkspaceSnapshot>("codexhost/workspace/read", { threadIds: ids })
+        ? channel.request<ClientWorkspaceSnapshot>("codexhost/workspace/read", {
+            threadIds: ids,
+            nativeProjects: true,
+          })
         : desktop.projects(ids),
     pins: (change) => requestPins((method, params) => channel.request(method, params), change),
     close() {

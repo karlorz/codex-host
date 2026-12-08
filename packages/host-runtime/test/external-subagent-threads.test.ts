@@ -426,6 +426,7 @@ describe("External native child identity", () => {
           sessionId: parentId,
           thread: { id: parentId },
           turns: next.turns,
+          historicalPlans: new Map(),
           restoredState: { nativeRef: replacementRef },
         });
         release();
@@ -560,9 +561,13 @@ describe("External native child identity", () => {
       const snapshot: HostThreadSnapshot = { turns: [turn(sourceRef, "first", ["a", "b", "c"])] };
       const aligned = await repository.alignSnapshot(parent, snapshot);
       const list = vi.spyOn(store, "listThreads");
+      const listSummaries = vi.spyOn(store, "listThreadSummaries");
+      const listSubagents = vi.spyOn(store, "listSubagentThreads");
       const indexed = vi.spyOn(store, "getThreadByCreateRequest");
       await repository.alignSnapshot(aligned.record, snapshot);
       expect(list).not.toHaveBeenCalled();
+      expect(listSummaries).not.toHaveBeenCalled();
+      expect(listSubagents).not.toHaveBeenCalled();
       expect(indexed).toHaveBeenCalledTimes(3);
     } finally {
       await repository.close();
@@ -582,11 +587,13 @@ describe("External native child identity", () => {
         });
         await repository.commitNative(hostThreadId, sourceRef);
       }
+      const listSubagents = vi.spyOn(store, "listSubagentThreads");
       const list = vi.spyOn(store, "listThreads");
       const result = await repository.alignSnapshot(parent, {
         turns: [turn(sourceRef, "first", ["a", "b"]), turn(sourceRef, "second", ["c", "a"])],
       });
-      expect(list).toHaveBeenCalledTimes(1);
+      expect(listSubagents).toHaveBeenCalledTimes(1);
+      expect(list).not.toHaveBeenCalled();
       expect(result.turns[0]?.items).toContainEqual(
         expect.objectContaining({
           type: "subAgentActivity",

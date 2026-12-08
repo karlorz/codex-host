@@ -8,13 +8,13 @@ import { ChSessions } from "../src/ch-sessions.ts";
 import { DataDir } from "../src/store.ts";
 import { Workspaces } from "../src/workspaces.ts";
 import { EventHub, RpcRegistry, StreamRegistry } from "../src/transport.ts";
+import { FakeChChannel } from "./support/ch-channel.ts";
 import { FakeChHost } from "./support/ch-host.ts";
 import { withDiscovery } from "./support/harness-commands.ts";
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, host = new FakeChHost()) {
   const root = mkdtempSync(join(tmpdir(), "ch-commands-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const host = new FakeChHost();
   const thread = host.add("existing", root);
   const state = withDiscovery(host);
   const sessions = new ChSessions(
@@ -30,7 +30,7 @@ function fixture(t: TestContext) {
   const inspect = (sessionId = thread.id) => dispatch("codexhost/threadCommands", { sessionId });
   const execute = (commandId = "fake.compact", sessionId = thread.id) =>
     dispatch("codexhost/executeThreadCommand", { sessionId, commandId });
-  return { host, thread, state, sessions, dispatch, inspect, execute };
+  return { host, thread, state, sessions, rpc, dispatch, inspect, execute };
 }
 it("preserves live/static/unspecified catalogs and native metadata without creating or resuming sessions", async (t) => {
   const { host, state, inspect } = fixture(t);
@@ -41,11 +41,29 @@ it("preserves live/static/unspecified catalogs and native metadata without creat
   }
   assert.ok(
     host.requests.every((r) =>
-      ["codexhost/thread/inspect", "thread/read", "codexhost/thread/commands/inspect"].includes(
-        r.method,
-      ),
+      [
+        "codexhost/thread/ownership/list",
+        "thread/read",
+        "codexhost/thread/commands/inspect",
+      ].includes(r.method),
     ),
   );
+  assert.equal(host.threads.size, 1);
+});
+it("lists a Codex draft's workspace Skills before its first message, without creating a Thread", async (t) => {
+  const { host, state, thread, dispatch, inspect } = fixture(t);
+  state.official = true;
+  const created = await dispatch("session/create", { cwd: thread.cwd });
+  assert.ok(created.ok);
+  const draft = (created.value as { sessionId: string }).sessionId;
+  host.requests.length = 0;
+  assert.deepEqual(await inspect(draft), { ok: true, value: state.draftCatalog });
+  assert.deepEqual(host.requests, [
+    {
+      method: "codexhost/harness/commands/inspect",
+      params: { harnessId: "codex", cwd: thread.cwd },
+    },
+  ]);
   assert.equal(host.threads.size, 1);
 });
 it("allows official ownership but rejects unbound drafts, read-only children and missing Threads", async (t) => {
@@ -65,11 +83,12 @@ it("allows official ownership but rejects unbound drafts, read-only children and
   thread.canAcceptDirectInput = true;
   const request = host.request.bind(host);
   host.request = async <T>(method: string, params: Record<string, unknown>): Promise<T> =>
-    method === "codexhost/thread/inspect"
+    method === "codexhost/thread/ownership/list"
       ? ({
-          owner: "codex",
-          locked: false,
-          history: { fork: false, forkAcrossCwd: false, rollbackLastTurn: false },
+          threads: ((params.threadIds as string[] | undefined) ?? []).map((threadId) => ({
+            threadId,
+            owner: "codex",
+          })),
         } as T)
       : request<T>(method, params);
   assert.equal((await inspect()).ok, true);
@@ -158,4 +177,37 @@ it("reuses the ready Web Harness catalog, filters usage/unavailable entries, and
     host.requests.some((r) => ["thread/start", "turn/start", "thread/resume"].includes(r.method)),
     false,
   );
+});
+
+it("leaves /plan off on the previous command path for external Threads and drafts", async (t) => {
+  const { host, thread, rpc, dispatch } = fixture(t, new FakeChChannel());
+  const created = await dispatch("session/create", { cwd: thread.cwd });
+  assert.ok(created.ok);
+  const draft = (created.value as { sessionId: string }).sessionId;
+  host.requests.length = 0;
+  for (const agentId of [thread.id, draft]) {
+    const catalog = await rpc.dispatch("commands/list", { args: { agentId } });
+    assert.ok(catalog.ok);
+    assert.ok(!(catalog.value as { name: string }[]).some(({ name }) => name === "plan"));
+    for (const line of ["/plan", "/plan off"]) {
+      assert.deepEqual(await rpc.dispatch("commands/execute", { args: { agentId, line } }), {
+        ok: true,
+        value: null,
+      });
+    }
+  }
+  assert.deepEqual(host.requests, [
+    { method: "codexhost/thread/ownership/list", params: { threadIds: [thread.id] } },
+  ]);
+  assert.ok(
+    (
+      await dispatch("session/prompt", {
+        sessionId: thread.id,
+        content: [{ type: "text", text: "/plan off" }],
+      })
+    ).ok,
+  );
+  assert.deepEqual(host.requests.find(({ method }) => method === "turn/start")?.params.input, [
+    { type: "text", text: "/plan off", text_elements: [] },
+  ]);
 });

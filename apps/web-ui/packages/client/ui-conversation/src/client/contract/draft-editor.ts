@@ -35,7 +35,8 @@ export interface DraftSnapshot {
 export type DraftInput = string | DraftSnapshot;
 
 /** Keyboard keys intercepted by an open trigger menu. */
-export type ArbitrateKey = "up" | "down" | "enter" | "escape" | "tab" | "tabBack";
+export type ArbitrateKey =
+  "up" | "down" | "left" | "right" | "enter" | "escape" | "tab" | "tabBack";
 
 /** Trigger-menu keyboard routing result. */
 export type ArbitrateOutcome = "consumed" | "pick-highlighted" | "pass";
@@ -74,6 +75,8 @@ export interface ComposerKeyboard {
   arbitrate(key: ArbitrateKey, composing: boolean): ArbitrateOutcome;
   /** Space adjudication; true = the input applied a claim — caller preventDefaults. */
   space(): boolean;
+  /** Step through sent human prompts in the loaded Session history; true = replacement scheduled. */
+  recallHistory(direction: "older" | "newer"): boolean;
   /** Dismiss the popupSelect shell (any interaction outside the box). */
   dismissPopup(): void;
   /**

@@ -1,15 +1,29 @@
 /** Strict per-session header/body content inserted into the resident conversation layout. */
 
+import { useSyncExternalStore } from "react";
 import clsx from "clsx";
 import type {
   SessionListState,
   SessionSummary,
 } from "@deepseek-ai/dsh-api-session-controller/client";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
+import {
+  Button,
+  harnessIconSources,
+  IconCloseOutlineRegular,
+  IconDataOutlineRegular,
+  RemotePluginIcon,
+  RoleAvatar,
+  roleAvatarsVersion,
+  sessionRoleAvatar,
+  subscribeRoleAvatars,
+  Tooltip,
+} from "@deepseek-ai/dsh-client-ui-primitives";
 import type {
   ConversationSessionHeaderSlotProps,
   ConversationSessionSlotProps,
 } from "../contract/slots.ts";
+import { useSplitPaneContext } from "../split/context.ts";
 import { resolveActiveView } from "../view-selection.ts";
 import { DefaultConversationViews } from "./DefaultConversationViews.tsx";
 import css from "./ConversationRoot.module.css";
@@ -24,6 +38,10 @@ interface Breadcrumb {
   readonly id: SessionId;
   readonly displayTitle: string;
   readonly subagent: boolean;
+  readonly roleSnapshot?: NonNullable<SessionSummary["projectionValues"]>["roleSnapshot"];
+  readonly harness?: { readonly id: string; readonly name: string } | null | undefined;
+  readonly hostId?: string | undefined;
+  readonly hostOnline?: boolean | undefined;
 }
 
 function deriveAncestry(list: SessionListState, id: SessionId): readonly Breadcrumb[] {
@@ -39,6 +57,10 @@ function deriveAncestry(list: SessionListState, id: SessionId): readonly Breadcr
       id: summary.id,
       displayTitle: summary.displayTitle,
       subagent: summary.origin === "subagent",
+      roleSnapshot: summary.projectionValues?.roleSnapshot,
+      harness: summary.projectionValues?.harnessIdentity,
+      hostId: summary.projectionValues?.remoteHost?.hostId,
+      hostOnline: summary.projectionValues?.remoteHost?.state !== "disconnected",
     });
     if (summary.origin !== "subagent") break;
     cursor = summary.parentId;
@@ -52,7 +74,17 @@ function equalBreadcrumbs(left: readonly Breadcrumb[], right: readonly Breadcrum
     left.every((item, index) => {
       const other = right.at(index);
       return (
-        other !== undefined && item.id === other.id && item.displayTitle === other.displayTitle
+        other !== undefined &&
+        item.id === other.id &&
+        item.displayTitle === other.displayTitle &&
+        item.hostId === other.hostId &&
+        item.hostOnline === other.hostOnline &&
+        item.harness?.name === other.harness?.name &&
+        item.harness?.id === other.harness?.id &&
+        item.roleSnapshot?.slug === other.roleSnapshot?.slug &&
+        item.roleSnapshot?.avatar === other.roleSnapshot?.avatar &&
+        item.roleSnapshot?.accentColor === other.roleSnapshot?.accentColor &&
+        item.roleSnapshot?.name === other.roleSnapshot?.name
       );
     })
   );
@@ -67,6 +99,7 @@ export function ConversationSessionHeader({
   sessionId,
   hideChrome,
   titleNavigation,
+  trailingAction,
   useSessions,
   useConversationViews,
   useStore,
@@ -79,6 +112,8 @@ export function ConversationSessionHeader({
   const selectedId = useStore((s) => s.view);
   const active = resolveActiveView(tabs, selectedId);
   const ancestry = useSessions((s) => deriveAncestry(s, sessionId), equalBreadcrumbs);
+  const split = useSplitPaneContext();
+  useSyncExternalStore(subscribeRoleAvatars, roleAvatarsVersion);
   const showTabs = !hideChrome && tabs.length > 1;
   return (
     <>
@@ -86,71 +121,121 @@ export function ConversationSessionHeader({
         {!hideChrome && (
           <>
             <div className={css.titleCluster}>
-              <nav className={css.crumbs} aria-label={t("session.hierarchy")}>
-                {ancestry.map((summary, index) => {
-                  const last = index === ancestry.length - 1;
-                  // The current crumb has no navigation, so it is plain text
-                  // rather than a disabled button: on darwin desktop a button
-                  // would subtract itself from the header's drag row (ui-web
-                  // base.css) and leave the title inert for dragging too.
-                  const title = last ? (
-                    <span
-                      className={clsx(
-                        css.crumb,
-                        summary.subagent && css.crumbSubagent,
-                        css.crumbCurrent,
-                      )}
-                    >
-                      {summary.displayTitle}
-                    </span>
-                  ) : (
-                    <button
-                      type="button"
-                      className={clsx(css.crumb, summary.subagent && css.crumbSubagent)}
-                      onClick={() => {
-                        open(summary.id);
-                      }}
-                    >
-                      {summary.displayTitle}
-                    </button>
+              <div
+                className={css.titleCenter}
+                onClick={(event) => {
+                  const target = event.target as HTMLElement | null;
+                  if (target?.closest("button, a, input, [role='button']")) return;
+                  const trigger = event.currentTarget.querySelector<HTMLButtonElement>(
+                    "[data-navigation-focus-return]",
                   );
-                  const lineage = last || summary.subagent;
-                  const lineageOwner = {
-                    lineageSessionId: summary.id,
-                    displayTitle: summary.displayTitle,
-                    ...(last
-                      ? {}
-                      : {
-                          openTitle: () => {
-                            open(summary.id);
-                          },
-                        }),
-                  };
-                  return (
-                    <span key={summary.id} className={css.crumbSeg}>
-                      {index > 0 && <span className={css.crumbSep}>/</span>}
-                      {lineage ? (
-                        summary.subagent ? (
-                          renderSlot("conversation.session.header.lineage", lineageOwner, {
-                            fallback: title,
-                          })
+                  if (trigger !== null && trigger.getClientRects().length > 0) {
+                    trigger.click();
+                  }
+                }}
+              >
+                <nav className={css.crumbs} aria-label={t("session.hierarchy")}>
+                  {ancestry.map((summary, index) => {
+                    const last = index === ancestry.length - 1;
+                    // The current crumb has no navigation, so it is plain text
+                    // rather than a disabled button: on darwin desktop a button
+                    // would subtract itself from the header's drag row (ui-web
+                    // base.css) and leave the title inert for dragging too.
+                    const liveRole = sessionRoleAvatar(summary.id, summary.roleSnapshot);
+                    const harness = summary.harness;
+                    const icon = harness
+                      ? harnessIconSources(harness.id, summary.hostId)
+                      : undefined;
+                    const fallback =
+                      harness && icon ? (
+                        <RemotePluginIcon
+                          id={harness.id}
+                          src={icon.src}
+                          presentationUrl={icon.presentationUrl}
+                          size={16}
+                          fallback={<IconDataOutlineRegular size={16} />}
+                        />
+                      ) : undefined;
+                    const roleTooltip =
+                      liveRole === undefined
+                        ? undefined
+                        : harness?.name
+                          ? `${liveRole.name} · ${harness.name}`
+                          : liveRole.name;
+                    const roleBadge =
+                      liveRole === undefined ? null : (
+                        <RoleAvatar
+                          avatar={liveRole.avatar}
+                          hostId={summary.hostId}
+                          hostOnline={summary.hostOnline}
+                          fallback={fallback}
+                          accentColor={liveRole.accentColor}
+                          size={24}
+                          title={roleTooltip}
+                          label={roleTooltip}
+                          className={css.crumbRoleAvatar}
+                        />
+                      );
+                    const title = last ? (
+                      <span
+                        className={clsx(
+                          css.crumb,
+                          summary.subagent && css.crumbSubagent,
+                          css.crumbCurrent,
+                        )}
+                      >
+                        {summary.displayTitle}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className={clsx(css.crumb, summary.subagent && css.crumbSubagent)}
+                        onClick={() => {
+                          open(summary.id);
+                        }}
+                      >
+                        {summary.displayTitle}
+                      </button>
+                    );
+                    const lineage = last || summary.subagent;
+                    const lineageOwner = {
+                      lineageSessionId: summary.id,
+                      displayTitle: summary.displayTitle,
+                      ...(last
+                        ? {}
+                        : {
+                            openTitle: () => {
+                              open(summary.id);
+                            },
+                          }),
+                    };
+                    return (
+                      <span key={summary.id} className={css.crumbSeg}>
+                        {index > 0 && <span className={css.crumbSep}>/</span>}
+                        {roleBadge}
+                        {lineage ? (
+                          summary.subagent ? (
+                            renderSlot("conversation.session.header.lineage", lineageOwner, {
+                              fallback: title,
+                            })
+                          ) : (
+                            <>
+                              {title}
+                              {renderSlot("conversation.session.header.lineage", lineageOwner, {
+                                fallback: null,
+                              })}
+                            </>
+                          )
                         ) : (
-                          <>
-                            {title}
-                            {renderSlot("conversation.session.header.lineage", lineageOwner, {
-                              fallback: null,
-                            })}
-                          </>
-                        )
-                      ) : (
-                        title
-                      )}
-                    </span>
-                  );
-                })}
-                {ancestry.length === 0 && <span className={css.crumbCurrent}>{sessionId}</span>}
-              </nav>
-              {titleNavigation}
+                          title
+                        )}
+                      </span>
+                    );
+                  })}
+                  {ancestry.length === 0 && <span className={css.crumbCurrent}>{sessionId}</span>}
+                </nav>
+                {titleNavigation}
+              </div>
               <div className={css.headerActions}>
                 {renderSlot("conversation.session.header.actions", {})}
               </div>
@@ -160,9 +245,26 @@ export function ConversationSessionHeader({
             </div>
           </>
         )}
-        {hideChrome && titleNavigation}
+        {hideChrome && <div className={css.titleCenter}>{titleNavigation}</div>}
         <div className={css.headerCorner} data-conversation-header-corner="">
+          <span className={css.phoneTrailingAction}>{trailingAction}</span>
           {renderSlot("conversation.session.header.corner", {})}
+          {split.isSplit && split.onClosePane !== undefined && (
+            <Tooltip label={t("split.closePane")} side="bottom" delayMs={400}>
+              <Button
+                size="sm"
+                className={css.splitCloseButton}
+                aria-label={t("split.closePane")}
+                data-split-pane-close=""
+                onClick={(event) => {
+                  event.stopPropagation();
+                  split.onClosePane?.();
+                }}
+              >
+                <IconCloseOutlineRegular className={css.splitCloseIcon} />
+              </Button>
+            </Tooltip>
+          )}
         </div>
       </div>
       {showTabs && (

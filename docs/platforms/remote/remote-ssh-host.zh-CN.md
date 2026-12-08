@@ -13,6 +13,12 @@ Web 控制台的「其他电脑（SSH）」（`#remote-connections`）也提供�
 
 建议先将本机 codexhost 更新到最新版本，再按下面的步骤安装远程端。
 
+### 使用安装在 WSL 内的 Harness
+
+Windows 原生 codexhost 不会发现 WSL 内安装的 Harness。如果本地连接提示不支持 codexhost Harness，且 **Agent environment** 设为 **WSL**，请在 Codex「设置 → 常规」中切换到 **Windows**，然后通过 codexhost 重启 Desktop。
+
+如果要运行 WSL 内的 Harness，请让 Desktop 保持 **Windows** 模式，通过 Remote SSH 连接发行版。[问题报告者已在 WSL2 Ubuntu 24.04 上验证此绕行方案](https://github.com/BytePioneer-AI/codex-host/issues/512#issuecomment-6067959243)，使用的是 Pi。在发行版内安装同版本的 codexhost 和 Harness，使用兼容 POSIX 的 SSH 登录 Shell，再按下文配置 SSH。如果官方 Codex daemon 已占用发行版的 app-server socket，请先确认归属，并在可以中断相关任务时从 WSL 内执行 `codex app-server daemon stop`。这是 SSH 接入，并非原生 WSL Agent environment 支持。
+
 ## 第一步：确认 SSH 可以登录
 
 先在本机终端通过 SSH 登录一次远程电脑，并确认电脑身份。页面使用已有的 SSH 密钥或 SSH 别名，不会弹出密码输入框。
@@ -47,6 +53,8 @@ Web 控制台的「其他电脑（SSH）」（`#remote-connections`）也提供�
 远程机器上新建的外部 Harness 会话与该机器的本地 Desktop、Web 共用独立 Host，通过 SSH 打开或续聊时保留同一 Thread ID 和原生会话。旧 SSH 专用目录中的会话仍可从 SSH 读取，不自动复制或改换归属。升级时需同时重启共享 Host 和 SSH 监听器；共享执行方不可用时会返回错误，不会退回 Codex 创建会话。
 
 如果 Desktop 或 Web 使用自定义 Host 数据目录，在该机器执行 `codexhost remote install --shared-data /绝对路径/host-data`，然后重启 SSH 监听器。未传选项时，安装会读取 `CODEXHOST_SHARED_DATA_DIR` 或非 SSH 环境中的 `CODEXHOST_DATA_DIR`；重新安装会保留已保存的选择。共享目录写入远程 manifest 和 SSH profile，不覆盖独立的 SSH 专用数据目录。原生 Agent 对共享会话的委派读取、发送、取消和等待也路由到共享执行方；历史 SSH 会话作为父会话时仍保留原有委派归属。
+
+如需让 SSH 项目中的原生 Codex 与本机 Desktop、Web 共用执行方，在远端执行 `codexhost remote install --native-host shared`，然后重启 SSH 监听器。两端运行时都需支持原生转发。每个客户端独立接入同一个原生后端。共享 Host 不可用时，原生请求会报错，历史 SSH 专用外部会话保留原归属。
 
 ### 图片与文件附件
 
@@ -94,10 +102,12 @@ codexhost remote start
 - **更新远程服务**：远程端版本过旧、无法显示版本时显示。点击后通过 SSH 安装本机版本，重新配置并启动远程服务。
 - **重启并连接**：远程已经安装新版，但还在运行旧版时显示。点击后立即重启。
 - **重新连接**：连接失败时显示，断开后立即重新连接。
-- **修复远程服务**：仅在读不到远程状态、连接失败或更新失败时显示。停止服务、移除连接组件配置，再重新配置并启动。不卸载或更新 codexhost 软件包。
+- **修复远程服务**：仅在读不到远程状态、连接失败或更新失败时显示。停止服务、移除连接组件配置，再重新配置并启动。不卸载或更新 codexhost 软件包；若远程平台组件缺失，会直接提示缺少组件，而不会改动 npm 软件包。
 - **重新检测**：暂时无法读取远程状态时重试检测；检测失败不代表没有安装。
 
-更新、重启或修复会立即执行，不会等待当前任务结束，可能中断正在进行的会话。
+安装和更新会先用远程电脑上的 npm 将目标版本的 CLI 主包与对应平台包下载到 npm 缓存。任一组件尚未齐备或下载失败时，当前安装与运行中的服务都会保留。
+
+准备完成后，更新、重启或修复会立即执行，不会等待当前任务结束，可能中断正在进行的会话。
 
 页面不会在后台自动安装或更新。这里更新的是 codexhost 软件，不是项目文件或聊天记录。
 
