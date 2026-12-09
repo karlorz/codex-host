@@ -76,8 +76,7 @@ class FakeElement {
         .filter((token) => token && !tokens.includes(token))
         .join(" ");
     },
-    contains: (token: string): boolean =>
-      token !== "" && this.className.split(" ").includes(token),
+    contains: (token: string): boolean => token !== "" && this.className.split(" ").includes(token),
   };
   hidden = false;
   href = "";

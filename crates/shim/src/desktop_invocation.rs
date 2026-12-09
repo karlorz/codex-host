@@ -206,28 +206,6 @@ fn classify_macos_caller(
     fallback
 }
 
-// The local app-server adds its app-tools override after the shared startup flags.
-#[cfg(target_os = "windows")]
-fn has_local_app_server_signature(arguments: &[std::ffi::OsString]) -> bool {
-    let [config, code_mode, subcommand, analytics, overrides @ ..] = arguments else {
-        return false;
-    };
-    const APP_TOOLS: &str = "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=";
-    config == "-c"
-        && code_mode == "features.code_mode_host=true"
-        && subcommand == "app-server"
-        && analytics == "--analytics-default-enabled"
-        && overrides.len().is_multiple_of(2)
-        && overrides.chunks_exact(2).all(|pair| pair[0] == "-c")
-        && matches!(
-            overrides
-                .last()
-                .and_then(|value| value.to_str())
-                .and_then(|value| value.strip_prefix(APP_TOOLS)),
-            Some("true" | "false")
-        )
-}
-
 #[cfg(any(target_os = "windows", test))]
 fn is_helper_descendant(
     shim_id: u32,
