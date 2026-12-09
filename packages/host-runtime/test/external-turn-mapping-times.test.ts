@@ -44,10 +44,18 @@ describe("External turn timing fallback in MappingStore", () => {
         historyMode: "paginated",
       });
       const ready = await repository.commitNative(created.hostThreadId, nativeSessionRef, []);
-      const persisted = await repository.persistTurn(ready, hostTurnId, nativeTurnRef, undefined, {
-        startedAtMs: 1_700_000_000_000,
-        completedAtMs: 1_700_000_005_500,
-      });
+      const persisted = await repository.persistTurn(
+        ready,
+        hostTurnId,
+        nativeTurnRef,
+        undefined,
+        undefined,
+        undefined,
+        {
+          startedAtMs: 1_700_000_000_000,
+          completedAtMs: 1_700_000_005_500,
+        },
+      );
 
       const aligned = await repository.alignSnapshot(persisted, {
         turns: [
@@ -247,18 +255,34 @@ describe("External turn timing fallback in MappingStore", () => {
       await rm(blockedMetadataPath, { force: true });
       await mkdir(blockedMetadataPath, { recursive: true });
 
-      const afterTurn1 = await repository.persistTurn(withPreview, turn1Id, turn1Ref, undefined, {
-        startedAtMs: 1_700_000_000_000,
-        completedAtMs: 1_700_000_001_000,
-      });
+      const afterTurn1 = await repository.persistTurn(
+        withPreview,
+        turn1Id,
+        turn1Ref,
+        undefined,
+        undefined,
+        undefined,
+        {
+          startedAtMs: 1_700_000_000_000,
+          completedAtMs: 1_700_000_001_000,
+        },
+      );
       expect(afterTurn1.turnMappings.map((m) => m.hostTurnId)).toEqual([turn1Id]);
       expect(afterTurn1.turnTimes).toBeUndefined();
       expect(diagnose).toHaveBeenCalledTimes(1);
 
-      const afterTurn2 = await repository.persistTurn(afterTurn1, turn2Id, turn2Ref, undefined, {
-        startedAtMs: 1_700_000_002_000,
-        completedAtMs: 1_700_000_003_000,
-      });
+      const afterTurn2 = await repository.persistTurn(
+        afterTurn1,
+        turn2Id,
+        turn2Ref,
+        undefined,
+        undefined,
+        undefined,
+        {
+          startedAtMs: 1_700_000_002_000,
+          completedAtMs: 1_700_000_003_000,
+        },
+      );
       expect(afterTurn2.turnMappings.map((m) => m.hostTurnId)).toEqual([turn1Id, turn2Id]);
 
       const rolledBack = await repository.commitLastTurnRollback(afterTurn2, session2, {
