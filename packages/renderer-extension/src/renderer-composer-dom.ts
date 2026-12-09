@@ -847,8 +847,11 @@ function setNativeControlHidden(
   }
   if (dismiss && typeof state.element.click === "function") state.element.click();
   if (state.element.getAttribute("aria-expanded") === "true") state.element.click();
-  state.element.hidden = true;
-  state.element.setAttribute("aria-hidden", "true");
+  // Dismissal can change visibility; preserve the hidden state without redundant writes.
+  if (!state.element.hidden) state.element.hidden = true;
+  if (state.element.getAttribute("aria-hidden") !== "true") {
+    state.element.setAttribute("aria-hidden", "true");
+  }
   setNativeFitWrapperMode(state.fitWrapper, wrapperMode);
 }
 
