@@ -910,12 +910,17 @@ mod tests {
             renderer_extension: missing,
             pi: None,
         };
-        let ready = wait_for_host_chain(&snapshot, &options, Duration::from_millis(150), || {
-            Ok(false)
-        })
+        let outcome = wait_for_host_chain_outcome(
+            &snapshot,
+            &options,
+            None,
+            Duration::from_millis(150),
+            || Ok(false),
+        )
         .expect("wait");
-        assert!(
-            !ready,
+        assert_eq!(
+            outcome,
+            HostChainWaitOutcome::TimedOut,
             "a process without Shim/Node descendants is not Host-chain ready"
         );
     }
