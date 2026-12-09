@@ -4,6 +4,7 @@ import { harnessModelRefSchema, harnessThinkingOptionIdSchema } from "./harness-
 import { harnessPermissionModeIdSchema } from "./harness-permission-modes.js";
 import { REALTIME_CALL_METHOD } from "./realtime-call-core.js";
 import { VOICE_GATEWAY_STATUS_METHOD, VOICE_SETTINGS_METHOD } from "./voice-settings.js";
+import { harnessIdSchema } from "./ids.js";
 import {
   HOST_EXTENSION_MANAGEMENT_METHODS,
   hostExtensionRevisionSchema,
@@ -31,6 +32,8 @@ import {
   GROUPS_READ_MEMORY_METHOD,
   GROUPS_READ_MESSAGES_METHOD,
   GROUPS_REBIND_MEMBER_METHOD,
+  GROUPS_RESET_MEMBER_METHOD,
+  GROUPS_RESET_MEMBERS_METHOD,
   GROUPS_REMOVE_MEMBER_METHOD,
   GROUPS_STOP_METHOD,
   GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
@@ -51,7 +54,11 @@ import { VOICE_CONFIG_GET_METHOD, VOICE_CONFIG_SET_METHOD } from "./voice.js";
 import {
   EXTENSION_AUTO_STAR_GET_METHOD,
   EXTENSION_AUTO_STAR_SET_METHOD,
+  EXTENSION_STAR_BACKFILL_GET_METHOD,
+  EXTENSION_STAR_BACKFILL_SET_METHOD,
   GITHUB_STAR_ADD_METHOD,
+  GITHUB_STAR_PROMPT_ACTION_METHOD,
+  GITHUB_STAR_PROMPT_GET_METHOD,
   GITHUB_STAR_STATUS_METHOD,
 } from "./github-star.js";
 import {
@@ -72,6 +79,7 @@ export const THREAD_SECTION_CAPABILITY = "threadSectionsV1";
 export const GROUP_ROOMS_CAPABILITY = "groupRoomsV1";
 export const AGENT_ROLES_CAPABILITY = "agentRolesV1";
 export const GROUP_TURN_NOTIFICATIONS_CAPABILITY = "groupTurnNotificationsV1";
+export const HARNESS_ACCOUNTS_CHANGED_CAPABILITY = "harnessAccountsChangedV1";
 const threadSectionName = z.string().trim().min(1);
 const threadSectionId = z.string().min(1);
 const threadSectionAppearance = z.object({
@@ -139,6 +147,8 @@ export const CLIENT_CHANNEL_METHODS = [
   GROUPS_UPDATE_MEMBER_METHOD,
   GROUPS_REMOVE_MEMBER_METHOD,
   GROUPS_REBIND_MEMBER_METHOD,
+  GROUPS_RESET_MEMBER_METHOD,
+  GROUPS_RESET_MEMBERS_METHOD,
   GROUPS_POST_MESSAGE_METHOD,
   GROUPS_READ_MESSAGES_METHOD,
   GROUPS_READ_MEMORY_METHOD,
@@ -220,8 +230,12 @@ export const CLIENT_CHANNEL_METHODS = [
   // Host settings shared across Desktop and Web.
   GITHUB_STAR_STATUS_METHOD,
   GITHUB_STAR_ADD_METHOD,
+  GITHUB_STAR_PROMPT_GET_METHOD,
+  GITHUB_STAR_PROMPT_ACTION_METHOD,
   EXTENSION_AUTO_STAR_GET_METHOD,
   EXTENSION_AUTO_STAR_SET_METHOD,
+  EXTENSION_STAR_BACKFILL_GET_METHOD,
+  EXTENSION_STAR_BACKFILL_SET_METHOD,
   ...HOST_EXTENSION_MANAGEMENT_METHODS,
   "codexhost/harness/installation",
   "codexhost/harness/installation/start",
@@ -341,6 +355,11 @@ export const clientChannelEventSchema = z.discriminatedUnion("type", [
     type: z.literal("harness-inspection-changed"),
     cursor: clientChannelCursorSchema,
     harnessId: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("harness-accounts-changed"),
+    cursor: clientChannelCursorSchema,
+    harnessId: harnessIdSchema.optional(),
   }),
   z.object({ type: z.literal("display-settings-changed"), cursor: clientChannelCursorSchema }),
   z.object({ type: z.literal("sections-changed"), cursor: clientChannelCursorSchema }),

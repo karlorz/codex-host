@@ -4,7 +4,11 @@ fn main() {
         cc::Build::new()
             .file("src/macos_file_drop.m")
             .flag("-fobjc-arc")
+            .flag("-Wall")
+            .flag("-Wextra")
             .compile("codexhost_file_drop");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
 
         println!("cargo:rerun-if-changed=src/macos_notifications.m");
         cc::Build::new()
@@ -71,6 +75,11 @@ fn main() {
                 "open_codex_desktop",
                 "extension_window_drag",
                 "extension_window_hit_regions",
+                "sidebar_browser_ensure",
+                "sidebar_browser_navigate",
+                "sidebar_browser_set_bounds",
+                "sidebar_browser_nav_action",
+                "sidebar_browser_close",
             ])),
     )
     .expect("build Tauri desktop shell");
