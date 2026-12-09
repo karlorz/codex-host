@@ -49,13 +49,36 @@ import { createAgentGroupPreferenceStore } from "../../src/agent-group-preferenc
 import { createConnectionsSettingsPage } from "../../src/settings/connections-page.js";
 import { createHarnessInstallationPanel } from "../../src/settings/harness-installation-panel.js";
 
+class FakeStyle {
+  readonly values = new Map<string, string>();
+  colorScheme = "";
+  setProperty(name: string, value: string): void {
+    this.values.set(name, value);
+  }
+}
+
 class FakeElement {
   readonly children: unknown[] = [];
   readonly dataset: Record<string, string> = {};
   readonly attributes = new Map<string, string>();
-  readonly style: Record<string, string> = {};
+  readonly style = new FakeStyle();
   readonly #listeners = new Map<string, (event?: unknown) => void>();
   className = "";
+  readonly classList = {
+    add: (...tokens: string[]): void => {
+      const classes = this.className.split(" ").filter(Boolean);
+      for (const token of tokens) if (!classes.includes(token)) classes.push(token);
+      this.className = classes.join(" ");
+    },
+    remove: (...tokens: string[]): void => {
+      this.className = this.className
+        .split(" ")
+        .filter((token) => token && !tokens.includes(token))
+        .join(" ");
+    },
+    contains: (token: string): boolean =>
+      token !== "" && this.className.split(" ").includes(token),
+  };
   hidden = false;
   href = "";
   rel = "";

@@ -1,7 +1,6 @@
 import type { HostEvent } from "@codexhost/harness-adapter";
 import { describe, expect, it, vi } from "vitest";
 import { hostInteractionIdSchema, hostTurnIdSchema } from "@codexhost/shared-contracts";
-import type { HostEvent } from "@codexhost/harness-adapter";
 import { CodexTurnProjector } from "@codexhost/protocol-core";
 import { sessionUsage } from "../src/models.js";
 import { ZcodeSession } from "../src/session.js";

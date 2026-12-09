@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 // A platform package installed as its own global package in `$HOME/node_modules`.
-const PACKAGE: &str = "node_modules/@codexhost/cli-fixture";
+const PACKAGE: &str = "node_modules/@karlorz/codexhost-cli-fixture";
 
 struct Fixture {
     root: PathBuf,

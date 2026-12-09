@@ -211,7 +211,7 @@ it("offers installed plugin repositories once and stars only the ones not starre
   await install("twin", { type: "github", repository: "Owner/GH-ext" });
   await install("mine", { type: "github", repository: "owner/mine" });
   await install("local", { type: "localDir" }, "https://github.com/owner/local");
-  await install("self", { type: "github", repository: "BytePioneer-AI/codex-host" });
+  await install("self", { type: "github", repository: "karlorz/codex-host" });
   starred.add("owner/mine");
 
   expect(await service.backfillState(dataDir)).toEqual({ show: true, count: 2 });

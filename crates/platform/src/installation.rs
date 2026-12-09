@@ -679,7 +679,10 @@ mod windows_tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::{WindowsPackageDetails, probe_package_details, windows_installation_with_probe};
+    use super::{
+        WindowsPackageDetails, probe_package_details, windows_installation,
+        windows_installation_with_probe,
+    };
     use crate::{
         CUSTOM_INSTALL_ROOT_ENV, PROBE_APP_USER_MODEL_ID_ENV, PROBE_DESKTOP_VERSION_ENV,
         PROBE_INSTALL_ROOT_ENV, PROBE_PACKAGE_FAMILY_ENV, PROBE_PACKAGE_FULL_NAME_ENV,

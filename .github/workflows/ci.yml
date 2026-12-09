@@ -281,9 +281,11 @@ jobs:
       # equivalent and would build again; CI does not use that script.
       # macOS/Windows-only workflow_dispatch does not run this gate.
       # A frozen local dist is not a release pass.
+      # Workspace package exports resolve to dist, so build TypeScript before the Renderer bundle.
       - name: Test voice discovery command
         if: runner.os == 'Linux'
         run: |
+          npm run build:typescript
           npm run build:renderer
           npm run voice:discovery:test
           npx vitest run --config tests/vitest.voice-dist.config.js
@@ -302,6 +304,12 @@ jobs:
           --exclude 'tools/gate-claude-code/run.test.mjs'
           --exclude 'packages/mapping-store/test/windows-lock-native.test.ts'
           && npm run test:web
+
+      # Main pushes already build TypeScript in the cross-platform step; PRs need
+      # dist before these native tests import workspace packages.
+      - name: Build TypeScript for Windows native tests
+        if: runner.os == 'Windows' && github.event_name == 'pull_request'
+        run: npm run build:typescript
 
       # Native PowerShell startup deadlines are part of the behavior under test.
       # Run these queries without the full suite competing for the Windows runner.
