@@ -545,6 +545,7 @@ describe("Delegation steering through CLI and Host", () => {
             cwd: startInput.cwd,
             model: null,
             thinkingOptionId: null,
+            fallbackDefault: false,
           }),
         )
         .digest("hex");
