@@ -205,6 +205,9 @@ function createHarness(locale: "en" | "zh-CN" = "zh-CN") {
     undefined,
     undefined,
     undefined,
+    undefined,
+    undefined,
+    undefined,
     () => desktopClient,
     pluginPages,
   );

@@ -119,6 +119,7 @@ describe("installed Harness composition", () => {
       zcode: ["/compact", "/goal"],
       "workbuddy-cn": ["/compact", "/init"],
       doubao: [],
+      "minimax-code": [],
     };
     const registry = await load();
     try {
