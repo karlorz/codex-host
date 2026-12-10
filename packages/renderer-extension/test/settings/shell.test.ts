@@ -18,12 +18,14 @@ describe("Renderer settings foundation", () => {
 
     expect(pages.map(({ id }) => id)).toEqual(DEFAULT_RENDERER_SETTINGS_PAGE_IDS);
     expect(pages.map(({ label }) => label)).toEqual([
-      "Connections",
+      "Agents",
+      "Plugins",
       "Phone & browser",
       "Other computers (SSH)",
       "Enrollment",
       "MCP clients",
       "Accounts",
+      "Multi-Agent",
       "Session Import",
       "Usage statistics",
       "General",
@@ -33,11 +35,13 @@ describe("Renderer settings foundation", () => {
     ]);
     expect(pages.map(({ icon }) => icon)).toEqual([
       "connections",
+      "extensions",
       "mobile",
       "gateway",
       "enrollment",
       "mcp-clients",
       "accounts",
+      "delegation",
       "session-import",
       "dashboard",
       "settings",
@@ -55,11 +59,13 @@ describe("Renderer settings foundation", () => {
 
     expect(pages.map(({ id }) => id)).toEqual([
       "connections",
+      "desktop-extensions",
       "mobile-web",
       "remote-connections",
       "enrollment",
       "mcp-clients",
       "accounts",
+      "delegation",
       "session-import",
       "usage-statistics",
       "appearance",

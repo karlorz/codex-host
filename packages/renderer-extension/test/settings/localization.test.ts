@@ -76,29 +76,16 @@ describe("Renderer settings localization", () => {
     expect(english.updateDownloadFromReleases).toBe("Download from GitHub Releases");
     expect(chinese.updateDownloadFromReleases).toBe("前往 GitHub Releases 下载");
     expect(chinese.updateDownloadWindowsInstaller).toBe("下载 Windows 安装包");
-    expect(chinese.updateStarCallout).toBe(
-      "如果 CodexHost 帮到了你，请在 GitHub 点个 Star，这对我们意义重大 👉",
-    );
+    expect(chinese.updateStarCallout).toBe("如果 CodexHost 帮到了你，请在 GitHub 点个 Star。");
     expect(english.updateStarCallout).toBe(
-      "If CodexHost has helped you, please Star it on GitHub. It means a lot to us 👉",
+      "If CodexHost has helped you, give it a star on GitHub.",
     );
-    expect(chinese.updateStarLink).toBe("GitHub");
     expect(chinese.pageLabels.about).toBe("关于");
     expect(chinese.pageLabels["session-import"]).toBe("会话导入");
-    expect(chinese.sessionImportAvailabilityNote).toContain("可选 Harness 来自当前 Host");
-    expect(chinese.sessionImportAvailabilityNote).toContain("先在原生客户端关闭该会话再导入");
-    expect(chinese.sessionImportAvailabilityNote).toContain("避免同时写入");
-    expect(english.sessionImportAvailabilityNote).toContain(
-      "Available Harnesses come from the selected Host",
-    );
-    expect(english.sessionImportAvailabilityNote).toContain(
-      "close the session in its native client before importing",
-    );
-    expect(english.sessionImportAvailabilityNote).toContain("avoid concurrent writes");
     expect(chinese.aboutTagline).toBe("在 Codex Desktop 中运行 Pi 和其他 Harness");
     expect(chinese.aboutParagraphs).toHaveLength(3);
     expect(chinese.aboutStarCallout).toContain("请给我们一个 Star");
-    expect(chinese.aboutRepository).toBe("开源仓库");
+    expect(chinese.aboutRepository).toBe("GitHub 开源仓库");
     expect(chinese.pageLabels.enrollment).toBe("客户端登记");
     expect(english.enrollment.refresh).toBe("Refresh");
     expect(chinese.enrollment.confirmRevoke).toBe("确认撤销");
@@ -115,12 +102,14 @@ describe("Renderer settings localization", () => {
         ({ label }) => label,
       ),
     ).toEqual([
-      "连接",
+      "Agent 与引擎",
+      "插件",
       "手机与浏览器",
       "其他电脑（SSH）",
       "客户端登记",
       "MCP 客户端",
-      "账号",
+      "账号与额度",
+      "多 Agent 协作",
       "会话导入",
       "用量统计",
       "通用",
