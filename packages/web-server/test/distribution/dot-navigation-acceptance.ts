@@ -87,7 +87,7 @@ const report: Record<string, unknown> = {
   originalProduct: "91a57e466368b9d6f0938ff6092fde336cfe5790",
   revisionBase: "fc85b037b21c11720a5d7f379064b2fa5c088e03",
   revisedProduct: process.env.REVISED_PRODUCT,
-  trialBase: "d81281d9daf76797c6cf6cf198358e0b6eda8e4c",
+  trialBase: "6b2ca828c8f6266cb7a4874ecc183eb2453936cd",
   acceptance: "revised desktop-only launch, mobile guidance and strict URL/storage rules",
   managedSkill: "Separate focused unit test log; screenshots provide no skill or migration acceptance",
   committedSourceTree: process.env.SOURCE_TREE, executedSource: "Committed source plus captured remote Prettier-only normalization; report.files hashes executed bytes", runAttempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -250,18 +250,37 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     const webNamespace = await readlink(`/proc/${child.pid}/ns/net`);
     containment.push({ probe: "web_namespace", pid: child.pid, namespace: webNamespace });
     assert.equal(webNamespace, networkNamespace);
-    const pids: number[] = [];
-    async function children(pid: number): Promise<void> {
-      const text = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
-      for (const value of text.trim().split(/\s+/u).filter(Boolean)) {
-        const id = Number(value); pids.push(id); await children(id);
+    type ProcessObservation = { pid: number; namespace?: string; command?: string; executable?: string; arguments?: string[]; state: "live" | "exited" | "zombie" };
+    const processObservations: ProcessObservation[] = [];
+    async function inspectTree(pid: number, seen = new Set<number>()): Promise<void> {
+      if (seen.has(pid)) return;
+      seen.add(pid);
+      try {
+        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+        const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+        if (state === "Z") { processObservations.push({ pid, state: "zombie" }); return; }
+        const namespace = await readlink(`/proc/${pid}/ns/net`);
+        const command = (await readFile(`/proc/${pid}/comm`, "utf8")).trim();
+        const executable = await readlink(`/proc/${pid}/exe`);
+        const args = (await readFile(`/proc/${pid}/cmdline`, "utf8")).split("\0").filter(Boolean);
+        const children = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
+        assert.equal(namespace, networkNamespace, `Unexpected namespace for ${pid}`);
+        processObservations.push({ pid, state: "live", namespace, command, executable, arguments: args.map(scrub) });
+        for (const value of children.trim().split(/\s+/u).filter(Boolean)) await inspectTree(Number(value), seen);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        try { process.kill(pid, 0); }
+        catch (signalError) {
+          if ((signalError as NodeJS.ErrnoException).code !== "ESRCH") throw signalError;
+          processObservations.push({ pid, state: "exited" }); return;
+        }
+        const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+        assert.equal(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0], "Z", `Live process ${pid} lost namespace evidence`);
+        processObservations.push({ pid, state: "zombie" });
       }
     }
-    await children(process.pid);
-    assert.ok(pids.length > 0);
-    const namespaces = await Promise.all(pids.map(async (pid) => ({ pid, namespace: await readlink(`/proc/${pid}/ns/net`) })));
-    containment.push({ probe: "driver_descendant_namespaces", processes: namespaces });
-    assert.ok(namespaces.every((entry) => entry.namespace === networkNamespace));
+    await inspectTree(process.pid);
+    containment.push({ probe: "driver_descendant_namespaces", observedAt: new Date().toISOString(), processes: [...processObservations] });
     assert.ok(await readFile(`/proc/${child.pid}/cmdline`, "utf8"));
     const ready = JSON.parse(await readFile(join(root, "host/shared-host-ready.json"), "utf8")) as { pid: number; runtime: string };
     assert.ok(Number.isInteger(ready.pid) && ready.pid > 0);
@@ -269,19 +288,22 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     const hostNamespace = await readlink(`/proc/${ready.pid}/ns/net`);
     containment.push({ probe: "native_host_namespace", pid: ready.pid, namespace: hostNamespace });
     assert.equal(hostNamespace, networkNamespace);
-    if (!pids.includes(ready.pid)) { pids.push(ready.pid); await children(ready.pid); }
-    const hostNamespaces = await Promise.all(pids.map(async (pid) => ({ pid, namespace: await readlink(`/proc/${pid}/ns/net`) })));
-    containment.push({ probe: "host_descendant_namespaces", processes: hostNamespaces });
-    assert.ok(hostNamespaces.every((entry) => entry.namespace === networkNamespace));
+    await inspectTree(ready.pid);
+    const liveProcesses = processObservations.filter((entry) => entry.state === "live");
+    assert.ok(liveProcesses.some((entry) =>
+      /\/(chrome|headless_shell)(?: \(deleted\))?$/u.test(entry.executable ?? "") &&
+      !(entry.arguments ?? []).some((argument) => argument.startsWith("--type="))), "Live Chromium browser-process namespace evidence missing");
+    assert.ok(liveProcesses.every((entry) => entry.namespace === networkNamespace));
+    containment.push({ probe: "host_descendant_namespaces", observedAt: new Date().toISOString(), processes: [...processObservations] });
     const routes = await readFile("/proc/net/route", "utf8");
     const noDefaultRoute = routes.trim().split("\n").slice(1).every((line) => line.trim().split(/\s+/u)[1] !== "00000000");
     containment.push({ probe: "ipv4_default_route", absent: noDefaultRoute });
     assert.ok(noDefaultRoute, "Default IPv4 route found");
     containment.push({ nativeHost: { pid: ready.pid, namespace: networkNamespace }, defaultIpv4Route: false });
-    containment.push({ processNamespaces: hostNamespaces, popup: "target kept open during owned Chromium process-tree inspection", scope: "owned descendants observed at probe time; exited processes fail closed" });
+    containment.push({ processNamespaces: processObservations, popup: "target kept open during owned Chromium process-tree inspection", scope: "Owned live process namespaces verified; confirmed ESRCH exits and zombies recorded separately; all other missing evidence fails" });
     check("containment_netns", "global", () => {
       assert.deepEqual(Object.keys(interfaces), ["lo"]);
-      assert.ok(hostNamespaces.every((entry) => entry.namespace === networkNamespace));
+      assert.ok(liveProcesses.every((entry) => entry.namespace === networkNamespace));
       assert.ok(noDefaultRoute);
     });
     await popup.close();
