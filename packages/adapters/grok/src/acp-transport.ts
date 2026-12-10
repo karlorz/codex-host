@@ -325,7 +325,7 @@ function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 export interface GrokShutdownChild {
-  readonly pid: number | undefined;
+  readonly pid?: number | undefined;
   readonly exitCode: number | null;
   readonly signalCode: NodeJS.Signals | null;
   readonly stdout: { readonly destroyed: boolean };

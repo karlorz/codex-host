@@ -161,11 +161,10 @@ describe("signalProcessTree", () => {
       errorCode: null,
     });
     expect(outcome).not.toHaveProperty("stderr");
-    expect(mocked.spawnSync).toHaveBeenCalledWith(
-      "taskkill.exe",
-      ["/pid", "3201", "/t", "/f"],
-      { stdio: "ignore", windowsHide: true },
-    );
+    expect(mocked.spawnSync).toHaveBeenCalledWith("taskkill.exe", ["/pid", "3201", "/t", "/f"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
   });
 
   it("captures the taskkill error code and termination signal", () => {

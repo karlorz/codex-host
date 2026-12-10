@@ -537,9 +537,7 @@ describe("production Desktop Controller Voice Host integration", () => {
       cleanups.push(() => cdp.close());
       const host = await startFakeVoiceHost();
       cleanups.push(() => host.close());
-      const rendererDirectory = await mkdtemp(
-        path.join(os.tmpdir(), "codexhost-controller-renderer-"),
-      );
+      const rendererDirectory = await mkdtemp(path.join(os.tmpdir(), "codexhost-controller-renderer-"));
       cleanups.push(() => rm(rendererDirectory, { recursive: true, force: true }));
 
       const rendererPath = path.join(rendererDirectory, "renderer-extension.js");
@@ -648,10 +646,15 @@ describe("production Desktop Controller Voice Host integration", () => {
         abort.abort();
         await run;
         if (runError) throw runError;
-        await waitFor(() => host.openEventStreams === 0, 5_000, "Host channel release", () => ({
-          ...host.streamState(),
-          openCdpSockets: cdp.openSockets,
-        }));
+        await waitFor(
+          () => host.openEventStreams === 0,
+          5_000,
+          "Host channel release",
+          () => ({
+            ...host.streamState(),
+            openCdpSockets: cdp.openSockets,
+          }),
+        );
       } finally {
         if (!stopping) abort.abort();
         await run.catch(() => undefined);
@@ -667,9 +670,7 @@ describe("production Desktop Controller Voice Host integration", () => {
       cleanups.push(() => cdp.close());
       const host = await startFakeVoiceHost();
       cleanups.push(() => host.close());
-      const rendererDirectory = await mkdtemp(
-        path.join(os.tmpdir(), "codexhost-controller-abort-"),
-      );
+      const rendererDirectory = await mkdtemp(path.join(os.tmpdir(), "codexhost-controller-abort-"));
       cleanups.push(() => rm(rendererDirectory, { recursive: true, force: true }));
 
       const rendererPath = path.join(rendererDirectory, "renderer-extension.js");
@@ -734,10 +735,15 @@ describe("production Desktop Controller Voice Host integration", () => {
         const settledAfterMs = Date.now() - abortedAt;
         if (runError) throw runError;
         expect(settledAfterMs).toBeLessThan(2_000);
-        await waitFor(() => host.openEventStreams === 0, 5_000, "Host stream release", () => ({
-          ...host.streamState(),
-          openCdpSockets: cdp.openSockets,
-        }));
+        await waitFor(
+          () => host.openEventStreams === 0,
+          5_000,
+          "Host stream release",
+          () => ({
+            ...host.streamState(),
+            openCdpSockets: cdp.openSockets,
+          }),
+        );
         await waitFor(() => cdp.openSockets === 0, 5_000, "owned CDP connection release");
 
         // Settlement leaves no owned retry behind: a live Host channel reconnects after 1s.

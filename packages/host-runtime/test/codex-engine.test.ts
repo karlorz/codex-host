@@ -37,7 +37,9 @@ const codexBinaryName = isWin32 ? "codex.exe" : "codex";
 
 // Windows resolves PATHEXT case-insensitively; discovery keeps the declared extension casing.
 function expectExecutablePath(actual: string | null, expected: string): void {
-  expect(isWin32 ? actual?.toLowerCase() : actual).toBe(isWin32 ? expected.toLowerCase() : expected);
+  expect(isWin32 ? actual?.toLowerCase() : actual).toBe(
+    isWin32 ? expected.toLowerCase() : expected,
+  );
 }
 
 function isolatedDiscoveryEnv(root: string, pathDir: string): NodeJS.ProcessEnv {
