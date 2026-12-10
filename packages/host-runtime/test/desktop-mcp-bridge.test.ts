@@ -747,7 +747,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (message.method === "tools/call") {
     const value = {
       pipePath: process.env.CODEX_APP_TOOLS_PIPE_PATH,
-      mcpNode: process.env.CODEX_MCP_NODE_PATH,
+      execPath: process.execPath,
       deferred: process.env.CODEX_APP_TOOLS_DEFERRED,
       cwd: process.cwd(),
       argv: process.argv.slice(1),
@@ -802,6 +802,14 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
 `,
       { mode: 0o700 },
     );
+    const resources = path.join(root, "Desktop.app/Contents/Resources");
+    const bundledTools = path.join(resources, "plugins/openai-bundled/plugins/codex-app-tools");
+    const nodeRepl = path.join(resources, "cua_node/bin/node_repl");
+    await mkdir(path.dirname(nodeRepl), { recursive: true });
+    await link(process.execPath, nodeRepl);
+    await mkdir(path.join(bundledTools, "scripts"), { recursive: true });
+    await copyFile(launcher, path.join(bundledTools, "scripts/launch_codex_app_tools_mcp"));
+    await copyFile(serverScript, path.join(bundledTools, "server.mjs"));
     const bridgeEnvironment: NodeJS.ProcessEnv = {
       ...process.env,
       CODEX_HOME: root,
@@ -809,7 +817,7 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     };
     delete bridgeEnvironment.CODEX_MCP_NODE_PATH;
     const bridge = await createDesktopMcpBridge({
-      nodeReplPath: path.join(root, "missing-node-repl"),
+      nodeReplPath: nodeRepl,
       runtimePath: fileURLToPath(new URL("../dist/release-main.js", import.meta.url)),
       environment: bridgeEnvironment,
       native: {
@@ -827,28 +835,26 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     if (!bridge) throw new Error("App-tools bridge unavailable");
     cleanup.push(() => bridge.close());
 
-    const overrides = JSON.parse(
-      String(bridge.environment.CODEXHOST_DESKTOP_BROWSER_MCP_ARGUMENTS),
-    ) as string[];
-    const overrideMap = new Map(
-      overrides
-        .filter((value) => value !== "-c")
-        .map((value) => {
-          const index = value.indexOf("=");
-          return [value.slice(0, index), value.slice(index + 1)];
-        }),
+    expect(String(bridge.environment.CODEXHOST_DESKTOP_BROWSER_MCP_ARGUMENTS)).not.toContain(
+      "mcp_servers.codex_app",
     );
-    expect(overrideMap.get("mcp_servers.codex_app.enabled")).toBe("true");
-    expect(overrideMap.get("mcp_servers.codex_app.default_tools_approval_mode")).toBe('"approve"');
-    expect(overrideMap.get("mcp_servers.codex_app.tools")).toBe(
-      '{"create_thread"={"approval_mode"="prompt"}}',
-    );
-    expect(overrideMap.get("mcp_servers.codex_app.startup_timeout_sec")).toBe("10");
-    expect(overrideMap.get("mcp_servers.codex_app.tool_timeout_sec")).toBe("3600");
-
-    const clientArgs = JSON.parse(
-      String(overrideMap.get("mcp_servers.codex_app.args")),
-    ) as string[];
+    const capability = JSON.parse(String(bridge.environment.CODEXHOST_DESKTOP_APP_TOOLS)) as {
+      template: JsonObject;
+      enabledOverride: boolean;
+    };
+    expect(capability.enabledOverride).toBe(true);
+    const template = capability.template;
+    expect(template).toMatchObject({
+      enabled: true,
+      default_tools_approval_mode: "approve",
+      tools: { create_thread: { approval_mode: "prompt" } },
+      startup_timeout_sec: 10,
+      tool_timeout_sec: 3600,
+    });
+    expect(template).not.toHaveProperty("env");
+    expect(template).not.toHaveProperty("env_vars");
+    expect(template).not.toHaveProperty("cwd");
+    const clientArgs = template.args as string[];
     const client = new Client({ name: "app-tools-test", version: "1" });
     const transport = new StreamableHTTPClientTransport(new URL(String(clientArgs[2])), {
       requestInit: { headers: { Authorization: String(clientArgs[3]) } },
@@ -862,16 +868,17 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     });
     expect(result.structuredContent).toEqual({
       pipePath: "/tmp/codex-app-tools/fixture.sock",
-      mcpNode: process.execPath,
+      execPath: process.execPath,
       deferred: "1",
-      cwd: pluginDir,
-      argv: [serverScript],
+      cwd: bundledTools,
+      argv: [path.join(bundledTools, "server.mjs")],
       meta: { threadId: "fixture-thread" },
     });
 
     const rewriteThreadConfig = async (
       candidate: JsonObject,
       threadCwd?: string,
+      name = "node_repl",
     ): Promise<JsonObject> => {
       const chunks: Buffer[] = [];
       const collect = (chunk: Buffer) => chunks.push(chunk);
@@ -883,7 +890,7 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
             method: "thread/start",
             params: {
               ...(threadCwd === undefined ? {} : { cwd: threadCwd }),
-              config: { "mcp_servers.codex_app": candidate },
+              config: { [`mcp_servers.${name}`]: candidate },
             },
           }) + "\n",
           (error) => (error ? reject(error) : resolve()),
@@ -893,13 +900,16 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
       const parsed = JSON.parse(Buffer.concat(chunks).toString()) as {
         params: { config: Record<string, JsonObject> };
       };
-      const rewritten = parsed.params.config["mcp_servers.codex_app"];
-      if (!rewritten) throw new Error("Missing rewritten codex_app config");
+      const rewritten = parsed.params.config[`mcp_servers.${name}`];
+      if (!rewritten) throw new Error("Missing rewritten MCP config");
       return rewritten;
     };
 
-    // Omitting cwd must still pin execution cwd and entrypoint to the validated plugin directory,
-    // never resolving a relative ./server.mjs against threadCwd.
+    expect(await rewriteThreadConfig(transportDefinition, pluginDir, "codex_app")).toEqual(
+      transportDefinition,
+    );
+
+    // A verified cache copy always runs from the current bundle.
     const decoyDir = path.join(root, "decoy-thread-cwd");
     await mkdir(decoyDir, { recursive: true });
     await writeFile(
@@ -915,14 +925,14 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     const omittedCwdRewritten = await rewriteThreadConfig(
       {
         ...withoutCwd,
-        args: ["./server.mjs", "--interaction-client-id", "client-1"],
+        args: ["./server.mjs"],
         env: {
           ...withoutCwd.env,
           CODEX_MCP_NODE_PATH: path.join(decoyDir, "evil-node"),
           CODEX_APP_TOOLS_PIPE_PATH: "/tmp/codex-app-tools/untrusted.sock",
         },
       },
-      decoyDir,
+      pluginDir,
     );
     const omittedCwdArgs = omittedCwdRewritten.args as string[];
     const omittedCwdClient = new Client({ name: "app-tools-omitted-cwd", version: "1" });
@@ -938,10 +948,10 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     });
     expect(omittedCwdResult.structuredContent).toEqual({
       pipePath: "/tmp/codex-app-tools/fixture.sock",
-      mcpNode: process.execPath,
+      execPath: process.execPath,
       deferred: "1",
-      cwd: pluginDir,
-      argv: [serverScript, "--interaction-client-id", "client-1"],
+      cwd: bundledTools,
+      argv: [path.join(bundledTools, "server.mjs")],
     });
 
     // Relative command paths inside the validated plugin directory must also be bridged.
@@ -952,18 +962,30 @@ process.stdout.write(JSON.stringify(process.argv.includes("features.plugins=fals
     expect(relativeCommandRewritten.command).toBe(process.execPath);
     expect((relativeCommandRewritten.args as string[])[1]).toBe("--codexhost-desktop-mcp-client");
 
-    // Reject untrusted paths, missing pipe env_vars, or non-server.mjs entrypoints.
+    // The bridge supplies its current pipe independently of the native env_vars list.
+    const withoutPipe = await rewriteThreadConfig({ ...transportDefinition, env_vars: [] });
+    expect((withoutPipe.args as string[])[1]).toBe("--codexhost-desktop-mcp-client");
+
+    // Unverified definitions pass through unchanged.
     const untrustedScript = path.join(root, "evil.mjs");
     await writeFile(untrustedScript, "process.exit(0);\n");
     for (const candidate of [
       { ...transportDefinition, command: nativeCli },
       { ...transportDefinition, args: [untrustedScript] },
-      { ...transportDefinition, env_vars: ["PATH"] },
+      { ...transportDefinition, args: [] },
+      { ...transportDefinition, args: ["./server.mjs", "--interaction-client-id", "client-1"] },
+      { ...transportDefinition, env: { NODE_OPTIONS: "--inspect" } },
+      { ...transportDefinition, env_vars: ["NODE_PATH"] },
       { ...transportDefinition, cwd: root },
       { ...withoutCwd, command: "./scripts/launch_codex_app_tools_mcp" },
     ]) {
-      expect(await rewriteThreadConfig(candidate)).toEqual(candidate);
+      expect(await rewriteThreadConfig(candidate, decoyDir)).toEqual(candidate);
     }
+    await writeFile(serverScript, "untrusted cache server");
+    expect(await rewriteThreadConfig(transportDefinition)).toEqual(transportDefinition);
+    await copyFile(path.join(bundledTools, "server.mjs"), serverScript);
+    await writeFile(launcher, "untrusted cache launcher");
+    expect(await rewriteThreadConfig(transportDefinition)).toEqual(transportDefinition);
   },
 );
 
