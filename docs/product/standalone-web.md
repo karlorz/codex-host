@@ -44,6 +44,16 @@ Web 新建的本机 Codex／外部 Harness 会话，在首条消息成功发送�
 
 空白草稿的自动恢复仍等待真实项目归属和写入资格检查。会话历史未完成打开时禁用 Composer；模型／权限配置的加载或失败只影响对应控件及必要的发送前提，不隐藏已到达的聊天内容，也不把未确认的能力显示为可用。沿用既有认证、连接恢复、会话持有和历史分页，不增加持久缓存或过期数据回退。
 
+## Dot 快捷入口（未发布原型）
+
+**Source-only prototype:** this entry is unreleased. Full Web build and rendered acceptance remain pending; the shared CodexHost Dot coordination wiki plan records validation evidence and adoption gates.
+
+The selected scope is an explicit external navigation entry. The owner identified ChatGPT Your Dot and the Ego Lite space named `dot`; opening an external URL leaves browser profile, account and conversation selection to the browser and ChatGPT. In-Web chat remains design-only pending evidence of a supported transport and a separate approval. Operator handoffs to Orca or an existing CodexHost Thread use their installed skills and require their own exact destination and send authorization.
+
+Web「设置 → 通用设置 → 其他」提供 Dot 链接设置。保存有效的 `https://chatgpt.com/dots/<id>` 链接后，侧栏显示「打开 Dot」；清除链接后隐藏入口。链接只保存在当前浏览器源的 `localStorage`（`codexhost.dot.url`），同源代码和浏览器配置的操作者可以读取，不作为凭据存储，也不上传到共享 Host。只接受 HTTPS、`chatgpt.com` 和默认端口，拒绝含用户名或密码的链接；存储失败时保留已保存值并显示错误。
+
+点击侧栏入口或设置中的已保存链接会在外部打开 ChatGPT。浏览器决定目标标签页和登录状态，使用前需确认账号与空间；此入口不指定 Ego Lite 空间，也不承诺复用已有标签页。消息输入、回复和通话由 ChatGPT 页面处理。
+
 ## 自定义背景图片
 
 Web「设置 → 通用设置 → 显示」提供「背景图片」与「背景透明度」控制。支持上传不超过 20 MiB 的本地 PNG、JPEG、WebP、GIF、AVIF 图片，提交前校验图片可解码性；不向服务端或共享 Host 上传图片字节，也不修改服务端设置文件。图片二进制与元数据保存在当前浏览器 origin 的 IndexedDB（`codexhost.web.wallpaper.v1`），透明度元数据同步保存在 `localStorage`（`codexhost.web.wallpaper-meta.v1`），同源标签页通过 `BroadcastChannel` 与 `storage` 事件实时同步上传、移除和透明度变化；不同浏览器或设备各自独立保存。设置背景图片后，聊天列表里气泡、展开的思考行标题和压缩摘要按钮的毛玻璃模糊只作用于距可视区域一屏以内的顶层行：每个对话滚动容器共用一个 `IntersectionObserver`（`rootMargin: "100% 0px"`），在范围内的行带 `data-chat-near-viewport`，更远的行去掉模糊。WebKit 会保留快速滚动或流式输出期间合成过的模糊图层的后备存储，整段会话都带模糊时，页面图形内存随滚过的行数增长；新挂载的行先带标记，首次观察后才对远处的行清除。过程分组内的成员跟随所在分组，聊天列表以外的模糊不变。

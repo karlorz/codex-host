@@ -182,6 +182,7 @@ import { QuotaFloatingOrb, type QuotaFloatingOrbFace } from "./QuotaFloatingOrb.
 import { OpsPreferencesRow } from "./OpsPreferencesRow.tsx";
 import { AndroidHostSwitcherAction } from "./AndroidHostSwitcherAction.tsx";
 import { SidebarStarCard, type SidebarStarCardFace } from "./SidebarStarCard.tsx";
+import { registerDotEntry } from "./DotEntry.tsx";
 import {
   CodexDesktopRow,
   getCodexDesktopBridge,
@@ -380,6 +381,7 @@ export function apply(ctx: ClientContext): void {
       WallpaperRow,
     ),
   );
+  registerDotEntry(ctx, NS);
   const shellZoomBridge = getShellZoomBridge();
   if (shellZoomBridge !== undefined) {
     const shellZoom = new ShellZoomController(shellZoomBridge);

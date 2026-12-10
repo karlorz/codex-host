@@ -1437,6 +1437,19 @@ export const en = {
     "Stars BytePioneer-AI/codex-host via your local GitHub CLI, without opening a browser",
   "githubStar.tipBrowser": "Opens BytePioneer-AI/codex-host on GitHub in your browser",
   "githubStar.close": "Dismiss",
+
+  "dot.open": "Open Dot",
+  "dot.settings.title": "Dot sidebar shortcut",
+  "dot.settings.description":
+    "Saved only in this browser. Same-origin code can read it. ChatGPT opens externally, so check the account and space before continuing.",
+  "dot.settings.urlLabel": "Dot URL",
+  "dot.settings.placeholder": "https://chatgpt.com/dots/…",
+  "dot.settings.save": "Save",
+  "dot.settings.clear": "Clear",
+  "dot.settings.invalid": "Enter an https://chatgpt.com/dots/<id> link without credentials.",
+  "dot.settings.storageError":
+    "Could not use this browser's local storage. Your saved link was left unchanged.",
+  "dot.settings.openSaved": "Open saved Dot in ChatGPT",
 } as const;
 
 export type ImportLocaleKey = keyof typeof en;
@@ -2778,4 +2791,16 @@ export const zh: Record<ImportLocaleKey, string> = {
   "githubStar.tipGh": "通过本机 GitHub CLI 直接点 Star，不打开浏览器",
   "githubStar.tipBrowser": "在浏览器中打开 GitHub 上的 BytePioneer-AI/codex-host",
   "githubStar.close": "关闭",
+
+  "dot.open": "打开 Dot",
+  "dot.settings.title": "Dot 侧边栏快捷入口",
+  "dot.settings.description":
+    "仅保存在此浏览器中，同源代码可以读取。ChatGPT 将在外部打开，继续前请确认账号与空间。",
+  "dot.settings.urlLabel": "Dot 链接",
+  "dot.settings.placeholder": "https://chatgpt.com/dots/…",
+  "dot.settings.save": "保存",
+  "dot.settings.clear": "清除",
+  "dot.settings.invalid": "请输入不含凭据的 https://chatgpt.com/dots/<id> 链接。",
+  "dot.settings.storageError": "无法使用此浏览器的本地存储，已保存的链接保持不变。",
+  "dot.settings.openSaved": "在 ChatGPT 中打开已保存的 Dot",
 };
