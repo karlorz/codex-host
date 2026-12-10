@@ -585,8 +585,8 @@ jobs:
           test "$EXPORT_SELECTED" != true
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 6b2ca828c8f6266cb7a4874ecc183eb2453936cd
-          test "$(git diff --name-only 6b2ca828c8f6266cb7a4874ecc183eb2453936cd HEAD)" = "$(printf '%s\n' .github/workflows/ci.yml packages/web-server/test/distribution/dot-navigation-acceptance.ts)"
+          test "$(git rev-parse HEAD^)" = c7a8dc21a2d22a6f39664fd1c676126f0adee238
+          test "$(git diff --name-only c7a8dc21a2d22a6f39664fd1c676126f0adee238 HEAD)" = "$(printf '%s\n' .github/workflows/ci.yml packages/web-server/test/distribution/dot-navigation-acceptance.ts)"
           git diff --exit-code
           git diff --cached --exit-code
           echo "57e5ef7962338687572329085187d5cfc3914530647d4b611c6123ca925832af  packages/host-runtime/test/fixtures/codexhost-delegation-v17.md" | sha256sum --check

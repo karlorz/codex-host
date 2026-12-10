@@ -87,7 +87,7 @@ const report: Record<string, unknown> = {
   originalProduct: "91a57e466368b9d6f0938ff6092fde336cfe5790",
   revisionBase: "fc85b037b21c11720a5d7f379064b2fa5c088e03",
   revisedProduct: process.env.REVISED_PRODUCT,
-  trialBase: "6b2ca828c8f6266cb7a4874ecc183eb2453936cd",
+  trialBase: "c7a8dc21a2d22a6f39664fd1c676126f0adee238",
   acceptance: "revised desktop-only launch, mobile guidance and strict URL/storage rules",
   managedSkill: "Separate focused unit test log; screenshots provide no skill or migration acceptance",
   committedSourceTree: process.env.SOURCE_TREE, executedSource: "Committed source plus captured remote Prettier-only normalization; report.files hashes executed bytes", runAttempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -291,8 +291,8 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     await inspectTree(ready.pid);
     const liveProcesses = processObservations.filter((entry) => entry.state === "live");
     assert.ok(liveProcesses.some((entry) =>
-      /\/(chrome|headless_shell)(?: \(deleted\))?$/u.test(entry.executable ?? "") &&
-      !(entry.arguments ?? []).some((argument) => argument.startsWith("--type="))), "Live Chromium browser-process namespace evidence missing");
+      /\/(chrome|headless_shell|chrome-headless-shell)(?: \(deleted\))?$/u.test(entry.executable ?? "") &&
+      !(entry.arguments ?? []).some((argument) => /(?:^|\s)--type=/u.test(argument))), "Live Chromium browser-process namespace evidence missing");
     assert.ok(liveProcesses.every((entry) => entry.namespace === networkNamespace));
     containment.push({ probe: "host_descendant_namespaces", observedAt: new Date().toISOString(), processes: [...processObservations] });
     const routes = await readFile("/proc/net/route", "utf8");
