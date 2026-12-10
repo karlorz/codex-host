@@ -520,7 +520,12 @@ describe("production Desktop Controller Voice Host integration", () => {
 
     owner.close();
     owner.close();
-    await waitFor(() => host.openEventStreams === 0, 5_000, "direct Host release", host.streamState);
+    await waitFor(
+      () => host.openEventStreams === 0,
+      5_000,
+      "direct Host release",
+      host.streamState,
+    );
     const released = host.streamState();
     expect(released.eventClosures).toBe(1);
     await sleep(1_200);
@@ -537,7 +542,9 @@ describe("production Desktop Controller Voice Host integration", () => {
       cleanups.push(() => cdp.close());
       const host = await startFakeVoiceHost();
       cleanups.push(() => host.close());
-      const rendererDirectory = await mkdtemp(path.join(os.tmpdir(), "codexhost-controller-renderer-"));
+      const rendererDirectory = await mkdtemp(
+        path.join(os.tmpdir(), "codexhost-controller-renderer-"),
+      );
       cleanups.push(() => rm(rendererDirectory, { recursive: true, force: true }));
 
       const rendererPath = path.join(rendererDirectory, "renderer-extension.js");
@@ -670,7 +677,9 @@ describe("production Desktop Controller Voice Host integration", () => {
       cleanups.push(() => cdp.close());
       const host = await startFakeVoiceHost();
       cleanups.push(() => host.close());
-      const rendererDirectory = await mkdtemp(path.join(os.tmpdir(), "codexhost-controller-abort-"));
+      const rendererDirectory = await mkdtemp(
+        path.join(os.tmpdir(), "codexhost-controller-abort-"),
+      );
       cleanups.push(() => rm(rendererDirectory, { recursive: true, force: true }));
 
       const rendererPath = path.join(rendererDirectory, "renderer-extension.js");
