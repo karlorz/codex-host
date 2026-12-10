@@ -3,6 +3,10 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      export_web_trial:
+        description: Export the frozen item87 macOS ARM64 Web trial bundle only
+        type: boolean
+        default: false
       platform:
         description: Platform to check
         type: choice
@@ -68,6 +72,15 @@ jobs:
           if [ "${{ steps.draft.outputs.is_draft }}" = "true" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
+            echo "ts=false" >> "$GITHUB_OUTPUT"
+            echo "web=false" >> "$GITHUB_OUTPUT"
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.export_web_trial }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             echo "ts=false" >> "$GITHUB_OUTPUT"
             echo "web=false" >> "$GITHUB_OUTPUT"
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -428,3 +441,110 @@ jobs:
         run: |
           npm run build:typescript
           node scripts/release/smoke-npm-package.mjs --target linux-arm64 --version 0.1.6-ci.0
+
+  export-web-trial:
+    name: Export item87 Web trial (macOS ARM64)
+    if: github.event_name == 'workflow_dispatch' && inputs.export_web_trial
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify frozen source and native target
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          test "$GITHUB_REPOSITORY" = karlorz/codex-host
+          test "$GITHUB_REF" = refs/heads/feat/dot-entry-handoff-item87-ci
+          test "$PLATFORM" = macos-15
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor 91a57e466368b9d6f0938ff6092fde336cfe5790 HEAD
+          test "$(git diff --name-only 91a57e466368b9d6f0938ff6092fde336cfe5790 HEAD)" = .github/workflows/ci.yml
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Setup npm
+        run: npm install --global --prefer-offline npm@11.8.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+
+      - name: Build relocatable Web distribution
+        run: |
+          npm ci --prefer-offline
+          npx prettier --check .github/workflows/ci.yml
+          npm run build:web
+
+      - name: Package bounded trial evidence
+        env:
+          EXPORT: ${{ runner.temp }}/item87-export
+        run: |
+          mkdir -p "$EXPORT"
+          export SOURCE_TREE="$(git rev-parse HEAD^{tree})"
+          export NODE_VERSION="$(node --version)"
+          export NPM_VERSION="$(npm --version)"
+          export RUST_VERSION="$(rustc --version)"
+          python3 - <<'PYTHON'
+          import hashlib, json, os, pathlib, platform
+          root = pathlib.Path("packages/web-server/dist/codexhost-web")
+          required = ["app/server.mjs", "app/host-runtime.mjs", "preview.mjs", "native/codexhost", "web/index.html", "package.json"]
+          for name in required:
+              if not (root / name).is_file():
+                  raise SystemExit(f"Missing distribution entry: {name}")
+          files = []
+          total = 0
+          for path in sorted(root.rglob("*")):
+              if path.is_symlink():
+                  raise SystemExit(f"Unexpected distribution symlink: {path.relative_to(root)}")
+              if not path.is_file():
+                  continue
+              size = path.stat().st_size
+              total += size
+              if total > 2 * 1024**3:
+                  raise SystemExit("Distribution exceeds 2 GiB")
+              digest = hashlib.sha256()
+              with path.open("rb") as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(chunk)
+              files.append({"path": path.relative_to(root).as_posix(), "bytes": size, "sha256": digest.hexdigest()})
+          evidence = {
+              "sourceSha": os.environ["GITHUB_SHA"],
+              "sourceTree": os.environ["SOURCE_TREE"],
+              "validatedSourceSha": "91a57e466368b9d6f0938ff6092fde336cfe5790",
+              "sourceDelta": [".github/workflows/ci.yml"],
+              "runId": os.environ["GITHUB_RUN_ID"],
+              "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "system": platform.system(), "architecture": platform.machine(),
+              "node": os.environ["NODE_VERSION"], "npm": os.environ["NPM_VERSION"],
+              "rust": os.environ["RUST_VERSION"], "bytes": total, "files": files,
+              "acceptance": "build artifact only; runtime and rendered acceptance pending",
+          }
+          output = pathlib.Path(os.environ["EXPORT"]) / "manifest.json"
+          output.write_text(json.dumps(evidence, indent=2) + "\n")
+          PYTHON
+          tar -czf "$EXPORT/codexhost-web-darwin-arm64.tar.gz" -C packages/web-server/dist codexhost-web
+          test "$(stat -f %z "$EXPORT/codexhost-web-darwin-arm64.tar.gz")" -le 1073741824
+          cd "$EXPORT"
+          shasum -a 256 codexhost-web-darwin-arm64.tar.gz manifest.json > SHA256SUMS
+
+      - name: Upload trial bundle and evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: item87-web-darwin-arm64-${{ github.sha }}
+          path: ${{ runner.temp }}/item87-export/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
