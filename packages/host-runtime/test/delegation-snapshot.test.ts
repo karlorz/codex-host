@@ -196,7 +196,7 @@ describe("delegation snapshot", () => {
     });
   });
 
-  it("exposes the structured Turn error instead of only a generic stop message", () => {
+  it.each(["failed", "interrupted"])("keeps %s replies out of successful results", (status) => {
     const snapshot = projectDelegationThreadSnapshot({
       threadId: "thread-1",
       harnessId: "grok",
@@ -204,8 +204,10 @@ describe("delegation snapshot", () => {
       turns: [
         {
           id: "turn-1",
-          status: "failed",
-          items: [],
+          status,
+          items: [
+            { id: "partial", type: "agentMessage", phase: "final", text: "Partial answer." },
+          ],
           error: {
             message: "Grok stopped the Turn: error: model grok-4.6 is not usable",
             code: "nativeFailure",
@@ -217,7 +219,7 @@ describe("delegation snapshot", () => {
       view: "result",
     });
     expect(snapshot).toMatchObject({
-      status: "failed",
+      status,
       result: {
         availability: "unavailable",
         message: "Grok stopped the Turn: error: model grok-4.6 is not usable",
@@ -228,5 +230,30 @@ describe("delegation snapshot", () => {
         },
       },
     });
+    expect(snapshot.result).not.toHaveProperty("text");
+    const turns = [
+      {
+        id: "turn-1",
+        status,
+        items: [{ id: "partial", type: "agentMessage", text: "Partial answer." }],
+      },
+    ];
+    const messages = projectDelegationThreadSnapshot({ ...input, turns, view: "messages" });
+    expect(messages.result).toEqual({ availability: "unavailable" });
+    expect(messages.turns?.[0]).toMatchObject({
+      status,
+      messages: [{ id: "partial", role: "agent", text: "Partial answer." }],
+    });
+    const running = projectDelegationThreadSnapshot({
+      ...input,
+      turns: [...turns, { id: "turn-2", status: "inProgress", items: [] }],
+      running: true,
+      view: "result",
+    });
+    expect(running).toMatchObject({
+      result: { availability: "pending" },
+      lastCompleted: { turnId: "turn-1", status, result: { availability: "unavailable" } },
+    });
+    expect(running.lastCompleted?.result).not.toHaveProperty("text");
   });
 });

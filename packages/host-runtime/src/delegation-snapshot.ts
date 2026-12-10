@@ -167,7 +167,8 @@ function resultForTurn(
   const error = turnErrorPayload(turn);
   if (running)
     return { availability: "pending", ...(error ? { error, message: error.message } : {}) };
-  if (final) return { availability: "available", text: final.text };
+  if (final && turnStatus(turn?.status) === "completed")
+    return { availability: "available", text: final.text };
   return {
     availability: "unavailable",
     ...(error ? { message: error.message, error } : {}),
