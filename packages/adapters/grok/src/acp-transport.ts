@@ -324,35 +324,173 @@ function withTimeout<T>(promise: Promise<T>, milliseconds: number, operation: st
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
-function waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
-  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-  return Promise.race([
-    new Promise<boolean>((resolve) => child.once("exit", () => resolve(true))),
-    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-  ]);
+export interface GrokShutdownChild {
+  readonly pid: number | undefined;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  readonly stdout: { readonly destroyed: boolean };
+  readonly stderr: { readonly destroyed: boolean };
+  once(event: "exit" | "close", listener: () => void): unknown;
+  removeListener(event: "exit" | "close", listener: () => void): unknown;
+  kill?(signal: NodeJS.Signals): boolean;
 }
 
-function signalProcessTree(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-  if (!child.pid) return;
+export interface GrokProcessSignalOutcome {
+  readonly pid: number | undefined;
+  readonly signal: NodeJS.Signals;
+  readonly delivered: boolean;
+  readonly status: number | null;
+  readonly resultSignal: NodeJS.Signals | null;
+  readonly errorCode: string | null;
+}
+
+function errorCodeOf(error: unknown): string | null {
+  if (!isRecord(error)) return null;
+  const code = error.code;
+  return typeof code === "string" || typeof code === "number" ? String(code) : null;
+}
+
+function stdioClosed(child: GrokShutdownChild): boolean {
+  return child.stdout.destroyed && child.stderr.destroyed;
+}
+
+/**
+ * Bounded confirmation that the child is terminal and its stdio is closed. A Windows wrapper
+ * process can exit before descendants release inherited pipes, so `exit` alone is not enough.
+ */
+export function waitForExit(child: GrokShutdownChild, timeoutMs: number): Promise<boolean> {
+  if ((child.exitCode !== null || child.signalCode !== null) && stdioClosed(child)) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let timeout: NodeJS.Timeout | undefined;
+    const finish = (confirmed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      child.removeListener("exit", onExit);
+      child.removeListener("close", onClose);
+      resolve(confirmed);
+    };
+    const onExit = (): void => {
+      if (stdioClosed(child)) finish(true);
+    };
+    const onClose = (): void => finish(true);
+    timeout = setTimeout(() => finish(false), timeoutMs);
+    child.once("exit", onExit);
+    child.once("close", onClose);
+  });
+}
+
+/** Keeps a failed `taskkill` inspectable without reading its stderr. */
+export function signalProcessTree(
+  child: GrokShutdownChild,
+  signal: NodeJS.Signals,
+): GrokProcessSignalOutcome {
+  const pid = child.pid;
+  if (pid === undefined) {
+    return { pid, signal, delivered: false, status: null, resultSignal: null, errorCode: "ESRCH" };
+  }
   if (process.platform === "win32") {
-    spawnSync("taskkill.exe", ["/pid", String(child.pid), "/t", "/f"], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    return;
+    try {
+      const result = spawnSync("taskkill.exe", ["/pid", String(pid), "/t", "/f"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      return {
+        pid,
+        signal,
+        delivered: result.status === 0 && result.error === undefined,
+        status: result.status,
+        resultSignal: result.signal,
+        errorCode: errorCodeOf(result.error),
+      };
+    } catch (error) {
+      return {
+        pid,
+        signal,
+        delivered: false,
+        status: null,
+        resultSignal: null,
+        errorCode: errorCodeOf(error) ?? "spawnError",
+      };
+    }
   }
   try {
-    process.kill(-child.pid, signal);
+    return {
+      pid,
+      signal,
+      delivered: process.kill(-pid, signal),
+      status: null,
+      resultSignal: null,
+      errorCode: null,
+    };
   } catch (error) {
-    if (!isRecord(error) || error.code === "ESRCH") return;
+    const errorCode = errorCodeOf(error);
+    if (errorCode === "ESRCH") {
+      return { pid, signal, delivered: false, status: null, resultSignal: null, errorCode };
+    }
     // macOS can reject a negative-PID signal with EPERM after the detached
     // group leader has exited; fall back to the child handle.
     try {
-      child.kill(signal);
+      return {
+        pid,
+        signal,
+        delivered: child.kill?.(signal) ?? false,
+        status: null,
+        resultSignal: null,
+        errorCode,
+      };
     } catch (fallback) {
-      if (!isRecord(fallback) || fallback.code !== "ESRCH") throw fallback;
+      return {
+        pid,
+        signal,
+        delivered: false,
+        status: null,
+        resultSignal: null,
+        errorCode: errorCodeOf(fallback) ?? errorCode,
+      };
     }
   }
+}
+
+function shutdownError(
+  child: GrokShutdownChild,
+  signal: GrokProcessSignalOutcome,
+): GrokTransportError {
+  const detail = [
+    `pid=${child.pid ?? "unknown"}`,
+    `exitCode=${child.exitCode ?? "null"}`,
+    `signalCode=${child.signalCode ?? "null"}`,
+    `lastSignal=${signal.signal}`,
+    `delivered=${signal.delivered}`,
+    `taskkillStatus=${signal.status ?? "null"}`,
+    `taskkillSignal=${signal.resultSignal ?? "null"}`,
+    `errorCode=${signal.errorCode ?? "null"}`,
+  ].join(", ");
+  return new GrokTransportError(
+    "unavailable",
+    `Grok CLI process did not confirm shutdown (${detail})`,
+    { diagnostic: detail },
+  );
+}
+
+/** Escalates a live child and only resolves once its exit and stdio close are confirmed. */
+export async function closeGrokProcess(
+  child: GrokShutdownChild,
+  timeoutMs: number,
+  signalTree: (
+    child: GrokShutdownChild,
+    signal: NodeJS.Signals,
+  ) => GrokProcessSignalOutcome = signalProcessTree,
+): Promise<void> {
+  if (await waitForExit(child, timeoutMs)) return;
+  let outcome = signalTree(child, "SIGTERM");
+  if (await waitForExit(child, timeoutMs)) return;
+  outcome = signalTree(child, "SIGKILL");
+  if (await waitForExit(child, timeoutMs)) return;
+  throw shutdownError(child, outcome);
 }
 
 function grokNotificationMetadata(
@@ -1381,13 +1519,7 @@ export class GrokAcpTransport {
       ).catch(() => undefined);
     }
     if (child?.stdin.writable) child.stdin.end();
-    if (child && !(await waitForExit(child, this.#options.closeTimeoutMs))) {
-      signalProcessTree(child, "SIGTERM");
-      if (!(await waitForExit(child, this.#options.closeTimeoutMs))) {
-        signalProcessTree(child, "SIGKILL");
-        await waitForExit(child, this.#options.closeTimeoutMs);
-      }
-    }
+    if (child) await closeGrokProcess(child, this.#options.closeTimeoutMs);
     this.#closed = true;
     this.#closing = false;
     this.#activePrompt = null;

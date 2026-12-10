@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { WebSocketServer, type WebSocket } from "ws";
 
 import { CdpClient, listCdpTargets } from "../src/cdp-client.js";
+import { connectControllerVoiceHost } from "../src/controller-voice-host.js";
 import {
   createRendererCdpControlSession,
   type RendererCdpControlSession,
@@ -58,13 +59,19 @@ function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs: number, label: string): Promise<void> {
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs: number,
+  label: string,
+  diagnostics?: () => unknown,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return;
     await sleep(20);
   }
-  throw new Error(`${label} did not happen within ${timeoutMs}ms`);
+  const detail = diagnostics ? `; state=${JSON.stringify(diagnostics())}` : "";
+  throw new Error(`${label} did not happen within ${timeoutMs}ms${detail}`);
 }
 
 async function withVoiceEnvironment<T>(run: () => Promise<T>): Promise<T> {
@@ -381,8 +388,12 @@ async function startFakeVoiceHost() {
     params: Record<string, unknown>;
     authorization: string | undefined;
   }> = [];
-  const streams = new Set<ServerResponse>();
+  const streams = new Map<
+    ServerResponse,
+    { connection: number; requestAborted: boolean; requestClosed: boolean }
+  >();
   let eventConnections = 0;
+  let eventClosures = 0;
 
   const server = createServer((request, response) => {
     if (
@@ -401,8 +412,22 @@ async function startFakeVoiceHost() {
       response.write(
         `${JSON.stringify({ type: "hello", version: 1, cursor: { epoch, sequence: 0 }, reset: true })}\n`,
       );
-      streams.add(response);
-      response.on("close", () => streams.delete(response));
+      const state = {
+        connection: eventConnections,
+        requestAborted: request.aborted,
+        requestClosed: false,
+      };
+      streams.set(response, state);
+      request.on("aborted", () => {
+        state.requestAborted = true;
+      });
+      request.on("close", () => {
+        state.requestClosed = true;
+      });
+      response.on("close", () => {
+        eventClosures += 1;
+        streams.delete(response);
+      });
       return;
     }
     if (request.method === "POST" && url.pathname === "/v1/rpc") {
@@ -435,6 +460,18 @@ async function startFakeVoiceHost() {
     get openEventStreams(): number {
       return streams.size;
     },
+    streamState() {
+      return {
+        eventConnections,
+        eventClosures,
+        streams: [...streams].map(([stream, state]) => ({
+          ...state,
+          responseDestroyed: stream.destroyed,
+          responseEnded: stream.writableEnded,
+          socketDestroyed: stream.socket?.destroyed ?? null,
+        })),
+      };
+    },
     /** Publishing the descriptor is the Host becoming available to the Controller. */
     async publish(): Promise<void> {
       const descriptor = path.join(clientHosts, `host-${address.port}.json`);
@@ -456,7 +493,7 @@ async function startFakeVoiceHost() {
       await rename(staging, descriptor);
     },
     async close(): Promise<void> {
-      for (const stream of streams) stream.end();
+      for (const stream of streams.keys()) stream.end();
       streams.clear();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -470,6 +507,26 @@ describe("production Desktop Controller Voice Host integration", () => {
   afterEach(async () => {
     while (cleanups.length > 0) await cleanups.pop()?.();
   });
+
+  it("releases an owned Host event stream on repeated close without reconnecting", async () => {
+    const host = await startFakeVoiceHost();
+    cleanups.push(() => host.close());
+    await host.publish();
+    const owner = await connectControllerVoiceHost(host.dataDirectory);
+    if (!owner) throw new Error("Fake Host connection unavailable");
+    cleanups.push(async () => owner.close());
+    expect(host.eventConnections).toBe(1);
+    expect(host.openEventStreams).toBe(1);
+
+    owner.close();
+    owner.close();
+    await waitFor(() => host.openEventStreams === 0, 5_000, "direct Host release", host.streamState);
+    const released = host.streamState();
+    expect(released.eventClosures).toBe(1);
+    await sleep(1_200);
+    expect(host.eventConnections).toBe(1);
+    expect(host.openEventStreams).toBe(0);
+  }, 15_000);
 
   it("binds an eligible page to a Host that appears after startup and routes voice RPC exactly once", async () => {
     await withVoiceEnvironment(async () => {
@@ -591,7 +648,10 @@ describe("production Desktop Controller Voice Host integration", () => {
         abort.abort();
         await run;
         if (runError) throw runError;
-        await waitFor(() => host.openEventStreams === 0, 5_000, "Host channel release");
+        await waitFor(() => host.openEventStreams === 0, 5_000, "Host channel release", () => ({
+          ...host.streamState(),
+          openCdpSockets: cdp.openSockets,
+        }));
       } finally {
         if (!stopping) abort.abort();
         await run.catch(() => undefined);
@@ -674,7 +734,10 @@ describe("production Desktop Controller Voice Host integration", () => {
         const settledAfterMs = Date.now() - abortedAt;
         if (runError) throw runError;
         expect(settledAfterMs).toBeLessThan(2_000);
-        await waitFor(() => host.openEventStreams === 0, 5_000, "Host stream release");
+        await waitFor(() => host.openEventStreams === 0, 5_000, "Host stream release", () => ({
+          ...host.streamState(),
+          openCdpSockets: cdp.openSockets,
+        }));
         await waitFor(() => cdp.openSockets === 0, 5_000, "owned CDP connection release");
 
         // Settlement leaves no owned retry behind: a live Host channel reconnects after 1s.

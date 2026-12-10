@@ -35,6 +35,11 @@ async function makeTempDir(prefix: string): Promise<string> {
 const isWin32 = process.platform === "win32";
 const codexBinaryName = isWin32 ? "codex.exe" : "codex";
 
+// Windows resolves PATHEXT case-insensitively; discovery keeps the declared extension casing.
+function expectExecutablePath(actual: string | null, expected: string): void {
+  expect(isWin32 ? actual?.toLowerCase() : actual).toBe(isWin32 ? expected.toLowerCase() : expected);
+}
+
 function isolatedDiscoveryEnv(root: string, pathDir: string): NodeJS.ProcessEnv {
   return {
     PATH: pathDir,
@@ -272,13 +277,13 @@ describe("official Codex discovery and channel classification", () => {
     );
 
     expect(discovered).toMatchObject({
-      executablePath: linkedBin,
       version: "0.165.0",
       source: "cli",
       installChannel: "homebrew",
       canUpdateNpm: false,
       rejectedCandidate: null,
     });
+    expectExecutablePath(discovered.executablePath, linkedBin);
   });
 
   it("records outdated (< 0.161.0) CLI candidates and leaves executablePath null", async () => {
@@ -296,12 +301,9 @@ describe("official Codex discovery and channel classification", () => {
       executablePath: null,
       version: "0.150.0",
       source: "cli",
-      rejectedCandidate: {
-        executablePath: oldBin,
-        version: "0.150.0",
-        reason: "outdated",
-      },
+      rejectedCandidate: { version: "0.150.0", reason: "outdated" },
     });
+    expectExecutablePath(discovered.rejectedCandidate?.executablePath ?? null, oldBin);
   });
 });
 
