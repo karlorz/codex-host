@@ -585,8 +585,8 @@ jobs:
           test "$EXPORT_SELECTED" != true
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = fc85b037b21c11720a5d7f379064b2fa5c088e03
-          test "$(git diff --name-only fc85b037b21c11720a5d7f379064b2fa5c088e03 HEAD)" = "$(printf '%s\n' .github/workflows/ci.yml apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.module.css apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.tsx apps/web-ui/packages/client/ui-codexhost/src/client/dot-entry.ts apps/web-ui/packages/client/ui-codexhost/src/client/locales.ts apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts docs/product/standalone-web.md packages/host-runtime/src/delegation-skill.ts packages/host-runtime/test/delegation-skill.test.ts packages/host-runtime/test/fixtures/codexhost-delegation-v17.md packages/web-server/test/distribution/dot-navigation-acceptance.ts)"
+          test "$(git rev-parse HEAD^)" = 62e3ac389ce66e7384964be2c26d2b17454b2a20
+          test "$(git diff --name-only 62e3ac389ce66e7384964be2c26d2b17454b2a20 HEAD)" = "$(printf '%s\n' .github/workflows/ci.yml packages/web-server/test/distribution/dot-navigation-acceptance.ts)"
           git diff --exit-code
           git diff --cached --exit-code
           echo "57e5ef7962338687572329085187d5cfc3914530647d4b611c6123ca925832af  packages/host-runtime/test/fixtures/codexhost-delegation-v17.md" | sha256sum --check
@@ -646,7 +646,7 @@ jobs:
             ip link set lo up
             exec runuser -u "$8" -- env -i \
               PATH="$1" HOME="$2" PLAYWRIGHT_BROWSERS_PATH="$3" \
-              GITHUB_SHA="$4" GITHUB_RUN_ID="$5" GITHUB_RUN_ATTEMPT="$6" SOURCE_TREE="$9" \
+              GITHUB_SHA="$4" GITHUB_RUN_ID="$5" GITHUB_RUN_ATTEMPT="$6" SOURCE_TREE="$9" REVISED_PRODUCT="62e3ac389ce66e7384964be2c26d2b17454b2a20" \
               node --import tsx packages/web-server/test/distribution/dot-navigation-acceptance.ts \
               packages/web-server/dist/codexhost-web "$7"
           ' -- "$PATH" "$HOME" "$PLAYWRIGHT_BROWSERS_PATH" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$EVIDENCE" "$(id -un)" "$(git rev-parse HEAD^{tree})"

@@ -56,7 +56,21 @@ let startupError = false;
 child.stdout.on("data", (chunk: Buffer) => { startup = (startup + chunk.toString()).slice(-65536); });
 child.stderr.on("data", () => { /* Raw startup output can contain authentication links. */ });
 child.on("error", () => { startupError = true; });
-const checks: Array<{ view: string; result: string }> = [];
+type Check = { id: string; view: string; status: "not_run" | "passed" | "failed"; detail?: string };
+const checks: Check[] = [];
+const viewResults: Array<{ view: string; result: string }> = [];
+const desktopChecks = ["desktop_one_entry", "settings_no_second_entry", "reject_query", "reject_fragment", "invalid_stored_hidden", "invalid_stored_not_deleted"];
+for (const theme of ["light", "dark"]) for (const locale of ["en", "zh"]) {
+  for (const id of desktopChecks) checks.push({ id, view: `desktop-${theme}-${locale}`, status: "not_run" });
+  checks.push({ id: "mobile_guidance_only", view: `mobile-${theme}-${locale}`, status: "not_run" });
+}
+for (const id of ["containment_netns", "containment_popup", "containment_child", "host_cleanup"]) checks.push({ id, view: "global", status: "not_run" });
+function check(id: string, view: string, assertion: () => void): void {
+  const entry = checks.find((value) => value.id === id && value.view === view);
+  assert.ok(entry, `Unknown acceptance check ${id}/${view}`);
+  try { assertion(); entry.status = "passed"; }
+  catch (error) { entry.status = "failed"; throw error; }
+}
 const captures: Array<Record<string, unknown>> = [];
 const browserErrors: string[] = [];
 const blocked: string[] = [];
@@ -72,12 +86,14 @@ const report: Record<string, unknown> = {
   repository: "karlorz/codex-host", ref: "refs/heads/feat/dot-entry-handoff-item87-ci",
   originalProduct: "91a57e466368b9d6f0938ff6092fde336cfe5790",
   revisionBase: "fc85b037b21c11720a5d7f379064b2fa5c088e03",
+  revisedProduct: process.env.REVISED_PRODUCT,
+  trialBase: "62e3ac389ce66e7384964be2c26d2b17454b2a20",
   acceptance: "revised desktop-only launch, mobile guidance and strict URL/storage rules",
   managedSkill: "Separate focused unit test log; screenshots provide no skill or migration acceptance",
   committedSourceTree: process.env.SOURCE_TREE, executedSource: "Committed source plus captured remote Prettier-only normalization; report.files hashes executed bytes", runAttempt: process.env.GITHUB_RUN_ATTEMPT,
   coverage: "Chromium desktop and mobile emulation; native Safari and macOS unverified",
   omitted: ["live Dot", "performance", "loading/reconnecting states and unexpected-failure screenshots", "visual clipping/overlap acceptance requires human image review"],
-  checks, captures, browserErrors, blocked, httpErrors, containment,
+  checks, viewResults, captures, browserErrors, blocked, httpErrors, containment,
 };
 const scrub = (value: string) => value.replaceAll(token, "[REDACTED]").replace(/https?:\/\/[^\s)]+\?[^\s)]*/gu, "[URL query redacted]");
 const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
@@ -162,12 +178,15 @@ async function openSynthetic(page: Page, target: Locator): Promise<void> {
   } finally { await external.close(); }
 }
 
+const externalNavigationFailure = /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED|INTERNET_DISCONNECTED)/u;
+
 async function verifyContainment(browser: import("playwright").Browser, origin: string): Promise<void> {
   await exec(join(distribution, "native/codexhost"), [
     "host", "ensure", "--node", process.execPath,
     "--host-runtime", join(distribution, "app/host-runtime.mjs"), "--data", join(root, "host"),
   ], { cwd: root, env: cleanEnvironment, timeout: 60000, maxBuffer: 65536 });
   const destination = "http://192.0.2.1:81/item87-synthetic-probe";
+  containment.push({ probe: "driver_namespace", interfaces: Object.keys(interfaces), namespace: networkNamespace });
   const nodeProbe = await new Promise<string>((resolve, reject) => {
     const socket = connect({ host: "192.0.2.1", port: 81 });
     socket.setTimeout(3000);
@@ -175,6 +194,7 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     socket.once("timeout", () => { socket.destroy(); reject(new Error("Inconclusive containment timeout")); });
     socket.once("error", (error: NodeJS.ErrnoException) => { socket.destroy(); resolve(error.code ?? "UNKNOWN"); });
   });
+  containment.push({ probe: "driver_socket", destination, result: nodeProbe });
   assert.ok(["ENETUNREACH", "EHOSTUNREACH", "EACCES", "EPERM"].includes(nodeProbe), nodeProbe);
   const childProbe = await exec(process.execPath, ["-e", `
     const fs = require('node:fs'), net = require('node:net');
@@ -185,19 +205,24 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     socket.on('error',e=>{console.log(JSON.stringify({code:e.code,namespace:fs.readlinkSync('/proc/self/ns/net')}))});
   `], { cwd: root, env: cleanEnvironment, timeout: 5000, maxBuffer: 4096 });
   const childResult = JSON.parse(childProbe.stdout) as { code: string; namespace: string };
-  assert.equal(childResult.namespace, networkNamespace);
-  assert.ok(["ENETUNREACH", "EHOSTUNREACH", "EACCES", "EPERM"].includes(childResult.code));
+  containment.push({ probe: "child_socket", destination, ...childResult });
+  check("containment_child", "global", () => {
+    assert.equal(childResult.namespace, networkNamespace);
+    assert.ok(["ENETUNREACH", "EHOSTUNREACH", "EACCES", "EPERM"].includes(childResult.code));
+  });
   const context = await browser.newContext({ serviceWorkers: "block" });
   try {
     const page = await context.newPage();
     let requestFailure = "";
     page.on("requestfailed", (request) => { requestFailure = request.failure()?.errorText ?? ""; });
     await page.goto(destination, { timeout: 5000, waitUntil: "domcontentloaded" }).then(() => assert.fail("External browser navigation succeeded"), (error: Error) => {
-      assert.match(error.message, /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED)/u);
+      containment.push({ probe: "browser_navigation", destination, error: scrub(error.message), requestFailure });
+      assert.match(error.message, externalNavigationFailure);
     });
-    assert.match(requestFailure, /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED)/u);
+    assert.match(requestFailure, externalNavigationFailure);
     await context.addCookies([{ name: "codexhost_token", value: token, url: origin, httpOnly: true }]);
     const response = await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30000 });
+    containment.push({ probe: "loopback_http", status: response?.status() });
     assert.equal(response?.status(), 200);
     const opened = context.waitForEvent("page", { timeout: 5000 });
     await page.evaluate(() => window.open("about:blank", "_blank", "noopener,noreferrer"));
@@ -205,7 +230,8 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     let popupError = "";
     await popup.goto(destination, { timeout: 5000, waitUntil: "domcontentloaded" }).then(() => assert.fail("External popup navigation succeeded"), (error: Error) => {
       popupError = scrub(error.message);
-      assert.match(error.message, /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED)/u);
+      containment.push({ probe: "popup_navigation", destination, error: popupError });
+      check("containment_popup", "global", () => assert.match(error.message, externalNavigationFailure));
     });
     const websocketProbe = await page.evaluate(async () => {
       return new Promise<string>((resolve) => {
@@ -215,10 +241,13 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
         socket.onerror = () => { clearTimeout(timer); socket.close(); resolve("error"); };
       });
     });
+    containment.push({ probe: "browser_websocket", destination: "ws://192.0.2.1:81/item87-synthetic-probe", result: websocketProbe });
     assert.equal(websocketProbe, "error", "External WebSocket probe must fail");
     containment.push({ destination, nodeProbe, childResult, websocketProbe, browser: requestFailure, popup: popupError, routing: "No Playwright request routes in probe context" });
     assert.ok(child.pid);
-    assert.equal(await readlink(`/proc/${child.pid}/ns/net`), networkNamespace);
+    const webNamespace = await readlink(`/proc/${child.pid}/ns/net`);
+    containment.push({ probe: "web_namespace", pid: child.pid, namespace: webNamespace });
+    assert.equal(webNamespace, networkNamespace);
     const pids: number[] = [];
     async function children(pid: number): Promise<void> {
       const text = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
@@ -229,19 +258,30 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
     await children(process.pid);
     assert.ok(pids.length > 0);
     const namespaces = await Promise.all(pids.map(async (pid) => ({ pid, namespace: await readlink(`/proc/${pid}/ns/net`) })));
+    containment.push({ probe: "driver_descendant_namespaces", processes: namespaces });
     assert.ok(namespaces.every((entry) => entry.namespace === networkNamespace));
     assert.ok(await readFile(`/proc/${child.pid}/cmdline`, "utf8"));
     const ready = JSON.parse(await readFile(join(root, "host/shared-host-ready.json"), "utf8")) as { pid: number; runtime: string };
     assert.ok(Number.isInteger(ready.pid) && ready.pid > 0);
     assert.equal(resolve(ready.runtime), join(distribution, "app/host-runtime.mjs"));
-    assert.equal(await readlink(`/proc/${ready.pid}/ns/net`), networkNamespace);
+    const hostNamespace = await readlink(`/proc/${ready.pid}/ns/net`);
+    containment.push({ probe: "native_host_namespace", pid: ready.pid, namespace: hostNamespace });
+    assert.equal(hostNamespace, networkNamespace);
     if (!pids.includes(ready.pid)) { pids.push(ready.pid); await children(ready.pid); }
     const hostNamespaces = await Promise.all(pids.map(async (pid) => ({ pid, namespace: await readlink(`/proc/${pid}/ns/net`) })));
+    containment.push({ probe: "host_descendant_namespaces", processes: hostNamespaces });
     assert.ok(hostNamespaces.every((entry) => entry.namespace === networkNamespace));
     const routes = await readFile("/proc/net/route", "utf8");
-    assert.ok(routes.trim().split("\n").slice(1).every((line) => line.trim().split(/\s+/u)[1] !== "00000000"), "Default IPv4 route found");
+    const noDefaultRoute = routes.trim().split("\n").slice(1).every((line) => line.trim().split(/\s+/u)[1] !== "00000000");
+    containment.push({ probe: "ipv4_default_route", absent: noDefaultRoute });
+    assert.ok(noDefaultRoute, "Default IPv4 route found");
     containment.push({ nativeHost: { pid: ready.pid, namespace: networkNamespace }, defaultIpv4Route: false });
     containment.push({ processNamespaces: hostNamespaces, popup: "target kept open during owned Chromium process-tree inspection", scope: "owned descendants observed at probe time; exited processes fail closed" });
+    check("containment_netns", "global", () => {
+      assert.deepEqual(Object.keys(interfaces), ["lo"]);
+      assert.ok(hostNamespaces.every((entry) => entry.namespace === networkNamespace));
+      assert.ok(noDefaultRoute);
+    });
     await popup.close();
   } finally { await context.close(); }
 }
@@ -270,6 +310,9 @@ async function network(context: BrowserContext, origin: string): Promise<void> {
 }
 
 try {
+  const revisedProduct = process.env.REVISED_PRODUCT ?? "";
+  assert.ok(!["91a57e46", "91a57e466368b9d6f0938ff6092fde336cfe5790", "7b8a96ec", "7b8a96ec7af7c4160b3286a4436c1af2f2cda9d6"].includes(revisedProduct), "original_product_not_revision");
+  assert.equal(revisedProduct, "62e3ac389ce66e7384964be2c26d2b17454b2a20", "unexpected_revised_product");
   let address: string | undefined;
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
@@ -326,36 +369,52 @@ try {
         await page.setViewportSize({ width: 320, height: 852 });
         await row.locator("[data-dot-mobile-guidance]").waitFor({ state: "visible" });
         await capture(page, `${view}-reflow320`, "[data-dot-settings]");
-        checks.push({ view, result: "Guidance only; no launch/configuration controls even with saved URL; 320px reflow" });
+        const mobileGuidance = await row.locator("[data-dot-mobile-guidance]").isVisible();
+        const mobileControls = await row.locator("input,button,a").count();
+        const mobileLaunches = await action.count();
+        check("mobile_guidance_only", view, () => {
+          assert.equal(mobileGuidance, true);
+          assert.equal(mobileControls, 0);
+          assert.equal(mobileLaunches, 0);
+          assert.equal(context.pages().length, 1);
+        });
+        viewResults.push({ view, result: "Guidance only; no launch/configuration controls even with saved URL; 320px reflow" });
         continue;
       }
       const input = row.locator("input");
       await input.fill(synthetic);
       await input.press("Enter");
       await page.waitForFunction(({ key, value }) => localStorage.getItem(key) === value, { key: storageKey, value: synthetic });
+      const rejected: string[] = [];
       for (const invalid of ["https://invalid.example/dots/fixture", `${synthetic}?q=fixture`, `${synthetic}#fixture`, `${synthetic}?`, `${synthetic}#`]) {
         await input.fill(invalid);
         await activate(page, row.locator('button[type="submit"]'));
         await row.getByRole("alert").waitFor();
         assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), synthetic);
+        assert.equal(context.pages().length, 1);
+        rejected.push(invalid);
       }
+      check("reject_query", view, () => assert.equal(rejected.filter((value) => value.includes("?")).length, 2));
+      check("reject_fragment", view, () => assert.equal(rejected.filter((value) => value.includes("#")).length, 2));
       await capture(page, `${view}-invalid`, "[data-dot-settings]");
       await activate(page, row.locator('button[type="button"]'));
       const stale = `${synthetic}?legacy=fixture`;
       await page.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: storageKey, value: stale });
       await page.reload({ waitUntil: "domcontentloaded" });
       await settings(page);
-      assert.equal(await input.inputValue(), "");
-      assert.equal(await action.count(), 0);
-      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), stale);
+      const legacyInput = await input.inputValue(), legacyActions = await action.count();
+      check("invalid_stored_hidden", view, () => { assert.equal(legacyInput, ""); assert.equal(legacyActions, 0); });
+      const legacyStored = await page.evaluate((key) => localStorage.getItem(key), storageKey);
+      check("invalid_stored_not_deleted", view, () => assert.equal(legacyStored, stale));
       await capture(page, `${view}-legacy-hidden`, "[data-dot-settings]");
       await input.fill(synthetic);
       await input.press("Enter");
       await page.waitForFunction(({ key, value }) => localStorage.getItem(key) === value, { key: storageKey, value: synthetic });
       await action.waitFor({ state: "attached" });
       assert.equal(await action.count(), 1);
-      assert.equal(await row.locator("[data-dot-open-link],a,button[data-dot-launch]").count(), 0);
-      assert.equal(await row.locator("button").count(), 2);
+      const settingsLaunches = await row.locator("[data-dot-open-link],a,button[data-dot-launch]").count();
+      const settingsButtons = await row.locator("button").count();
+      check("settings_no_second_entry", view, () => { assert.equal(settingsLaunches, 0); assert.equal(settingsButtons, 2); });
       await page.reload({ waitUntil: "domcontentloaded" });
       await settings(page);
       assert.equal(await input.inputValue(), synthetic);
@@ -375,6 +434,8 @@ try {
       await sidebar(page);
       await action.waitFor({ state: "visible" });
       assert.equal(await action.count(), 1);
+      const desktopEntries = await action.count();
+      check("desktop_one_entry", view, () => assert.equal(desktopEntries, 1));
       await capture(page, `${view}-sidebar`, '[data-sidebar-entry="codexhost-dot"]');
       await openSynthetic(page, action);
       await settings(page);
@@ -405,12 +466,14 @@ try {
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
       assert.equal(await action.count(), 0);
       await capture(page, `${view}-storage-denied`, "[data-dot-settings]");
-      checks.push({ view, result: "Single desktop launch; no Settings launch; strict URL validation; legacy preservation/hiding; persistence, keyboard, cross-tab clear, clear and denied storage" });
+      viewResults.push({ view, result: "Single desktop launch; no Settings launch; strict URL validation; legacy preservation/hiding; persistence, keyboard, cross-tab clear, clear and denied storage" });
     } finally { await context.close(); }
   }
   assert.ok(blocked.includes("synthetic Dot navigation intercepted"));
   assert.deepEqual(browserErrors, []);
   assert.deepEqual(httpErrors, []);
+  assert.ok(captures.length > 0, "acceptance_screenshots_missing");
+  assert.ok(checks.filter((entry) => entry.id !== "host_cleanup").every((entry) => entry.status === "passed"), "required_acceptance_checks_incomplete");
   assert.equal(failure, false);
 } catch (error) {
   failure = true;
@@ -431,10 +494,15 @@ try {
       "--data", join(root, "host"),
     ], { cwd: root, env: cleanEnvironment, timeout: 60000, maxBuffer: 65536 });
     report.hostCleanup = "Scoped native Host stop confirmed";
-  } catch { failure = true; report.hostCleanup = "Scoped native Host stop failed"; }
+    check("host_cleanup", "global", () => assert.equal(report.hostCleanup, "Scoped native Host stop confirmed"));
+  } catch { failure = true; report.hostCleanup = "Scoped native Host stop failed";
+    const cleanup = checks.find((entry) => entry.id === "host_cleanup"); if (cleanup) cleanup.status = "failed";
+  }
   let evidenceBytes = 0;
   for (const name of await readdir(output)) evidenceBytes += (await readFile(join(output, name))).length;
   if (evidenceBytes > 95 * 1024 ** 2) { failure = true; report.evidenceLimit = "Evidence exceeds 95 MiB pre-report budget"; }
+  if (!checks.every((entry) => entry.status === "passed")) failure = true;
+  report.checkStatusMeaning = "passed: named assertions completed; failed: named assertion failed; not_run: full named assertions not completed because an earlier operation failed";
   report.status = failure ? "failed" : "passed";
   await writeFile(join(output, "report.json"), JSON.stringify(report, null, 2) + "\n");
   const figures = captures.flatMap((capture) => (capture.images as string[]).map((image) => `<figure><img src="${escape(image)}"><figcaption>${escape(image)}</figcaption></figure>`)).join("\n");
