@@ -205,9 +205,7 @@ describe("delegation snapshot", () => {
         {
           id: "turn-1",
           status,
-          items: [
-            { id: "partial", type: "agentMessage", phase: "final", text: "Partial answer." },
-          ],
+          items: [{ id: "partial", type: "agentMessage", phase: "final", text: "Partial answer." }],
           error: {
             message: "Grok stopped the Turn: error: model grok-4.6 is not usable",
             code: "nativeFailure",
