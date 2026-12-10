@@ -3,6 +3,10 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      capture_item75_format:
+        description: Capture the canonical item75 Host test formatting patch only
+        type: boolean
+        default: false
       platform:
         description: Platform to check
         type: choice
@@ -68,6 +72,15 @@ jobs:
           if [ "${{ steps.draft.outputs.is_draft }}" = "true" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
+            echo "ts=false" >> "$GITHUB_OUTPUT"
+            echo "web=false" >> "$GITHUB_OUTPUT"
+            echo "rust=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.capture_item75_format }}" = "true" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
             echo "ts=false" >> "$GITHUB_OUTPUT"
             echo "web=false" >> "$GITHUB_OUTPUT"
             echo "rust=false" >> "$GITHUB_OUTPUT"
@@ -428,3 +441,93 @@ jobs:
         run: |
           npm run build:typescript
           node scripts/release/smoke-npm-package.mjs --target linux-arm64 --version 0.1.6-ci.0
+
+  capture-item75-format:
+    name: Capture item75 formatter patch
+    if: github.event_name == 'workflow_dispatch' && inputs.capture_item75_format
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify frozen repair source
+        run: |
+          test "$GITHUB_REPOSITORY" = karlorz/codex-host
+          test "$GITHUB_REF" = refs/heads/fix/item75-format-capture
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor f204e6fa2583bfe5a7256ef5d21770c35dd5a4ae HEAD
+          test "$(git diff --name-only f204e6fa2583bfe5a7256ef5d21770c35dd5a4ae HEAD)" = .github/workflows/ci.yml
+          git diff --exit-code
+          git diff --cached --exit-code
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Setup npm
+        run: npm install --global --prefer-offline npm@11.8.0
+
+      - name: Install locked dependencies
+        run: npm ci --prefer-offline
+
+      - name: Capture canonical single-file correction
+        env:
+          OUTPUT: ${{ runner.temp }}/item75-format
+        run: |
+          mkdir -p "$OUTPUT"
+          python3 - <<'PYTHON'
+          import hashlib, json, os, pathlib, subprocess
+          target = "packages/desktop-control/test/production-controller-voice-host-integration.test.ts"
+          baseline = "f204e6fa2583bfe5a7256ef5d21770c35dd5a4ae"
+          output = pathlib.Path(os.environ["OUTPUT"])
+          before = pathlib.Path(target).read_bytes()
+          if before != subprocess.check_output(["git", "show", f"{baseline}:{target}"]):
+              raise SystemExit("Target differs from frozen repair")
+          if subprocess.check_output(["git", "status", "--porcelain"]):
+              raise SystemExit("Dependency installation changed source")
+          prettier = ["node", "node_modules/prettier/bin/prettier.cjs"]
+          version = subprocess.check_output([*prettier, "--version"], text=True).strip()
+          if version != "3.9.6":
+              raise SystemExit("Unexpected formatter version")
+          subprocess.run([*prettier, "--write", target], check=True)
+          subprocess.run([*prettier, "--check", target], check=True)
+          changed = subprocess.check_output(["git", "diff", "--name-only"], text=True).splitlines()
+          if changed != [target]:
+              raise SystemExit("Expected exactly the fixed formatting target")
+          subprocess.run(["git", "diff", "--check"], check=True)
+          patch = subprocess.check_output(["git", "diff", "--binary", "--", target])
+          after = pathlib.Path(target).read_bytes()
+          (output / "formatter.patch").write_bytes(patch)
+          (output / "canonical.test.ts").write_bytes(after)
+          evidence = {
+              "sourceSha": os.environ["GITHUB_SHA"],
+              "sourceTree": subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip(),
+              "repairSha": baseline, "target": target, "formatterVersion": version,
+              "runId": os.environ["GITHUB_RUN_ID"], "runAttempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "beforeSha256": hashlib.sha256(before).hexdigest(),
+              "afterSha256": hashlib.sha256(after).hexdigest(),
+              "patchSha256": hashlib.sha256(patch).hexdigest(), "patchBytes": len(patch),
+              "acceptance": "single-file formatting only; semantic and runtime review pending",
+          }
+          (output / "manifest.json").write_text(json.dumps(evidence, indent=2) + "\n")
+          files = sorted(output.iterdir())
+          if sum(path.stat().st_size for path in files) > 1024**2 - 1024:
+              raise SystemExit("Formatter evidence exceeds 1 MiB budget")
+          sums = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in files)
+          (output / "SHA256SUMS").write_text(sums)
+          PYTHON
+
+      - name: Upload formatter evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: item75-formatter-${{ github.sha }}
+          path: ${{ runner.temp }}/item75-format/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
