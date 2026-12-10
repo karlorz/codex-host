@@ -16,16 +16,24 @@
  * scrollbar indirection away while it is elsewhere, so a list the user is not
  * pointing at carries no bar.
  */
-import { useEffect, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from "react";
 import clsx from "clsx";
 import {
-  FishLogo,
   IconNewChatOutlineMedium,
   IconNewChatOutlineRegular,
   IconPanelLeftOutlineRegular,
   isDarwinDesktop,
   ShortcutKeys,
   Tooltip,
+  usePhoneSidebar,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { InjectFace, PropsRenderSlots, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
 import type {
@@ -34,10 +42,22 @@ import type {
   SidebarRootInjected,
   SidebarSectionOwnerProps,
 } from "./contract/slots.ts";
+import { NavigationVisibilityContextMenu } from "./NavigationVisibility.tsx";
 import css from "./SidebarRoot.module.css";
 
 /** Wide-content unmount delay; matches the 150ms wide-content fade-out. */
 const COLLAPSE_SETTLE_MS = 150;
+
+/** Persisted expand/collapse preference for secondary navigation rows below New Session. */
+const PANEL_GROUP_STORAGE_KEY = "codexhost.sidebar.panelsExpanded";
+
+function readPanelsExpanded(): boolean {
+  try {
+    return window.localStorage.getItem(PANEL_GROUP_STORAGE_KEY) !== "false";
+  } catch {
+    return true;
+  }
+}
 
 /**
  * How long the column's scrollbars stay drawn after the pointer leaves it.
@@ -65,26 +85,52 @@ type PanelRowProps = Pick<SidebarPanelMetadata, "id" | "label"> &
   Pick<InjectFace<SidebarRootInjected>, "selectPanel"> &
   PropsRenderSlots<"sidebar.panellist">;
 
-/** Each panel row subscribes only to its own selection state. */
-function PanelRow({ id, label, wide, usePanelInfo, selectPanel, renderSlot }: PanelRowProps) {
-  const active = usePanelInfo((info) => info.activePanelId === id);
+function PanelNavigationRow({
+  entryId,
+  label,
+  wide,
+  active,
+  icon,
+  onClick,
+}: {
+  entryId: string;
+  label: string;
+  wide: boolean;
+  active?: boolean;
+  icon: ReactNode;
+  onClick: () => void;
+}) {
   return (
     <Tooltip label={label} delayMs={500} disabled={wide}>
       <button
         type="button"
         className={clsx(css.panelRow, active && css.panelActive)}
+        data-sidebar-entry={entryId}
         aria-label={label}
         aria-current={active ? "page" : undefined}
-        onClick={() => {
-          selectPanel(id);
-        }}
+        onClick={onClick}
       >
         <span className={css.panelGlyph} aria-hidden="true">
-          {renderSlot("sidebar.panellist", { size: wide ? 16 : 18, active }, { only: id })}
+          {icon}
         </span>
         {wide && <span className={clsx(css.panelTitle, css.wide)}>{label}</span>}
       </button>
     </Tooltip>
+  );
+}
+
+/** Each panel row subscribes only to its own selection state. */
+function PanelRow({ id, label, wide, usePanelInfo, selectPanel, renderSlot }: PanelRowProps) {
+  const active = usePanelInfo((info) => info.activePanelId === id);
+  return (
+    <PanelNavigationRow
+      entryId={id}
+      label={label}
+      wide={wide}
+      active={active}
+      icon={renderSlot("sidebar.panellist", { size: wide ? 16 : 18, active }, { only: id })}
+      onClick={() => selectPanel(id)}
+    />
   );
 }
 
@@ -99,19 +145,55 @@ export function SidebarRoot({
   startSession,
   toggleSidebar,
   selectPanel,
+  toggleHiddenEntry,
   usePanels,
+  usePrimaryActions,
+  useHiddenEntries,
   useShortcuts,
   usePanelInfo,
   t,
   renderSlot,
 }: SidebarRootComponentProps) {
   const panels = usePanels((snapshot) => snapshot);
+  const primaryActions = usePrimaryActions((snapshot) => snapshot);
+  const hiddenEntries = useHiddenEntries((snapshot) => snapshot);
+  const navigationEntries = [...panels, ...primaryActions];
+  const visiblePanels = panels.filter(({ id }) => !hiddenEntries.has(id));
+  const visiblePrimaryActions = primaryActions.filter(({ id }) => !hiddenEntries.has(id));
+  const hasVisibleNavEntries = visiblePanels.length > 0 || visiblePrimaryActions.length > 0;
+  const phoneSidebar = usePhoneSidebar();
+  const [contextMenuPoint, setContextMenuPoint] = useState<DOMRect | null>(null);
+  const closeContextMenu = useCallback((): void => {
+    setContextMenuPoint(null);
+  }, []);
+  const handleNavContextMenu = (event: ReactMouseEvent<HTMLElement>): void => {
+    if (phoneSidebar !== null || navigationEntries.length === 0) return;
+    event.preventDefault();
+    setContextMenuPoint(new DOMRect(event.clientX, event.clientY, 0, 0));
+  };
+  useEffect(() => {
+    if (phoneSidebar !== null && contextMenuPoint !== null) {
+      setContextMenuPoint(null);
+    }
+  }, [phoneSidebar, contextMenuPoint]);
   const shortcut = useShortcuts((rows) => rows.find((row) => row.id === "sidebar.left.toggle"));
   const newShortcut = useShortcuts((rows) => rows.find((row) => row.id === "session.new"));
   const toggleLabel = collapsed ? t("toggle.open") : t("toggle.collapse");
   // Wide content stays mounted while the collapse animates (fading via
   // .collapsed .wide), unmounts at settle, and remounts right away on expand.
   const [settled, setSettled] = useState(collapsed);
+  const [panelsExpanded, setPanelsExpanded] = useState<boolean>(() => readPanelsExpanded());
+  const togglePanelsExpanded = (): void => {
+    setPanelsExpanded((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(PANEL_GROUP_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage errors in restricted environments.
+      }
+      return next;
+    });
+  };
   useEffect(() => {
     if (!collapsed) {
       setSettled(false);
@@ -190,9 +272,7 @@ export function SidebarRoot({
   const buildVersion = localBuildVersion();
 
   const darwinDesktop = isDarwinDesktop();
-  // Rail resting state is the whale mark; hovering swaps in the panel icon
-  // (the expand affordance, figma sidebar-hover flow). Expanded it is a plain
-  // panel icon.
+  // Expanded keeps the panel toggle at 16px; collapsed rail uses 18px to match the rail icons.
   const toggle = (
     <Tooltip
       label={toggleLabel}
@@ -209,12 +289,6 @@ export function SidebarRoot({
           toggleSidebar();
         }}
       >
-        {!wide && !windowsTitlebar && (
-          <span className={css.railMark} aria-hidden="true">
-            {renderSlot("sidebar.brand.mark", { size: 24 }, { fallback: <FishLogo size={24} /> })}
-          </span>
-        )}
-        {/* Rail icons render at 18 (figma rail spec); expanded keeps the glyph-native sizes. */}
         <IconPanelLeftOutlineRegular
           className={css.panelIcon}
           size={wide || windowsTitlebar ? 16 : 18}
@@ -242,6 +316,7 @@ export function SidebarRoot({
       onPointerLeave={() => {
         armLinger();
       }}
+      data-cx-region="sidebar"
     >
       {/* macOS hiddenInset titlebar: the strip shares the row with the
           traffic lights and keeps the toggle at the sidebar's top-right. */}
@@ -259,13 +334,6 @@ export function SidebarRoot({
           (() => {
             const identity = (
               <span className={css.brandIdentity} aria-hidden="true">
-                <span className={css.brandMark}>
-                  {renderSlot(
-                    "sidebar.brand.mark",
-                    { size: 24 },
-                    { fallback: <FishLogo size={24} /> },
-                  )}
-                </span>
                 <span className={css.brandName}>
                   {renderSlot(
                     "sidebar.brand.name",
@@ -294,6 +362,7 @@ export function SidebarRoot({
                 aria-label={t("session.new.label")}
                 aria-keyshortcuts={newShortcut?.aria}
                 onClick={() => {
+                  phoneSidebar?.close();
                   startSession();
                 }}
               >
@@ -305,68 +374,130 @@ export function SidebarRoot({
       </div>
 
       {/* The label fades before the hover/focus shortcut, including on translucent backgrounds. */}
-      <Tooltip
-        label={t("session.new.label")}
-        shortcutKeys={newShortcut?.keys}
-        delayMs={500}
-        side={captionTooltipSide}
-        disabled={wide}
+      <div
+        className={clsx(
+          css.newSessionRow,
+          wide && (!panelsExpanded || !hasVisibleNavEntries) && css.newSessionRowCompact,
+        )}
+        onContextMenu={handleNavContextMenu}
       >
-        <button
-          type="button"
-          className={css.newSession}
-          aria-label={t("session.new.label")}
-          aria-keyshortcuts={newShortcut?.aria}
-          onClick={() => {
-            startSession();
-          }}
+        <Tooltip
+          label={t("session.new.label")}
+          shortcutKeys={newShortcut?.keys}
+          delayMs={500}
+          side={captionTooltipSide}
+          disabled={wide}
         >
-          <span className={css.newSessionLabelMask}>
-            <span className={css.newSessionContent}>
-              {wide ? (
-                <IconNewChatOutlineMedium size={18} />
-              ) : (
-                <IconNewChatOutlineRegular size={windowsTitlebar ? 16 : 18} />
-              )}
-              {wide && (
-                <span className={clsx(css.newSessionLabel, css.wide)}>{t("session.new")}</span>
-              )}
+          <button
+            type="button"
+            className={css.newSession}
+            aria-label={t("session.new.label")}
+            aria-keyshortcuts={newShortcut?.aria}
+            onClick={() => {
+              phoneSidebar?.close();
+              startSession();
+            }}
+          >
+            <span className={css.newSessionLabelMask}>
+              <span className={css.newSessionContent}>
+                {wide ? (
+                  <IconNewChatOutlineMedium size={18} />
+                ) : (
+                  <IconNewChatOutlineRegular size={windowsTitlebar ? 16 : 18} />
+                )}
+                {wide && (
+                  <span className={clsx(css.newSessionLabel, css.wide)}>{t("session.new")}</span>
+                )}
+              </span>
             </span>
-          </span>
-          {wide && newShortcut !== undefined && newShortcut.keys.length > 0 && (
-            <span className={css.newSessionShortcut} aria-hidden="true">
-              <ShortcutKeys keys={newShortcut.keys} />
-            </span>
-          )}
-        </button>
-      </Tooltip>
+            {wide && newShortcut !== undefined && newShortcut.keys.length > 0 && (
+              <span className={css.newSessionShortcut} aria-hidden="true">
+                <ShortcutKeys keys={newShortcut.keys} />
+              </span>
+            )}
+          </button>
+        </Tooltip>
+        {wide && (
+          <Tooltip label={t("panels.label")} delayMs={350} side="right">
+            <button
+              type="button"
+              className={css.panelToggleBtn}
+              aria-label={t("panels.label")}
+              aria-expanded={panelsExpanded}
+              onClick={togglePanelsExpanded}
+            >
+              <svg
+                className={clsx(
+                  css.panelToggleChevron,
+                  panelsExpanded && css.panelToggleChevronOpen,
+                )}
+                width="14"
+                height="14"
+                viewBox="0 0 14 14"
+                fill="none"
+                aria-hidden="true"
+              >
+                <path
+                  d="M3.75 5.5L7 8.75L10.25 5.5"
+                  stroke="currentColor"
+                  strokeWidth="1.45"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            </button>
+          </Tooltip>
+        )}
+      </div>
 
-      <nav className={css.panelList} aria-label={t("panels.label")}>
-        {panels.map(({ id, label }) => (
-          <PanelRow
-            key={id}
-            id={id}
-            label={label}
-            wide={wide}
-            usePanelInfo={usePanelInfo}
-            selectPanel={selectPanel}
-            renderSlot={renderSlot}
-          />
-        ))}
-        {renderSlot("sidebar.primary.action", {
-          size: wide ? 16 : 18,
-          renderAction: ({ label, icon, onClick }) => (
-            <Tooltip label={label} delayMs={500} disabled={wide}>
-              <button type="button" className={css.panelRow} aria-label={label} onClick={onClick}>
-                <span className={css.panelGlyph} aria-hidden="true">
-                  {icon}
-                </span>
-                {wide && <span className={clsx(css.panelTitle, css.wide)}>{label}</span>}
-              </button>
-            </Tooltip>
-          ),
-        })}
-      </nav>
+      {(!wide || panelsExpanded) && (
+        <nav
+          className={css.panelList}
+          aria-label={t("panels.label")}
+          onContextMenu={handleNavContextMenu}
+        >
+          {visiblePanels.map(({ id, label }) => (
+            <PanelRow
+              key={id}
+              id={id}
+              label={label}
+              wide={wide}
+              usePanelInfo={usePanelInfo}
+              selectPanel={selectPanel}
+              renderSlot={renderSlot}
+            />
+          ))}
+          {visiblePrimaryActions.map(({ id }) => (
+            <Fragment key={id}>
+              {renderSlot(
+                "sidebar.primary.action",
+                {
+                  size: wide ? 16 : 18,
+                  renderAction: ({ label, icon, onClick, active }) => (
+                    <PanelNavigationRow
+                      entryId={id}
+                      label={label}
+                      icon={icon}
+                      onClick={onClick}
+                      active={active}
+                      wide={wide}
+                    />
+                  ),
+                },
+                { only: id },
+              )}
+            </Fragment>
+          ))}
+        </nav>
+      )}
+      <NavigationVisibilityContextMenu
+        point={phoneSidebar === null ? contextMenuPoint : null}
+        entries={navigationEntries}
+        hidden={hiddenEntries}
+        onToggle={toggleHiddenEntry}
+        onClose={closeContextMenu}
+        heading={t("panels.customizeHeading")}
+      />
 
       {/* The browsing region fills the column between the controls and the
           foot in both states; its rail icon column rides the same slot. */}

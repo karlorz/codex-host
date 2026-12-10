@@ -1,13 +1,14 @@
 /** Canvas presentation of a streamed tab, with input captured for the remote page. */
 import {
   SIDEBAR_BROWSER_FRAME_HEADER_BYTES,
-  decodeSidebarBrowserFrameHeader,
   type SidebarBrowserClientMessage,
-  type SidebarBrowserEditableRegion,
+  type SidebarBrowserFrameHeader,
   type SidebarBrowserMouseButton,
+  type SidebarBrowserServerMessage,
 } from "@codexhost/shared-contracts/sidebar-browser";
 import type { BrowserPresentation } from "../view/BrowserPresentation.ts";
 import css from "./Remote.module.css";
+import { TouchScroll } from "./TouchScroll.ts";
 
 type ViewerMessage = Extract<
   SidebarBrowserClientMessage,
@@ -18,17 +19,27 @@ const BUTTONS: readonly SidebarBrowserMouseButton[] = ["left", "middle", "right"
 const IS_MAC = /Mac|iPhone|iPad/u.test(navigator.platform);
 /** The viewer's shortcut modifier; the CodexHost machine maps it to its own. */
 const PRIMARY_KEY = IS_MAC ? "Meta" : "Control";
-/** A touch that moves less than this is a tap. */
-const TAP_SLOP = 8;
 
-/** Owns the canvas and focus target; the frame owns the connection. */
+export interface NativeIframeSpec {
+  readonly localUrl: string;
+  readonly title: string;
+  readonly reloadNonce: number;
+  readonly onLoad: () => void;
+  readonly onError: () => void;
+}
+
+/** Owns the canvas (stream mode) or native iframe (local port-forward mode); the frame owns the connection. */
 export class RemotePresentation implements BrowserPresentation {
+  private mountedHost: HTMLElement | undefined;
+  private streamCleanup: (() => void) | undefined;
+  private iframeElement: HTMLIFrameElement | undefined;
+  private nativeIframe: NativeIframeSpec | undefined;
   private canvas: HTMLCanvasElement | undefined;
-  private size: { width: number; height: number } | undefined;
+  private picture: SidebarBrowserFrameHeader | undefined;
   private viewportMessage: Extract<ViewerMessage, { type: "viewport" }> | undefined;
   private visibleValue = false;
   private readonly heldKeys = new Set<string>();
-  private editableRegions: readonly SidebarBrowserEditableRegion[] = [];
+  private editables: Extract<SidebarBrowserServerMessage, { type: "editable" }> | undefined;
 
   /**
    * @param send - forwards viewer state and input to the connection.
@@ -50,6 +61,75 @@ export class RemotePresentation implements BrowserPresentation {
   mount(viewportId: string): () => void {
     const host = document.getElementById(viewportId);
     if (host === null) throw new Error("remote presentation: viewport is not mounted");
+    this.mountedHost = host;
+    if (this.nativeIframe !== undefined) {
+      this.mountIframe(host, this.nativeIframe);
+    } else {
+      this.streamCleanup = this.mountStream(host);
+    }
+    return () => {
+      if (this.mountedHost !== host) return;
+      this.mountedHost = undefined;
+      this.teardownIframe();
+      this.teardownStream();
+    };
+  }
+
+  /** Switch between native local-forwarded iframe rendering and canvas stream rendering. */
+  setNativeIframe(spec: NativeIframeSpec | undefined): void {
+    this.nativeIframe = spec;
+    const host = this.mountedHost;
+    if (host === undefined) return;
+    if (spec !== undefined) {
+      this.mountIframe(host, spec);
+      return;
+    }
+    this.teardownIframe();
+    if (this.streamCleanup === undefined) {
+      this.streamCleanup = this.mountStream(host);
+    }
+  }
+
+  private teardownStream(): void {
+    const cleanup = this.streamCleanup;
+    this.streamCleanup = undefined;
+    cleanup?.();
+  }
+
+  private teardownIframe(): void {
+    const iframe = this.iframeElement;
+    this.iframeElement = undefined;
+    iframe?.remove();
+  }
+
+  private mountIframe(host: HTMLElement, spec: NativeIframeSpec): void {
+    this.teardownStream();
+    this.teardownIframe();
+    const iframe = document.createElement("iframe");
+    iframe.className = css.iframe as string;
+    iframe.dataset.sidebarBrowserFrame = "forwarded";
+    iframe.title = spec.title;
+    iframe.allow = "clipboard-read; clipboard-write";
+    iframe.addEventListener(
+      "load",
+      () => {
+        if (this.iframeElement === iframe) spec.onLoad();
+      },
+      { once: true },
+    );
+    iframe.addEventListener(
+      "error",
+      () => {
+        if (this.iframeElement === iframe) spec.onError();
+      },
+      { once: true },
+    );
+    iframe.src = spec.localUrl;
+    this.iframeElement = iframe;
+    host.append(iframe);
+  }
+
+  private mountStream(host: HTMLElement): () => void {
     const lifetime = new AbortController();
     const { signal } = lifetime;
     const root = document.createElement("div");
@@ -67,13 +147,13 @@ export class RemotePresentation implements BrowserPresentation {
     root.append(canvas, input);
     host.append(root);
     this.canvas = canvas;
-    this.editableRegions = [];
+    this.picture = undefined;
 
     const measure = (): void => {
+      if (this.canvas !== canvas) return;
       const bounds = root.getBoundingClientRect();
       const width = Math.round(bounds.width);
       const height = Math.round(bounds.height);
-      const visible = width > 0 && height > 0 && document.visibilityState === "visible";
       if (width > 0 && height > 0) {
         const previous = this.viewportMessage;
         if (previous?.width !== width || previous.height !== height) {
@@ -81,10 +161,12 @@ export class RemotePresentation implements BrowserPresentation {
           this.send(this.viewportMessage);
         }
       }
-      if (visible !== this.visibleValue) {
-        this.visibleValue = visible;
-        this.send({ type: "visible", visible });
-      }
+      this.setVisible(
+        width > 0 &&
+          height > 0 &&
+          document.visibilityState === "visible" &&
+          root.closest("[inert]") === null,
+      );
     };
     let pendingMeasure: ReturnType<typeof setTimeout> | undefined;
     const scheduleMeasure = (): void => {
@@ -93,6 +175,11 @@ export class RemotePresentation implements BrowserPresentation {
     };
     const resize = new ResizeObserver(scheduleMeasure);
     resize.observe(root);
+    // Inert tab sections mark a collapsed dock immediately, even while it still
+    // has its full size and is sliding out. Floating tabs can remain visible.
+    const visibility = new MutationObserver(measure);
+    for (let ancestor = root.parentElement; ancestor !== null; ancestor = ancestor.parentElement)
+      visibility.observe(ancestor, { attributeFilter: ["inert"] });
     window.addEventListener("resize", scheduleMeasure, { signal });
     document.addEventListener("visibilitychange", measure, { signal });
     measure();
@@ -101,13 +188,13 @@ export class RemotePresentation implements BrowserPresentation {
     return () => {
       lifetime.abort();
       resize.disconnect();
+      visibility.disconnect();
       clearTimeout(pendingMeasure);
       this.releaseKeys();
       root.remove();
-      if (this.canvas === canvas) this.canvas = undefined;
-      if (this.visibleValue) {
-        this.visibleValue = false;
-        this.send({ type: "visible", visible: false });
+      if (this.canvas === canvas) {
+        this.canvas = undefined;
+        this.setVisible(false);
       }
     };
   }
@@ -115,42 +202,59 @@ export class RemotePresentation implements BrowserPresentation {
   /**
    * Draw one frame at its physical resolution, sized to its CSS viewport.
    * @param frame - header and encoded image.
-   * @param regions - editable hit areas paired with this frame.
-   * @returns after the frame has been drawn or discarded.
+   * @param header - decoded frame header.
+   * @param current - whether the frame still belongs to the active connection.
    */
   async draw(
     frame: ArrayBuffer,
-    regions: readonly SidebarBrowserEditableRegion[] = [],
+    header: SidebarBrowserFrameHeader,
+    current: () => boolean,
   ): Promise<void> {
-    const header = decodeSidebarBrowserFrameHeader(frame);
+    const canvas = this.canvas;
+    if (canvas === undefined) return;
     const image = await createImageBitmap(
       new Blob([frame.slice(SIDEBAR_BROWSER_FRAME_HEADER_BYTES)], {
         type: header.format === "png" ? "image/png" : "image/jpeg",
       }),
     );
     try {
-      const canvas = this.canvas;
-      if (canvas === undefined) return;
+      if (!current() || this.canvas !== canvas) return;
       if (canvas.width !== image.width) canvas.width = image.width;
       if (canvas.height !== image.height) canvas.height = image.height;
       canvas.style.width = `${String(header.width)}px`;
       canvas.style.height = `${String(header.height)}px`;
-      this.size = { width: header.width, height: header.height };
-      this.editableRegions = regions;
       canvas.getContext("2d")?.drawImage(image, 0, 0);
+      this.picture = header;
     } finally {
       image.close();
     }
   }
 
-  /** Forget the canvas; the frame closes the connection. */
+  setEditables(editables: typeof this.editables): void {
+    this.editables = editables;
+    // A reconnect must paint a picture before using the new connection's hit areas.
+    if (editables === undefined) this.picture = undefined;
+  }
+
+  /** Forget the canvas and any native iframe; the frame closes the connection. */
   dispose(): void {
+    this.nativeIframe = undefined;
+    this.mountedHost = undefined;
+    this.teardownIframe();
+    this.teardownStream();
     this.canvas = undefined;
+    this.setVisible(false);
+  }
+
+  private setVisible(visible: boolean): void {
+    if (visible === this.visibleValue) return;
+    this.visibleValue = visible;
+    this.send({ type: "visible", visible });
   }
 
   private point(event: MouseEvent): { x: number; y: number } {
     const canvas = this.canvas;
-    const size = this.size;
+    const size = this.picture;
     if (canvas === undefined || size === undefined) return { x: event.offsetX, y: event.offsetY };
     const bounds = canvas.getBoundingClientRect();
     return {
@@ -173,17 +277,20 @@ export class RemotePresentation implements BrowserPresentation {
     ): void => {
       target.addEventListener(type, listener, { signal, passive });
     };
-    let touch: { id: number; x: number; y: number; moved: number } | undefined;
+    let touch: TouchScroll | undefined;
     let pointerType = "mouse";
     const focusAt = (event: MouseEvent): void => {
       const at = this.point(event);
-      const editable = this.editableRegions.some(
-        (region) =>
-          at.x >= region.x &&
-          at.y >= region.y &&
-          at.x < region.x + region.width &&
-          at.y < region.y + region.height,
-      );
+      const editable =
+        this.editables !== undefined &&
+        this.editables.generation === this.picture?.generation &&
+        this.editables.regions.some(
+          (region) =>
+            at.x >= region.x &&
+            at.y >= region.y &&
+            at.x < region.x + region.width &&
+            at.y < region.y + region.height,
+        );
       // Canvas focus accepts navigation keys without opening the viewer's virtual keyboard.
       // Editable focus must stay inside the user's gesture because iOS rejects async requests.
       (editable ? input : canvas).focus({ preventScroll: true });
@@ -219,7 +326,7 @@ export class RemotePresentation implements BrowserPresentation {
         if (event.pointerType !== "mouse") {
           // Touch taps are forwarded below; suppress their compatibility mouse events.
           event.preventDefault();
-          touch = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: 0 };
+          touch = new TouchScroll(event.pointerId, this.point(event), event.clientX, event.clientY);
         }
       },
       false,
@@ -236,21 +343,12 @@ export class RemotePresentation implements BrowserPresentation {
         return;
       }
       if (touch?.id !== event.pointerId) return;
-      // A touch drag scrolls the remote page.
-      const deltaX = touch.x - event.clientX;
-      const deltaY = touch.y - event.clientY;
-      touch = {
-        ...touch,
-        x: event.clientX,
-        y: event.clientY,
-        moved: touch.moved + Math.hypot(deltaX, deltaY),
-      };
-      if (touch.moved > TAP_SLOP)
-        this.send({ type: "wheel", ...this.point(event), deltaX, deltaY });
+      const wheel = touch.move(event.clientX, event.clientY);
+      if (wheel !== undefined) this.send(wheel);
     });
     on(canvas, "pointerup", (event) => {
       if (event.pointerType === "mouse" || touch?.id !== event.pointerId) return;
-      const tapped = touch.moved <= TAP_SLOP;
+      const tapped = touch.tapped;
       touch = undefined;
       if (!tapped) return;
       const at = this.point(event);
@@ -270,7 +368,7 @@ export class RemotePresentation implements BrowserPresentation {
           event.deltaMode === WheelEvent.DOM_DELTA_LINE
             ? 16
             : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
-              ? (this.size?.height ?? 800)
+              ? (this.picture?.height ?? 800)
               : 1;
         this.send({
           type: "wheel",

@@ -56,6 +56,7 @@ export interface ShortcutCatalogEntry {
 /** Keyboard adapter input, with composition and local consumption already resolved. */
 export interface ShortcutGesture {
   readonly code: string;
+  readonly key?: string;
   /** Second physical key currently held with code; matching ignores pair order. */
   readonly secondCode?: string;
   readonly control: boolean;
@@ -148,4 +149,11 @@ export interface Shortcuts {
    * @returns disposer removing the binding and catalog entry.
    */
   register(command: ShortcutCommand): () => void;
+  /**
+   * Run a registered command as if selected from a native menu, using the
+   * live focus, region, and modal state. Unregistered commands and commands
+   * blocked by the active modal are ignored.
+   * @param commandId - registered product command.
+   */
+  invokeCommand(commandId: ShortcutCommandId): void;
 }

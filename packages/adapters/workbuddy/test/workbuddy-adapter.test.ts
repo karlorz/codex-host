@@ -427,6 +427,7 @@ describe("WorkBuddy Adapter identity", () => {
       capabilities: {
         history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: true },
         subagents: { observe: true, readTranscript: true },
+        autonomousTurns: { observe: true },
       },
     });
   });
@@ -446,7 +447,11 @@ describe("WorkBuddy Adapter identity", () => {
     expect(await adapter.inspect({ cwd: process.cwd() })).toMatchObject({
       status: "ready",
       catalog: {
-        models: [{ label: "Native Model" }, { label: "GLM-5.2 · 0.79x" }],
+        models: [
+          { label: "Native Model" },
+          { ref: { id: "glm-5.2" }, label: "GLM-5.2 · 0.79x" },
+          { ref: { id: "glm-5.2-alias" }, label: "glm-5.2 · 0.79x" },
+        ],
       },
     });
   });
@@ -455,6 +460,59 @@ describe("WorkBuddy Adapter identity", () => {
     const adapter = new WorkBuddyAdapter({
       platform: "win32",
       clientFactory: fakeFactory(),
+      productModels: async () => [{ id: "glm-5.2", name: "GLM-5.2" }],
+    });
+    adapters.push(adapter);
+
+    const opened = await adapter.open({
+      kind: "create",
+      cwd: process.cwd(),
+      environment: {},
+      model: modelRef("glm-5.2"),
+    });
+
+    expect(opened).toMatchObject({
+      ok: true,
+      value: {
+        initialState: {
+          effectiveModel: modelRef("glm-5.2"),
+          resolvedModelLabel: "glm-5.2",
+        },
+      },
+    });
+  });
+
+  it("keeps unlisted Windows product-file Model selection distinct from a custom-local option", async () => {
+    const optionsWithCustomLocal = configOptions.map((option) =>
+      option.id === "model"
+        ? {
+            ...option,
+            options: [
+              ...option.options,
+              { value: "custom-local:glm-5.2", name: "Custom Local GLM-5.2" },
+            ],
+          }
+        : option,
+    );
+    const adapter = new WorkBuddyAdapter({
+      platform: "win32",
+      clientFactory: () => ({
+        initialize: async () => ({ protocolVersion: 1 }),
+        open: async (_cwd, sessionId) => ({
+          sessionId: sessionId ?? "workbuddy-native",
+          configOptions: optionsWithCustomLocal,
+        }),
+        configure: async (_sessionId, id, value) => ({
+          configOptions: optionsWithCustomLocal.map((option) => ({
+            ...option,
+            currentValue: option.id === id ? value : option.currentValue,
+          })),
+        }),
+        prompt: async () => ({ stopReason: "end_turn" }),
+        cancel: async () => {},
+        answer: async () => {},
+        close: async () => {},
+      }),
       productModels: async () => [{ id: "glm-5.2", name: "GLM-5.2" }],
     });
     adapters.push(adapter);
@@ -520,58 +578,75 @@ describe("WorkBuddy Adapter identity", () => {
     });
   });
 
-  it("reads default history only from .workbuddy-ai", async () => {
-    const home = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-"));
-    const cwd = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-cwd-"));
-    const sessionId = "workbuddy-history";
-    const slug = codeBuddyProjectSlug(cwd, WORKBUDDY_RUNTIME_PROFILE);
-    const workBuddyProject = path.join(home, ".workbuddy-ai", "projects", slug);
-    const codeBuddyProject = path.join(home, ".codebuddy", "projects", slug);
-    await Promise.all([
-      mkdir(workBuddyProject, { recursive: true }),
-      mkdir(codeBuddyProject, { recursive: true }),
-    ]);
-    const rows = (input: string) =>
-      [
-        { type: "message", role: "user", id: "user", sessionId, cwd, content: input },
-        {
-          type: "message",
-          role: "assistant",
-          id: "assistant",
-          parentId: "user",
-          sessionId,
-          cwd,
-          status: "completed",
-          content: "done",
-        },
-      ]
-        .map((row) => JSON.stringify(row))
-        .join("\n");
-    await Promise.all([
-      writeFile(path.join(workBuddyProject, `${sessionId}.jsonl`), rows("from WorkBuddy")),
-      writeFile(path.join(codeBuddyProject, `${sessionId}.jsonl`), rows("from CodeBuddy")),
-    ]);
+  it.each([
+    ["darwin", ".workbuddy-ai", "from WorkBuddy macOS/Windows"],
+    ["win32", ".workbuddy-ai", "from WorkBuddy macOS/Windows"],
+    ["linux", ".workbuddy-ai", "from WorkBuddy macOS/Windows"],
+  ] as const)(
+    "reads %s default history only from %s",
+    async (platform, _expectedDirectory, expectedInput) => {
+      const home = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-"));
+      const cwd = await mkdtemp(path.join(tmpdir(), "codexhost-workbuddy-cwd-"));
+      const sessionId = "workbuddy-history";
+      const slug = codeBuddyProjectSlug(cwd, WORKBUDDY_RUNTIME_PROFILE);
+      const desktopWorkBuddyProject = path.join(home, ".workbuddy-ai", "projects", slug);
+      const linuxWorkBuddyProject = path.join(home, ".workbuddy", "projects", slug);
+      const codeBuddyProject = path.join(home, ".codebuddy", "projects", slug);
+      await Promise.all([
+        mkdir(desktopWorkBuddyProject, { recursive: true }),
+        mkdir(linuxWorkBuddyProject, { recursive: true }),
+        mkdir(codeBuddyProject, { recursive: true }),
+      ]);
+      const rows = (input: string) =>
+        [
+          { type: "message", role: "user", id: "user", sessionId, cwd, content: input },
+          {
+            type: "message",
+            role: "assistant",
+            id: "assistant",
+            parentId: "user",
+            sessionId,
+            cwd,
+            status: "completed",
+            content: "done",
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n");
+      await Promise.all([
+        writeFile(
+          path.join(desktopWorkBuddyProject, `${sessionId}.jsonl`),
+          rows("from WorkBuddy macOS/Windows"),
+        ),
+        writeFile(
+          path.join(linuxWorkBuddyProject, `${sessionId}.jsonl`),
+          rows("from WorkBuddy Linux"),
+        ),
+        writeFile(path.join(codeBuddyProject, `${sessionId}.jsonl`), rows("from CodeBuddy")),
+      ]);
 
-    const adapter = new WorkBuddyAdapter({
-      environment: { HOME: home, CODEBUDDY_CONFIG_DIR: path.join(home, ".codebuddy") },
-      clientFactory: fakeFactory(),
-    });
-    adapters.push(adapter);
-    const opened = await adapter.open({
-      kind: "resume",
-      cwd,
-      nativeRef: nativeSessionRefSchema.parse({
-        harnessId: "workbuddy",
-        nativeSessionId: sessionId,
-        formatVersion: 1,
-      }),
-    });
-    expect(opened.ok).toBe(true);
-    if (!opened.ok) return;
-    expect(await opened.value.readSnapshot()).toMatchObject({
-      value: { turns: [{ input: [{ text: "from WorkBuddy" }] }] },
-    });
-  });
+      const adapter = new WorkBuddyAdapter({
+        platform,
+        environment: { HOME: home, CODEBUDDY_CONFIG_DIR: path.join(home, ".codebuddy") },
+        clientFactory: fakeFactory(),
+      });
+      adapters.push(adapter);
+      const opened = await adapter.open({
+        kind: "resume",
+        cwd,
+        nativeRef: nativeSessionRefSchema.parse({
+          harnessId: "workbuddy",
+          nativeSessionId: sessionId,
+          formatVersion: 1,
+        }),
+      });
+      expect(opened.ok).toBe(true);
+      if (!opened.ok) return;
+      expect(await opened.value.readSnapshot()).toMatchObject({
+        value: { turns: [{ input: [{ text: expectedInput }] }] },
+      });
+    },
+  );
 
   it("brands authentication failures as WorkBuddy", async () => {
     const adapter = new WorkBuddyAdapter({

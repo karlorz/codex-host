@@ -21,6 +21,7 @@ import type {
   InputTriggerServiceContract,
 } from "@deepseek-ai/dsh-client-ui-input-trigger/client";
 import type { DesktopScreenshot } from "./desktop-screenshot.ts";
+import { DesktopDisplayPicker } from "./DesktopDisplayPicker.tsx";
 import { DesktopScreenshotViewer } from "./DesktopScreenshotViewer.tsx";
 import css from "./DesktopScreenshot.module.css";
 
@@ -48,7 +49,7 @@ export function DesktopScreenshotButton({
   const state = useSyncExternalStore(screenshot.subscribe, screenshot.getSnapshot);
   const sourceId = useId();
   const capture = useCallback(() => {
-    if (sessionId !== undefined) void screenshot.refresh(sessionId);
+    if (sessionId !== undefined) void screenshot.requestCapture(sessionId);
   }, [screenshot, sessionId]);
   const live = useRef({ sessionId, overflowActions, t, capture });
   live.current = { sessionId, overflowActions, t, capture };
@@ -211,13 +212,13 @@ export function DesktopScreenshotPreview({
   t,
 }: PropsRuntime<"conversation.input.notice"> & DesktopScreenshotFace & Locale) {
   const state = useSyncExternalStore(screenshot.subscribe, screenshot.getSnapshot);
-  const { image, pending, progress, error } = state;
+  const { image, displays, pending, progress, error } = state;
   const seconds = useElapsedSeconds(state.startedAt);
   const [position, setPosition] = useState<FloatPosition>(() =>
     clampPosition(rememberedPosition ?? defaultPosition()),
   );
   const [open, setOpen] = useState(false);
-  const draftText = useInput((input) => input.draft);
+  const draftIsEmpty = useInput((input) => input.draft.trim() === "");
   // A freshly captured image opens at once; remounting with an old one does not.
   const shown = useRef(image?.url);
   useEffect(() => {
@@ -241,7 +242,8 @@ export function DesktopScreenshotPreview({
   }, []);
 
   if (sessionId === undefined || state.sessionId !== sessionId) return null;
-  if (image === undefined && !pending && error === undefined) return null;
+  const hasPicker = displays !== undefined && displays.length > 1;
+  if (image === undefined && !pending && error === undefined && !hasPicker) return null;
 
   const activate = (): void => {
     if (pending) return;
@@ -304,59 +306,70 @@ export function DesktopScreenshotPreview({
 
   return createPortal(
     <>
-      <div
-        className={css.float}
-        style={{ left: position.x, top: position.y }}
-        role="group"
-        aria-label={t("desktop.label")}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={(event) => onPointerEnd(event, false)}
-        onPointerCancel={(event) => onPointerEnd(event, true)}
-      >
-        <button
-          type="button"
-          className={css.bubble}
-          aria-label={
-            image !== undefined && !pending && error === undefined ? t("desktop.enlarge") : title
-          }
-          aria-busy={pending}
-          title={title}
-          data-error={error !== undefined || undefined}
-          onClick={(event) => {
-            // Keyboard activation only; pointer taps are resolved on pointerup.
-            if (event.detail === 0) activate();
-          }}
+      {(image !== undefined || pending || error !== undefined) && (
+        <div
+          className={css.float}
+          style={{ left: position.x, top: position.y }}
+          role="group"
+          aria-label={t("desktop.label")}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={(event) => onPointerEnd(event, false)}
+          onPointerCancel={(event) => onPointerEnd(event, true)}
         >
-          {image !== undefined && <img src={image.url} alt="" draggable={false} />}
-          {pending && (
-            <span className={css.busy}>
-              <span className={css.spinner} aria-hidden="true">
-                <IconLoadingOutlineRegular size={16} />
+          <button
+            type="button"
+            className={css.bubble}
+            aria-label={
+              image !== undefined && !pending && error === undefined ? t("desktop.enlarge") : title
+            }
+            aria-busy={pending}
+            title={title}
+            data-error={error !== undefined || undefined}
+            onClick={(event) => {
+              // Keyboard activation only; pointer taps are resolved on pointerup.
+              if (event.detail === 0) activate();
+            }}
+          >
+            {image !== undefined && <img src={image.url} alt="" draggable={false} />}
+            {pending && (
+              <span className={css.busy}>
+                <span className={css.spinner} aria-hidden="true">
+                  <IconLoadingOutlineRegular size={16} />
+                </span>
+                <span className={css.elapsed}>{seconds}s</span>
               </span>
-              <span className={css.elapsed}>{seconds}s</span>
-            </span>
+            )}
+            {!pending && error !== undefined && <span className={css.alert}>!</span>}
+          </button>
+          <button
+            type="button"
+            className={css.dismiss}
+            data-float-close
+            aria-label={t("desktop.close")}
+            onClick={() => screenshot.close(sessionId)}
+          >
+            <IconCloseOutlineRegular size={10} />
+          </button>
+          {error !== undefined && !pending && (
+            <p role="status" className={css.caption}>
+              {t(`desktop.error.${error}`)}
+            </p>
           )}
-          {!pending && error !== undefined && <span className={css.alert}>!</span>}
-        </button>
-        <button
-          type="button"
-          className={css.dismiss}
-          data-float-close
-          aria-label={t("desktop.close")}
-          onClick={() => screenshot.close(sessionId)}
-        >
-          <IconCloseOutlineRegular size={10} />
-        </button>
-        {error !== undefined && !pending && (
-          <p role="status" className={css.caption}>
-            {t(`desktop.error.${error}`)}
-          </p>
-        )}
-      </div>
+        </div>
+      )}
+      {hasPicker && (
+        <DesktopDisplayPicker
+          displays={displays}
+          t={t}
+          onSelect={(display) => void screenshot.pickDisplay(sessionId, display)}
+          onCancel={screenshot.dismissDisplayPicker}
+        />
+      )}
       {open && image !== undefined && (
         <DesktopScreenshotViewer
           src={image.url}
+          display={image.display}
           t={t}
           onClose={() => setOpen(false)}
           onAttach={(blob) => addToDraft(blob)}
@@ -366,7 +379,7 @@ export function DesktopScreenshotPreview({
             if (message !== "") {
               // Append after whatever is already typed, then let the editor settle before submitting.
               const span = inputActions.captureInsertion("end");
-              const text = draftText.trim() === "" ? message : `\n${message}`;
+              const text = draftIsEmpty ? message : `\n${message}`;
               if (!inputActions.insertText(text, span)) return t("desktop.attach.blocked");
               await new Promise((resolve) => setTimeout(resolve, 0));
             }

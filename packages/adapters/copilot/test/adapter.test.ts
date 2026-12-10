@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CopilotClient } from "@github/copilot-sdk";
 import { CopilotAdapter } from "../src/adapter.js";
 import { createCopilotClient } from "../src/client.js";
+import { CopilotLaunchError } from "../src/command.js";
 vi.mock("../src/client.js", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   createCopilotClient: vi.fn(),
@@ -94,6 +95,33 @@ describe("Copilot inspection", () => {
     await adapter.close();
   });
 
+  it("does not reuse or republish an old default inspection after refreshing a project", async () => {
+    const old = client();
+    const gate = Promise.withResolvers<undefined>();
+    old.start.mockReturnValue(gate.promise);
+    const transient = client();
+    transient.getAuthStatus.mockResolvedValue({ isAuthenticated: false, authType: "gh-cli" });
+    vi.mocked(createCopilotClient)
+      .mockReturnValueOnce(old as unknown as CopilotClient)
+      .mockReturnValueOnce(client() as unknown as CopilotClient)
+      .mockReturnValueOnce(transient as unknown as CopilotClient)
+      .mockReturnValue(client() as unknown as CopilotClient);
+    const adapter = new CopilotAdapter({});
+    try {
+      const pending = adapter.inspect();
+      await adapter.inspect({ cwd: "/other-project", refresh: true });
+      const next = adapter.inspect();
+      gate.resolve(undefined);
+      expect(await next).toMatchObject({ status: "unavailable" });
+      expect(await pending).toMatchObject({ status: "ready" });
+      expect(await adapter.inspect()).toMatchObject({ status: "ready" });
+      expect(transient.start).toHaveBeenCalledOnce();
+    } finally {
+      gate.resolve(undefined);
+      await adapter.close();
+    }
+  });
+
   it("joins a refresh rather than serving stale cache and retries after a failed refresh", async () => {
     const native = client();
     vi.mocked(createCopilotClient).mockReturnValue(native as unknown as CopilotClient);
@@ -161,5 +189,48 @@ describe("Copilot inspection", () => {
     });
     expect(native.stop).toHaveBeenCalledTimes(2);
     await a.close();
+  });
+
+  it("caches notInstalled across repeated inspect calls until refresh is true", async () => {
+    vi.mocked(createCopilotClient)
+      .mockImplementationOnce(() => {
+        throw new CopilotLaunchError(
+          "notInstalled",
+          "Copilot CLI was not found. Install the official CLI or set CODEXHOST_COPILOT_COMMAND.",
+        );
+      })
+      .mockImplementationOnce(() => client() as unknown as CopilotClient);
+    const adapter = new CopilotAdapter({});
+    try {
+      expect(await adapter.inspect({ cwd: "/first" })).toMatchObject({
+        status: "notInstalled",
+        error: { code: "notInstalled", retryable: false },
+      });
+      expect(await adapter.inspect({ cwd: "/first" })).toMatchObject({
+        status: "notInstalled",
+        error: { code: "notInstalled", retryable: false },
+      });
+      expect(createCopilotClient).toHaveBeenCalledTimes(1);
+
+      expect(await adapter.inspect({ cwd: "/first", refresh: true })).toMatchObject({
+        status: "ready",
+      });
+      expect(createCopilotClient).toHaveBeenCalledTimes(2);
+    } finally {
+      await adapter.close();
+    }
+  });
+
+  it("reports invalidRequest instead of notInstalled when open() receives a missing cwd", async () => {
+    const adapter = new CopilotAdapter({});
+    try {
+      const missingCwd = `${process.cwd()}/__nonexistent_copilot_cwd_${Date.now()}`;
+      expect(await adapter.open({ kind: "create", cwd: missingCwd })).toMatchObject({
+        ok: false,
+        error: { code: "invalidRequest", retryable: false },
+      });
+    } finally {
+      await adapter.close();
+    }
   });
 });

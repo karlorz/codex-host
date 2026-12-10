@@ -12,7 +12,6 @@
      not become a second theme. Native also disables synthetic font weight. */
   --ch-sidebar-text-primary: #1a1c1f;
   --ch-sidebar-text-muted: rgba(26, 28, 31, 0.495);
-  --dsw-font-family: -apple-system, "system-ui", "Segoe UI", sans-serif;
   --dsw-alias-label-primary: color-mix(in oklab, var(--ch-sidebar-text-primary) 85%, transparent);
   --dsw-alias-label-secondary: color-mix(in srgb, var(--ch-sidebar-text-primary) 65%, transparent);
   --dsw-alias-label-tertiary: var(--ch-sidebar-text-muted);
@@ -34,6 +33,15 @@
      scrollbar uses the l2 pair. .quietBars hides it without changing layout. */
   --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+  /* App chrome: the brand, navigation and Thread list are controls, not text,
+     so a drag or select-all does not paint them; fields opt back in below. */
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.root :is(input, textarea, [contenteditable="true"], [contenteditable=""]) {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 :global(body[data-ds-dark-theme]) .root {
@@ -63,7 +71,7 @@
 
 /* The brand stays in the sidebar; fixed caption controls survive zero-width collapse. */
 :global([data-windows-titlebar]) .root .logoRow {
-  height: 40px;
+  height: 36px;
   margin: 0;
   padding: 0;
 }
@@ -86,10 +94,6 @@
 
 :global([data-windows-titlebar]) .brandIdentity {
   transform: translateY(1px);
-}
-
-:global([data-windows-titlebar]) .brandMark {
-  transform: translateX(1px);
 }
 
 :global([data-windows-titlebar]) .brandName {
@@ -138,10 +142,6 @@
   border-radius: 50%;
   corner-shape: round;
   color: var(--dsw-alias-label-secondary);
-}
-
-:global([data-windows-titlebar]) .collapsed .toggle .panelIcon {
-  display: inline;
 }
 
 /* Scrollbars in the column are a pointer affordance: the shell adds this
@@ -204,23 +204,21 @@
   }
 }
 
-/* macOS hiddenInset titlebar: the strip spans the column's top edge (negative
-   margins cancel the root padding) so it clears the traffic lights at
-   (16, 18). The strip marks itself `data-window-drag` in markup (SidebarRoot), so
-   its own run is the column's draggable geometry and no frame band has to match
+/* macOS titlebar: the strip spans the column's top edge (negative margins
+   cancel the root padding) so the toggle clears the traffic lights while
+   staying locked to the collapsed seat's vertical center across zoom levels.
+   The strip marks itself `data-window-drag` in markup (SidebarRoot), so its
+   own run is the column's draggable geometry and no frame band has to match
    the strip's height; the toggle inside subtracts via the base.css rule. */
 .topStrip {
   flex: none;
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  height: 52px;
+  height: 38px;
   box-sizing: border-box;
   margin: -6px calc(-1 * var(--dsh-sidebar-inline-padding)) 0;
-  /* The 2px foot centres the 28px toggle at y 25, level with the collapsed
-     seat (ui-layout .leadingSeat, top 11) and the conversation title row, so
-     collapse/expand never shifts it vertically. */
-  padding: 0 12px 2px;
+  padding: 4px 12px 0;
 }
 
 /* Window fullscreen hides the traffic lights (html[data-fullscreen], desktop
@@ -229,11 +227,8 @@
   justify-content: flex-start;
 }
 
-/* The strip's full 52px foot leaves the wordmark too low; the content column
-   tucks 12px back under it, still clear of the toggle (28px control centered
-   in the strip ends at y 40). */
 .topStrip + .logoRow {
-  margin-top: -12px;
+  margin-top: max(0px, var(--dsh-mac-lights-bottom, 32px) - 32px);
 }
 
 /* Logo row (figma pad (4,8,4,8)): expanded keeps the panel toggle at the
@@ -253,8 +248,8 @@
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  height: 60px;
-  padding: 8px 0 8px 4px;
+  height: 44px;
+  padding: 4px 0 4px 8px;
   margin-bottom: 4px;
   box-sizing: border-box;
   overflow: hidden;
@@ -293,21 +288,13 @@
   cursor: default;
 }
 
-/* Mark and name are independent slots; the shell owns their shared baseline,
-   spacing, and height so either occupant can vary in width. */
+/* Text-only brand container; owns baseline and clipping so the wordmark stays single-line. */
 .brandIdentity {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
   height: 24px;
   min-width: 0;
-}
-
-.brandMark {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  max-width: 100%;
 }
 
 .brandName {
@@ -354,15 +341,20 @@
   width: 28px;
   height: 28px;
   border: none;
-  border-radius: var(--dsw-radius-sm);
+  border-radius: 50%;
+  corner-shape: round;
   padding: 0;
   background: transparent;
   cursor: pointer;
-  color: var(--dsw-alias-label-secondary);
+  color: color-mix(in srgb, var(--dsw-alias-label-secondary) 82%, transparent);
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
 }
 
 .iconButton:hover {
   background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
 }
 
 /* The toggle is flush with .logoRow, which clips its own overflow, so an outward ring loses
@@ -378,27 +370,7 @@
   height: 36px;
   /* Rail hovers share the panel rows' and New Session's 12px rounding. */
   border-radius: var(--dsw-radius-md);
-}
-
-/* Rail logo swap: collapsed, the toggle rests as the whale mark (brand ink,
-   no hover circle) and hovering reveals the panel icon — the expand
-   affordance (figma sidebar-hover flow). Expanded it is a plain panel icon. */
-.collapsed .toggle .panelIcon {
-  display: none;
-}
-
-.collapsed .toggle:hover .panelIcon {
-  display: inline;
-}
-
-.collapsed .toggle:hover .railMark {
-  display: none;
-}
-
-.railMark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+  corner-shape: var(--dsw-corner-shape);
 }
 
 /* Rail icons ride the primary ink (figma rail spec); expanded keeps the
@@ -423,18 +395,68 @@
   white-space: nowrap;
 }
 
+/* Row pairing New Session with the secondary-navigation collapse toggle. */
+.newSessionRow {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0 0 2px;
+}
+
+.newSessionRowCompact {
+  margin-bottom: 12px;
+}
+
+.collapsed .newSessionRow {
+  margin: 0 0 12px;
+}
+
+.panelToggleBtn {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.panelToggleBtn:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.panelToggleChevron {
+  flex: none;
+  transition: transform 150ms ease;
+}
+
+.panelToggleChevronOpen {
+  transform: rotate(180deg);
+}
+
 /* New chat is a quiet navigation row, not a raised call-to-action card. */
 .newSession {
   container-type: inline-size;
   position: relative;
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 0;
   height: 36px;
   padding: 6px 8px;
-  margin: 0 0 2px;
+  margin: 0;
   box-sizing: border-box;
   border: none;
   border-radius: var(--dsw-radius-md);
@@ -452,22 +474,26 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-/* macOS: the themed elevated fill reads as a foreign slab on the vibrancy
-   sidebar; a white wash sits in the glass like native macOS sidebar
-   controls. Dark keeps the same white ink at lower alpha. */
-:global([data-platform="darwin"]) .newSession {
+/* macOS Electron vibrancy: the themed elevated fill reads as a foreign slab on
+   the translucent sidebar; a white wash sits in the glass like native macOS
+   sidebar controls. Tauri uses an opaque sidebar and keeps the quiet base row. */
+:global([data-platform="darwin"]:not([data-tauri-shell])) .newSession {
   background: rgb(255 255 255 / 0.55);
 }
 
-:global([data-platform="darwin"]) .newSession:hover {
+:global([data-platform="darwin"]:not([data-tauri-shell])) .newSession:hover {
   background: rgb(255 255 255 / 0.3);
 }
 
-:global([data-platform="darwin"]) :global([data-ds-dark-theme]) .newSession {
+:global([data-platform="darwin"]:not([data-tauri-shell]))
+  :global([data-ds-dark-theme])
+  .newSession {
   background: rgb(255 255 255 / 0.15);
 }
 
-:global([data-platform="darwin"]) :global([data-ds-dark-theme]) .newSession:hover {
+:global([data-platform="darwin"]:not([data-tauri-shell]))
+  :global([data-ds-dark-theme])
+  .newSession:hover {
   background: rgb(255 255 255 / 0.2);
 }
 
@@ -513,6 +539,13 @@
 }
 .newSessionContent > svg {
   flex: none;
+  color: var(--dsw-alias-label-secondary);
+  transition: color 140ms ease;
+}
+
+.newSession:hover .newSessionContent > svg,
+.collapsed .newSessionContent > svg {
+  color: var(--dsw-alias-label-primary);
 }
 
 .collapsed .newSessionContent {
@@ -590,6 +623,13 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  color: var(--dsw-alias-label-secondary);
+  transition: color 140ms ease;
+}
+
+.panelRow:is(:hover, .panelActive) .panelGlyph,
+.collapsed .panelGlyph {
+  color: inherit;
 }
 
 .panelTitle {

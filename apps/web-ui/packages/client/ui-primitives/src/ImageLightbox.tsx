@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
+import { usePortalContainer } from "./PortalContainer.tsx";
+import { focusWithoutRing } from "./focus.ts";
 import { IconCloseOutlineRegular } from "./icons/index.tsx";
 import css from "./ImageLightbox.module.css";
 
@@ -41,7 +43,7 @@ export function ImageLightbox({
   useEffect(() => {
     restoreRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeRef.current?.focus();
+    if (closeRef.current !== null) focusWithoutRing(closeRef.current);
     const onKeyDown = (event: globalThis.KeyboardEvent): void => {
       if (event.key === "Escape") {
         event.stopPropagation();
@@ -55,10 +57,13 @@ export function ImageLightbox({
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
-      restoreRef.current?.focus();
+      if (restoreRef.current?.isConnected) {
+        focusWithoutRing(restoreRef.current, { preventScroll: true });
+      }
     };
   }, [onClose]);
 
+  const portalContainer = usePortalContainer();
   return createPortal(
     <div className={css.backdrop} role="dialog" aria-modal="true" aria-label={labels.dialog}>
       <div className={css.mask} aria-hidden="true" onMouseDown={onClose} />
@@ -73,6 +78,6 @@ export function ImageLightbox({
         <IconCloseOutlineRegular size={16} />
       </button>
     </div>,
-    document.body,
+    portalContainer,
   );
 }

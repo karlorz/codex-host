@@ -8,20 +8,24 @@ import {
   $getRoot,
   $getSelection,
   $isRangeSelection,
+  $isRootNode,
+  BEFORE_INPUT_COMMAND,
   BLUR_COMMAND,
   CLEAR_HISTORY_COMMAND,
   COMMAND_PRIORITY_CRITICAL,
+  COMMAND_PRIORITY_LOW,
   DRAGOVER_COMMAND,
   DROP_COMMAND,
   createEditor,
   HISTORY_MERGE_TAG,
+  HISTORY_PUSH_TAG,
   PASTE_TAG,
   RootNode,
   SELECTION_CHANGE_COMMAND,
   SKIP_DOM_SELECTION_TAG,
 } from "lexical";
 import { registerPlainText } from "@lexical/plain-text";
-import { createEmptyHistoryState, registerHistory } from "@lexical/history";
+import { createEmptyHistoryState, registerHistory, type HistoryState } from "@lexical/history";
 import { mergeRegister } from "@lexical/utils";
 import type { DraftReference, ReferenceInsert } from "../../contract/draft-editor.ts";
 import {
@@ -44,6 +48,7 @@ type Lexicon = ReadonlyMap<"/" | "@" | "#", readonly string[]>;
 /** Model callbacks read at the same editor registration and update points. */
 interface DraftEditorRuntimeDeps {
   readonly onUpdate: () => void;
+  readonly onCompositionEnd?: () => void;
   readonly openReference: (
     source: string | undefined,
     reference: Pick<ReferenceInsert, "ref" | "appearance">,
@@ -68,6 +73,7 @@ const HISTORY_MERGE_DELAY_MS = 1000;
 export class DraftEditorRuntime {
   /** The editor bound by the Composer's contenteditable host. */
   readonly editor: LexicalEditor;
+  private readonly history: HistoryState = createEmptyHistoryState();
   private projected: EditorProjection = {
     detectText: "",
     clipboardText: "",
@@ -81,6 +87,7 @@ export class DraftEditorRuntime {
   /** Live lexicon subscription disposer; undefined until the controller resolves. */
   private lexiconOff: (() => void) | undefined;
   private lexiconSource: ObservableSnapshot<Lexicon> | undefined;
+  private domComposing = false;
 
   /** @param deps - model callbacks used by editor listeners and transforms. */
   constructor(private readonly deps: DraftEditorRuntimeDeps) {
@@ -91,6 +98,15 @@ export class DraftEditorRuntime {
         throw error;
       },
     });
+    // Seed an empty paragraph so Lexical focus() can establish a selection and
+    // WebKit always has a line-box anchor for caret painting on empty drafts.
+    this.editor.update(
+      () => {
+        const root = $getRoot();
+        if (root.getChildrenSize() === 0) root.append($createParagraphNode());
+      },
+      { discrete: true, tag: SKIP_DOM_SELECTION_TAG },
+    );
   }
 
   /**
@@ -106,8 +122,56 @@ export class DraftEditorRuntime {
       }
       return false;
     };
+    const onCompositionStart = (): void => {
+      this.domComposing = true;
+    };
+    const onCompositionEnd = (): void => {
+      this.domComposing = false;
+      this.deps.onCompositionEnd?.();
+    };
     const unregister = mergeRegister(
       registerPlainText(this.editor),
+      // Lexical only applies `event.getTargetRanges()` when its selection is collapsed, so an
+      // IME/autocorrect `insertReplacementText` arriving while selection is non-collapsed would
+      // replace the entire selection instead of the reported target range. Align the selection
+      // with the first in-root target range before Lexical's EDITOR-priority handler runs.
+      this.editor.registerCommand(
+        BEFORE_INPUT_COMMAND,
+        (event) => {
+          if (event.inputType !== "insertReplacementText") return false;
+          const targetRange =
+            typeof event.getTargetRanges === "function"
+              ? (event.getTargetRanges()[0] ?? null)
+              : null;
+          if (targetRange === null) return false;
+          const root = this.editor.getRootElement();
+          if (
+            root === null ||
+            !root.contains(targetRange.startContainer) ||
+            !root.contains(targetRange.endContainer)
+          ) {
+            return false;
+          }
+          const selection = $getSelection();
+          if (
+            !$isRangeSelection(selection) ||
+            selection.isCollapsed() ||
+            $isRootNode(selection.anchor.getNode())
+          ) {
+            return false;
+          }
+          selection.applyDOMRange(targetRange);
+          return false;
+        },
+        COMMAND_PRIORITY_LOW,
+      ),
+      this.editor.registerRootListener((root, prevRoot) => {
+        prevRoot?.removeEventListener("compositionstart", onCompositionStart);
+        prevRoot?.removeEventListener("compositionend", onCompositionEnd);
+        this.domComposing = false;
+        root?.addEventListener("compositionstart", onCompositionStart);
+        root?.addEventListener("compositionend", onCompositionEnd);
+      }),
       this.editor.registerCommand(
         DRAGOVER_COMMAND,
         (event) => {
@@ -162,7 +226,7 @@ export class DraftEditorRuntime {
       registerReferenceActivation(this.editor, (source, reference) =>
         this.deps.openReference(source, reference),
       ),
-      registerHistory(this.editor, createEmptyHistoryState(), HISTORY_MERGE_DELAY_MS),
+      registerHistory(this.editor, this.history, HISTORY_MERGE_DELAY_MS),
       this.editor.registerUpdateListener(() => {
         this.deps.onUpdate();
       }),
@@ -190,6 +254,11 @@ export class DraftEditorRuntime {
     return this.projected;
   }
 
+  /** Whether an IME composition session is currently active in the editor. */
+  isComposing(): boolean {
+    return this.domComposing || this.editor.isComposing();
+  }
+
   /**
    * Run one editor edit whose result is observable on return. At the top
    * level this is a discrete update. Inside this editor's own update —
@@ -208,6 +277,19 @@ export class DraftEditorRuntime {
       return;
     }
     this.editor.update(fn, { discrete: true, ...(tag === undefined ? {} : { tag }) });
+  }
+
+  /**
+   * Run a top-level edit now, or in a microtask when called from inside an
+   * update of this editor (a key command handler). Nested edits and update
+   * callbacks both run while the editor still counts as updating, so the
+   * edit's revision would not be observable when it returns.
+   * @param fn - the edit, run outside any update.
+   */
+  afterUpdate(fn: () => void): void {
+    // Not an update onUpdate callback: it runs while the editor still commits, where a new update is unsafe.
+    if (this.editor._updating) queueMicrotask(fn);
+    else fn();
   }
 
   /**
@@ -248,12 +330,15 @@ export class DraftEditorRuntime {
   /**
    * Replace the whole draft (persisted-draft seed and programmatic writes).
    * Placeholder-sanitized; newlines split paragraphs; the caret lands at the
-   * end. Merged into history so a seed is not an undoable step of its own.
+   * end. Merged into history so a seed is not an undoable step of its own,
+   * unless `undoable` makes the replacement its own undo step.
    * @param text - the full next draft.
+   * @param undoable - record the replacement as a separate undo step.
    */
-  setDraft(text: string): void {
+  setDraft(text: string, undoable = false): void {
     const clean = text.replace(REFERENCE_PLACEHOLDER_RE, "");
     if (clean === this.projection.clipboardText && this.projection.occurrences.length === 0) return;
+    if (undoable) this.keepUndoBaseline();
     this.editor.update(
       () => {
         const root = $getRoot();
@@ -265,7 +350,7 @@ export class DraftEditorRuntime {
         }
         root.selectEnd();
       },
-      { discrete: true, tag: HISTORY_MERGE_TAG },
+      { discrete: true, tag: undoable ? HISTORY_PUSH_TAG : HISTORY_MERGE_TAG },
     );
   }
 
@@ -277,19 +362,19 @@ export class DraftEditorRuntime {
    * @param text - pasted plain text.
    */
   paste(text: string): void {
-    const clean = text.replace(REFERENCE_PLACEHOLDER_RE, "");
+    const clean = text.replace(REFERENCE_PLACEHOLDER_RE, "").replace(/\r\n?/gu, "\n");
     if (clean === "") return;
     this.applyEdit(() => {
       const selection = $getSelection();
       if ($isRangeSelection(selection)) {
-        selection.insertText(clean);
+        selection.insertRawText(clean);
         return;
       }
       // No selection yet (never-focused surface): land at the document end,
       // growing the first paragraph when the tree is empty.
       const root = $getRoot();
       if (root.getChildrenSize() === 0) root.append($createParagraphNode());
-      root.selectEnd().insertText(clean);
+      root.selectEnd().insertRawText(clean);
     }, PASTE_TAG);
   }
 
@@ -399,6 +484,7 @@ export class DraftEditorRuntime {
         }
         const root = $getRoot();
         root.clear();
+        root.append($createParagraphNode());
         root.selectEnd();
       },
       { discrete: true, tag: HISTORY_MERGE_TAG },
@@ -452,6 +538,24 @@ export class DraftEditorRuntime {
       },
       { discrete: true, tag: HISTORY_MERGE_TAG },
     );
+  }
+
+  /**
+   * Make the current document the undo target of the next pushed step. A cut
+   * history (after a submission) has no current entry to undo to, and Lexical
+   * refuses to restore a root without a paragraph, so an empty root gains one first.
+   */
+  private keepUndoBaseline(): void {
+    if (this.history.current !== null) return;
+    if (this.editor.getEditorState().read(() => $getRoot().isEmpty())) {
+      this.editor.update(
+        () => {
+          $getRoot().append($createParagraphNode());
+        },
+        { discrete: true, tag: HISTORY_MERGE_TAG },
+      );
+    }
+    this.history.current = { editor: this.editor, editorState: this.editor.getEditorState() };
   }
 
   /** Cut the editor's undo history after a committed clear or restoration. */

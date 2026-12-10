@@ -1,6 +1,7 @@
 import settingsCss from "./shell.css";
 import accountsCss from "./accounts.css";
 import enrollmentCss from "./enrollment.css";
+import delegationCss from "./delegation.css";
 import consoleComponentsCss from "../console/components.css";
 import usageCss from "../console/usage/usage.css";
 import tailwindCss from "./tailwind.css";
@@ -13,6 +14,11 @@ import {
   type RendererSettingsPageDefinition,
   type RendererSettingsPageRegistry,
 } from "./core.js";
+import type {
+  RendererSettingsDynamicPageEntry,
+  RendererSettingsPluginPagesSource,
+} from "./desktop-extension-settings-pages.js";
+import { parseSafeExtensionIconUrl } from "./desktop-extensions-shared.js";
 import { createRendererSettingsIcon } from "./icons.js";
 import {
   DEFAULT_RENDERER_SETTINGS_MESSAGES,
@@ -20,9 +26,23 @@ import {
 } from "./localization.js";
 import { CODEXHOST_GITHUB_REPOSITORY_URL, createDefaultRendererSettingsRegistry } from "./pages.js";
 import { attachRendererSettingsRailPage, type RendererSettingsRailPage } from "./rail-page.js";
+import { RELEASE_ANNOUNCEMENT_DIALOG_ATTRIBUTE } from "./release-announcement-dialog.js";
 
 export const SETTINGS_SHELL_ATTRIBUTE = "data-codexhost-settings-shell";
 export const RENDERER_SETTINGS_COLOR_SCHEME = "inherit";
+const NESTED_OVERLAY_SELECTOR =
+  'dialog[open], [role="dialog"][aria-modal="true"], [role="menu"], [data-menu-popup]';
+
+function hasNestedShadowOverlay(container: ParentNode): boolean {
+  for (const element of container.querySelectorAll("*")) {
+    const nested = element.shadowRoot;
+    if (!nested) continue;
+    if (nested.querySelector(NESTED_OVERLAY_SELECTOR) || hasNestedShadowOverlay(nested)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export interface RendererSettingsShell {
   readonly root: HTMLElement;
@@ -32,6 +52,7 @@ export interface RendererSettingsShell {
   readonly activePageId: string;
   readonly open: boolean;
   openSettings(opener?: HTMLElement, pageId?: string): boolean;
+  navigateToPage(pageId: string): boolean;
   close(): void;
   dispose(): void;
 }
@@ -55,13 +76,15 @@ function setActiveNavigation(
 export interface RendererSettingsShellOptions {
   /** Reports page visibility so the rail trigger can mirror native selection. */
   onOpenChange?(open: boolean): void;
+  /** Optional dynamic settings pages contributed by enabled Desktop extensions. */
+  pluginPages?: RendererSettingsPluginPagesSource;
 }
 
 export function mountRendererSettingsShell(
   registry?: RendererSettingsPageRegistry,
   ownerDocument: Document = document,
   messages: RendererSettingsMessages = DEFAULT_RENDERER_SETTINGS_MESSAGES,
-  { onOpenChange }: RendererSettingsShellOptions = {},
+  { onOpenChange, pluginPages }: RendererSettingsShellOptions = {},
 ): RendererSettingsShell {
   const resolvedRegistry = registry ?? createDefaultRendererSettingsRegistry(messages);
   if (!ownerDocument.body) throw new Error("Renderer document body is unavailable");
@@ -76,7 +99,7 @@ export function mountRendererSettingsShell(
   const shadow = root.attachShadow({ mode: "open" });
   const style = ownerDocument.createElement("style");
   // Tailwind declares the cascade layer order, so it must precede the unlayered settings CSS.
-  style.textContent = `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${enrollmentCss}\n${consoleComponentsCss}\n${usageCss}\n${coloredBrandCss}`;
+  style.textContent = `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${enrollmentCss}\n${delegationCss}\n${consoleComponentsCss}\n${usageCss}\n${coloredBrandCss}`;
 
   // A page beside the native navigation rail, not a modal: the rail stays
   // usable and native navigation replaces the page.
@@ -139,16 +162,27 @@ export function mountRendererSettingsShell(
 
   const navigationState = new RendererSettingsNavigationState(resolvedRegistry);
   const navigationButtons = new Map<string, HTMLButtonElement>();
+  const dynamicPagesById = new Map<string, RendererSettingsDynamicPageEntry>();
+  let activePageId = navigationState.activePageId;
+  let activePageDefinition: RendererSettingsPageDefinition | null = null;
+  let activePageRevision: string | undefined;
   let activeScope: RendererSettingsPageScope | null = null;
   let activeCleanup: (() => void) | null = null;
+  let activeOverlayDetector: (() => boolean) | null = null;
   let opener: HTMLElement | null = null;
   let railPage: RendererSettingsRailPage | null = null;
   let lifecycleGeneration = 0;
   let disposed = false;
 
+  const resolvePage = (pageId: string): RendererSettingsPageDefinition | undefined =>
+    resolvedRegistry.getPage(pageId) ?? dynamicPagesById.get(pageId)?.definition;
+
   const disposeActivePage = (): void => {
     activeScope?.dispose();
     activeScope = null;
+    activePageDefinition = null;
+    activePageRevision = undefined;
+    activeOverlayDetector = null;
     const cleanup = activeCleanup;
     activeCleanup = null;
     try {
@@ -166,11 +200,23 @@ export function mountRendererSettingsShell(
     pageContent.append(error);
   };
 
+  const navigateToPage = (pageId: string): boolean => {
+    if (disposed || !resolvePage(pageId)) return false;
+    activatePage(pageId);
+    if (!surface.hidden) focusActiveNavigation();
+    return true;
+  };
+
   const activatePage = (pageId: string): void => {
-    const definition = resolvedRegistry.getPage(pageId);
+    const definition = resolvePage(pageId);
     if (!definition) throw new Error(`Unknown settings page: ${pageId}`);
-    navigationState.select(pageId);
+    if (resolvedRegistry.getPage(pageId)) {
+      navigationState.select(pageId);
+    }
+    activePageId = pageId;
     disposeActivePage();
+    activePageDefinition = definition;
+    activePageRevision = dynamicPagesById.get(pageId)?.revision;
     setActiveNavigation(navigationButtons, pageId);
     pageContent.replaceChildren();
     const scope = new RendererSettingsPageScope();
@@ -181,38 +227,62 @@ export function mountRendererSettingsShell(
           content: pageContent,
           signal: scope.signal,
           runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+          navigateToPage,
+          registerOverlayDetector: (detector) => {
+            if (activeScope === scope) activeOverlayDetector = detector;
+          },
         }) ?? null;
     } catch {
       scope.dispose();
       activeScope = null;
+      activeOverlayDetector = null;
       renderMountFailure();
     }
   };
 
-  const appendNavigationSection = (label: string): void => {
+  const createNavigationSection = (label: string, sectionId: string): HTMLElement => {
     const section = ownerDocument.createElement("div");
     section.className = "settings-nav-section-label";
+    section.dataset.navSection = sectionId;
     section.textContent = label;
-    navigation.append(section);
+    return section;
   };
-  let otherSectionAdded = false;
-  appendNavigationSection(messages.generalSection);
-  for (const definition of resolvedRegistry.pages) {
-    if (definition.id === "about" && !otherSectionAdded) {
-      appendNavigationSection(messages.otherSection);
-      otherSectionAdded = true;
-    }
+
+  const createNavigationButton = (
+    definition: RendererSettingsPageDefinition,
+    entry?: RendererSettingsDynamicPageEntry,
+  ): HTMLButtonElement => {
     const button = ownerDocument.createElement("button");
     button.type = "button";
     button.className = "settings-nav-button";
     button.dataset.pageId = definition.id;
-    button.append(createRendererSettingsIcon(definition.icon, 17));
+    if (entry) button.dataset.extensionId = entry.extensionId;
+    const iconUrl = parseSafeExtensionIconUrl(entry?.iconDataUrl);
+    if (iconUrl) {
+      const image = ownerDocument.createElement("img");
+      image.className = "settings-nav-button__plugin-icon";
+      image.alt = "";
+      image.width = 16;
+      image.height = 16;
+      image.decoding = "async";
+      image.addEventListener(
+        "error",
+        () => {
+          image.replaceWith(createRendererSettingsIcon(definition.icon, 17));
+        },
+        { once: true },
+      );
+      image.src = iconUrl;
+      button.append(image);
+    } else {
+      button.append(createRendererSettingsIcon(definition.icon, 17));
+    }
     const label = ownerDocument.createElement("span");
     label.textContent = definition.label;
     button.append(label);
-    navigationButtons.set(definition.id, button);
-    navigation.append(button);
-  }
+    return button;
+  };
+
   const starLink = ownerDocument.createElement("a");
   starLink.className = "settings-nav-button settings-nav-star-link";
   starLink.href = CODEXHOST_GITHUB_REPOSITORY_URL;
@@ -224,16 +294,84 @@ export function mountRendererSettingsShell(
   const starLabel = ownerDocument.createElement("span");
   starLabel.textContent = messages.starOnGitHub;
   starLink.append(starLabel);
-  navigation.append(starLink);
+
+  const renderNavigation = (): void => {
+    dynamicPagesById.clear();
+    navigationButtons.clear();
+    const pluginEntries = pluginPages?.getPages() ?? [];
+    for (const entry of pluginEntries) {
+      if (!resolvedRegistry.getPage(entry.definition.id)) {
+        dynamicPagesById.set(entry.definition.id, entry);
+      }
+    }
+
+    const nodes: HTMLElement[] = [createNavigationSection(messages.generalSection, "general")];
+    let pluginsAndOtherRendered = false;
+
+    const appendPluginsSection = (): void => {
+      if (pluginEntries.length === 0) return;
+      nodes.push(createNavigationSection(messages.pluginsSection, "plugins"));
+      for (const entry of pluginEntries) {
+        if (!dynamicPagesById.has(entry.definition.id)) continue;
+        const button = createNavigationButton(entry.definition, entry);
+        navigationButtons.set(entry.definition.id, button);
+        nodes.push(button);
+      }
+    };
+
+    for (const definition of resolvedRegistry.pages) {
+      if (definition.id === "about" && !pluginsAndOtherRendered) {
+        appendPluginsSection();
+        nodes.push(createNavigationSection(messages.otherSection, "other"));
+        pluginsAndOtherRendered = true;
+      }
+      const button = createNavigationButton(definition);
+      navigationButtons.set(definition.id, button);
+      nodes.push(button);
+    }
+
+    if (!pluginsAndOtherRendered) {
+      appendPluginsSection();
+    }
+
+    nodes.push(starLink);
+    navigation.replaceChildren(...nodes);
+    setActiveNavigation(navigationButtons, activePageId);
+  };
+
+  renderNavigation();
+
+  const unsubscribePluginPages =
+    pluginPages?.subscribe(() => {
+      if (disposed) return;
+      renderNavigation();
+      if (!surface.hidden) {
+        const resolved = resolvePage(activePageId);
+        if (!resolved) {
+          const fallbackPageId = resolvedRegistry.getPage("desktop-extensions")
+            ? "desktop-extensions"
+            : resolvedRegistry.defaultPageId;
+          activatePage(fallbackPageId);
+        } else {
+          const nextDynamic = dynamicPagesById.get(activePageId);
+          const changed =
+            resolved !== activePageDefinition ||
+            (nextDynamic !== undefined && nextDynamic.revision !== activePageRevision);
+          if (changed) {
+            activatePage(activePageId);
+          }
+        }
+      }
+    }) ?? null;
+
   const supported = true;
   const focusActiveNavigation = (): void => {
-    navigationButtons
-      .get(navigationState.activePageId)
-      ?.focus({ preventScroll: true, focusVisible: false });
+    navigationButtons.get(activePageId)?.focus({ preventScroll: true, focusVisible: false });
   };
   const finishClose = (focusOpener: boolean): void => {
     disposeActivePage();
     navigationState.reset();
+    activePageId = navigationState.activePageId;
     const focusTarget = focusOpener ? opener : null;
     opener = null;
     const closeGeneration = ++lifecycleGeneration;
@@ -255,7 +393,7 @@ export function mountRendererSettingsShell(
         ? event.target.closest<HTMLButtonElement>("button[data-page-id]")
         : null;
     const pageId = target?.dataset.pageId;
-    if (!pageId || pageId === navigationState.activePageId) return;
+    if (!pageId || pageId === activePageId || !resolvePage(pageId)) return;
     activatePage(pageId);
     target.focus();
   };
@@ -270,8 +408,21 @@ export function mountRendererSettingsShell(
   };
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.key !== "Escape" || event.defaultPrevented) return;
-    // A page-owned modal (for example a credential import) closes first.
-    if (shadow.querySelector("dialog[open]")) return;
+    // A page-owned modal/menu (including React overlays inside nested ShadowRoots) closes first.
+    let pageOverlayOpen = false;
+    try {
+      pageOverlayOpen = Boolean(activeOverlayDetector?.());
+    } catch {
+      pageOverlayOpen = false;
+    }
+    if (
+      pageOverlayOpen ||
+      shadow.querySelector("dialog[open]") ||
+      ownerDocument.querySelector(`[${RELEASE_ANNOUNCEMENT_DIALOG_ATTRIBUTE}]`) ||
+      hasNestedShadowOverlay(pageContent)
+    ) {
+      return;
+    }
     event.preventDefault();
     hide(true);
   };
@@ -285,13 +436,15 @@ export function mountRendererSettingsShell(
     registry: resolvedRegistry,
     supported,
     get activePageId() {
-      return navigationState.activePageId;
+      return activePageId;
     },
     get open() {
       return !surface.hidden;
     },
     openSettings(nextOpener, pageId = resolvedRegistry.defaultPageId) {
-      if (disposed || !supported || !resolvedRegistry.getPage(pageId)) return false;
+      if (disposed || !supported) return false;
+      renderNavigation();
+      if (!resolvePage(pageId)) return false;
       lifecycleGeneration += 1;
       opener = nextOpener?.isConnected ? nextOpener : null;
       activatePage(pageId);
@@ -308,6 +461,7 @@ export function mountRendererSettingsShell(
       queueMicrotask(focusActiveNavigation);
       return true;
     },
+    navigateToPage,
     close() {
       hide(true);
     },
@@ -315,6 +469,7 @@ export function mountRendererSettingsShell(
       if (disposed) return;
       disposed = true;
       opener = null;
+      unsubscribePluginPages?.();
       navigation.removeEventListener("click", onNavigationClick);
       closeButton.removeEventListener("click", onCloseClick);
       ownerDocument.removeEventListener("keydown", onKeyDown, true);

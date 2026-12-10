@@ -2,10 +2,12 @@
 
 import type { Context } from "@deepseek-ai/cordis";
 import {
+  WEB_ACTIVE_TURN_PROJECTION,
   WEB_FOLLOW_PROJECTION_KEYS,
   type WebToolOutputReference,
 } from "@codexhost/shared-contracts";
 import { ToolOutputCache } from "../tool-output.ts";
+import { estimateJournalBytes, estimateUnknownBytes } from "../memory-budget.ts";
 import type { InboxState, InboxTarget } from "@deepseek-ai/dsh-agent/types";
 import { randomUUID } from "@deepseek-ai/dsh-util-crypto";
 import type {
@@ -25,6 +27,7 @@ import type {
   SessionAddress,
   SessionAssistantStreamBaseline,
   SessionProjectionBaseline,
+  SessionPromptValue,
   SessionRequestId,
 } from "../../types.ts";
 import type {
@@ -55,6 +58,18 @@ import type { SessionJournalCache, SessionViewData } from "./recent-views.ts";
 import type { ProjectionsBaseline } from "./projection-store.ts";
 import { resolvedClientTimeZone } from "../time-zone.ts";
 import { ClientAssistantStream, type ClientAssistantStreamResult } from "./assistant-stream.ts";
+
+/** Normalize non-RemoteFailure open/stream exceptions into RemoteError so UI enters openState = "error". */
+function toRemoteOpenFailure(error: unknown, fallbackMessage: string): RemoteFailure {
+  if (isRemoteFailure(error)) return error;
+  const message =
+    error instanceof Error && error.message.trim() !== ""
+      ? error.message
+      : typeof error === "string" && error.trim() !== ""
+        ? error
+        : fallbackMessage;
+  return new RemoteError("gateway/internal", message, {}, { cause: error });
+}
 
 function projectionsBaseline(value: SessionProjectionBaseline): ProjectionsBaseline {
   return {
@@ -156,12 +171,14 @@ export class Session implements SessionFace {
   private lastAgentError: string | null = null;
   /** Local submission echoes, insertion-ordered (see SessionSnapshot.pendingSubmissions). */
   private pendingSubmissions: readonly PendingSubmission[] = [];
+  private submissionTarget: Session | undefined;
   /** Per-echo settlement state; `retiring` latches the first observation so a
    *  Inbox projection and its durable event cannot both retire one echo. */
   private readonly submissionSettlements = new Map<
     SessionRequestId,
     {
       readonly placement: PendingSubmission["placement"];
+      readonly expectedTurnId: string | null;
       /** Latest received Inbox position; null means removed from that queue. */
       receipt?: {
         readonly target: InboxTarget;
@@ -171,7 +188,10 @@ export class Session implements SessionFace {
       };
       /** Durable admission may precede the Inbox projection acknowledging its claim. */
       admitted?: readonly (ImageAttachmentRef | FileAttachmentRef)[];
+      readonly onObserved?:
+        ((attachments: readonly (ImageAttachmentRef | FileAttachmentRef)[]) => void) | undefined;
       readonly onRetire?: ((retirement: PendingSubmissionRetirement) => void) | undefined;
+      observed: boolean;
       retiring: boolean;
     }
   >();
@@ -195,6 +215,8 @@ export class Session implements SessionFace {
 
   /** Contiguous history and live tail consumed by Conversation assembly. */
   readonly eventSource = new MutableSessionEventSource();
+  private cachedProjectionBytesRevision = -1;
+  private cachedProjectionBytes = 0;
   private snapshotCache: SessionSnapshot;
   private readonly notifier: Notifier;
   /**
@@ -271,6 +293,7 @@ export class Session implements SessionFace {
    * @returns the minted identity for {@link prompt} plus the pre-prompt abandon path.
    */
   beginSubmission(input: BeginSubmissionInput): SubmissionHandle {
+    if (this.submissionTarget !== undefined) return this.submissionTarget.beginSubmission(input);
     const requestId = randomUUID() as SessionRequestId;
     const placement = this.running
       ? input.mode === "steer"
@@ -289,7 +312,10 @@ export class Session implements SessionFace {
     ];
     this.submissionSettlements.set(requestId, {
       placement,
+      expectedTurnId: input.mode === "steer" ? this.activeTurnForSteering() : null,
+      onObserved: input.onObserved,
       onRetire: input.onRetire,
+      observed: false,
       retiring: false,
     });
     // The blank → engaging edge flips here, ahead of prompt(): the composer
@@ -302,6 +328,44 @@ export class Session implements SessionFace {
         this.retireFailedSubmission(requestId);
       },
     };
+  }
+
+  /** Move settlement ownership without dropping the draft's last visible echo during navigation. */
+  handoffSubmissions(target: Session): readonly SessionRequestId[] {
+    target = target.submissionOwner();
+    if (target === this || this.submissionTarget !== undefined) return [];
+    const ids = this.pendingSubmissions.map((submission) => submission.requestId);
+    if (ids.length === 0) return ids;
+    target.pendingSubmissions = [...target.pendingSubmissions, ...this.pendingSubmissions];
+    for (const id of ids) {
+      const settlement = this.submissionSettlements.get(id);
+      if (settlement !== undefined) target.submissionSettlements.set(id, settlement);
+      const inFlight = this.inFlightPrompts.get(id);
+      if (inFlight !== undefined) target.inFlightPrompts.set(id, inFlight);
+    }
+    this.submissionSettlements.clear();
+    this.submissionTarget = target;
+    target.promptAttempted ||= this.promptAttempted;
+    // The target can already have a follow baseline when binding arrives again.
+    for (const { event } of target.eventSource.getSnapshot().entries)
+      target.observeSubmissionEvent(event);
+    target.observeSubmissionInbox();
+    target.notifier.markDirty();
+    return ids;
+  }
+
+  private submissionOwner(): Session {
+    return this.submissionTarget?.submissionOwner() ?? this;
+  }
+
+  /** Original RPC lifetime, including prompts whose echoes moved to a replacement Session. */
+  get hasInFlightPrompts(): boolean {
+    return this.inFlightPrompts.size > 0;
+  }
+
+  private activeTurnForSteering(): string | null {
+    const value = this.projections.get(WEB_ACTIVE_TURN_PROJECTION);
+    return typeof value === "string" ? value : null;
   }
 
   /**
@@ -317,7 +381,9 @@ export class Session implements SessionFace {
     mode: "queue" | "steer",
     signal?: AbortSignal,
     requestId?: SessionRequestId,
-  ): Promise<RemoteResult<{ accepted: true }>> {
+  ): Promise<RemoteResult<SessionPromptValue>> {
+    if (this.submissionTarget !== undefined)
+      return this.submissionTarget.prompt(content, mode, signal, requestId);
     const submittedRequestId = requestId ?? (randomUUID() as SessionRequestId);
     this.promptError = null;
     this.lastAgentError = null;
@@ -330,14 +396,34 @@ export class Session implements SessionFace {
     const inFlight = { observed: false };
     this.inFlightPrompts.set(submittedRequestId, inFlight);
     try {
-      let result: RemoteResult<{ accepted: true }>;
-      if (this.address === undefined) {
+      const submission = this.submissionSettlements.get(submittedRequestId);
+      let result: RemoteResult<SessionPromptValue>;
+      if (mode === "steer" && requestId !== undefined && submission === undefined) {
+        result = {
+          ok: false,
+          error: new RemoteError(
+            "remote/turn-changed",
+            "The selected Turn has ended or changed.",
+            {},
+          ),
+        };
+      } else if (this.address === undefined) {
         const clientTimeZone = resolvedClientTimeZone();
+        const remoteThread = this.projections.get("remoteHost") != null;
+        const sentWhileIdle = submission ? submission.placement === "transcript" : !this.running;
         result = await this.remote.session.prompt(
           {
             requestId: submittedRequestId,
             sessionId: this.sessionId,
             mode,
+            ...(remoteThread && mode === "queue" && sentWhileIdle ? { sendWhenIdle: true } : {}),
+            ...(mode === "steer"
+              ? {
+                  expectedTurnId: submission
+                    ? submission.expectedTurnId
+                    : this.activeTurnForSteering(),
+                }
+              : {}),
             content,
             clientTimeZone,
           },
@@ -370,23 +456,28 @@ export class Session implements SessionFace {
         );
         result = routed.ok ? { ok: true, value: { accepted: true } } : routed;
       }
+      const owner = this.submissionOwner();
       if (
         !result.ok &&
         result.error.code === "remote/outcome-unknown" &&
-        this.hasObservedPrompt(submittedRequestId)
+        owner.hasObservedPrompt(submittedRequestId)
       )
         result = { ok: true, value: { accepted: true } };
       if (!result.ok) {
-        if (requestId !== undefined) this.retireFailedSubmission(requestId);
-        this.promptError = { op: "send", error: result.error, requestId: submittedRequestId };
-        this.notifier.markDirty();
+        if (requestId !== undefined) owner.retireFailedSubmission(requestId);
+        owner.promptError = { op: "send", error: result.error, requestId: submittedRequestId };
+        owner.notifier.markDirty();
         return result;
       }
-      this.acceptPrompt();
+      owner.acceptPrompt();
       return result;
     } finally {
       if (this.inFlightPrompts.get(submittedRequestId) === inFlight)
         this.inFlightPrompts.delete(submittedRequestId);
+      const owner = this.submissionOwner();
+      if (owner.inFlightPrompts.get(submittedRequestId) === inFlight)
+        owner.inFlightPrompts.delete(submittedRequestId);
+      this.notifier.markDirty();
     }
   }
 
@@ -659,13 +750,36 @@ export class Session implements SessionFace {
     return this.snapshotCache;
   }
 
+  /**
+   * Approximate raw Session-layer in-memory footprint (event window including transient live
+   * chunks, staged assistant settlements, tool outputs, and projections). Downstream
+   * `UiConversation` assembly overhead is accounted for by callers such as `SessionKeepalive`.
+   */
+  estimatedBytes(): number {
+    const projectionRevision = this.projections.revision;
+    if (this.cachedProjectionBytesRevision !== projectionRevision) {
+      this.cachedProjectionBytes = estimateUnknownBytes(this.projections.values());
+      this.cachedProjectionBytesRevision = projectionRevision;
+    }
+    const eventBytes =
+      this.eventSource.estimatedBytes > 0
+        ? this.eventSource.estimatedBytes
+        : estimateJournalBytes(this.cachedJournal);
+    return (
+      eventBytes +
+      this.assistantStream.estimatedPendingBytes() +
+      this.toolOutputs.estimatedBytes +
+      this.cachedProjectionBytes
+    );
+  }
+
   /** Capture only display data before releasing the runtime and its transport. */
   captureView(): SessionViewData | undefined {
     if (this.lastSyncedAt === undefined || this.removed) return;
     const journal = this.events?.capture() ?? this.cachedJournal;
     return {
       ...(journal === undefined ? {} : { journal }),
-      toolOutputs: this.toolOutputs.values,
+      toolOutputs: new Map(this.toolOutputs.values),
       entries: this.eventSource.getSnapshot().entries,
       baseSeq: this.baseSeq,
       hasMore: this.hasMore,
@@ -809,13 +923,18 @@ export class Session implements SessionFace {
     try {
       await events.open(HISTORY_PAGE_OPTIONS);
       if (generation !== this.openGeneration || this.events !== events) return;
+      this.cachedJournal = undefined;
       this.openState = "open";
     } catch (error) {
       if (generation !== this.openGeneration || this.events !== events) return;
-      if (!isRemoteFailure(error)) throw error;
+      const failure = toRemoteOpenFailure(error, "Failed to open session history.");
+      if (!isRemoteFailure(error)) {
+        console.error(`[session-controller] session open failed (${this.sessionId}):`, error);
+      }
       this.events = undefined;
       this.openState = "error";
-      this.openError = error;
+      this.openError = failure;
+      void events.dispose();
     } finally {
       if (generation === this.openGeneration) this.notifier.markDirty();
     }
@@ -832,6 +951,7 @@ export class Session implements SessionFace {
             ? undefined
             : projectionsBaseline(change.page.projections),
           change.page.assistantStream,
+          change.unchanged === true,
         );
         break;
       case "prepend":
@@ -845,9 +965,18 @@ export class Session implements SessionFace {
         break;
       case "projection":
         this.projections.applyLive(change.key, change.value, SessionSeq(change.seq));
+        if (change.key === "subagent" && this.address?.mode === "unknown") {
+          this.notifier.markDirty();
+        }
+        break;
     }
+    const previousSyncedAt = this.lastSyncedAt;
     this.lastSyncedAt = Date.now();
-    this.notifier.markFrameDirty();
+    // Assistant stream frames carry live body deltas consumed via `eventSource`, not
+    // `SessionSnapshot` fields; avoid per-chunk snapshot rebuilds once synced.
+    if (change.type !== "assistant-stream" || previousSyncedAt === undefined) {
+      this.notifier.markFrameDirty();
+    }
   }
 
   /** Replace the complete contiguous window and apply page-owned projection metadata. */
@@ -856,11 +985,26 @@ export class Session implements SessionFace {
     hasMore: boolean,
     projections?: ProjectionsBaseline,
     assistantStream?: SessionAssistantStreamBaseline,
+    unchanged = false,
   ): void {
     // A durable gap-repair page has no assistant baseline. Clearing transient
     // attempts makes a held notification reopen follow once for an atomic
     // page/baseline pair instead of applying it to an unrelated repair cut.
+    const currentSnapshot = this.eventSource.getSnapshot();
     const visible = this.assistantStream.replace(entries, assistantStream);
+    const hasTransientEntry =
+      assistantStream?.activeAttempt !== undefined ||
+      visible.some((entry) => entry.type === "transient") ||
+      currentSnapshot.entries.some((entry) => entry.type === "transient");
+    const sameWindow =
+      unchanged &&
+      !hasTransientEntry &&
+      visible.length === currentSnapshot.entries.length &&
+      hasMore === currentSnapshot.hasMore &&
+      visible.every((entry, index) => {
+        const current = currentSnapshot.entries[index];
+        return current?.type === entry.type && current.event.seq === entry.event.seq;
+      });
     this.baseSeq = SessionLogOffset(entries[0]?.event.seq ?? 0);
     this.hasMore = hasMore;
     if (this.pendingHistory !== null) {
@@ -871,7 +1015,9 @@ export class Session implements SessionFace {
     if (visible.some((entry) => entry.event.type === "turn/start"))
       this.firstPromptPendingTurn = false;
     if (projections !== undefined) this.projections.seed(projections, WEB_FOLLOW_PROJECTION_KEYS);
-    this.eventSource.replace(visible, hasMore);
+    if (!sameWindow) {
+      this.eventSource.replace(visible, hasMore);
+    }
     // A new follow baseline replaces confirmed optimistic inputs with Host-owned rows.
     // Receipt-backed inputs are accepted, not failed, even if their history is outside this window.
     if (projections !== undefined) {
@@ -902,22 +1048,19 @@ export class Session implements SessionFace {
     if (result?.type === "settlement") {
       this.eventSource.settleAssistant(result.attemptId, result.entry);
       this.observeSubmissionEvent(result.entry.event);
-      this.notifier.markDirty();
       return;
     }
     if (result?.type === "abandonment") {
       this.eventSource.settleAssistant(result.attemptId);
-      this.notifier.markDirty();
       return;
     }
     if (result?.type === "publish") {
       const changed = this.appendLive(result.entry);
       if (result.retireAttemptId !== undefined)
         this.eventSource.settleAssistant(result.retireAttemptId);
-      if (changed || result.retireAttemptId !== undefined) this.notifier.markDirty();
+      if (changed) this.notifier.markDirty();
     } else if (result?.type === "transient") {
       this.eventSource.append(result.entry);
-      this.notifier.markDirty();
     }
   }
 
@@ -931,9 +1074,11 @@ export class Session implements SessionFace {
       pending.pages.push(entries);
       return;
     }
+    const previousHasMore = this.hasMore;
     this.baseSeq = entries[0] === undefined ? this.baseSeq : SessionLogOffset(entries[0].event.seq);
     this.hasMore = hasMore;
     this.eventSource.prepend(entries, hasMore);
+    if (previousHasMore !== hasMore) this.notifier.markDirty();
     for (const { event } of entries) {
       if (event.type === "user/message") this.observeSubmissionMessage(event.data, true);
       else if (event.type === "agent/inbox/spliced") {
@@ -1050,6 +1195,7 @@ export class Session implements SessionFace {
       return;
     }
     settlement.admitted = attachmentRefsIn(message.content);
+    this.notifySubmissionObserved(settlement, settlement.admitted);
     this.retireAdmittedSubmission(source.rpcId);
   }
 
@@ -1081,6 +1227,19 @@ export class Session implements SessionFace {
       this.retireAdmittedSubmission(requestId);
   }
 
+  private notifySubmissionObserved(
+    settlement: {
+      readonly onObserved?:
+        ((attachments: readonly (ImageAttachmentRef | FileAttachmentRef)[]) => void) | undefined;
+      observed: boolean;
+    },
+    attachments: readonly (ImageAttachmentRef | FileAttachmentRef)[],
+  ): void {
+    if (settlement.observed) return;
+    settlement.observed = true;
+    settlement.onObserved?.(attachments);
+  }
+
   /**
    * Latch one observed settlement and remove the echo an animation frame
    * later. The delay keeps the echo in the snapshot until the frame in which
@@ -1094,6 +1253,7 @@ export class Session implements SessionFace {
     const settlement = this.submissionSettlements.get(requestId);
     if (settlement === undefined || settlement.retiring) return;
     settlement.retiring = true;
+    this.notifySubmissionObserved(settlement, attachments);
     scheduleFrame(() => {
       this.finishSubmission(requestId, { reason: "observed", attachments });
     });
@@ -1101,6 +1261,10 @@ export class Session implements SessionFace {
 
   /** Remove one unsettled echo immediately (prompt rejection, abort, or disposal). */
   private retireFailedSubmission(requestId: SessionRequestId): void {
+    if (this.submissionTarget !== undefined) {
+      this.submissionTarget.retireFailedSubmission(requestId);
+      return;
+    }
     const settlement = this.submissionSettlements.get(requestId);
     if (settlement === undefined || settlement.retiring || settlement.admitted !== undefined)
       return;
@@ -1113,6 +1277,10 @@ export class Session implements SessionFace {
     requestId: SessionRequestId,
     retirement: PendingSubmissionRetirement,
   ): void {
+    if (this.submissionTarget !== undefined) {
+      this.submissionTarget.finishSubmission(requestId, retirement);
+      return;
+    }
     const settlement = this.submissionSettlements.get(requestId);
     /* v8 ignore next -- retiring latches before every schedule, so one settlement never finishes twice. */
     if (settlement === undefined) return;
@@ -1127,13 +1295,16 @@ export class Session implements SessionFace {
   /** Publish a terminal background failure only while this stream still owns the Session. */
   private failEventStream(events: SessionEventStream, generation: number, error: unknown): void {
     if (generation !== this.openGeneration || this.events !== events) return;
-    if (!isRemoteFailure(error)) throw error;
+    const failure = toRemoteOpenFailure(error, "Session event stream failed.");
+    if (!isRemoteFailure(error)) {
+      console.error(`[session-controller] session stream failed (${this.sessionId}):`, error);
+    }
     this.openGeneration++;
     this.cachedJournal = events.capture();
     this.events = undefined;
     this.openPromise = null;
     this.openState = "error";
-    this.openError = error;
+    this.openError = failure;
     void events.dispose();
     this.notifier.markDirty();
   }

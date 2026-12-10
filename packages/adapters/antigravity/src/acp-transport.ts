@@ -4,8 +4,10 @@ import { Readable, Writable } from "node:stream";
 import {
   ClientSideConnection,
   ndJsonStream,
+  type AnyMessage,
   type Client,
   type InitializeResponse,
+  type JsonRpcId,
 } from "@agentclientprotocol/sdk";
 import { sanitizeDiagnosticTail } from "@codexhost/harness-adapter";
 import { commandInvocation as antigravityInvocation } from "@codexhost/harness-discovery";
@@ -23,8 +25,76 @@ import {
   type AntigravityOpenAcpSessionInput,
   type AntigravityPromptInputPart,
   type AntigravityPromptResult,
+  type AntigravitySessionInteractionHandler,
   type AntigravitySessionEventHandler,
 } from "./acp-types.js";
+
+interface PromptChain {
+  handler: AntigravityActivePromptHandler;
+  interrupted: AbortController;
+  requestIds: Set<JsonRpcId>;
+  pendingWireIds: Array<(id: JsonRpcId) => void>;
+  awaitingResponses: number;
+  pending: number;
+  started: boolean;
+  acceptCallbacks: boolean;
+  responded: boolean;
+}
+
+function signalProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (!pid) return;
+  if (process.platform === "win32") {
+    try {
+      child.kill(signal);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== "ESRCH" && code !== "EPERM") throw error;
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return;
+    // macOS can reject a negative-PID signal with EPERM while the group leader is exiting.
+    try {
+      child.kill(signal);
+    } catch (fallback) {
+      const code = (fallback as NodeJS.ErrnoException)?.code;
+      if (code !== "ESRCH" && code !== "EPERM") throw fallback;
+    }
+  }
+}
+
+function hasProcessGroupMembers(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ESRCH";
+  }
+}
+
+async function sweepPosixProcessGroup(pid: number, timeoutMs: number): Promise<void> {
+  if (process.platform === "win32" || !hasProcessGroupMembers(pid)) return;
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ESRCH") return;
+  }
+  const deadline = Date.now() + Math.max(10, Math.min(200, Math.floor(timeoutMs / 2)));
+  while (hasProcessGroupMembers(pid) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  if (!hasProcessGroupMembers(pid)) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== "ESRCH" && code !== "EPERM") throw error;
+  }
+}
 
 export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
   readonly skipPermissions: boolean;
@@ -33,14 +103,15 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
   #initializing: Promise<InitializeResponse> | null = null;
   #sessionId: string | null = null;
   #sessionHandler: AntigravitySessionEventHandler | null = null;
-  #active: AntigravityActivePromptHandler | null = null;
-  #callbacks = new Set<() => void>();
-  #acceptCallbacks = false;
-  #promptInterrupted: AbortController | null = null;
+  #sessionInteractionHandler: AntigravitySessionInteractionHandler | null = null;
+  #active: PromptChain | null = null;
+  #callbacks = new Map<() => void, "prompt" | "session">();
+  #acceptedCallbacks = new WeakSet<object>();
   #opening: Array<{ sessionId: string; event: AntigravityAcpEvent }> | null = null;
   #pendingEvents: AntigravityAcpEvent[] = [];
   #closed = false;
   #closing: Promise<void> | null = null;
+  #groupSweep: Promise<void> | null = null;
   #stderrRaw = "";
   get #stderr(): string {
     return sanitizeDiagnosticTail(this.#stderrRaw);
@@ -61,6 +132,10 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
   setSessionEventHandler(handler: AntigravitySessionEventHandler | null): void {
     this.#sessionHandler = handler;
     if (handler) for (const event of this.#pendingEvents.splice(0)) handler(event);
+  }
+
+  setSessionInteractionHandler(handler: AntigravitySessionInteractionHandler | null): void {
+    this.#sessionInteractionHandler = handler;
   }
 
   initialize(): Promise<InitializeResponse> {
@@ -84,6 +159,7 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
       const child = spawn(invocation.command, invocation.arguments, {
         cwd: this.options.cwd,
         env: this.options.environment ?? process.env,
+        detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         windowsVerbatimArguments: invocation.windowsVerbatimArguments,
@@ -101,15 +177,20 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
           ),
         ),
       );
-      child.on("exit", (code, signal) =>
+      child.on("exit", (code, signal) => {
+        // Sweep immediately on unexpected exit so orphan grandchildren cannot survive
+        // and the group PID is reaped once before the OS can recycle it.
+        void this.#sweepProcessGroupOnce(child.pid, this.options.closeTimeoutMs ?? 2000).catch(
+          () => {},
+        );
         this.#fault(
           new AntigravityTransportError(
             "processExited",
             `Antigravity ACP exited (code ${code}, signal ${signal})`,
             { diagnostic: this.#stderr },
           ),
-        ),
-      );
+        );
+      });
       child.stdin.on("error", (error) => this.#fault(this.#error(error)));
       const stream = ndJsonStream(
         Writable.toWeb(child.stdin) as WritableStream<Uint8Array>,
@@ -118,10 +199,29 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
           strategy: { highWaterMark: Infinity },
         }) as ReadableStream<Uint8Array>,
       );
+      const writer = stream.writable.getWriter();
+      stream.writable = new WritableStream<AnyMessage>({
+        write: (message) => {
+          if (
+            this.#active &&
+            "method" in message &&
+            message.method === "session/prompt" &&
+            "id" in message
+          ) {
+            this.#active.requestIds.add(message.id);
+            this.#active.started = true;
+            this.#active.pendingWireIds.shift()?.(message.id);
+          }
+          return writer.write(message);
+        },
+        close: () => writer.close(),
+        abort: (reason) => writer.abort(reason),
+      });
       // agy extends the SDK's tool/permission/form shapes (args, allow_session,
       // and oneOf array items). Dispatch those incoming payloads through the SDK's
       // extension handlers so its standard schemas do not discard native fields.
       const nativeMethods = new Set(["session/request_permission", "elicitation/create"]);
+      const extensionPrefix = "_antigravity/";
       stream.readable = stream.readable.pipeThrough(
         new TransformStream({
           transform: (message, controller) => {
@@ -135,23 +235,49 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
               this.#update(params.sessionId, params.update);
               return;
             }
-            if ("method" in message && nativeMethods.has(message.method))
-              message.method = `_antigravity/${message.method}`;
+            if ("method" in message && typeof message.method === "string") {
+              const method = message.method.startsWith(extensionPrefix)
+                ? message.method.slice(extensionPrefix.length)
+                : message.method;
+              if (nativeMethods.has(method)) {
+                message.method = extensionPrefix + method;
+                // Admit callbacks in wire order even if the SDK dispatches them later.
+                if (
+                  this.#active?.acceptCallbacks &&
+                  "id" in message &&
+                  typeof message.params === "object" &&
+                  message.params !== null
+                )
+                  this.#acceptedCallbacks.add(message.params);
+              }
+            }
+            const active = this.#active;
+            if (
+              active &&
+              !("method" in message) &&
+              "id" in message &&
+              ("result" in message || "error" in message) &&
+              active.requestIds.delete(message.id) &&
+              --active.awaitingResponses === 0
+            ) {
+              // The next update is idle output, even if the SDK has not settled prompt().
+              active.acceptCallbacks = false;
+              if (!active.responded) {
+                active.responded = true;
+                active.handler.onResponse?.();
+              }
+            }
             controller.enqueue(message);
           },
         }),
       );
       const onElicitation: NonNullable<Client["unstable_createElicitation"]> = (request) =>
-        this.#callback(
-          "sessionId" in request ? (request.sessionId as string) : undefined,
-          (handler) => handler.onElicitation(request),
-          { action: "cancel" },
-        );
+        this.#callback(request, (handler) => handler.onElicitation(request), { action: "cancel" });
       const client: Client = {
         sessionUpdate: ({ sessionId, update }) =>
           this.#update(sessionId, update as Record<string, unknown>),
         requestPermission: (request) =>
-          this.#callback(request.sessionId, (handler) => handler.onPermission(request), {
+          this.#callback(request, (handler) => handler.onPermission(request), {
             outcome: { outcome: "cancelled" },
           }),
         unstable_createElicitation: onElicitation,
@@ -220,9 +346,6 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
       ...(input.additionalDirectories?.length
         ? { additionalDirectories: input.additionalDirectories }
         : {}),
-      ...(input.systemPromptAppend
-        ? { _meta: { antigravity: { systemPrompt: { append: input.systemPromptAppend } } } }
-        : {}),
     };
     try {
       let request: Promise<unknown>;
@@ -280,45 +403,99 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
     parts: readonly AntigravityPromptInputPart[],
     handler: AntigravityActivePromptHandler,
   ): Promise<AntigravityPromptResult> {
-    const { connection, sessionId } = this.#session();
+    const session = this.#session();
     if (this.#active)
       throw new AntigravityTransportError("unavailable", "An ACP prompt is already active");
-    this.#active = handler;
-    this.#acceptCallbacks = true;
-    const interrupted = new AbortController();
-    this.#promptInterrupted = interrupted;
+    const active = (this.#active = {
+      handler,
+      interrupted: new AbortController(),
+      requestIds: new Set<JsonRpcId>(),
+      pendingWireIds: [],
+      awaitingResponses: 0,
+      pending: 0,
+      started: false,
+      acceptCallbacks: true,
+      responded: false,
+    });
+    return this.#sendPrompt(session, active, parts);
+  }
+
+  steer(parts: readonly AntigravityPromptInputPart[]): Promise<AntigravityPromptResult> {
+    const active = this.#active;
+    if (!active?.acceptCallbacks)
+      throw new AntigravityTransportError("unavailable", "No steerable ACP prompt is active");
+    return this.#sendPrompt(this.#session(), active, parts);
+  }
+
+  async #sendPrompt(
+    { connection, sessionId }: { connection: ClientSideConnection; sessionId: string },
+    active: PromptChain,
+    parts: readonly AntigravityPromptInputPart[],
+  ): Promise<AntigravityPromptResult> {
+    // Count queued writes as well as requests that already have a wire ID.
+    active.awaitingResponses++;
+    active.pending++;
+    let wireId: JsonRpcId | undefined;
+    const assignWireId = (id: JsonRpcId) => {
+      wireId = id;
+    };
+    active.pendingWireIds.push(assignWireId);
     try {
       return await this.#request(
         connection.prompt({ sessionId, prompt: [...parts] }) as Promise<AntigravityPromptResult>,
         "session/prompt",
         null,
-        interrupted.signal,
+        active.interrupted.signal,
       );
     } finally {
-      this.#clearCallbacks();
-      this.#acceptCallbacks = false;
-      this.#active = null;
-      this.#promptInterrupted = null;
+      active.pending--;
+      let unresponded = false;
+      if (wireId !== undefined) {
+        unresponded = active.requestIds.delete(wireId);
+      } else {
+        const index = active.pendingWireIds.indexOf(assignWireId);
+        if (index !== -1) active.pendingWireIds.splice(index, 1);
+        unresponded = true;
+      }
+      if (unresponded && active.awaitingResponses > 0) {
+        active.awaitingResponses--;
+        if (active.awaitingResponses === 0) {
+          active.acceptCallbacks = false;
+          if (!active.responded) {
+            active.responded = true;
+            active.handler.onResponse?.();
+          }
+        }
+      }
+      if (active.pending === 0 && this.#active === active) {
+        this.#clearCallbacks("prompt");
+        this.#active = null;
+      }
     }
   }
 
   async cancel(): Promise<void> {
     const { connection, sessionId } = this.#session();
-    this.#acceptCallbacks = false;
-    this.#clearCallbacks();
+    if (this.#active) this.#active.acceptCallbacks = false;
+    this.#clearCallbacks("prompt");
     await this.#request(connection.cancel({ sessionId }), "session/cancel");
   }
 
-  async closeSession(): Promise<void> {
+  #clearSessionState(): string | null {
     const sessionId = this.#sessionId;
     this.#sessionId = null;
-    this.#acceptCallbacks = false;
-    this.#promptInterrupted?.abort(
+    this.#active?.interrupted.abort(
       new AntigravityTransportError("unavailable", "ACP session closed"),
     );
     this.#active = null;
     this.#pendingEvents = [];
     this.#clearCallbacks();
+    this.#sessionInteractionHandler = null;
+    return sessionId;
+  }
+
+  async closeSession(): Promise<void> {
+    const sessionId = this.#clearSessionState();
     if (sessionId && this.#connection)
       await this.#request(
         this.#connection.closeSession({ sessionId }),
@@ -333,28 +510,42 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
     return (this.#closing = this.#shutdown());
   }
 
+  #sweepProcessGroupOnce(pid: number | undefined, timeoutMs: number): Promise<void> {
+    if (!pid) return Promise.resolve();
+    return (this.#groupSweep ??= sweepPosixProcessGroup(pid, timeoutMs));
+  }
+
   async #shutdown(): Promise<void> {
-    try {
-      await this.closeSession();
-    } catch (error) {
-      this.#stderrRaw = `${this.#stderrRaw}\n${this.#error(error).message}`.slice(-32_000);
-    }
+    // End stdin without sending session/close: in agy ACP, session/close
+    // force-cancels any background tasks and subagents owned by the conversation.
+    this.#clearSessionState();
     this.#faultSignal.abort(new AntigravityTransportError("unavailable", "Antigravity ACP closed"));
     this.#opening = null;
     this.#sessionHandler = null;
     const child = this.#child;
-    if (child && child.exitCode === null && child.signalCode === null && child.pid) {
-      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-      const timeout = this.options.closeTimeoutMs ?? 2000;
-      const term = setTimeout(() => child.kill("SIGTERM"), Math.max(1, timeout / 2));
-      const kill = setTimeout(() => child.kill("SIGKILL"), Math.max(2, timeout));
-      child.stdin.end();
-      try {
-        await exited;
-      } finally {
-        clearTimeout(term);
-        clearTimeout(kill);
+    const pid = child?.pid;
+    const timeout = this.options.closeTimeoutMs ?? 2000;
+    if (child && pid) {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+        const signalSafely = (signal: NodeJS.Signals): void => {
+          try {
+            signalProcessGroup(child, signal);
+          } catch {
+            // Shutdown timers must not throw uncaught exceptions if signaling fails.
+          }
+        };
+        const term = setTimeout(() => signalSafely("SIGTERM"), Math.max(1, timeout / 2));
+        const kill = setTimeout(() => signalSafely("SIGKILL"), Math.max(2, timeout));
+        child.stdin.end();
+        try {
+          await exited;
+        } finally {
+          clearTimeout(term);
+          clearTimeout(kill);
+        }
       }
+      await this.#sweepProcessGroupOnce(pid, timeout);
     }
     this.#connection = null;
     this.#child = null;
@@ -381,36 +572,54 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
     if (
       ["config.update", "mode.update", "commands.update", "session.info", "usage.context"].includes(
         event.type,
-      )
+      ) ||
+      // The wire request bounds foreground updates; the handler may still
+      // be present to let the SDK finish processing earlier callbacks.
+      (!(this.#active?.started && this.#active.awaitingResponses > 0) && !this.#opening)
     ) {
       if (this.#sessionHandler) this.#sessionHandler(event);
       else this.#pendingEvents.push(event);
-    } else this.#active?.onEvent(event);
+    } else this.#active?.handler.onEvent(event);
   }
 
   async #callback<T>(
-    sessionId: string | undefined,
-    invoke: (handler: AntigravityActivePromptHandler) => Promise<T>,
+    request: object,
+    invoke: (handler: AntigravitySessionInteractionHandler) => Promise<T>,
     cancelled: T,
   ): Promise<T> {
     const active = this.#active;
-    if (!active || !this.#acceptCallbacks || sessionId !== this.#sessionId || this.#closed)
+    const accepted = this.#acceptedCallbacks.delete(request);
+    const session = this.#sessionInteractionHandler;
+    const callbackHandler = active && accepted ? active.handler : session;
+    // Session handlers own cancellation by tool owner, including older Turns.
+    const scope = session ? "session" : "prompt";
+    if (
+      !callbackHandler ||
+      !("sessionId" in request) ||
+      request.sessionId !== this.#sessionId ||
+      this.#closed
+    )
       return cancelled;
     let cancel!: () => void;
     const cancellation = new Promise<T>((resolve) => {
       cancel = () => resolve(cancelled);
     });
-    this.#callbacks.add(cancel);
+    this.#callbacks.set(cancel, scope);
     try {
-      return await Promise.race([invoke(active), cancellation]);
+      return await Promise.race([invoke(callbackHandler), cancellation]);
     } finally {
       this.#callbacks.delete(cancel);
     }
   }
 
-  #clearCallbacks(): void {
-    for (const cancel of this.#callbacks) cancel();
-    this.#callbacks.clear();
+  #clearCallbacks(scope?: "prompt" | "session"): void {
+    this.#acceptedCallbacks = new WeakSet();
+    for (const [cancel, callbackScope] of this.#callbacks) {
+      if (scope === undefined || scope === callbackScope) {
+        cancel();
+        this.#callbacks.delete(cancel);
+      }
+    }
   }
 
   async #request<T>(

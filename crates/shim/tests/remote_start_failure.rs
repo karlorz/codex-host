@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use codexhost_platform::{ProcessSnapshot, process_snapshot, terminate_process_instance};
@@ -59,20 +59,61 @@ while True:
         command
     }
 
-    fn descendants(&self) -> Vec<ProcessSnapshot> {
-        let deadline = Instant::now() + Duration::from_secs(5);
+    fn descendants(&self, child: &mut Child) -> Vec<ProcessSnapshot> {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(5);
         loop {
-            if let Ok(text) = fs::read_to_string(self.directory.join("ready")) {
-                let snapshots: Vec<_> = text
-                    .lines()
-                    .filter_map(|line| line.parse().ok())
-                    .filter_map(|pid| process_snapshot(pid).ok())
-                    .collect();
-                if snapshots.len() == 2 {
-                    return snapshots;
+            let observation = match fs::read_to_string(self.directory.join("ready")) {
+                Ok(text) => {
+                    let mut snapshots = Vec::new();
+                    let mut errors = Vec::new();
+                    for (index, line) in text.lines().enumerate() {
+                        let error = match line.parse::<u32>() {
+                            Ok(pid) => match process_snapshot(pid) {
+                                Ok(snapshot) => {
+                                    snapshots.push(snapshot);
+                                    continue;
+                                }
+                                Err(error) => format!("pid {pid}: {error}"),
+                            },
+                            Err(error) => format!("line {}: {:?}", index + 1, error.kind()),
+                        };
+                        if errors.len() < 2 {
+                            errors.push(error);
+                        }
+                    }
+                    if snapshots.len() == 2 {
+                        return snapshots;
+                    }
+                    format!(
+                        "lines={} (expected 2), snapshots={}, errors={errors:?}",
+                        text.lines().count(),
+                        snapshots.len(),
+                    )
                 }
+                Err(error) => format!(
+                    "marker read: {:?}, errno={:?}",
+                    error.kind(),
+                    error.raw_os_error(),
+                ),
+            };
+            if Instant::now() >= deadline {
+                let status = match child.try_wait() {
+                    Ok(Some(status)) => format!("exited {status}"),
+                    Ok(None) => "still running".to_owned(),
+                    Err(error) => format!(
+                        "try_wait: {:?}, errno={:?}",
+                        error.kind(),
+                        error.raw_os_error(),
+                    ),
+                };
+                panic!(
+                    "fixture did not start after {:?} ({}-{}): {observation}; child {status}",
+                    started.elapsed(),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                );
             }
-            assert!(Instant::now() < deadline, "fixture did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -105,12 +146,12 @@ fn assert_gone(expected: &[ProcessSnapshot]) {
 
 fn failed_start_cleans_descendants(session: &str) {
     let fixture = Fixture::new(session);
-    let child = fixture
+    let mut child = fixture
         .command()
         .env("CODEXHOST_REMOTE_EXECUTION_SESSION", session)
         .spawn()
         .unwrap();
-    let descendants = fixture.descendants();
+    let descendants = fixture.descendants(&mut child);
     let output = child.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
@@ -142,7 +183,7 @@ fn rejected_desktop_handoff_cleans_descendants_ignoring_sigterm() {
     let socket = fixture.directory.join("ipc");
     let listener = UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
-    let helper = Command::new(env!("CARGO_BIN_EXE_codexhost-shim"))
+    let mut helper = Command::new(env!("CARGO_BIN_EXE_codexhost-shim"))
         .arg(codexhost_platform::AQUA_SPAWN_ARGUMENT)
         .arg(&socket)
         .stdout(Stdio::piped())
@@ -180,7 +221,7 @@ fn rejected_desktop_handoff_cleans_descendants_ignoring_sigterm() {
     let mut reply = vec![0; size];
     stream.read_exact(&mut reply).unwrap();
     assert!(String::from_utf8_lossy(&reply).contains("Started"));
-    let descendants = fixture.descendants();
+    let descendants = fixture.descendants(&mut helper);
     // Reject the handoff only after the native supervisor has observed the child.
     std::thread::sleep(Duration::from_secs(1));
     drop(stream);

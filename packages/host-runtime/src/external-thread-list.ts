@@ -93,9 +93,14 @@ function includesExternalRecord(
   sectionId: string | null,
   runtimeFor?: (threadId: string) => ExternalThreadListRuntimeState | null,
 ): boolean {
-  if (record.state !== "ready" || !record.nativeSessionRef) {
-    if (runtimeFor?.(record.hostThreadId)?.hasSubmittedTurn !== true) return false;
-  }
+  const hasPendingInjection =
+    record.state === "creating" && (record.pendingInjectedText?.length ?? 0) > 0;
+  if (
+    (record.state !== "ready" || !record.nativeSessionRef) &&
+    !hasPendingInjection &&
+    runtimeFor?.(record.hostThreadId)?.hasSubmittedTurn !== true
+  )
+    return false;
   // Rollback retains old records for historical links, but only rebound children
   // belong to the parent's current Native Session (including nested children).
   let current = record;

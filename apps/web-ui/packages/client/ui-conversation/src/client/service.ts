@@ -23,12 +23,13 @@ import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import type {} from "@deepseek-ai/dsh-client-locale/client";
 import { NS } from "./locales.ts";
 import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
-import type { SnapshotStore } from "@deepseek-ai/dsh-client-store";
+import type { ObservableSnapshot, SnapshotStore } from "@deepseek-ai/dsh-client-store";
 import type {
   ComposerAttachment,
   ComposerFileAttachment,
   ComposerImageAttachment,
   DraftFileUpload,
+  RestoredQueuedAttachment,
 } from "./contract/slots.ts";
 import type { QueueAction } from "@deepseek-ai/dsh-api-session-controller/types";
 import type { MessageId } from "@deepseek-ai/dsh-llm/brand";
@@ -40,7 +41,20 @@ import type {
   SubmitOutcome,
 } from "./contract/input.ts";
 import type { InputSubmitMode } from "./contract/composer-submission.ts";
-import { preparePhoto } from "./prepare-photo.ts";
+import { isPreparablePhotoType, preparePhoto } from "./prepare-photo.ts";
+
+/** Minimal read-only summary of one visible split conversation pane. */
+export interface SplitWorkspacePaneSummary {
+  readonly id: string;
+  readonly sessionId: SessionId | undefined;
+  readonly focused: boolean;
+}
+
+/** Minimal read-only summary of the visible split conversation workspace. */
+export interface SplitWorkspaceSummary {
+  readonly panes: readonly SplitWorkspacePaneSummary[];
+  readonly focusedPaneId: string;
+}
 
 /**
  * The outward conversation face (`ctx.conversation`): the scope-addressed
@@ -78,6 +92,27 @@ export interface IConversation {
    * @returns completion of the page pull.
    */
   loadOlder(): Promise<void>;
+  /**
+   * Open the given session in a side-by-side split pane when viewport width allows.
+   * Optional so minimal test fakes remain compatible.
+   */
+  openSessionInSplit?(sessionId: SessionId, side?: "split-left" | "split-right"): void;
+  /**
+   * Observable maximum simultaneous split panes for the active conversation workspace.
+   * Optional so minimal test fakes remain compatible.
+   */
+  readonly splitMaxPanes?: ObservableSnapshot<number>;
+  /**
+   * Observable visible split panes for the active conversation workspace.
+   * Reflects viewport-capped visible panes matching what `ConversationPanel` renders.
+   * Optional so minimal test fakes remain compatible.
+   */
+  readonly splitWorkspace?: ObservableSnapshot<SplitWorkspaceSummary>;
+  /**
+   * Focus the split pane currently showing `sessionId`, when present.
+   * Optional so minimal test fakes remain compatible.
+   */
+  focusSplitSession?(sessionId: SessionId): void;
 }
 
 /** Create one browser-only image draft descriptor; only its id enters input state. */
@@ -101,11 +136,27 @@ function browserDraftAttachment(file: File): ComposerImageAttachment {
 function probeDimensions(attachment: ComposerImageAttachment): void {
   if (typeof Image !== "function") return;
   const probe = new Image();
-  probe.onload = () => {
-    attachment.width = probe.naturalWidth;
-    attachment.height = probe.naturalHeight;
+  const cleanup = (): void => {
+    probe.onload = null;
+    probe.onerror = null;
+    probe.src = "";
   };
-  probe.src = attachment.previewUrl;
+  probe.onload = () => {
+    try {
+      attachment.width = probe.naturalWidth;
+      attachment.height = probe.naturalHeight;
+    } finally {
+      cleanup();
+    }
+  };
+  probe.onerror = () => {
+    cleanup();
+  };
+  try {
+    probe.src = attachment.previewUrl;
+  } catch {
+    cleanup();
+  }
 }
 
 /** Give the echo one paint opportunity without letting a throttled frame clock block admission. */
@@ -159,6 +210,13 @@ export class ConversationController extends Service implements IConversation {
   private readonly foregroundRetried = new Set<DraftAttachmentId>();
   private activeFileUploads = 0;
   private readonly maxConcurrentFileUploads: number;
+  /** Observable maximum split pane capacity for the active conversation workspace. */
+  readonly splitMaxPanes?: ObservableSnapshot<number> | undefined;
+  /** Observable visible split panes for the active conversation workspace. */
+  readonly splitWorkspace?: ObservableSnapshot<SplitWorkspaceSummary> | undefined;
+  private readonly onOpenSessionInSplit?:
+    ((sessionId: SessionId, side?: "split-left" | "split-right") => void) | undefined;
+  private readonly onFocusSplitSession?: ((sessionId: SessionId) => void) | undefined;
 
   /**
    * @param ctx - owning root context (the plugin apply context; the service
@@ -173,12 +231,20 @@ export class ConversationController extends Service implements IConversation {
       input: SessionInputResolver;
       blocks: ComposerBlocks;
       maxConcurrentFileUploads: number;
+      openSessionInSplit?: (sessionId: SessionId, side?: "split-left" | "split-right") => void;
+      splitMaxPanes?: ObservableSnapshot<number>;
+      splitWorkspace?: ObservableSnapshot<SplitWorkspaceSummary>;
+      focusSplitSession?: (sessionId: SessionId) => void;
     },
   ) {
     super(ctx, "conversation");
     this.input = config.input;
     this.blocks = config.blocks;
     this.maxConcurrentFileUploads = config.maxConcurrentFileUploads;
+    this.onOpenSessionInSplit = config.openSessionInSplit;
+    this.splitMaxPanes = config.splitMaxPanes;
+    this.splitWorkspace = config.splitWorkspace;
+    this.onFocusSplitSession = config.focusSplitSession;
     ctx.effect(() => {
       if (typeof document === "undefined") return;
       const retry = (): void => {
@@ -246,6 +312,7 @@ export class ConversationController extends Service implements IConversation {
     attachmentIds: readonly DraftAttachmentId[],
     mode: InputSubmitMode,
     signal?: AbortSignal,
+    onRequestId?: (requestId: string) => void,
   ): Promise<SubmitOutcome> {
     const reference =
       attachmentIds.length === 0
@@ -283,8 +350,8 @@ export class ConversationController extends Service implements IConversation {
                   DraftFileUpload,
                   { status: "ready" }
                 >["file"]["attachmentId"],
-                name: attachment.file.name,
-                bytes: attachment.file.size,
+                name: "file" in attachment ? attachment.file.name : attachment.stored.name,
+                bytes: "file" in attachment ? attachment.file.size : attachment.stored.bytes,
               },
             }),
       }));
@@ -308,11 +375,15 @@ export class ConversationController extends Service implements IConversation {
         mode,
         text,
         attachments: pendingAttachments,
+        onObserved: (observedAttachments) => {
+          this.aliasObservedAttachments(session.sessionId, attachments, observedAttachments);
+        },
         onRetire: (settlement) => {
           this.settleSubmittedAttachments(session.sessionId, attachments, settlement);
           finishRetirement?.(settlement);
         },
       });
+      onRequestId?.(submission.requestId);
       let content: Parameters<SessionFace["prompt"]>[0];
       try {
         await nextPaint();
@@ -326,6 +397,11 @@ export class ConversationController extends Service implements IConversation {
       if (!result.ok) return { kind: "error" };
       if (retirement !== undefined && (await retirement).reason !== "observed")
         return { kind: "error" };
+      if (result.value.queueStartUnconfirmed)
+        return {
+          kind: "success",
+          text: this.ctx.locale.bind(NS)("queue.remoteStartUnconfirmed"),
+        };
       return { kind: "success" };
     } finally {
       reference?.release();
@@ -362,6 +438,55 @@ export class ConversationController extends Service implements IConversation {
   }
 
   /**
+   * Register Host-staged attachments restored from a removed queued message directly as ready
+   * drafts so the existing submission, echo, and failure-restore flow handles them unchanged.
+   */
+  restoreStagedDrafts(
+    sessionId: SessionId,
+    staged: readonly (RestoredQueuedAttachment & { readonly imageFile?: File })[],
+  ): readonly ComposerAttachment[] {
+    const readyUploads: Array<
+      readonly [DraftAttachmentId, Extract<DraftFileUpload, { status: "ready" }>]
+    > = [];
+    const attachments: ComposerAttachment[] = [];
+    for (const entry of staged) {
+      let attachment: ComposerAttachment;
+      if (entry.kind === "image" && entry.imageFile !== undefined) {
+        const image = browserDraftAttachment(entry.imageFile);
+        probeDimensions(image);
+        attachment = image;
+        this.ctx.get("uiConversation")?.cacheUploadedImage(sessionId, {
+          attachmentId: entry.file.attachmentId,
+          blob: entry.imageFile,
+          name: entry.file.name,
+          bytes: entry.file.bytes,
+          ...(image.width === undefined ? {} : { width: image.width }),
+          ...(image.height === undefined ? {} : { height: image.height }),
+        });
+      } else {
+        attachment = {
+          kind: "file",
+          id: randomUUID() as DraftAttachmentId,
+          stored: entry.file,
+        };
+      }
+      this.draftAttachments.set(attachment.id, attachment);
+      this.uploadSessions.set(attachment.id, sessionId);
+      readyUploads.push([
+        attachment.id,
+        { status: "ready", receiptId: entry.receiptId, file: entry.file },
+      ]);
+      attachments.push(attachment);
+    }
+    if (readyUploads.length > 0) {
+      this.fileUploads.update((draft) => {
+        for (const [id, upload] of readyUploads) draft[id] = upload;
+      });
+    }
+    return attachments;
+  }
+
+  /**
    * Restart one failed file upload.
    * @param sessionId - target Agent-scope identity.
    * @param id - draft attachment id whose upload previously failed.
@@ -369,6 +494,7 @@ export class ConversationController extends Service implements IConversation {
   retryFileUpload(sessionId: SessionId, id: DraftAttachmentId): void {
     const attachment = this.draftAttachments.get(id);
     if (attachment === undefined) return;
+    if (attachment.kind === "file" && !("file" in attachment)) return;
     if (this.fileUploads.getSnapshot()[id]?.status !== "error") return;
     this.beginFileUpload(sessionId, attachment);
   }
@@ -381,11 +507,26 @@ export class ConversationController extends Service implements IConversation {
   rebindDraftFiles(sessionId: SessionId, ids: readonly DraftAttachmentId[]): void {
     for (const id of ids) {
       const attachment = this.draftAttachments.get(id);
-      if (attachment !== undefined) this.beginFileUpload(sessionId, attachment);
+      if (attachment === undefined) continue;
+      if (attachment.kind === "file" && !("file" in attachment)) {
+        this.uploadSessions.delete(id);
+        this.fileUploads.update((draft) => {
+          draft[id] = {
+            status: "error",
+            message: this.ctx.locale.bind(NS)("file.unavailable"),
+            transport: false,
+          };
+        });
+        continue;
+      }
+      this.beginFileUpload(sessionId, attachment);
     }
   }
 
-  private beginFileUpload(sessionId: SessionId, attachment: ComposerAttachment): void {
+  private beginFileUpload(
+    sessionId: SessionId,
+    attachment: ComposerImageAttachment | Extract<ComposerFileAttachment, { file: File }>,
+  ): void {
     this.uploadSessions.set(attachment.id, sessionId);
     this.fileUploadOperations.get(attachment.id)?.controller.abort();
     const controller = new AbortController();
@@ -409,10 +550,7 @@ export class ConversationController extends Service implements IConversation {
         )
           return;
         let file = attachment.file;
-        if (
-          attachment.kind === "image" &&
-          (file.type === "image/jpeg" || file.type === "image/webp")
-        ) {
+        if (attachment.kind === "image" && isPreparablePhotoType(file.type)) {
           let prepared = this.preparedPhotos.get(attachment);
           if (prepared === undefined) {
             prepared = preparePhoto(file);
@@ -425,6 +563,7 @@ export class ConversationController extends Service implements IConversation {
           )
             return;
           this.fileUploads.update((draft) => {
+            if (!(attachment.id in draft)) return;
             draft[attachment.id] = { status: "uploading", loaded: 0, total: file.size };
           });
         }
@@ -447,10 +586,27 @@ export class ConversationController extends Service implements IConversation {
           attachment.kind === "image" ? file.type : undefined,
         );
         if (this.fileUploadOperations.get(attachment.id)?.controller !== controller) return;
+        if (result.ok && attachment.kind === "image") {
+          this.ctx.get("uiConversation")?.cacheUploadedImage(sessionId, {
+            attachmentId: result.value.file.attachmentId,
+            blob: file,
+            name: result.value.file.name,
+            bytes: result.value.file.bytes,
+            ...(attachment.width === undefined ? {} : { width: attachment.width }),
+            ...(attachment.height === undefined ? {} : { height: attachment.height }),
+          });
+        }
         this.fileUploads.update((draft) => {
           if (!(attachment.id in draft)) return;
           draft[attachment.id] = result.ok
-            ? { status: "ready", receiptId: result.value.receiptId, file: result.value.file }
+            ? {
+                status: "ready",
+                receiptId: result.value.receiptId,
+                file: result.value.file,
+                ...(result.value.nativePath === undefined
+                  ? {}
+                  : { nativePath: result.value.nativePath }),
+              }
             : { status: "error", message: result.error.message, transport: false };
         });
       } catch (error) {
@@ -535,13 +691,22 @@ export class ConversationController extends Service implements IConversation {
   releaseDraftAttachment(id: DraftAttachmentId): void {
     const attachment = this.draftAttachments.get(id);
     if (attachment === undefined) return;
+    const sessionId = this.uploadSessions.get(id);
+    const upload = this.fileUploads.getSnapshot()[id];
     const operation = this.fileUploadOperations.get(id);
     this.fileUploadOperations.delete(id);
     operation?.controller.abort();
     this.draftAttachments.delete(id);
     this.uploadSessions.delete(id);
     this.foregroundRetried.delete(id);
-    if (attachment.kind === "image") revokePreview(attachment.previewUrl);
+    if (attachment.kind === "image") {
+      if (sessionId !== undefined && upload?.status === "ready") {
+        this.ctx
+          .get("uiConversation")
+          ?.clearPendingUploadedImage(sessionId, upload.file.attachmentId);
+      }
+      revokePreview(attachment.previewUrl);
+    }
     // The stored Host object stays durable; only the draft's upload state ends.
     this.fileUploads.set(
       Object.fromEntries(
@@ -588,6 +753,14 @@ export class ConversationController extends Service implements IConversation {
     await this.scopedSession("loadOlder").loadOlder();
   }
 
+  openSessionInSplit(sessionId: SessionId, side?: "split-left" | "split-right"): void {
+    this.onOpenSessionInSplit?.(sessionId, side);
+  }
+
+  focusSplitSession(sessionId: SessionId): void {
+    this.onFocusSplitSession?.(sessionId);
+  }
+
   /** Resolve the caller scope's session face or throw on root contexts. */
   private scopedSession(op: string): SessionFace {
     const id = this.scopeId(op);
@@ -617,6 +790,36 @@ export class ConversationController extends Service implements IConversation {
   }
 
   /**
+   * Bind observed durable image references to their pre-cached uploaded blobs
+   * synchronously before the durable transcript node's first render frame.
+   * Draft entries and echo preview URLs remain live until `onRetire`.
+   */
+  private aliasObservedAttachments(
+    sessionId: SessionId,
+    attachments: readonly ComposerAttachment[],
+    observedAttachments: Extract<
+      PendingSubmissionRetirement,
+      { reason: "observed" }
+    >["attachments"],
+  ): void {
+    const uiConversation = this.ctx.get("uiConversation");
+    if (uiConversation === undefined) return;
+    const uploads = this.fileUploads.getSnapshot();
+    let observedIndex = 0;
+    for (const attachment of attachments) {
+      const ref = observedAttachments[observedIndex++];
+      if (this.draftAttachments.get(attachment.id) === undefined) continue;
+      if (attachment.kind !== "image" || ref === undefined || !("mediaType" in ref)) continue;
+      const upload = uploads[attachment.id];
+      const uploadedAttachmentId =
+        upload?.status === "ready" ? upload.file.attachmentId : undefined;
+      if (uploadedAttachmentId !== undefined) {
+        uiConversation.aliasUploadedImage(sessionId, uploadedAttachmentId, ref);
+      }
+    }
+  }
+
+  /**
    * Settle one submission's draft attachments when its echo retires. Observed:
    * each image leaves the registry, handing its preview URL to the durable
    * image cache (seeded under the admitted reference so the transcript node
@@ -640,18 +843,33 @@ export class ConversationController extends Service implements IConversation {
         this.releaseDraftAttachment(attachment.id);
         continue;
       }
+      const upload = this.fileUploads.getSnapshot()[attachment.id];
+      const uploadedAttachmentId =
+        upload?.status === "ready" ? upload.file.attachmentId : undefined;
       this.uploadSessions.delete(attachment.id);
       this.foregroundRetried.delete(attachment.id);
       this.fileUploads.update((draft) => {
         delete draft[attachment.id];
       });
       this.draftAttachments.delete(attachment.id);
-      if (
-        ref !== undefined &&
-        "mediaType" in ref &&
-        uiConversation?.seedImageUrl(sessionId, ref, attachment.previewUrl) === true
-      )
-        continue;
+      if (ref !== undefined && "mediaType" in ref) {
+        if (
+          uploadedAttachmentId !== undefined &&
+          uiConversation?.aliasUploadedImage(sessionId, uploadedAttachmentId, ref) === true
+        ) {
+          revokePreview(attachment.previewUrl);
+          continue;
+        }
+        if (
+          uiConversation?.seedImageUrl(
+            sessionId,
+            ref,
+            attachment.previewUrl,
+            attachment.file.size,
+          ) === true
+        )
+          continue;
+      }
       revokePreview(attachment.previewUrl);
     }
   }

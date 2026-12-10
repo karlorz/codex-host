@@ -21,7 +21,13 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-.toggle:hover:not(:disabled) {
+@media (hover: hover) {
+  .toggle:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.toggle:active:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
@@ -32,6 +38,15 @@
 .toggle:disabled {
   color: var(--dsw-alias-label-dimmed);
   cursor: default;
+}
+
+.toggle.speed {
+  width: auto;
+  gap: 4px;
+  padding: 0 6px;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 @media (max-width: 600px), (pointer: coarse) {

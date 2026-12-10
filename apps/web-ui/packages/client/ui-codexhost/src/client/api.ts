@@ -1,10 +1,51 @@
 /** Thin client for the CodexHost server's `codexhost/*` RPC methods. */
 import { randomUUID } from "@deepseek-ai/dsh-util-crypto";
 import {
+  DROPPED_FOLDER_RESOLVE_METHOD,
+  droppedFolderResolveParamsSchema,
+  droppedFolderResolveResultSchema,
+  type DroppedFolderResolveParams,
+  codexAccountListResultSchema,
+  codexAccountUsageResultSchema,
+  CODEX_INSTALLATION_METHOD,
+  codexInstallationStateSchema,
+  DELEGATION_HOST_HARNESSES_METHOD,
+  DELEGATION_REMOTE_HOSTS_METHOD,
+  GITHUB_STAR_ADD_METHOD,
+  GITHUB_STAR_PROMPT_ACTION_METHOD,
+  GITHUB_STAR_PROMPT_GET_METHOD,
+  githubStarPromptStateSchema,
+  githubStarStateSchema,
+  type GitHubStarPromptActionParams,
+  delegationHostHarnessesResultSchema,
+  delegationRemoteHostsResultSchema,
+  HARNESS_INSTALLATION_METHOD,
+  harnessAccountInspectResultSchema,
+  harnessAccountSourceListResultSchema,
+  harnessInstallationStateSchema,
+  harnessPluginListResultSchema,
   harnessSessionImportResultSchema,
+  RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD,
+  RELEASE_ANNOUNCEMENT_GET_METHOD,
+  REMOTE_PEERS_METHODS,
+  releaseAnnouncementAcknowledgeParamsSchema,
+  releaseAnnouncementGetParamsSchema,
+  releaseAnnouncementGetResultSchema,
+  remotePeerCreateDirResultSchema,
+  remotePeerEnableRelayResultSchema,
+  remotePeerListDirsResultSchema,
+  remotePeerPairingReportSchema,
+  remotePeerRemoveResultSchema,
+  remotePeerTestResultSchema,
+  remotePeerUpgradeResultSchema,
+  remotePeerWorkspaceMutationResultSchema,
   updateCheckResultSchema,
+  VOICE_CONFIG_GET_METHOD,
+  VOICE_CONFIG_SET_METHOD,
+  voiceConfigSnapshotSchema,
   voiceStatusResultSchema,
   voiceTranscribeResultSchema,
+  type VoiceConfigUpdateParams,
   harnessSessionImportSourcesResultSchema,
   harnessSessionListResultSchema,
   webAccessStateSchema,
@@ -14,17 +55,48 @@ import {
   webTurnDiffsResultSchema,
   skillsListResultSchema,
   type HarnessCommandCatalog,
+  type ReleaseAnnouncementGetParams,
+  type RemotePeerAddParams,
+  type RemotePeerCreateWorkspaceParams,
+  type RemotePeerDeleteWorkspaceParams,
+  type RemotePeerEnableRelayParams,
+  type RemotePeerPairingReport,
+  type RemotePeerRenameWorkspaceParams,
+  type RemotePeerSyncLinksParams,
+  type RemotePeerSyncMeshParams,
+  type RemotePeerTestParams,
+  type RemotePeerUpdateParams,
+  type RemotePeerUpgradeParams,
   type ThreadCommandExecuteResult,
+  type ThreadHandoffExpectedGroupMember,
+  type ThreadHandoffGroupRebindFailure,
+  type ThreadHandoffMetadata,
+  type ThreadHandoffReboundGroup,
   type HarnessSessionImportCandidate,
   type HarnessSessionImportSourcesResult,
   type HarnessSessionListParams,
 } from "@codexhost/shared-contracts";
 
+import type { RestoredQueuedMessage } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import type { DesktopScreenshotProgress } from "./desktop-screenshot.ts";
 import {
+  parseRemotePeerListResultWithSsh,
+  parseRemotePeerSummaryWithSsh,
+  parseSshInstallResult,
+  parseSshListConfigHostsResult,
+  parseSshTestResult,
+  REMOTE_PEER_SSH_METHODS,
+  type RemotePeerSshConnectParams,
+  type RemotePeerSshRespondAuthParams,
+  type RemotePeerSummaryWithSsh,
+} from "./ssh-peer-contracts.ts";
+import {
+  DESKTOP_SCREENSHOT_DISPLAYS_PATH,
   DESKTOP_SCREENSHOT_PATH,
   DESKTOP_SCREENSHOT_TIME_HEADER,
   isDesktopScreenshotError,
+  parseDesktopScreenshotDisplaysResponse,
+  type DesktopScreenshotDisplay,
 } from "@codexhost/shared-contracts/desktop-screenshot";
 
 export type ImportSource = HarnessSessionImportSourcesResult["harnesses"][number];
@@ -66,12 +138,138 @@ async function call<T>(method: string, args: Record<string, unknown>): Promise<T
   return envelope.result.value;
 }
 
+async function callHostRpc(
+  method: string,
+  params: Record<string, unknown>,
+  signal: AbortSignal,
+  failureMessage: string,
+): Promise<unknown> {
+  const init: RequestInit & { priority?: "high" | "low" | "auto" } = {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ method, params }),
+    signal,
+    // Keep background status/quota/CLI polling below user-driven navigation and script loads on HTTP/1.1.
+    priority: "low",
+  };
+  const response = await fetch("api/ch/v1/rpc", init);
+  if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
+  const reply = (await response.json()) as {
+    result?: unknown;
+    error?: { message?: string };
+  };
+  if (reply.error) throw new Error(reply.error.message ?? failureMessage);
+  return reply.result;
+}
+
 export async function checkHostUpdate(signal: AbortSignal) {
+  return updateCheckResultSchema.parse(
+    await callHostRpc("codexhost/update/check", {}, signal, "Update check failed"),
+  );
+}
+
+export const githubStarApi = {
+  getPromptState: async (signal: AbortSignal) =>
+    githubStarPromptStateSchema.parse(
+      await callHostRpc(GITHUB_STAR_PROMPT_GET_METHOD, {}, signal, "GitHub Star status failed"),
+    ),
+  starRepository: async (signal: AbortSignal) =>
+    githubStarStateSchema.parse(
+      await callHostRpc(GITHUB_STAR_ADD_METHOD, {}, signal, "GitHub Star action failed"),
+    ),
+  sendPromptAction: async (action: GitHubStarPromptActionParams["action"], signal: AbortSignal) =>
+    githubStarPromptStateSchema.parse(
+      await callHostRpc(
+        GITHUB_STAR_PROMPT_ACTION_METHOD,
+        { action },
+        signal,
+        "GitHub Star prompt action failed",
+      ),
+    ),
+};
+
+export const opsStripApi = {
+  listCodexAccounts: async (signal: AbortSignal) =>
+    codexAccountListResultSchema.parse(
+      await callHostRpc("codexhost/account/list", {}, signal, "Codex account list failed"),
+    ),
+  refreshCodexAccounts: async (signal: AbortSignal) =>
+    codexAccountListResultSchema.parse(
+      await callHostRpc("codexhost/account/refresh", {}, signal, "Codex account refresh failed"),
+    ),
+  inspectCodexAccountUsage: async (accountId: string, signal: AbortSignal, refresh?: boolean) =>
+    codexAccountUsageResultSchema.parse(
+      await callHostRpc(
+        "codexhost/account/usage/inspect",
+        refresh ? { accountId, refresh: true } : { accountId },
+        signal,
+        "Codex account usage inspect failed",
+      ),
+    ),
+  listHarnessAccountSources: async (signal: AbortSignal) =>
+    harnessAccountSourceListResultSchema.parse(
+      await callHostRpc(
+        "codexhost/harness/accounts/sources",
+        {},
+        signal,
+        "Harness account sources failed",
+      ),
+    ),
+  inspectHarnessAccount: async (
+    harnessId: string,
+    signal: AbortSignal,
+    refresh?: boolean,
+    allowCredentialRefresh?: boolean,
+  ) =>
+    harnessAccountInspectResultSchema.parse(
+      await callHostRpc(
+        "codexhost/harness/accounts/inspect",
+        {
+          harnessId,
+          ...(refresh ? { refresh: true } : {}),
+          ...(allowCredentialRefresh === false ? { allowCredentialRefresh: false } : {}),
+        },
+        signal,
+        "Harness account inspect failed",
+      ),
+    ),
+  listHarnessPlugins: async (signal: AbortSignal) =>
+    harnessPluginListResultSchema.parse(
+      await callHostRpc("codexhost/harness/plugins/list", {}, signal, "Harness plugin list failed"),
+    ),
+  checkHarnessInstallation: async (harnessId: string, signal: AbortSignal) =>
+    harnessInstallationStateSchema.parse(
+      await callHostRpc(
+        HARNESS_INSTALLATION_METHOD,
+        { harnessId, action: "check" },
+        signal,
+        "Harness installation check failed",
+      ),
+    ),
+  checkCodexInstallation: async (signal: AbortSignal) =>
+    codexInstallationStateSchema.parse(
+      await callHostRpc(
+        CODEX_INSTALLATION_METHOD,
+        { action: "check" },
+        signal,
+        "Codex installation check failed",
+      ),
+    ),
+};
+
+export async function getReleaseAnnouncement(
+  signal: AbortSignal,
+  params: ReleaseAnnouncementGetParams = {},
+) {
   const response = await fetch("api/ch/v1/rpc", {
     method: "POST",
     credentials: "same-origin",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ method: "codexhost/update/check", params: {} }),
+    body: JSON.stringify({
+      method: RELEASE_ANNOUNCEMENT_GET_METHOD,
+      params: releaseAnnouncementGetParamsSchema.parse(params),
+    }),
     signal,
   });
   if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
@@ -79,13 +277,60 @@ export async function checkHostUpdate(signal: AbortSignal) {
     result?: unknown;
     error?: { message?: string };
   };
-  if (reply.error) throw new Error(reply.error.message ?? "Update check failed");
-  return updateCheckResultSchema.parse(reply.result);
+  if (reply.error) throw new Error(reply.error.message ?? "Release announcement check failed");
+  return releaseAnnouncementGetResultSchema.parse(reply.result);
+}
+
+export async function acknowledgeReleaseAnnouncement(version: string) {
+  const response = await fetch("api/ch/v1/rpc", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      method: RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD,
+      params: releaseAnnouncementAcknowledgeParamsSchema.parse({ version }),
+    }),
+  });
+  if (!response.ok) throw new Error(`HTTP ${String(response.status)}`);
+  const reply = (await response.json()) as {
+    error?: { message?: string };
+  };
+  if (reply.error)
+    throw new Error(reply.error.message ?? "Release announcement acknowledge failed");
+}
+
+const voiceStatusListeners = new Set<() => void>();
+
+function notifyVoiceStatusChanged(): void {
+  for (const listener of [...voiceStatusListeners]) {
+    try {
+      listener();
+    } catch {
+      // Ignore individual subscriber errors.
+    }
+  }
 }
 
 export const voiceApi = {
   status: async () =>
-    voiceStatusResultSchema.parse(await call<unknown>("codexhost/voice/status", {})),
+    voiceStatusResultSchema.parse(
+      await call<unknown>("codexhost/voice/status", { includeAudioFormat: true }),
+    ),
+  getConfig: async () =>
+    voiceConfigSnapshotSchema.parse(await call<unknown>(VOICE_CONFIG_GET_METHOD, {})),
+  setConfig: async (input: VoiceConfigUpdateParams) => {
+    const saved = voiceConfigSnapshotSchema.parse(
+      await call<unknown>(VOICE_CONFIG_SET_METHOD, input as Record<string, unknown>),
+    );
+    notifyVoiceStatusChanged();
+    return saved;
+  },
+  subscribeStatusChange: (listener: () => void): (() => void) => {
+    voiceStatusListeners.add(listener);
+    return () => {
+      voiceStatusListeners.delete(listener);
+    };
+  },
   transcribe: async (audio: Blob, signal: AbortSignal) => {
     const response = await fetch("api/voice/transcribe", {
       method: "POST",
@@ -122,13 +367,29 @@ const delay = (ms: number, signal: AbortSignal): Promise<void> =>
   });
 
 export const desktopScreenshotApi = {
+  listDisplays: async (signal: AbortSignal): Promise<readonly DesktopScreenshotDisplay[]> => {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await listDisplaysOnce(signal);
+      } catch (error) {
+        if (!(
+          error instanceof Error &&
+          error.message === "busy" &&
+          attempt < SCREENSHOT_BUSY_RETRIES
+        ))
+          throw error;
+        await delay(SCREENSHOT_BUSY_DELAY_MS, signal);
+      }
+    }
+  },
   capture: async (
     signal: AbortSignal,
     onProgress?: (progress: DesktopScreenshotProgress) => void,
+    displayId?: string,
   ) => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await captureOnce(signal, onProgress);
+        return await captureOnce(signal, onProgress, displayId);
       } catch (error) {
         if (!(
           error instanceof Error &&
@@ -142,6 +403,39 @@ export const desktopScreenshotApi = {
   },
 };
 
+async function listDisplaysOnce(signal: AbortSignal): Promise<readonly DesktopScreenshotDisplay[]> {
+  const link = new AbortController();
+  const forward = (): void => link.abort();
+  signal.addEventListener("abort", forward, { once: true });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    link.abort();
+  }, SCREENSHOT_HEADERS_TIMEOUT_MS);
+  try {
+    const response = await fetch(DESKTOP_SCREENSHOT_DISPLAYS_PATH.slice(1), {
+      method: "POST",
+      credentials: "same-origin",
+      cache: "no-store",
+      signal: link.signal,
+    });
+    if (!response.ok) {
+      const failure = (await response.json().catch(() => undefined)) as
+        { error?: unknown } | undefined;
+      throw new Error(isDesktopScreenshotError(failure?.error) ? failure.error : "unavailable");
+    }
+    const parsed = parseDesktopScreenshotDisplaysResponse(await response.json().catch(() => null));
+    if (parsed === undefined) throw new Error("capture-failed");
+    return parsed.displays;
+  } catch (error) {
+    if (timedOut && !signal.aborted) throw new Error("timeout");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", forward);
+  }
+}
+
 /**
  * One capture request with a progress watchdog: a phone link that stalls
  * surfaces as `timeout` instead of an endless spinner.
@@ -149,6 +443,7 @@ export const desktopScreenshotApi = {
 async function captureOnce(
   signal: AbortSignal,
   onProgress?: (progress: DesktopScreenshotProgress) => void,
+  displayId?: string,
 ) {
   const link = new AbortController();
   const forward = (): void => link.abort();
@@ -168,6 +463,12 @@ async function captureOnce(
       method: "POST",
       credentials: "same-origin",
       cache: "no-store",
+      ...(displayId === undefined
+        ? {}
+        : {
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ displayId }),
+          }),
       signal: link.signal,
     });
     watch(SCREENSHOT_STALL_TIMEOUT_MS);
@@ -290,7 +591,7 @@ export const pushApi = {
     }),
   unsubscribe: (endpoint: string) =>
     call<{ subscribed: boolean }>("codexhost/pushUnsubscribe", { endpoint }),
-  test: () => call<{ sent: number }>("codexhost/pushTest", {}),
+  test: (endpoint: string) => call<{ sent: number }>("codexhost/pushTest", { endpoint }),
 };
 
 export const importApi = {
@@ -329,12 +630,54 @@ export const sentMessageEditApi = {
     ),
 };
 
+/** Cross-Harness context handoff: creates a new target Thread with packaged context. */
+export const handoffApi = {
+  handoff: (request: {
+    sessionId: string;
+    atSeq?: number;
+    targetHarnessId: string;
+    targetModel?: string;
+    targetThinkingOptionId?: string;
+    rebindGroupMembers?: boolean;
+    expectedGroupMember?: ThreadHandoffExpectedGroupMember;
+  }) =>
+    call<{
+      sessionId: string;
+      handoff: ThreadHandoffMetadata;
+      reboundGroups?: ThreadHandoffReboundGroup[];
+      groupRebindFailures?: ThreadHandoffGroupRebindFailure[];
+    }>("session/handoff", {
+      request,
+    }),
+};
+
+/** Mutates admitted queue entries by their stable host IDs. */
+export const queueMessageEditApi = {
+  takeForEdit: (sessionId: string, itemId: string, revision: string) =>
+    call<RestoredQueuedMessage>("codexhost/editQueueItem", {
+      request: { sessionId, itemId, revision },
+    }),
+  reorder: async (sessionId: string, itemIds: readonly string[]) => {
+    await call("codexhost/reorderQueue", { request: { sessionId, itemIds } });
+  },
+};
+
+/** Locate a folder dropped onto the composer on the Host running this Web server. */
+export const droppedFolderApi = {
+  resolve: async (request: DroppedFolderResolveParams) =>
+    droppedFolderResolveResultSchema.parse(
+      await call<unknown>(DROPPED_FOLDER_RESOLVE_METHOD, {
+        request: droppedFolderResolveParamsSchema.parse(request),
+      }),
+    ),
+};
+
 export const skillLibraryApi = {
   list: async (sessionId: string) =>
     skillsListResultSchema.parse(await call<unknown>("codexhost/skills/list", { sessionId })),
 };
 
-/** Thread-only discovery; never falls back to a draft Harness query. */
+/** A Thread's native catalog; a draft only gets official Codex Skills from its workspace. */
 export const harnessCommandApi = {
   inspect: (sessionId: string) =>
     call<HarnessCommandCatalog>("codexhost/threadCommands", {
@@ -344,4 +687,127 @@ export const harnessCommandApi = {
     call<ThreadCommandExecuteResult>("codexhost/executeThreadCommand", {
       request: { sessionId, commandId },
     }),
+};
+
+function parseRemotePeerResult(value: unknown): { peer: RemotePeerSummaryWithSsh } {
+  const candidate =
+    value !== null && typeof value === "object" && "peer" in value
+      ? (value as { peer: unknown }).peer
+      : value;
+  return { peer: parseRemotePeerSummaryWithSsh(candidate) };
+}
+
+function parseRemotePeerAddResult(value: unknown): {
+  peer: RemotePeerSummaryWithSsh;
+  pairing?: RemotePeerPairingReport;
+} {
+  const { peer } = parseRemotePeerResult(value);
+  const rawPairing =
+    value !== null && typeof value === "object" && "pairing" in value
+      ? (value as { pairing?: unknown }).pairing
+      : undefined;
+  return rawPairing === undefined
+    ? { peer }
+    : { peer, pairing: remotePeerPairingReportSchema.parse(rawPairing) };
+}
+
+export const remotePeersApi = {
+  list: async (options?: { refreshLatest?: boolean }) =>
+    parseRemotePeerListResultWithSsh(
+      await call<unknown>(
+        REMOTE_PEERS_METHODS.list,
+        options?.refreshLatest ? { refreshLatest: true } : {},
+      ),
+    ),
+  upgrade: async (input: RemotePeerUpgradeParams) =>
+    remotePeerUpgradeResultSchema.parse(
+      await call<unknown>(
+        REMOTE_PEERS_METHODS.upgrade,
+        input as unknown as Record<string, unknown>,
+      ),
+    ),
+  add: async (input: RemotePeerAddParams) =>
+    parseRemotePeerAddResult(await call<unknown>(REMOTE_PEERS_METHODS.add, input)),
+  update: async (input: RemotePeerUpdateParams) =>
+    parseRemotePeerResult(await call<unknown>(REMOTE_PEERS_METHODS.update, input)),
+  remove: async (peerId: string) =>
+    remotePeerRemoveResultSchema.parse(
+      await call<unknown>(REMOTE_PEERS_METHODS.remove, { peerId }),
+    ),
+  reconnect: async (peerId: string) =>
+    parseRemotePeerResult(await call<unknown>(REMOTE_PEERS_METHODS.reconnect, { peerId })),
+  test: async (input: RemotePeerTestParams) =>
+    remotePeerTestResultSchema.parse(await call<unknown>(REMOTE_PEERS_METHODS.test, input)),
+  syncMesh: async (input: RemotePeerSyncMeshParams) =>
+    remotePeerPairingReportSchema.parse(await call<unknown>(REMOTE_PEERS_METHODS.syncMesh, input)),
+  syncLinks: async (input: RemotePeerSyncLinksParams) =>
+    remotePeerPairingReportSchema.parse(await call<unknown>(REMOTE_PEERS_METHODS.syncLinks, input)),
+  enableRelay: async (input: RemotePeerEnableRelayParams) =>
+    remotePeerEnableRelayResultSchema.parse(
+      await call<unknown>(REMOTE_PEERS_METHODS.enableRelay, input),
+    ),
+  listSshConfigHosts: async () =>
+    parseSshListConfigHostsResult(await call<unknown>(REMOTE_PEER_SSH_METHODS.listConfigHosts, {})),
+  testSsh: async (input: RemotePeerSshConnectParams) =>
+    parseSshTestResult(
+      await call<unknown>(
+        REMOTE_PEER_SSH_METHODS.test,
+        input as unknown as Record<string, unknown>,
+      ),
+    ),
+  addSsh: async (input: RemotePeerSshConnectParams) =>
+    parseRemotePeerResult(
+      await call<unknown>(REMOTE_PEER_SSH_METHODS.add, input as unknown as Record<string, unknown>),
+    ),
+  installSsh: async (input: RemotePeerSshConnectParams) =>
+    parseSshInstallResult(
+      await call<unknown>(
+        REMOTE_PEER_SSH_METHODS.install,
+        input as unknown as Record<string, unknown>,
+      ),
+    ),
+  respondSshAuth: async (input: RemotePeerSshRespondAuthParams) => {
+    await call<unknown>(
+      REMOTE_PEER_SSH_METHODS.respondAuth,
+      input as unknown as Record<string, unknown>,
+    );
+  },
+  listDirs: async (peerId: string, path?: string) =>
+    remotePeerListDirsResultSchema.parse(
+      await call<unknown>(
+        REMOTE_PEERS_METHODS.listDirs,
+        path === undefined ? { peerId } : { peerId, path },
+      ),
+    ),
+  createDir: async (peerId: string, parentPath: string, name: string) =>
+    remotePeerCreateDirResultSchema.parse(
+      await call<unknown>(REMOTE_PEERS_METHODS.createDir, { peerId, parentPath, name }),
+    ),
+  createWorkspace: async (input: RemotePeerCreateWorkspaceParams) =>
+    remotePeerWorkspaceMutationResultSchema.parse(
+      await call<unknown>(REMOTE_PEERS_METHODS.createWorkspace, input),
+    ),
+  renameWorkspace: async (input: RemotePeerRenameWorkspaceParams) =>
+    remotePeerWorkspaceMutationResultSchema.parse(
+      await call<unknown>(REMOTE_PEERS_METHODS.renameWorkspace, input),
+    ),
+  deleteWorkspace: async (input: RemotePeerDeleteWorkspaceParams) =>
+    remotePeerWorkspaceMutationResultSchema.parse(
+      await call<unknown>(REMOTE_PEERS_METHODS.deleteWorkspace, input),
+    ),
+};
+
+export const remoteDelegationApi = {
+  remoteHosts: async (sessionHostId?: string) =>
+    delegationRemoteHostsResultSchema.parse(
+      await call<unknown>(DELEGATION_REMOTE_HOSTS_METHOD, {
+        request: sessionHostId ? { sessionHostId } : {},
+      }),
+    ),
+  hostHarnesses: async (hostId: string) =>
+    delegationHostHarnessesResultSchema.parse(
+      await call<unknown>(DELEGATION_HOST_HARNESSES_METHOD, {
+        request: { hostId },
+      }),
+    ),
 };

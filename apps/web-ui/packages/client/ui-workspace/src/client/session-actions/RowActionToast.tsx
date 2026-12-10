@@ -28,6 +28,7 @@ export function RowActionToast({
   dismissToast,
   undoArchive,
   showArchived,
+  revealCreatedSection,
   t,
 }: RowToastProps) {
   const toast = useToast((current) => current);
@@ -40,8 +41,14 @@ export function RowActionToast({
     return (
       <Toast
         key={`toast-${String(toast.seq)}`}
-        text={t(toast.kind === "archived" ? "toast.archived" : "toast.stoppedAndArchived")}
-        tone="success"
+        text={
+          toast.failedChildren
+            ? t("archive.children.partial", { n: toast.failedChildren })
+            : t(toast.kind === "archived" ? "toast.archived" : "toast.stoppedAndArchived")
+        }
+        {...(toast.failedChildren
+          ? { icon: <IconWarningOutlineRegular /> }
+          : { tone: "success" as const })}
         holdMs={LONG_TOAST_HOLD_MS}
         actions={[
           {
@@ -68,6 +75,55 @@ export function RowActionToast({
       />
     );
   }
+  if (toast.kind === "deleted") {
+    return (
+      <Toast
+        key={`toast-${String(toast.seq)}`}
+        text={
+          toast.failedChildren
+            ? t("delete.session.children.partial", { n: toast.failedChildren })
+            : t("toast.deleted")
+        }
+        {...(toast.failedChildren
+          ? { icon: <IconWarningOutlineRegular />, holdMs: LONG_TOAST_HOLD_MS }
+          : { tone: "success" as const })}
+        onDone={dismissToast}
+      />
+    );
+  }
+  if (toast.kind === "sectionCreatedHidden") {
+    const { name, reason } = toast;
+    const textKey =
+      reason === "remoteHost"
+        ? "toast.sectionCreatedHiddenRemote"
+        : reason === "archivedOnly"
+          ? "toast.sectionCreatedHiddenArchivedOnly"
+          : "toast.sectionCreatedHiddenView";
+    const actionKey =
+      reason === "remoteHost"
+        ? "toast.sectionCreatedSwitchAll"
+        : reason === "archivedOnly"
+          ? "toast.sectionCreatedLeaveArchivedOnly"
+          : "toast.sectionCreatedResetView";
+    return (
+      <Toast
+        key={`toast-${String(toast.seq)}`}
+        text={t(textKey, { name })}
+        tone="success"
+        holdMs={LONG_TOAST_HOLD_MS}
+        actions={[
+          {
+            label: t(actionKey),
+            onClick: () => {
+              dismissToast();
+              revealCreatedSection(reason);
+            },
+          },
+        ]}
+        onDone={dismissToast}
+      />
+    );
+  }
   if (toast.kind === "createFailed" || toast.kind === "forkFailed") {
     return (
       <Toast
@@ -85,7 +141,9 @@ export function RowActionToast({
     <Toast
       key={`toast-${String(toast.seq)}`}
       text={plainNoticeText(toast, t)}
-      icon={<IconWarningOutlineRegular />}
+      {...(toast.kind === "workingDirectoryCopied"
+        ? { tone: "success" as const }
+        : { icon: <IconWarningOutlineRegular /> })}
       onDone={dismissToast}
     />
   );
@@ -95,7 +153,15 @@ export function RowActionToast({
 function plainNoticeText(
   toast: Exclude<
     RowToastState,
-    { kind: "archived" | "stoppedAndArchived" | "createFailed" | "forkFailed" }
+    {
+      kind:
+        | "archived"
+        | "stoppedAndArchived"
+        | "deleted"
+        | "createFailed"
+        | "forkFailed"
+        | "sectionCreatedHidden";
+    }
   >,
   t: RowToastProps["t"],
 ): string {
@@ -104,6 +170,8 @@ function plainNoticeText(
       return t("toast.archiveFailed", { message: toast.message });
     case "unarchiveFailed":
       return t("toast.unarchiveFailed", { message: toast.message });
+    case "deleteFailed":
+      return t("toast.deleteFailed", { message: toast.message });
     case "pinFailed":
       return t("toast.pinFailed", { message: toast.message });
     case "unpinFailed":
@@ -116,6 +184,27 @@ function plainNoticeText(
       return t("toast.sessionLinkCopied");
     case "sessionLinkCopyFailed":
       return t("toast.sessionLinkCopyFailed");
+    case "workingDirectoryCopied":
+      return t("toast.workingDirectoryCopied");
+    case "workingDirectoryCopyFailed":
+      return t("toast.workingDirectoryCopyFailed");
+    case "sectionSyncPending":
+      return t("toast.sectionSyncPending");
+    case "sectionMoveUnknown":
+      return t("section.outcomeUnknown");
+    case "sectionMoveFailed":
+      return t("toast.sectionMoveFailed", { message: toast.message });
+    case "projectMoveFailed":
+      switch (toast.stage) {
+        case "unavailable":
+          return t("project.unavailable");
+        case "section":
+          return t("toast.projectMoveIncomplete", { message: toast.message });
+        case "unknown":
+          return t("toast.projectMoveUnknown");
+        default:
+          return t("toast.projectMoveFailed", { message: toast.message });
+      }
     case "recentVisitsStorageFailed":
       return t("recent.cache.error");
     /* v8 ignore next 2 -- closed-union backstop; only reached if a notice kind is forged */

@@ -8,7 +8,12 @@ import type {} from "@deepseek-ai/dsh-api-workspace-files/remote";
 import { failureLine } from "../failure-line.ts";
 import { documentTabInfoFactory } from "../document/contract.ts";
 import { en, zh, type OfficePreviewKey } from "./locales.ts";
-import { OfficePreviewCache, type ReadOfficeBytes, type ReadOfficeDocument } from "./cache.ts";
+import {
+  OfficePreviewCache,
+  officeScopeForSession,
+  type ReadOfficeBytes,
+  type ReadOfficeDocument,
+} from "./cache.ts";
 import { pdfBodyRegistration } from "../pdf/index.ts";
 import { LazyPdfBody } from "../pdf/LazyPdfBody.tsx";
 import { OfficeBody, type OfficeBodyInjected } from "./OfficeBody.tsx";
@@ -136,19 +141,17 @@ export function apply(ctx: Context, config: Config["office"]): void {
     const createCache = () =>
       new OfficePreviewCache(
         async (file, signal) => {
-          const authorized = await scope.remote.workspaceFiles.readBytes(
-            file.sessionId,
-            file.path,
-            { range: { offset: 0, length: 1 } },
-            signal,
-          );
+          const [authorized, metadata] = await Promise.all([
+            scope.remote.workspaceFiles.readBytes(
+              file.sessionId,
+              file.path,
+              { range: { offset: 0, length: 1 } },
+              signal,
+            ),
+            scope.remote.workspaceFiles.stat(file.sessionId, file.path, signal),
+          ]);
           signal.throwIfAborted();
           if (!authorized.ok) return authorized;
-          const metadata = await scope.remote.workspaceFiles.stat(
-            file.sessionId,
-            file.path,
-            signal,
-          );
           if (
             metadata.ok &&
             (authorized.value.absolutePath !== metadata.value.absolutePath ||
@@ -170,6 +173,7 @@ export function apply(ctx: Context, config: Config["office"]): void {
           return result;
         },
         () => new Error(t("busy")),
+        (file) => officeScopeForSession(file.sessionId),
       );
     let cache = createCache();
     const retired = new Set<Promise<void>>();

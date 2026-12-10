@@ -1,10 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
-  encodeOfficialCodexModelRef,
+  officialCodexModelRef,
+  REMOTE_PEER_HOST_ID_PREFIX,
+  harnessModelRefFromKey,
+  harnessModelRefKey,
+  sameHarnessModelRef,
   harnessInspectionSchema,
   threadInspectionSchema,
+  type HarnessConfigurationState,
   type HarnessInspection,
+  type HarnessModelRef,
   type ThreadInspection,
 } from "@codexhost/shared-contracts";
 import type { ChThreadView } from "./ch-thread-view.ts";
@@ -22,6 +28,12 @@ const remoteHarnessDescriptorSchema = z
 
 export interface RemoteControlsSnapshot {
   nativeSettings?: unknown;
+  snapshotConfiguration?:
+    | Pick<
+        HarnessConfigurationState,
+        "effectiveModel" | "effectiveThinkingOptionId" | "effectivePermissionModeId"
+      >
+    | undefined;
   configuration?: unknown;
   inspection?: unknown;
   harness?: unknown;
@@ -29,18 +41,30 @@ export interface RemoteControlsSnapshot {
 
 export interface RemoteControls {
   configuration?: ThreadInspection;
+  // A base model ref synthesized for display does not confirm Standard.
+  nativeModelWithoutTier?: string;
   inspection?: HarnessInspection;
   harness?: z.infer<typeof remoteHarnessDescriptorSchema>;
 }
 
-export type ExternalThreadInspection = Extract<ThreadInspection, { owner: "external" }>;
+type ExternalThreadInspection = Extract<ThreadInspection, { owner: "external" }>;
 export type RemoteConfigurationSetting =
-  { modelId: string } | { thinkingOptionId: string } | { permissionModeId: string };
+  | { modelId: HarnessModelRef["id"]; serviceTier?: HarnessModelRef["serviceTier"] }
+  | { thinkingOptionId: string }
+  | { permissionModeId: string };
 
 export interface RemoteControlsEntry {
   epoch?: string;
   controls?: RemoteControls;
-  row: { modelProvider: string };
+  peerHarnessIdentity?: { id: string; name: string };
+  identity: { hostId: string };
+  online: boolean;
+  archived?: boolean;
+  row: Pick<ChThreadView["thread"], "modelProvider" | "parentThreadId" | "canAcceptDirectInput">;
+}
+
+export function isEditableThread(entry: RemoteControlsEntry): boolean {
+  return !entry.archived && !entry.row.parentThreadId && entry.row.canAcceptDirectInput !== false;
 }
 
 export function parseRemoteControls(snapshot: RemoteControlsSnapshot): RemoteControls {
@@ -56,17 +80,38 @@ export function parseRemoteControls(snapshot: RemoteControlsSnapshot): RemoteCon
     .safeParse(snapshot.nativeSettings);
   if (configuration.success && configuration.data.owner === "codex" && native.success) {
     try {
+      const confirmed = configuration.data.effectiveModel;
+      const { model, serviceTier } = native.data;
+      const inheritedRef =
+        serviceTier === undefined && confirmed && confirmed.id === model ? confirmed : undefined;
       const parsed = threadInspectionSchema.safeParse({
         ...configuration.data,
-        effectiveModel: encodeOfficialCodexModelRef(native.data.model, native.data.serviceTier),
+        effectiveModel: inheritedRef ?? officialCodexModelRef(model, serviceTier),
         ...(native.data.reasoningEffort
           ? { effectiveThinkingOptionId: native.data.reasoningEffort }
           : {}),
       });
-      if (parsed.success) controls.configuration = parsed.data;
+      if (parsed.success) {
+        controls.configuration = parsed.data;
+        if (serviceTier === undefined && inheritedRef === undefined)
+          controls.nativeModelWithoutTier = model;
+      }
     } catch {
       /* Invalid optional native metadata must not block history. */
     }
+  }
+  if (controls.configuration?.owner === "codex" && snapshot.snapshotConfiguration) {
+    // Native Thread inspection confirms ownership; the Peer snapshot confirms settings.
+    const { effectiveModel, effectiveThinkingOptionId, effectivePermissionModeId } =
+      snapshot.snapshotConfiguration;
+    if (effectiveModel !== undefined) {
+      controls.configuration.effectiveModel = effectiveModel;
+      delete controls.nativeModelWithoutTier;
+    }
+    if (effectiveThinkingOptionId !== undefined)
+      controls.configuration.effectiveThinkingOptionId = effectiveThinkingOptionId;
+    if (effectivePermissionModeId !== undefined)
+      controls.configuration.effectivePermissionModeId = effectivePermissionModeId;
   }
   const inspection = harnessInspectionSchema.safeParse(snapshot.inspection);
   if (inspection.success) controls.inspection = inspection.data;
@@ -95,7 +140,17 @@ export function mergeRemoteControls(
     !sameOwner(previousConfiguration, nextConfiguration)
   )
     return next;
-  const configuration = nextConfiguration ?? previousConfiguration;
+  const confirmed =
+    previousConfiguration?.owner === "codex" && previous.nativeModelWithoutTier === undefined
+      ? previousConfiguration.effectiveModel
+      : undefined;
+  const configuration =
+    nextConfiguration?.owner === "codex" &&
+    next.nativeModelWithoutTier !== undefined &&
+    confirmed &&
+    confirmed.id === next.nativeModelWithoutTier
+      ? { ...nextConfiguration, effectiveModel: confirmed }
+      : (nextConfiguration ?? previousConfiguration);
   if (configuration === undefined) return next;
   const previousExternal =
     previousConfiguration?.owner === "external" ? previousConfiguration : undefined;
@@ -105,6 +160,31 @@ export function mergeRemoteControls(
   const nextHarness =
     external && next.harness?.id === external.harnessId ? next.harness : undefined;
   const merged: RemoteControls = { configuration };
+  if (configuration.owner === "codex" && previousConfiguration?.owner === "codex") {
+    const {
+      effectiveModel: model,
+      effectiveThinkingOptionId: thinking,
+      effectivePermissionModeId: permission,
+      ...owner
+    } = configuration;
+    const effectiveModel = model ?? previousConfiguration.effectiveModel;
+    const effectiveThinkingOptionId = thinking ?? previousConfiguration.effectiveThinkingOptionId;
+    const effectivePermissionModeId = permission ?? previousConfiguration.effectivePermissionModeId;
+    merged.configuration = {
+      ...owner,
+      ...(effectiveModel !== undefined ? { effectiveModel } : {}),
+      ...(effectiveThinkingOptionId !== undefined ? { effectiveThinkingOptionId } : {}),
+      ...(effectivePermissionModeId !== undefined ? { effectivePermissionModeId } : {}),
+    };
+  }
+  const nativeModelWithoutTier =
+    nextConfiguration === undefined ||
+    (nextConfiguration.owner === "codex" && nextConfiguration.effectiveModel === undefined)
+      ? previous.nativeModelWithoutTier
+      : configuration === nextConfiguration
+        ? next.nativeModelWithoutTier
+        : undefined;
+  if (nativeModelWithoutTier !== undefined) merged.nativeModelWithoutTier = nativeModelWithoutTier;
   const inspection = next.inspection ?? previous.inspection;
   if (inspection !== undefined) merged.inspection = inspection;
   const harness = nextHarness ?? previousHarness;
@@ -121,62 +201,71 @@ export function remoteHarnessIdentity(
       entry.controls?.harness?.id === configuration.harnessId ? entry.controls.harness : undefined;
     return {
       id: configuration.harnessId,
-      name: descriptor?.name ?? configuration.harnessId,
+      name: descriptor?.name ?? entry.peerHarnessIdentity?.name ?? configuration.harnessId,
       ...(descriptor?.icon ? { icon: descriptor.icon } : {}),
     };
   }
-  if (configuration?.owner === "codex" || entry.row.modelProvider !== "codexhost")
-    return { id: "codex", name: "Codex" };
+  if (configuration?.owner === "codex") return { id: "codex", name: "Codex" };
+  if (entry.peerHarnessIdentity) return entry.peerHarnessIdentity;
+  if (entry.row.modelProvider !== "codexhost") return { id: "codex", name: "Codex" };
   return undefined;
 }
 
 export function viewHarnessId(entry: RemoteControlsEntry): string {
   const configuration = entry.controls?.configuration;
   if (configuration?.owner === "external") return configuration.harnessId;
-  if (configuration?.owner === "codex" || entry.row.modelProvider !== "codexhost") return "codex";
+  if (configuration?.owner === "codex") return "codex";
+  if (entry.peerHarnessIdentity) return entry.peerHarnessIdentity.id;
+  if (entry.row.modelProvider !== "codexhost") return "codex";
   // A remote row without ownership metadata is still a remote row. Do not
   // give it the local Codex view or local control semantics.
   return "remote";
 }
 
+function remotePermissionView(entry: RemoteControlsEntry) {
+  const configuration = entry.controls?.configuration;
+  const inspection = entry.controls?.inspection;
+  if (
+    !entry.online ||
+    !isEditableThread(entry) ||
+    !configuration ||
+    inspection?.status !== "ready" ||
+    !inspection.permissionModes?.modes.length ||
+    (configuration.owner === "codex" &&
+      (!configuration.effectivePermissionModeId ||
+        !entry.identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX)))
+  )
+    return null;
+  return nativePermissionView(
+    configuration.owner === "codex" ? "codex" : configuration.harnessId,
+    inspection as Inspection,
+    true,
+    inspection.capabilities.configuration,
+  );
+}
+
+export function selectableRemotePermissionModes(entry: RemoteControlsEntry) {
+  const view = remotePermissionView(entry);
+  return view?.selectable && !view.locked ? view.catalog?.modes : undefined;
+}
+
 export function applyRemoteControls(entry: RemoteControlsEntry, view: ChThreadView): void {
   const configuration = entry.controls?.configuration;
-  const external = configuration?.owner === "external" ? configuration : undefined;
-  const inspection = entry.controls?.inspection;
-  const nativePermissions =
-    external && inspection
-      ? nativePermissionView(
-          external.harnessId,
-          inspection as Inspection,
-          true,
-          inspection.status === "ready" ? inspection.capabilities.configuration : undefined,
-        )
-      : null;
-  view.log.setProjection("nativePermissions", nativePermissions);
+  view.log.setProjection("nativePermissions", remotePermissionView(entry));
   view.log.setProjection("permissions", {
-    currentValue: external?.effectivePermissionModeId ?? "",
+    currentValue: configuration?.effectivePermissionModeId ?? "",
   });
   const selection =
     configuration?.effectiveModel === undefined
       ? null
       : {
           provider: configuration.owner === "external" ? configuration.harnessId : "codex",
-          model: configuration.effectiveModel.id,
+          model: harnessModelRefKey(configuration.effectiveModel),
           ...(configuration.effectiveThinkingOptionId
             ? { reasoningEffort: configuration.effectiveThinkingOptionId }
             : {}),
         };
   view.log.setProjection("modelSelection", { lastUsed: selection, next: selection });
-}
-
-export function externalConfiguration(entry: RemoteControlsEntry): ExternalThreadInspection {
-  const configuration = entry.controls?.configuration;
-  if (!configuration || configuration.owner !== "external")
-    throw new RpcError(
-      "remote/unsupported",
-      "Remote Harness configuration is unavailable for this Thread.",
-    );
-  return configuration;
 }
 
 export function modelConfiguration(entry: RemoteControlsEntry) {
@@ -204,8 +293,8 @@ export function remoteModelCatalog(entry: RemoteControlsEntry) {
     remoteHarnessIdentity(entry)?.name ?? configuration.harnessId,
     inspection as Extract<Inspection, { status: "ready" }>,
   );
-  const model =
-    configuration.effectiveModel?.id ?? inspection.catalog.defaultModel?.id ?? group.models[0]?.id;
+  const ref = configuration.effectiveModel ?? inspection.catalog.defaultModel;
+  const model = ref ? harnessModelRefKey(ref) : group.models[0]?.id;
   if (!model) throw new RpcError("remote/unsupported", "Remote Harness has no advertised models.");
   return {
     default: { provider: configuration.harnessId, model },
@@ -236,11 +325,18 @@ export async function selectRemoteModel(
     (typeof request.reasoningEffort !== "string" || !request.reasoningEffort)
   )
     throw new RpcError("session/model-unavailable", "The remote thinking option is invalid.");
+  const model = harnessModelRefFromKey(request.model);
   let changed = false;
   let refreshedAfterModel = false;
   let currentConfiguration = configuration;
-  if (currentConfiguration.effectiveModel?.id !== request.model) {
-    await configure(entry, { modelId: request.model });
+  const switchedModel =
+    !sameHarnessModelRef(currentConfiguration.effectiveModel, model) ||
+    entry.controls?.nativeModelWithoutTier !== undefined;
+  if (switchedModel) {
+    await configure(entry, {
+      modelId: model.id,
+      ...(model.serviceTier ? { serviceTier: model.serviceTier } : {}),
+    });
     changed = true;
     if (typeof request.reasoningEffort === "string") {
       try {
@@ -257,9 +353,18 @@ export async function selectRemoteModel(
       }
     }
   }
+  const availableThinkingOptions =
+    currentConfiguration.owner === "external"
+      ? currentConfiguration.availableThinkingOptions
+      : undefined;
+  const skipThinkingAfterModelSwitch =
+    switchedModel &&
+    availableThinkingOptions !== undefined &&
+    !availableThinkingOptions.some((option) => option.id === request.reasoningEffort);
   if (
     typeof request.reasoningEffort === "string" &&
     (!changed || refreshedAfterModel) &&
+    !skipThinkingAfterModelSwitch &&
     request.reasoningEffort !== currentConfiguration.effectiveThinkingOptionId
   ) {
     await configure(entry, { thinkingOptionId: request.reasoningEffort });
@@ -280,23 +385,9 @@ export async function executeRemoteCommand(
   if (typeof request.line !== "string") return undefined;
   const match = /^\/permission\s+(.+)$/u.exec(request.line);
   if (!match) return undefined;
-  const configuration = externalConfiguration(entry);
-  const inspection = entry.controls?.inspection;
-  const permissionView =
-    inspection === undefined
-      ? null
-      : nativePermissionView(
-          configuration.harnessId,
-          inspection as Inspection,
-          true,
-          inspection.status === "ready" ? inspection.capabilities.configuration : undefined,
-        );
   const modeId = match[1]?.trim() ?? "";
-  const mode =
-    inspection?.status === "ready"
-      ? inspection.permissionModes?.modes.find((value) => value.id === modeId)
-      : undefined;
-  if (!permissionView?.selectable || permissionView.locked || !mode)
+  const mode = selectableRemotePermissionModes(entry)?.find((value) => value.id === modeId);
+  if (!mode)
     throw new RpcError(
       "session/permission-unavailable",
       "Mode is not selectable for this remote Harness Thread.",

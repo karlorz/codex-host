@@ -50,7 +50,7 @@ it("serializes independent registry instances and rejects a stale conditional sc
   ]);
   expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
   expect(results.filter((result) => result.status === "rejected")).toHaveLength(1);
-  expect(await b.authenticate(created.token)).toBe("muse");
+  expect(await b.authenticate(created.token)).toEqual({ name: "muse", scope: "dispatch" });
   expect(await b.record("muse")).toMatchObject({
     oauthClientId: "fixture-oauth",
     dispatchGrant: "full-dispatch",

@@ -13,17 +13,34 @@ import type {
   WorkspaceArchiveValue,
   WorkspaceBaseline,
   WorkspaceCreateRequest,
+  WorkspaceCreateThreadSectionRequest,
+  WorkspaceCreateThreadSectionValue,
   WorkspaceCreateValue,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
+  WorkspaceDeleteThreadSectionRequest,
+  WorkspaceDeleteThreadSectionValue,
   WorkspaceDeleteValue,
   WorkspaceInsertSessionBeforeRequest,
   WorkspaceOrderValue,
   WorkspacePinSessionRequest,
   WorkspacePinValue,
+  WorkspacePinnedWorkspacesValue,
+  WorkspaceSetPinnedRequest,
   WorkspaceUnarchiveSessionRequest,
   WorkspaceUnpinSessionRequest,
+  WorkspaceUpdateThreadSectionRequest,
+  WorkspaceUpdateThreadSectionValue,
   WorkspaceValue,
   WorkspaceId,
   WorkspaceView,
+  WorkspaceThreadSection,
+  WorkspaceMoveSessionToSectionRequest,
+  WorkspaceMoveSessionToSectionValue,
+  WorkspaceMoveWorkspaceToSectionRequest,
+  WorkspaceSetDraftSectionRequest,
+  WorkspaceSetDraftSectionValue,
+  WorkspaceMoveToSectionValue,
 } from "../types.ts";
 
 /** Complete generated `ctx.remote.workspace` namespace. */
@@ -40,6 +57,10 @@ export interface WorkspaceSnapshot {
   readonly archivedSessionIds: WorkspaceArchiveValue["archivedSessionIds"];
   /** Complete registry-global pin set, most recently pinned first. */
   readonly pinnedSessionIds: WorkspacePinValue["pinnedSessionIds"];
+  /** Complete registry-global pinned Workspaces, recent Web pins first then Desktop order. */
+  readonly pinnedWorkspaceIds?: WorkspacePinnedWorkspacesValue["pinnedWorkspaceIds"];
+  readonly threadSections?: readonly WorkspaceThreadSection[];
+  readonly threadSectionsV1?: true;
   readonly state: "idle" | "loading" | "error";
   readonly phase: WorkspaceListPhase;
   readonly error: RemoteFailure | null;
@@ -59,6 +80,11 @@ export interface WorkspaceFollowSink {
   replaceArchived(sessionIds: WorkspaceArchiveValue["archivedSessionIds"]): void;
   /** Replace the complete pinned Session set. */
   replacePinned(pinnedSessionIds: WorkspacePinValue["pinnedSessionIds"]): void;
+  /** Replace the complete pinned Workspace set. */
+  replacePinnedWorkspaces(
+    pinnedWorkspaceIds: WorkspacePinnedWorkspacesValue["pinnedWorkspaceIds"],
+  ): void;
+  replaceThreadSections(sections: readonly WorkspaceThreadSection[], capability?: true): void;
 }
 
 /**
@@ -69,6 +95,9 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   private items: readonly WorkspaceView[] = [];
   private archivedSessionIds: WorkspaceArchiveValue["archivedSessionIds"] = [];
   private pinnedSessionIds: WorkspacePinValue["pinnedSessionIds"] = [];
+  private pinnedWorkspaceIds: WorkspacePinnedWorkspacesValue["pinnedWorkspaceIds"] = [];
+  private threadSections: readonly WorkspaceThreadSection[] = [];
+  private threadSectionsV1: true | undefined;
   private state: WorkspaceSnapshot["state"] = "loading";
   private phase: WorkspaceListPhase = "pending";
   private error: RemoteFailure | null = null;
@@ -87,7 +116,9 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   >();
   /** Latest pin-set request; a later request or a pushed set supersedes it. */
   private pinRequestSeq = 0;
-  /** Host Workspace ids are never reused, so delayed data cannot resurrect a removed row. */
+  /** Latest pinned-workspace request; a later request or a pushed set supersedes it. */
+  private pinnedWorkspaceRequestSeq = 0;
+  /** Locally deleted Workspace ids so delayed snapshots or echoes cannot resurrect them. */
   private readonly removedIds = new Set<WorkspaceId>();
   private readonly listeners = new Set<() => void>();
   private snapshotCache: WorkspaceSnapshot;
@@ -142,7 +173,7 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
    */
   async delete(workspaceId: WorkspaceId): Promise<RemoteResult<WorkspaceDeleteValue>> {
     const result = await this.remote.delete({ workspaceId });
-    if (result.ok) this.remove(workspaceId, true);
+    if (result.ok) this.remove(workspaceId, { immediate: true, recordRemoved: true });
     return result;
   }
 
@@ -214,11 +245,14 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
         try {
           const result = await this.remote.archiveSession({
             sessionId,
+            scope: "single",
             ...(options.stopActivity === true ? { stopActivity: true } : {}),
           });
           if (result.ok && this.pendingArchives.get(sessionId) === request && !request.observed) {
             // Apply this write only: complete unary sets can predate other writes or frames.
-            this.installArchived([...new Set([...this.archivedSessionIds, sessionId])]);
+            if (result.value.archivedSessionIds.includes(sessionId)) {
+              this.installArchived([...new Set([...this.archivedSessionIds, sessionId])]);
+            }
             this.installPinned(this.pinnedSessionIds.filter((id) => id !== sessionId));
           }
           return result;
@@ -247,9 +281,26 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     const requestSeq = ++this.archiveRequestSeq;
     this.pendingArchives.delete(sessionId);
     this.invalidate();
-    const result = await this.remote.unarchiveSession({ sessionId });
+    const result = await this.remote.unarchiveSession({ sessionId, scope: "single" });
     if (result.ok && requestSeq === this.archiveRequestSeq) {
       this.installArchived(result.value.archivedSessionIds);
+    }
+    return result;
+  }
+
+  /** Delete one Session from the Host and prune any local archive/pin projection for it. */
+  async deleteSession(
+    sessionId: WorkspaceDeleteSessionRequest["sessionId"],
+  ): Promise<RemoteResult<WorkspaceDeleteSessionValue>> {
+    const result = await this.remote.deleteSession({ sessionId });
+    if (result.ok) {
+      this.pendingArchives.delete(sessionId);
+      if (this.archivedSessionIds.includes(sessionId)) {
+        this.installArchived(this.archivedSessionIds.filter((id) => id !== sessionId));
+      }
+      if (this.pinnedSessionIds.includes(sessionId)) {
+        this.installPinned(this.pinnedSessionIds.filter((id) => id !== sessionId));
+      }
     }
     return result;
   }
@@ -296,14 +347,69 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     this.orderFrameGeneration++;
     this.archiveRequestSeq++;
     this.pinRequestSeq++;
+    this.pinnedWorkspaceRequestSeq++;
     this.canStartProjectless = baseline.canStartProjectless === true;
     this.installViews(baseline.items);
     this.installArchived(baseline.archivedSessionIds);
     this.installPinned(baseline.pinnedSessionIds);
+    this.installPinnedWorkspaces(baseline.pinnedWorkspaceIds ?? []);
+    this.threadSections = baseline.threadSections ?? [];
+    this.threadSectionsV1 = baseline.threadSectionsV1;
     this.state = "idle";
     this.phase = "ready";
     this.error = null;
     this.invalidate();
+  }
+
+  /**
+   * Pin or unpin one Workspace and install the returned complete pinned Workspace set.
+   * A reply superseded by a later pin request or a pushed set installs nothing.
+   */
+  async setWorkspacePinned(
+    request: WorkspaceSetPinnedRequest,
+  ): Promise<RemoteResult<WorkspacePinnedWorkspacesValue>> {
+    const requestSeq = ++this.pinnedWorkspaceRequestSeq;
+    const result = await this.remote.setWorkspacePinned(request);
+    if (result.ok && requestSeq === this.pinnedWorkspaceRequestSeq) {
+      this.installPinnedWorkspaces(result.value.pinnedWorkspaceIds);
+    }
+    return result;
+  }
+
+  moveSessionToSection(
+    request: WorkspaceMoveSessionToSectionRequest,
+  ): Promise<RemoteResult<WorkspaceMoveSessionToSectionValue>> {
+    return this.remote.moveSessionToSection(request);
+  }
+
+  moveWorkspaceToSection(
+    request: WorkspaceMoveWorkspaceToSectionRequest,
+  ): Promise<RemoteResult<WorkspaceMoveToSectionValue>> {
+    return this.remote.moveWorkspaceToSection(request);
+  }
+
+  setDraftSection(
+    request: WorkspaceSetDraftSectionRequest,
+  ): Promise<RemoteResult<WorkspaceSetDraftSectionValue>> {
+    return this.remote.setDraftSection(request);
+  }
+
+  createThreadSection(
+    request: WorkspaceCreateThreadSectionRequest,
+  ): Promise<RemoteResult<WorkspaceCreateThreadSectionValue>> {
+    return this.remote.createThreadSection(request);
+  }
+
+  updateThreadSection(
+    request: WorkspaceUpdateThreadSectionRequest,
+  ): Promise<RemoteResult<WorkspaceUpdateThreadSectionValue>> {
+    return this.remote.updateThreadSection(request);
+  }
+
+  deleteThreadSection(
+    request: WorkspaceDeleteThreadSectionRequest,
+  ): Promise<RemoteResult<WorkspaceDeleteThreadSectionValue>> {
+    return this.remote.deleteThreadSection(request);
   }
 
   /** Merge one decoded Workspace upsert from the current follow generation. */
@@ -338,6 +444,19 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   replacePinned(pinnedSessionIds: WorkspacePinValue["pinnedSessionIds"]): void {
     this.pinRequestSeq++;
     this.installPinned(pinnedSessionIds);
+  }
+
+  replacePinnedWorkspaces(
+    pinnedWorkspaceIds: WorkspacePinnedWorkspacesValue["pinnedWorkspaceIds"],
+  ): void {
+    this.pinnedWorkspaceRequestSeq++;
+    this.installPinnedWorkspaces(pinnedWorkspaceIds);
+  }
+
+  replaceThreadSections(sections: readonly WorkspaceThreadSection[], capability?: true): void {
+    this.threadSections = sections;
+    this.threadSectionsV1 = capability;
+    this.invalidate();
   }
 
   /** Keep the last complete projection visible while a lost carrier reconnects. */
@@ -394,6 +513,9 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
         optimistic.size === 0
           ? this.pinnedSessionIds
           : this.pinnedSessionIds.filter((id) => !optimistic.has(id)),
+      pinnedWorkspaceIds: this.pinnedWorkspaceIds,
+      threadSections: this.threadSections,
+      ...(this.threadSectionsV1 ? { threadSectionsV1: true } : {}),
       state: this.state,
       phase: this.phase,
       error: this.error,
@@ -421,6 +543,18 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     )
       return;
     this.pinnedSessionIds = [...pinnedSessionIds];
+    this.invalidate();
+  }
+
+  private installPinnedWorkspaces(
+    pinnedWorkspaceIds: WorkspacePinnedWorkspacesValue["pinnedWorkspaceIds"],
+  ): void {
+    if (
+      pinnedWorkspaceIds.length === this.pinnedWorkspaceIds.length &&
+      pinnedWorkspaceIds.every((id, index) => id === this.pinnedWorkspaceIds[index])
+    )
+      return;
+    this.pinnedWorkspaceIds = [...pinnedWorkspaceIds];
     this.invalidate();
   }
 
@@ -455,9 +589,19 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     this.invalidate();
   }
 
-  private remove(workspaceId: WorkspaceId, immediate = false): void {
-    this.removedIds.add(workspaceId);
+  private remove(
+    workspaceId: WorkspaceId,
+    options: { immediate?: boolean; recordRemoved?: boolean } = {},
+  ): void {
+    const { immediate = false, recordRemoved = false } = options;
+    if (recordRemoved && !isRemoteWorkspaceId(workspaceId)) {
+      this.removedIds.add(workspaceId);
+    }
     this.committedOrder = this.committedOrder.filter((id) => id !== workspaceId);
+    const nextPinnedWorkspaces = this.pinnedWorkspaceIds.filter((id) => id !== workspaceId);
+    if (nextPinnedWorkspaces.length !== this.pinnedWorkspaceIds.length) {
+      this.pinnedWorkspaceIds = nextPinnedWorkspaces;
+    }
     const items = this.items.filter((item) => item.workspaceId !== workspaceId);
     if (items.length === this.items.length) {
       // A successful unary echo still publishes an earlier increment's
@@ -509,6 +653,10 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     this.snapshotDirty = false;
     this.snapshotCache = this.buildSnapshot();
   }
+}
+
+function isRemoteWorkspaceId(workspaceId: WorkspaceId): boolean {
+  return workspaceId.startsWith("remote-workspace:");
 }
 
 function insertIdBefore(

@@ -2,18 +2,18 @@
 import { Service } from "@deepseek-ai/cordis";
 import type { Context } from "@deepseek-ai/cordis";
 import type {} from "@deepseek-ai/dsh-client-locale/client";
+import { topModal } from "@deepseek-ai/dsh-client-ui-primitives";
 import { ShortcutRegistry } from "./registry.ts";
 import { detectEnvironment, installKeyboard } from "./dom.ts";
-import {
-  bindingIssue,
-  initialShortcutConfig,
-  normalizeBinding,
-  overlappingBindings,
-  presentBinding,
+import { initialShortcutConfig } from "../protocol.ts";
+import type {
+  DesktopKeyboardApi,
+  DesktopShortcutsApi,
+  ShortcutCommandId,
+  ShortcutSaveResult,
 } from "../protocol.ts";
-import type { DesktopKeyboardApi, DesktopShortcutsApi, ShortcutSaveResult } from "../protocol.ts";
 import { desktopShortcutStorage, webShortcutStorage } from "./storage.ts";
-import type { Shortcuts } from "./types.ts";
+import type { ShortcutContext, Shortcuts } from "./types.ts";
 import type { ShortcutFixedInput } from "./types.ts";
 import { installNativeKeyboard } from "./native.ts";
 import { Config } from "../config.ts";
@@ -188,29 +188,7 @@ export default class ShortcutsService extends Service implements Shortcuts {
   describeBinding(
     binding: Parameters<Shortcuts["describeBinding"]>[0],
   ): ReturnType<Shortcuts["describeBinding"]> {
-    const normalized = binding === null ? null : normalizeBinding(binding, this.platform);
-    return {
-      binding: normalized,
-      keys: presentBinding(normalized, this.platform).keys,
-      issue: normalized === null ? null : bindingIssue(normalized, this.runtime, this.platform),
-      conflicts:
-        normalized === null
-          ? []
-          : [
-              ...this.catalog
-                .getSnapshot()
-                .filter(
-                  (row) => row.binding !== null && overlappingBindings(row.binding, normalized),
-                )
-                .map((row) => row.id),
-              ...this.fixedCatalog
-                .getSnapshot()
-                .filter((row) =>
-                  row.bindings.some((binding) => overlappingBindings(binding, normalized)),
-                )
-                .map((row) => row.id),
-            ],
-    };
+    return this.registry.describeBinding(binding);
   }
 
   private syncDefinitions(): void {
@@ -269,4 +247,30 @@ export default class ShortcutsService extends Service implements Shortcuts {
     if (this.keyboard === undefined) throw new Error("Desktop keyboard bridge unavailable");
     await this.keyboard.closeWindow(this.config.getSnapshot().revision);
   }
+
+  invokeCommand(commandId: ShortcutCommandId): void {
+    this.registry.invoke(commandId, resolveMenuContext(window));
+  }
+}
+
+/** Resolve the live focus, input region, and topmost modal for a menu action. */
+function resolveMenuContext(window: Window): ShortcutContext {
+  let target = window.document.activeElement;
+  while (
+    target?.shadowRoot?.activeElement != null &&
+    !target.matches("webview[data-sidebar-browser-frame]")
+  ) {
+    target = target.shadowRoot.activeElement;
+  }
+  const top = topModal(window.document);
+  const region = target?.closest(".xterm")
+    ? ("terminal" as const)
+    : target?.matches('input, textarea, select, [contenteditable="true"], [contenteditable=""]')
+      ? ("editable" as const)
+      : ("page" as const);
+  return {
+    target,
+    region,
+    modal: top?.dataset.shortcutModal ?? (top === undefined ? null : "other"),
+  };
 }

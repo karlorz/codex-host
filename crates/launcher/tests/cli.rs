@@ -1,5 +1,6 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::thread;
@@ -35,13 +36,13 @@ fn production_launcher_uses_the_three_state_running_desktop_flow() {
     assert!(source.contains("StartupState::Attach"));
     assert!(source.contains("acquire_launcher_ownership"));
     assert!(source.contains("recover_stale_controller"));
-    assert!(source.contains("wait_for_host_chain("));
+    assert!(source.contains("wait_for_host_chain_outcome("));
     assert!(!source.contains("wait_for_host_chain_with_roots"));
     assert!(!source.contains("host_chain_root_id"));
     assert!(attachment.contains("wait_for_host_chain("));
     assert!(!attachment.contains("wait_for_host_chain_with_roots"));
     assert!(!attachment.contains("host_chain_root_id"));
-    assert!(source.contains("host_chain_ready_timeout"));
+    assert!(source.contains("Lifecycle::open(&descriptor_path, true)?.reconcile("));
     assert!(source.contains("completely quit it before starting codexhost"));
     assert!(!source.contains("attach_unmanaged_desktop"));
     assert!(!source.contains(
@@ -122,7 +123,9 @@ fn production_launcher_resolves_resources_beside_its_installed_location() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn finder_launch_resolves_standard_app_resources_and_defaults_to_codex() {
+fn finder_launch_resolves_standard_app_resources_for_installed_codex_without_a_shell() {
+    use std::os::unix::fs::PermissionsExt;
+
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system time")
@@ -135,14 +138,27 @@ fn finder_launch_resolves_standard_app_resources_and_defaults_to_codex() {
     fs::create_dir_all(&macos).expect("create app executable directory");
     let installed = macos.join("codexhost");
     fs::copy(launcher_path(), &installed).expect("copy app launcher");
+    let codex = root.join("Codex.app");
+    fs::create_dir_all(codex.join("Contents/MacOS")).unwrap();
+    fs::create_dir_all(codex.join("Contents/Resources")).unwrap();
+    fs::write(codex.join("Contents/Info.plist"), r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.openai.codex</string><key>CFBundleExecutable</key><string>Codex</string><key>CFBundleShortVersionString</key><string>1.0</string><key>CFBundleVersion</key><string>1</string></dict></plist>"#).unwrap();
+    fs::write(codex.join("Contents/Resources/app.asar"), "fixture").unwrap();
+    for file in ["Contents/MacOS/Codex", "Contents/Resources/codex"] {
+        let executable = codex.join(file);
+        fs::write(&executable, [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let output = output_of_copied_binary(
         Command::new(&installed)
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_TTY")
+            .env_remove("CODEXHOST_DESKTOP_SHELL_PATH")
             .env("HOME", &root)
             .env("CODEXHOST_WEB_SERVICE", "0")
             .env("CODEXHOST_DATA_DIR", root.join("data"))
             .env("CODEXHOST_CONSOLE", "0")
-            .env("CODEXHOST_INSTALL_ROOT", root.join("missing-desktop")),
+            .env("CODEXHOST_INSTALL_ROOT", &codex),
     )
     .expect("run Finder-style launcher");
     fs::remove_dir_all(&root).expect("remove app layout");
@@ -205,6 +221,63 @@ fn npm_launch_starts_recovery_console_without_desktop_or_bundled_node() {
 }
 
 #[test]
+fn npm_diagnostic_console_can_open_without_an_inherited_node_path() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "codexhost diagnostic console {} {unique}",
+        std::process::id()
+    ));
+    let bin = root.join("bin");
+    let app = root.join("app");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&app).unwrap();
+    let source = launcher_path();
+    let installed = bin.join(source.file_name().unwrap());
+    fs::copy(source, &installed).unwrap();
+    fs::write(
+        app.join("console-server.mjs"),
+        "console.log(process.argv[2]);",
+    )
+    .unwrap();
+    let metadata = app.join("codexhost-distribution.json");
+    fs::write(&metadata, r#"{"schemaVersion":1,"distribution":"npm"}"#).unwrap();
+
+    let output = |node| {
+        let mut command = Command::new(&installed);
+        command
+            .arg("console")
+            .env("CODEXHOST_DATA_DIR", root.join("data"))
+            .env_remove("CODEXHOST_NPM_NODE_PATH");
+        if let Some(node) = node {
+            command.env("CODEXHOST_NPM_NODE_PATH", node);
+        }
+        output_of_copied_binary(&mut command).expect("run installed diagnostic console")
+    };
+    let without_override = output(None);
+    let with_stale_override = output(Some(root.join("removed-node").join("node")));
+    fs::write(
+        &metadata,
+        r#"{"schemaVersion":1,"distribution":"installer"}"#,
+    )
+    .unwrap();
+    let native_without_runtime = output(None);
+    fs::remove_dir_all(&root).unwrap();
+
+    for result in [without_override, with_stale_override] {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "open");
+    }
+    assert!(!native_without_runtime.status.success());
+}
+
+#[test]
 fn help_prints_usage_to_stdout_and_succeeds() {
     for argument in ["--help", "-h", "help"] {
         let output = Command::new(launcher_path())
@@ -217,12 +290,16 @@ fn help_prints_usage_to_stdout_and_succeeds() {
         assert!(stdout.starts_with("usage:\n"), "{argument}");
         for command in [
             "codexhost --version",
+            "codexhost app [--onboarding]",
+            "codexhost launch-prefs get --json",
             "codexhost desktop-screenshot",
-            "codexhost host info ...",
+            "codexhost host info|list ...",
             "codexhost project list ...",
             "codexhost harness list|inspect ...",
-            "codexhost thread send|cancel|read|wait|watch|watches|list|file ...",
+            "codexhost thread send|cancel|read|wait|answer|watch|watches|list|file ...",
             "codexhost enroll [--client <id>]|status|revoke ...",
+            "codexhost client",
+            "codexhost events",
             "codexhost broker install|status|stop|uninstall",
         ] {
             assert!(stdout.contains(command), "{argument}: {command}");
@@ -231,16 +308,111 @@ fn help_prints_usage_to_stdout_and_succeeds() {
 }
 
 #[test]
-fn desktop_screenshot_rejects_arguments_before_capturing() {
-    let output = Command::new(launcher_path())
-        .args(["desktop-screenshot", "--output", "untrusted.png"])
-        .output()
-        .expect("run launcher");
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("desktop-screenshot accepts no arguments")
-    );
+fn native_subcommand_help_succeeds_without_starting_services() {
+    let root = std::env::temp_dir().join(format!("codexhost-help-{}", std::process::id()));
+    let runtime = root.join("missing-runtime");
+    let runtime = runtime.to_str().unwrap();
+    for (arguments, synopsis) in [
+        (&["web"][..], "codexhost web [--background]"),
+        (&["launch"], "codexhost launch ["),
+        (&["inspect"], "codexhost inspect [--json]"),
+        (&["status"], "codexhost status"),
+        (&["stop"], "codexhost stop ["),
+        (&["app"], "codexhost app [--onboarding]"),
+        (&["launch-prefs"], "codexhost launch-prefs get --json"),
+        (&["autostart"], "codexhost autostart on|off|status"),
+        (&["console"], "codexhost console"),
+        (&["update"], "codexhost update"),
+        (&["desktop-screenshot"], "codexhost desktop-screenshot"),
+        (&["stop-for-update"], "codexhost stop-for-update ["),
+        (&["open-file"], "codexhost open-file <file>"),
+        (&["reveal-file"], "codexhost reveal-file <absolute-path>"),
+        (&["open-loopback-url"], "codexhost open-loopback-url"),
+        (&["proxy-environment"], "codexhost proxy-environment"),
+        (
+            &["web-service"],
+            "codexhost web-service <ensure|stop|serve>",
+        ),
+        // npm puts its runtime options ahead of the user's arguments.
+        (
+            &[
+                "web",
+                "--node",
+                runtime,
+                "--host-runtime",
+                runtime,
+                "--web-runtime",
+                runtime,
+                "--background",
+            ],
+            "codexhost web [--background]",
+        ),
+        (
+            &[
+                "launch",
+                "--shim",
+                runtime,
+                "--host-runtime",
+                runtime,
+                "--desktop-controller",
+                runtime,
+                "--renderer",
+                runtime,
+            ],
+            "codexhost launch [",
+        ),
+    ] {
+        for flag in ["--help", "-h"] {
+            let output = Command::new(launcher_path())
+                .args(arguments)
+                .arg(flag)
+                .env("HOME", &root)
+                .env("USERPROFILE", &root)
+                .env("CODEXHOST_DATA_DIR", &root)
+                .env("CODEXHOST_CONSOLE", "0")
+                .output()
+                .expect("run launcher");
+            let wrote_data = root.exists();
+            if wrote_data {
+                fs::remove_dir_all(&root).expect("remove test data");
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{arguments:?} {flag}: {stderr}"
+            );
+            assert!(stderr.is_empty(), "{arguments:?} {flag}: {stderr}");
+            assert!(
+                stdout.starts_with(&format!("usage: {synopsis}")),
+                "{stdout}"
+            );
+            assert!(!wrote_data, "{arguments:?} {flag} wrote startup data");
+        }
+    }
+}
+
+#[test]
+fn desktop_screenshot_rejects_invalid_arguments_before_capturing() {
+    for arguments in [
+        &["desktop-screenshot", "--output", "untrusted.png"][..],
+        &["desktop-screenshot", "--display", "not-a-number"],
+        &["desktop-screenshot", "--display"],
+        &["desktop-screenshot", "--list-displays", "--display", "1"],
+    ] {
+        let output = Command::new(launcher_path())
+            .args(arguments)
+            .output()
+            .expect("run launcher");
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("desktop-screenshot"),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -262,6 +434,59 @@ fn version_prints_the_plain_release_version() {
         .output()
         .expect("run launcher");
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn onboarding_shell_launch_records_that_the_host_chain_was_not_started() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "codexhost onboarding diagnostics {} {unique}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("create fixture directory");
+    let shell = PathBuf::from("/usr/bin/true");
+    assert!(
+        shell.is_file(),
+        "expected the harmless Unix fixture executable"
+    );
+    let data = root.join("data");
+
+    let output = Command::new(launcher_path())
+        .args(["app", "--onboarding"])
+        .env("HOME", &root)
+        .env("CODEXHOST_DATA_DIR", &data)
+        .env("CODEXHOST_DESKTOP_SHELL_PATH", &shell)
+        .env("CODEXHOST_CONSOLE", "0")
+        .env("CODEXHOST_WEB_SERVICE", "0")
+        .env("DISPLAY", ":codexhost-test")
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_TTY")
+        .output()
+        .expect("run isolated onboarding launch");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let record_path = data.join("diagnostics/launcher-startup-v1.json");
+    let document: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_path).expect("read startup diagnostic"))
+            .expect("parse startup diagnostic");
+    let record = &document["records"][0];
+    assert_eq!(record["outcome"], "ready");
+    let stages = record["stages"].as_array().expect("startup stages");
+    assert_eq!(
+        stages.last().expect("onboarding stage")["name"],
+        "Desktop Shell onboarding launched"
+    );
+    assert!(record["desktop"].is_null());
+
+    fs::remove_dir_all(&root).expect("remove fixture directory");
 }
 
 #[test]
@@ -305,5 +530,123 @@ fn unknown_commands_remain_errors() {
             .expect("run launcher");
         assert_eq!(output.status.code(), Some(1), "{arguments:?}");
         assert!(output.stdout.is_empty(), "{arguments:?}");
+    }
+}
+
+#[test]
+fn internal_ssh_askpass_handles_success_cancellation_and_ssrf_rejection() {
+    // 1. Success path (even when HTTP_PROXY is set and prompt looks like "--help").
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local addr");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept askpass");
+        let mut req = [0_u8; 4096];
+        let count = stream.read(&mut req).expect("read request");
+        let text = String::from_utf8_lossy(&req[..count]);
+        assert!(text.contains("Authorization: Bearer askpass-secret-token\r\n"));
+        assert!(text.ends_with(r#"{"prompt":"--help"}"#));
+        let body = r#"{"ok":true,"response":"yes"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .expect("write response");
+    });
+
+    let output = Command::new(launcher_path())
+        .args(["internal", "ssh-askpass", "--help"])
+        .env(
+            "CODEXHOST_SSH_ASKPASS_URL",
+            format!("http://{addr}/askpass"),
+        )
+        .env("CODEXHOST_SSH_ASKPASS_TOKEN", "askpass-secret-token")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .output()
+        .expect("run ssh-askpass");
+    server.join().expect("join server");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"yes\n");
+    assert!(output.stderr.is_empty());
+
+    // 2. Cancellation path: empty stdout, non-zero exit, no secret in stderr.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancel listener");
+    let addr = listener.local_addr().expect("local addr");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept cancel");
+        let mut req = [0_u8; 4096];
+        let _ = stream.read(&mut req);
+        let body = r#"{"ok":false}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(response.as_bytes());
+    });
+
+    let cancelled = Command::new(launcher_path())
+        .args(["internal", "ssh-askpass", "Password: "])
+        .env(
+            "CODEXHOST_SSH_ASKPASS_URL",
+            format!("http://{addr}/askpass"),
+        )
+        .env("CODEXHOST_SSH_ASKPASS_TOKEN", "cancel-secret-token")
+        .output()
+        .expect("run cancelled ssh-askpass");
+    server.join().expect("join cancel server");
+    assert!(!cancelled.status.success());
+    assert!(cancelled.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&cancelled.stderr).contains("cancel-secret-token"));
+
+    // 3. Non-loopback URL rejected (SSRF guard).
+    let rejected = Command::new(launcher_path())
+        .args(["internal", "ssh-askpass", "Password: "])
+        .env(
+            "CODEXHOST_SSH_ASKPASS_URL",
+            "http://example.com:4400/askpass",
+        )
+        .env("CODEXHOST_SSH_ASKPASS_TOKEN", "ssrf-secret-token")
+        .output()
+        .expect("run rejected ssh-askpass");
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&rejected.stderr).contains("ssrf-secret-token"));
+}
+
+#[test]
+fn web_ssh_handshake_help_supports_direct_and_npm_injected_options() {
+    for args in [
+        &["web", "ssh-handshake", "--help"][..],
+        &[
+            "web",
+            "--node",
+            "/usr/bin/node",
+            "--host-runtime",
+            "/opt/host.mjs",
+            "--web-runtime",
+            "/opt/web.mjs",
+            "ssh-handshake",
+            "--help",
+        ],
+    ] {
+        let output = Command::new(launcher_path())
+            .args(args)
+            .output()
+            .expect("run ssh-handshake help");
+        assert!(output.status.success(), "{args:?}");
+        assert!(output.stderr.is_empty(), "{args:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.starts_with("usage: codexhost web ssh-handshake [--data <dir>] [--json]"),
+            "{stdout}"
+        );
     }
 }

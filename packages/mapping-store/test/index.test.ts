@@ -3,6 +3,10 @@ import os from "node:os";
 import path from "node:path";
 
 import {
+  HARNESS_MODEL_REF_MAX_LENGTH,
+  decodeHarnessPluginRoute,
+  encodeHarnessPluginRoute,
+  harnessPluginRouteSchema,
   harnessIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
@@ -169,6 +173,13 @@ describe("mapping-store package", () => {
 
     summary.title = "Changed by caller";
     await expect(store.getThread(threadId)).resolves.toMatchObject({ title: "External Thread" });
+
+    const [readonlyBefore] = await store.listThreadSummaries({ readonly: true });
+    expect(readonlyBefore).toEqual(expected);
+    expect(Object.isFrozen(readonlyBefore)).toBe(true);
+    await store.setTitle(threadId, "Updated title");
+    const [readonlyAfter] = await store.listThreadSummaries({ readonly: true });
+    expect(readonlyAfter?.title).toBe("Updated title");
     await store.close();
   });
 
@@ -421,7 +432,8 @@ describe("mapping-store package", () => {
     expect(repeated).toEqual(reconciled);
     await first.close();
 
-    const second = new MappingStore({ directory });
+    let now = new Date("2026-03-01T00:00:00.000Z");
+    const second = new MappingStore({ directory, now: () => now });
     await second.initialize();
     await expect(second.getThread(threadId)).resolves.toMatchObject({
       revision: reconciled.revision,
@@ -434,12 +446,17 @@ describe("mapping-store package", () => {
       mapping(4),
     ]);
     expect(dropped.turnMappings).toEqual([mapping(1), mapping(2), mapping(4)]);
+    // Removed and reordered Turns are conversation activity.
+    expect(dropped.updatedAt).toBe(now.toISOString());
+    now = new Date("2026-03-02T00:00:00.000Z");
     const reordered = await second.reconcileTurnMappings(threadId, [
       mapping(1),
       mapping(4),
       mapping(2),
     ]);
     expect(reordered.turnMappings).toEqual([mapping(1), mapping(4), mapping(2)]);
+    expect(reordered.updatedAt).toBe(now.toISOString());
+    now = new Date("2026-03-03T00:00:00.000Z");
     const nativeCheckpoint = {
       ...mapping(1),
       nativeCheckpointRef: {
@@ -453,6 +470,23 @@ describe("mapping-store package", () => {
       mapping(2),
     ]);
     expect(adopted.turnMappings[0]).toEqual(nativeCheckpoint);
+    // A newer checkpoint for the same Turns, as a Harness upgrade writes, keeps the Thread's place.
+    expect(adopted).toMatchObject({
+      revision: reordered.revision + 1,
+      updatedAt: reordered.updatedAt,
+    });
+
+    now = new Date("2026-03-04T00:00:00.000Z");
+    const coldRepaired = await second.reconcileTurnMappings(
+      threadId,
+      [nativeCheckpoint, mapping(4), mapping(2), mapping(3)],
+      { preserveUpdatedAt: true },
+    );
+    expect(coldRepaired).toMatchObject({
+      revision: adopted.revision + 1,
+      updatedAt: adopted.updatedAt,
+      turnMappings: [nativeCheckpoint, mapping(4), mapping(2), mapping(3)],
+    });
 
     await expect(
       second.reconcileTurnMappings(threadId, [
@@ -461,7 +495,7 @@ describe("mapping-store package", () => {
         mapping(2),
       ]),
     ).rejects.toMatchObject({ code: "MAPPING_CONFLICT" });
-    await expect(second.getThread(threadId)).resolves.toEqual(adopted);
+    await expect(second.getThread(threadId)).resolves.toEqual(coldRepaired);
     await second.close();
   });
 
@@ -695,22 +729,35 @@ describe("mapping-store package", () => {
     await store.close();
   });
 
-  it("persists the current transport configuration", async () => {
+  it("persists the current transport configuration without changing recency", async () => {
     const directory = await temporaryStoreDirectory();
-    const first = new MappingStore({ directory });
+    let now = new Date("2026-01-01T00:00:00.000Z");
+    const first = new MappingStore({ directory, now: () => now });
     await first.initialize();
     await createReady(first);
-    await first.setTransportModelId(
-      threadId,
-      "codexhost/claude-code-native@claude-model-v1.default@acceptEdits",
-    );
+    const before = await first.getThread(threadId);
+    if (!before) throw new Error("expected stored Thread");
+    const route = harnessPluginRouteSchema.parse({
+      harnessId,
+      model: { id: "模".repeat(HARNESS_MODEL_REF_MAX_LENGTH), serviceTier: "priority" },
+      thinkingOptionId: "high",
+      permissionModeId: "acceptEdits",
+    });
+    const transportModelId = encodeHarnessPluginRoute(route);
+    now = new Date("2026-06-01T00:00:00.000Z");
+    const updated = await first.setTransportModelId(threadId, transportModelId);
+    expect(updated).toMatchObject({
+      revision: before.revision + 1,
+      transportModelId,
+      updatedAt: before.updatedAt,
+    });
     await first.close();
 
     const second = new MappingStore({ directory });
     await second.initialize();
-    await expect(second.getThread(threadId)).resolves.toMatchObject({
-      transportModelId: "codexhost/claude-code-native@claude-model-v1.default@acceptEdits",
-    });
+    const stored = await second.getThread(threadId);
+    expect(decodeHarnessPluginRoute(stored?.transportModelId)).toEqual(route);
+    expect(stored?.updatedAt).toBe(before.updatedAt);
     await second.close();
   });
 
@@ -785,6 +832,32 @@ describe("mapping-store package", () => {
     expect(reloaded).not.toHaveProperty("projectId");
     expect(reloaded).not.toHaveProperty("gitInfo");
     await second.close();
+  });
+
+  it("applies a native title without changing recency and preserves a concurrent rename", async () => {
+    const directory = await temporaryStoreDirectory();
+    let now = new Date("2026-01-01T00:00:00.000Z");
+    const store = new MappingStore({ directory, now: () => now });
+    await store.initialize();
+    const id = await createReadyThread(store, "native-title", "");
+    now = new Date("2026-02-01T00:00:00.000Z");
+    try {
+      await expect(
+        store.setTitle(id, "First native title", { ifUnnamed: true }),
+      ).resolves.toMatchObject({
+        title: "First native title",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+
+      const [renamed, native] = await Promise.all([
+        store.setTitle(id, "User title"),
+        store.setTitle(id, "Late native title", { ifUnnamed: true }),
+      ]);
+      expect(renamed).toMatchObject({ title: "User title", updatedAt: now.toISOString() });
+      expect(native).toEqual(renamed);
+    } finally {
+      await store.close();
+    }
   });
 
   it("persists preview separately without renaming or changing recency", async () => {
@@ -1412,4 +1485,112 @@ it("does not discard organization metadata when optional usage cache is invalid"
   expect(record).toMatchObject({ preview: "keep", projectId: "project" });
   expect(record?.usageMeasurements).toBeUndefined();
   await reopened.close();
+});
+
+it("indexes subagents by parent and hydrates evicted turnMappings from disk beyond the LRU cap", async () => {
+  const directory = await temporaryStoreDirectory();
+  const store = new MappingStore({ directory });
+  await store.initialize();
+  const parentId = hostThreadIdSchema.parse("parent-lru");
+  const childId = hostThreadIdSchema.parse("child-lru");
+  await store.createProvisional({
+    hostThreadId: parentId,
+    createRequestId: "req-parent-lru",
+    harnessId: harnessIdSchema.parse("pi"),
+    cwd: "/workspace",
+    transportModelId: "codexhost/pi-native",
+    ephemeral: false,
+    historyMode: "legacy",
+  });
+  await store.commitReady({
+    hostThreadId: parentId,
+    nativeSessionRef: nativeSessionRefSchema.parse({
+      harnessId: "pi",
+      nativeSessionId: "native-parent-lru",
+      formatVersion: 1,
+    }),
+    turnMappings: [
+      {
+        hostTurnId: hostTurnIdSchema.parse("turn-parent-1"),
+        nativeTurnRef: {
+          harnessId: harnessIdSchema.parse("pi"),
+          nativeSessionId: "native-parent-lru",
+          nativeTurnKey: "native-turn-parent-1",
+          formatVersion: 1,
+        },
+      },
+    ],
+  });
+  await store.createProvisional({
+    hostThreadId: childId,
+    createRequestId: "req-child-lru",
+    harnessId: harnessIdSchema.parse("pi"),
+    cwd: "/workspace",
+    transportModelId: "codexhost/pi-native",
+    ephemeral: false,
+    historyMode: "legacy",
+    subagent: {
+      parentHostThreadId: parentId,
+      nativeSubagentId: "sub-lru-1",
+    },
+  });
+  await store.commitReady({
+    hostThreadId: childId,
+    nativeSessionRef: nativeSessionRefSchema.parse({
+      harnessId: "pi",
+      nativeSessionId: "native-parent-lru",
+      formatVersion: 1,
+    }),
+  });
+  await expect(
+    store.findSubagentThread(parentId, "sub-lru-1", "native-parent-lru"),
+  ).resolves.toMatchObject({ hostThreadId: childId });
+  await expect(
+    store.findSubagentThread(parentId, "sub-lru-1", "other-session"),
+  ).resolves.toBeNull();
+  await expect(store.listSubagentThreads(parentId)).resolves.toHaveLength(1);
+
+  // Exceed the 128-thread turnMappings LRU cache so parentId is evicted and must hydrate from disk.
+  for (let index = 0; index < 132; index += 1) {
+    const id = hostThreadIdSchema.parse(`lru-thread-${index}`);
+    const nativeSessionId = `native-lru-${index}`;
+    await store.createProvisional({
+      hostThreadId: id,
+      createRequestId: `req-lru-${index}`,
+      harnessId: harnessIdSchema.parse("pi"),
+      cwd: "/workspace",
+      transportModelId: "codexhost/pi-native",
+      ephemeral: false,
+      historyMode: "legacy",
+    });
+    await store.commitReady({
+      hostThreadId: id,
+      nativeSessionRef: nativeSessionRefSchema.parse({
+        harnessId: "pi",
+        nativeSessionId,
+        formatVersion: 1,
+      }),
+      turnMappings: [
+        {
+          hostTurnId: hostTurnIdSchema.parse(`turn-lru-${index}`),
+          nativeTurnRef: {
+            harnessId: harnessIdSchema.parse("pi"),
+            nativeSessionId,
+            nativeTurnKey: `native-turn-lru-${index}`,
+            formatVersion: 1,
+          },
+        },
+      ],
+    });
+  }
+
+  const summaries = await store.listThreadSummaries();
+  expect(summaries).toHaveLength(134);
+  expect(summaries.every((entry) => !("turnMappings" in entry))).toBe(true);
+  const hydrated = await store.getThread(parentId);
+  expect(hydrated?.turnMappings.map((entry) => entry.hostTurnId)).toEqual(["turn-parent-1"]);
+  await store.removeThread(childId);
+  await expect(store.findSubagentThread(parentId, "sub-lru-1")).resolves.toBeNull();
+  await expect(store.listSubagentThreads(parentId)).resolves.toEqual([]);
+  await store.close();
 });

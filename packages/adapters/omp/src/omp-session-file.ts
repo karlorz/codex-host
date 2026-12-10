@@ -84,12 +84,13 @@ export async function readOmpSessionHistory(
       continue;
     }
     entries.push(entry);
-    leafId = entry.id as string;
+    // Usage telemetry can finish after the conversation has advanced.
+    if (entry.type !== "model_usage") leafId = entry.id as string;
   }
   return { entries, leafId, ...(incomplete ? { incomplete: true } : {}) };
 }
 
-async function readOmpSessionHeader(sessionFile: string): Promise<OmpSessionHeader> {
+export async function readOmpSessionHeader(sessionFile: string): Promise<OmpSessionHeader> {
   const handle = await open(sessionFile, "r");
   try {
     const buffer = Buffer.allocUnsafe(MAX_SESSION_HEADER_BYTES);
@@ -99,8 +100,11 @@ async function readOmpSessionHeader(sessionFile: string): Promise<OmpSessionHead
     if (newline < 0 && bytesRead === buffer.length) {
       throw new Error("Omp Session header exceeds the supported size");
     }
-    const contentsText = utf8Decoder.decode(contents);
-    for (const line of contentsText.split("\n")) {
+    for (let start = 0; start < contents.length;) {
+      const end = contents.indexOf(0x0a, start);
+      if (end < 0 && bytesRead === buffer.length) break;
+      const line = utf8Decoder.decode(contents.subarray(start, end < 0 ? contents.length : end));
+      start = end < 0 ? contents.length : end + 1;
       if (line.length === 0) continue;
       let parsed: unknown;
       try {

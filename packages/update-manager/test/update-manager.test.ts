@@ -9,7 +9,6 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const renameFixture = vi.hoisted(() => ({
-  attempts: 0,
   remainingFailures: 0,
 }));
 
@@ -18,14 +17,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return {
     ...actual,
     async rename(oldPath: PathLike, newPath: PathLike): Promise<void> {
-      if (String(newPath).endsWith("status-v1.json")) {
-        renameFixture.attempts += 1;
-        if (renameFixture.remainingFailures > 0) {
-          renameFixture.remainingFailures -= 1;
-          const error = new Error("status file is temporarily busy") as NodeJS.ErrnoException;
-          error.code = "EPERM";
-          throw error;
-        }
+      if (String(newPath).endsWith("status-v1.json") && renameFixture.remainingFailures > 0) {
+        renameFixture.remainingFailures -= 1;
+        const error = new Error("status file is temporarily busy") as NodeJS.ErrnoException;
+        error.code = "EPERM";
+        throw error;
       }
       await actual.rename(oldPath, newPath);
     },
@@ -58,7 +54,6 @@ function stopUpdater(child: ChildProcess): Promise<void> {
 }
 
 afterEach(async () => {
-  renameFixture.attempts = 0;
   renameFixture.remainingFailures = 0;
   await Promise.all(updaters.splice(0).map(stopUpdater));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
@@ -106,10 +101,14 @@ describe("background update manager", () => {
       await mkdir(path.dirname(filePath), { recursive: true });
       await writeFile(filePath, "fixture\n");
     }
+    const prefetched: unknown[] = [];
     const manager = createBackgroundUpdateManager({
       platform: "darwin",
       randomId: () => "npm-fixture",
       now: () => 1_700_000_000_000,
+      prefetchNpm: async (target) => {
+        prefetched.push(target);
+      },
       spawnUpdater: (executable, requestPath) => {
         const child = spawn(process.execPath, [
           "-e",
@@ -153,6 +152,14 @@ describe("background update manager", () => {
       installation: "npm",
     });
     expect(prepared.artifactPath).toBeUndefined();
+    expect(prefetched).toEqual([
+      {
+        nodePath: npmFiles.nodePath,
+        npmCliPath: npmFiles.npmCliPath,
+        packageRoot: path.join(root, "npm", "platform-package"),
+        version: "1.2.3-test.4",
+      },
+    ]);
     const request = JSON.parse(await readFile(prepared.requestPath, "utf8"));
     expect(request).toEqual({
       schema_version: 1,
@@ -203,18 +210,62 @@ describe("background update manager", () => {
       const manager = createBackgroundUpdateManager({
         platform: "darwin",
         randomId: () => "retry-fixture",
+        prefetchNpm: async () => {},
       });
 
-      await expect(
-        manager.prepareNpm({
-          ...common,
-          ...npmFiles,
-          packageRoot: path.join(root, "npm", "platform-package"),
-        }),
-      ).resolves.toMatchObject({ installation: "npm" });
-      expect(renameFixture.attempts).toBe(3);
+      const prepared = await manager.prepareNpm({
+        ...common,
+        ...npmFiles,
+        packageRoot: path.join(root, "npm", "platform-package"),
+      });
+      expect(renameFixture.remainingFailures).toBe(0);
+      await expect(manager.readStatus(prepared.statusPath)).resolves.toMatchObject({
+        installation: "npm",
+        phase: "prepared",
+      });
     },
   );
+
+  it("fails before any handoff when npm cannot download the release", async () => {
+    const root = await temporaryDirectory();
+    const common = await commonOptions(root);
+    const npmFiles = {
+      nodePath: path.join(root, "node", "node"),
+      npmCliPath: path.join(root, "node", "npm-cli.js"),
+      npmLauncherPath: path.join(root, "npm", "bin", "codexhost.js"),
+    };
+    for (const filePath of Object.values(npmFiles)) {
+      await mkdir(path.dirname(filePath), { recursive: true });
+      await writeFile(filePath, "fixture\n");
+    }
+    let statusPath = "";
+    const manager = createBackgroundUpdateManager({
+      platform: "darwin",
+      randomId: () => "npm-unsynced",
+      prefetchNpm: async () => {
+        throw new Error("npm registry does not have codexhost 1.2.3-test.4 yet; retry later");
+      },
+    });
+
+    await expect(
+      manager.prepareNpm({
+        ...common,
+        ...npmFiles,
+        packageRoot: path.join(root, "npm", "platform-package"),
+        onPrepared: (info) => {
+          statusPath = info.statusPath;
+        },
+      }),
+    ).rejects.toThrow("does not have codexhost");
+    await expect(manager.readStatus(statusPath)).resolves.toMatchObject({
+      phase: "failed",
+      error: "npm registry does not have codexhost 1.2.3-test.4 yet; retry later",
+    });
+    // No request means no Updater can be started, so nothing is stopped.
+    await expect(readFile(path.join(path.dirname(statusPath), "request-v1.json"))).rejects.toThrow(
+      "ENOENT",
+    );
+  });
 
   it("reports artifact download progress while preparing an installer", async () => {
     const root = await temporaryDirectory();
@@ -307,6 +358,41 @@ describe("background update manager", () => {
       artifact_sha256: sha256(bytes),
       app_path: appPath,
     });
+  });
+
+  it("downloads and verifies the Linux archive before creating a request", async () => {
+    const root = await temporaryDirectory();
+    const bytes = Buffer.from("linux-release-archive");
+    const manager = createBackgroundUpdateManager({
+      platform: "linux",
+      randomId: () => "linux-fixture",
+      download: downloader(bytes),
+    });
+    const installRoot = path.join(root, "codexhost");
+    const prepared = await manager.prepareLinuxArchive({
+      ...(await commonOptions(root)),
+      artifact: {
+        url: "https://downloads.example.test/codexhost.tar.gz",
+        sha256: sha256(bytes),
+      },
+      installRoot,
+    });
+
+    expect(prepared.installation).toBe("linux-archive");
+    const request = JSON.parse(await readFile(prepared.requestPath, "utf8"));
+    expect(request.installation).toEqual({
+      kind: "linux-archive",
+      archive_path: prepared.artifactPath,
+      artifact_sha256: sha256(bytes),
+      install_root: installRoot,
+    });
+    await expect(
+      createBackgroundUpdateManager({ platform: "darwin" }).prepareLinuxArchive({
+        ...(await commonOptions(root)),
+        artifact: { url: "https://downloads.example.test/codexhost.tar.gz", sha256: sha256(bytes) },
+        installRoot,
+      }),
+    ).rejects.toThrow("require Linux");
   });
 
   it("rejects wrong platforms, insecure URLs, and mismatched artifacts", async () => {

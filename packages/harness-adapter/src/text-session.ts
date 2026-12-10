@@ -4,11 +4,14 @@ import type { HarnessGoal } from "@codexhost/shared-contracts";
 import type { HarnessUsageStatisticsCapability } from "./usage-statistics.js";
 import type {
   HarnessAccountSnapshot,
+  AccountBalanceSnapshot,
   AccountCreditsSnapshot,
   HarnessInstallationState,
   HarnessCommandCatalog,
   HarnessId,
   HarnessInspection,
+  HarnessModel,
+  HarnessModelCatalog,
   HarnessModelRef,
   HarnessPermissionModeId,
   HarnessSessionCapabilities,
@@ -27,7 +30,7 @@ import type {
   QuestionRecordOutcome,
 } from "@codexhost/shared-contracts";
 
-import type { HostUsage, HostUsageRequest } from "./usage.js";
+import type { HostUsage, HostUsageRequest, HostUsageRequestTiming } from "./usage.js";
 import type { HarnessSessionUsageCapability } from "./session-usage.js";
 import type { HarnessCredentialExport, HarnessCredentialImports } from "./credential-imports.js";
 
@@ -50,6 +53,9 @@ export type HarnessErrorCode =
   | "unavailable"
   | "authenticationRequired"
   | "configurationRequired"
+  | "credentialAccessRequired"
+  | "rateLimited"
+  | "quotaExhausted"
   | "sessionNotFound"
   | "sessionBusy"
   | "checkpointNotFound"
@@ -65,6 +71,8 @@ export interface HarnessError {
   code: HarnessErrorCode;
   message: string;
   retryable: boolean;
+  /** Optional ISO-8601 timestamp when the blocking quota window is expected to reset. */
+  resetsAt?: string;
   diagnostic?: string;
   stage?: string;
   durationMs?: number;
@@ -72,6 +80,12 @@ export interface HarnessError {
 }
 
 export type HarnessResult<T> = { ok: true; value: T } | { ok: false; error: HarnessError };
+
+export interface InspectHarnessAccountInput {
+  refresh?: boolean;
+  /** Adapters may refresh native credentials for telemetry; maintenance routes set this false. */
+  allowCredentialRefresh?: boolean;
+}
 
 export interface InspectHarnessInput {
   cwd?: string;
@@ -83,6 +97,8 @@ export interface InspectHarnessInput {
    * not stand in for a full inspection.
    */
   purpose?: "availability";
+  /** Interactive credential access: `allow` permits a first prompt, `retry` also permits retrying a failed read. */
+  credentialAccess?: "allow" | "retry";
 }
 
 export type HarnessExecutionPolicy = "default" | "unattended-full-access";
@@ -92,6 +108,8 @@ export interface CreateSessionInput {
   cwd: string;
   environment?: Record<string, string | undefined>;
   executionPolicy?: HarnessExecutionPolicy;
+  /** Speculative draft creation, without an explicit request to run this Harness. */
+  prewarm?: true;
   model?: HarnessModelRef;
   thinkingOptionId?: HarnessThinkingOptionId;
   permissionModeId?: HarnessPermissionModeId;
@@ -291,6 +309,12 @@ export interface HarnessCommandAccepted {
 }
 
 export interface HarnessCommandCapability {
+  /**
+   * Immutable built-in commands that this Session can always execute directly
+   * without waiting for a live `list()` scan. Omit unless every command here
+   * is guaranteed valid for this Session regardless of live updates.
+   */
+  readonly staticCatalog?: HarnessCommandCatalog;
   list(): Promise<HarnessResult<HarnessCommandCatalog>>;
   execute(command: HarnessCommandInvocation): Promise<HarnessResult<HarnessCommandAccepted>>;
 }
@@ -529,6 +553,8 @@ export interface HostThreadSnapshot {
   turns: HostTurnSnapshot[];
   /** Current Native Session configuration observed with this history read. */
   state?: HarnessSessionState;
+  /** True when this Harness's plan outlives a single Turn and should replay on read. */
+  persistentPlan?: boolean;
 }
 
 export type TurnOutcome =
@@ -541,16 +567,33 @@ export interface SessionStateChangedEvent {
   state: HarnessSessionState;
 }
 
+/** A display title from the native Session, available to an unnamed Host Thread. */
+export interface SessionTitleChangedEvent {
+  type: "session.title.changed";
+  title: string;
+}
+
 export interface SessionUsageChangedEvent {
   type: "session.usage.changed";
   usage: HostUsage | null;
   observedForTurnId?: HostTurnId;
 }
 
+/** Invalidate an account quota projection without changing token usage. */
+export interface SessionAccountCreditsChangedEvent {
+  type: "session.accountCredits.changed";
+}
+
 /** One native model request's usage; Host derives cost, cache and speed metrics from these. */
 export interface UsageRequestEvent {
   type: "usage.request";
   request: HostUsageRequest;
+}
+
+export interface UsageRequestTimingEvent {
+  type: "usage.request.timing";
+  turnId: HostTurnId;
+  timing: HostUsageRequestTiming;
 }
 
 /**
@@ -586,6 +629,13 @@ export interface AutonomousTurnStartedEvent {
   input: HostTextInput[];
 }
 
+/** A native autonomous Turn observed only after it commits. It does not acquire
+ * the foreground execution slot and its snapshot must also appear in history. */
+export interface AutonomousTurnCompletedEvent {
+  type: "turn.autonomous.completed";
+  snapshot: HostTurnSnapshot;
+}
+
 export interface ItemStartedEvent {
   type: "item.started";
   turnId: HostTurnId;
@@ -613,6 +663,19 @@ export interface ItemDetachedEvent {
   type: "item.detached";
   turnId: HostTurnId;
   itemId: HostItemId;
+}
+
+/**
+ * The Harness produced new output after its Turn completed (idle-time
+ * background work). The Item starts and stays detached on the completed
+ * Turn; it settles later with `item.updated` / `item.completed` on the
+ * same Turn, exactly like an `item.detached` Item. Adapters must emit it
+ * only while no successor Turn has started, and only for text Items.
+ */
+export interface ItemBackgroundStartedEvent {
+  type: "item.background.started";
+  turnId: HostTurnId;
+  item: HostItem;
 }
 
 export interface TurnCompletedEvent {
@@ -644,17 +707,22 @@ export interface GoalChangedEvent {
 export type HostEvent =
   | GoalChangedEvent
   | SessionStateChangedEvent
+  | SessionTitleChangedEvent
   | SessionUsageChangedEvent
+  | SessionAccountCreditsChangedEvent
   | UsageRequestEvent
+  | UsageRequestTimingEvent
   | UsageHistoryEvent
   | SubagentStateChangedEvent
   | SubagentTranscriptChangedEvent
   | TurnStartedEvent
   | AutonomousTurnStartedEvent
+  | AutonomousTurnCompletedEvent
   | ItemStartedEvent
   | ItemUpdatedEvent
   | ItemCompletedEvent
   | ItemDetachedEvent
+  | ItemBackgroundStartedEvent
   | InteractionClosedEvent
   | TurnCompletedEvent
   | SessionFaultedEvent;
@@ -682,6 +750,8 @@ export interface HarnessSession {
   questionActivity?(
     interactionId: HostInteractionId,
   ): Promise<HarnessResult<QuestionAutoResolution | null>>;
+  /** True after a failed first startup has released its native resources. Reset on retry. */
+  readonly failedStartupReleased?: boolean;
 
   /**
    * Fresh capabilities for transports whose synchronous property is only an open-time snapshot.
@@ -689,9 +759,18 @@ export interface HarnessSession {
    * A read is advisory: turn.steer must recheck admission before handing input to the Harness.
    */
   readCapabilities?(): Promise<HarnessSessionCapabilities>;
+  /**
+   * Catalog that contains this Session's effective Model. Thread inspection uses it
+   * when that Model is more specific than the Adapter's separate inspection catalog.
+   */
+  modelCatalog?(): HarnessModelCatalog | undefined;
   refreshUsage?(): Promise<void>;
+  /** Account quota attributed to this Session, rather than shared across the Adapter. */
+  readAccountCredits?(): Promise<AccountCreditsSnapshot | null>;
   /** Native background work (e.g. a background command) is still running; the Session must not be released. */
   hasBackgroundWork?(): boolean;
+  /** Recheck native work across a process boundary before an automatic idle release. */
+  readBackgroundWork?(): Promise<boolean>;
   /** Stops every running detached Item; each still settles through its own events. */
   stopBackgroundWork?(): Promise<HarnessResult<void>>;
   readSnapshot(): Promise<HarnessResult<HostThreadSnapshot>>;
@@ -747,11 +826,20 @@ export interface HarnessSessionImportCapability {
   }): Promise<HarnessResult<HarnessSessionImportPrepared>>;
 }
 
+export interface ReadThreadSnapshotInput {
+  nativeRef: NativeSessionRef;
+  cwd: string;
+  environment?: Record<string, string | undefined>;
+}
+
 export interface HarnessAdapter {
   /** Native CLI version checks and explicit updates. Never updates the Host plugin,
    * starts a model Turn, or restarts existing Sessions. Commands are Adapter-owned.
    */
-  installation?(action: "check" | "update"): Promise<HarnessInstallationState>;
+  installation?(
+    action: "check" | "update",
+    confirmedVersion?: string,
+  ): Promise<HarnessInstallationState>;
   /** Explicit first-time CLI installation using an Adapter-owned official source. */
   install?(): Promise<void>;
   readonly credentialExport?: HarnessCredentialExport;
@@ -772,11 +860,12 @@ export interface HarnessAdapter {
   readonly sessionUsage?: HarnessSessionUsageCapability;
   readonly subagents?: HarnessSubagentCapability;
   readonly webUi?: HarnessWebUiAction;
-  /** Fresh read-only quota for current native authentication. Return null when unavailable;
+  /** Read-only quota for current native authentication. Return null when unavailable;
    * never return session spend, old authentication caches, or start a model Turn.
+   * Adapters with an internal cooldown may serve cached quota unless `input?.refresh` is true.
    * Implementations must bound requests and release inspection resources on close.
    */
-  inspectAccount?(): Promise<HarnessAccountSnapshot | null>;
+  inspectAccount?(input?: InspectHarnessAccountInput): Promise<HarnessAccountSnapshot | null>;
   /** Optional account-wide telemetry cache, not historical Thread billing attribution.
    * Read synchronously without I/O; null means no reliable cached quota. Native
    * authentication, freshness and invalidation remain Adapter-owned.
@@ -786,11 +875,19 @@ export interface HarnessAdapter {
    * observes a later read, does not await this call, and isolates rejection.
    */
   refreshCredits?(): Promise<AccountCreditsSnapshot | null>;
+  /** Optional cached prepaid balance for Harnesses whose Billing Source reports funds, not a
+   * percentage quota. Same contract as `credits()`: synchronous, no I/O, null when unknown.
+   */
+  balance?(): AccountBalanceSnapshot | null;
+  /** Best-effort refresh of the `balance()` cache. Must not start a model Turn; Host does
+   * not await it and isolates rejection.
+   */
+  refreshBalance?(): Promise<AccountBalanceSnapshot | null>;
   /**
    * The same read when one Harness exposes several Billing Sources. Host prefers
    * this method and retains the first snapshot as the compatibility `account`.
    */
-  inspectAccounts?(): Promise<readonly HarnessAccountSnapshot[]>;
+  inspectAccounts?(input?: InspectHarnessAccountInput): Promise<readonly HarnessAccountSnapshot[]>;
 
   /**
    * Best-effort entitlement check for a catalog Model. Must not start a Turn.
@@ -800,6 +897,26 @@ export interface HarnessAdapter {
   isModelUsable?(input: { model: HarnessModelRef; cwd?: string }): Promise<HarnessModelUsability>;
 
   inspect(input?: InspectHarnessInput): Promise<HarnessInspection>;
+  /**
+   * Optional stateless history read for an unloaded Native Session.
+   * Reads durable local storage without spawning a persistent Native Session process.
+   */
+  readSnapshot?(input: ReadThreadSnapshotInput): Promise<HarnessResult<HostThreadSnapshot>>;
+  /**
+   * Maps a Model Ref saved by an earlier release to the matching entry of `catalog`.
+   * Host calls it only for a saved Ref that the catalog does not contain. Return
+   * undefined when the saved value matches no single current Model. Local implementations
+   * are pure; a Broker proxy may return a Promise.
+   */
+  normalizeStoredModelRef?(
+    ref: HarnessModelRef,
+    catalog: HarnessModelCatalog,
+  ): HarnessModelRef | undefined | Promise<HarnessModelRef | undefined>;
+  /** Recovers a Thinking option encoded in a stored Model Ref when restoring a migrated Thread. */
+  recoverStoredThinkingOption?(
+    stored: HarnessModelRef,
+    model: HarnessModel,
+  ): HarnessThinkingOptionId | undefined;
   open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>>;
   close(): Promise<void>;
 }

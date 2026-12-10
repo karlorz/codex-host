@@ -4,8 +4,6 @@
   flex-direction: column;
   min-height: 0;
   flex: 1 1 auto;
-  /* Floating controls query this frame outside the clipped transcript. */
-  container-type: inline-size;
 }
 
 .root {
@@ -22,15 +20,18 @@
 .scroll {
   flex: 1 1 auto;
   min-height: 0;
+  /* Never expose horizontal scrollable overflow: transient overlays or wide
+     inline elements must not alter the scroll range and jitter the transcript. */
+  overflow-x: clip;
   overflow-y: auto;
+  overscroll-behavior-y: none;
   /* Sides = composer clearance + 16px: on narrow viewports the transcript
-     stays exactly 32px narrower than the input card (the shared width rule). */
-  padding: 16px calc(var(--dsh-composer-side-clearance) + 16px);
-  /* Inline-size query container: wide markdown tables size their breakout
-     against this box's content width (100cqw in AssistantMarkdown's
-     md-table-wide rule) — the CSS stand-in for deepsuite chat's JS-measured
-     --dsl-virtual-list-width. */
-  container-type: inline-size;
+     stays exactly 32px narrower than the input card (the shared width rule).
+     Exposed as a custom property so wide markdown tables compute the exact
+     transcript content width from `--dsh-chat-viewport-width` published on
+     this element by `ChatViewport`. */
+  --dsh-chat-scroll-pad-x: calc(var(--dsh-composer-side-clearance, 0px) + 16px);
+  padding: 16px var(--dsh-chat-scroll-pad-x);
 }
 
 .root[data-chat-following-tail] .scroll,
@@ -46,7 +47,8 @@
 }
 
 :global([data-conversation-scroll]) .scroll {
-  overflow: visible;
+  overflow-x: clip;
+  overflow-y: visible;
   flex: 0 0 auto;
   min-height: auto;
 }
@@ -62,13 +64,26 @@
   flex-direction: column;
 }
 
+/* When ChatView owns its own overflow scroller (outside [data-conversation-scroll]),
+   promote `.column` on Apple WebKit so scrolled-contents stays non-drawing and
+   does not leak WKCompositingLayer/CAIOSurface backing stores across switches. */
+@supports (font: -apple-system-body) {
+  .root:not(:global([data-conversation-scroll]) *) .scroll > .column {
+    will-change: opacity;
+  }
+}
+
 /* `hidden="until-found"` retains a zero-height box so browser find can reveal
    its subtree. Direct Chat Node Seats and auxiliary rows share one flow;
-   hidden and empty Seats do not contribute spacing. */
-.column
-  > :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty)))
-  ~ :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))) {
+   hidden and genuinely empty Seats do not contribute spacing.
+   Empty slot wrappers are tracked via `[data-chat-empty]` rather than `:has()`.
+   Avoids O(N²) general-sibling (`~`) matching across long flat columns. */
+.column > :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty])) {
   margin-top: var(--dsh-chat-flow-gap, 6px);
+}
+
+.column > :nth-child(1 of :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty]))) {
+  margin-top: 0;
 }
 
 /* Process rows sit 6px apart; an Assistant response is separated from its
@@ -78,17 +93,15 @@
 }
 
 .column
-  > [data-chat-group-part="response"]:not([hidden]):not(:empty)
-  + :not([hidden]):not(
-    .flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))
-  ):not(.running) {
+  > [data-chat-group-part="response"]:not([hidden]):not(:is(:empty, [data-chat-empty]))
+  + :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty])):not(.running) {
   --dsh-chat-flow-gap: 12px;
 }
 
-/* Settled-flow identity boundary. It is neutral until it becomes the natural
-   measurement/mount unit for a virtualizer without changing the column gap. */
+/* Settled-flow identity boundary. */
 .flowItem {
   min-width: 0;
+  contain: layout style;
 }
 
 /* The Turn header has 16px clearance from its input and following content. */
@@ -96,15 +109,13 @@
 .flowItem[data-turn-process-answer],
 .column
   > [data-chat-flow-kind="turn-process"]
-  + :not([hidden]):not(
-    .flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))
-  ):not(.running) {
+  + :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty])):not(.running) {
   --dsh-chat-flow-gap: 16px;
 }
 
 /* Empty Seats, including retained empty slot anchors, preserve Turn lookup
    without contributing height or the sibling gap. */
-.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty)) {
+.flowItem:is(:empty, [data-chat-empty]) {
   height: 0;
 }
 
@@ -123,6 +134,8 @@
   color: var(--dsw-alias-label-secondary);
   font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -135,6 +148,8 @@
   color: var(--dsw-alias-label-tertiary);
   font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .running {
@@ -146,16 +161,14 @@
   color: var(--dsw-alias-label-deep-diving);
   font-size: calc(var(--dsh-content-font-size, 14px) - 2px);
   line-height: calc(22px + var(--dsh-content-font-delta, 0px));
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* The last visible row before the status must contain output, not an input.
    Hidden and empty seats do not separate a user message from the status. */
 .column
-  > :nth-last-child(
-    2
-      of
-      :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty)))
-  ):is(
+  > :nth-last-child(2 of :not([hidden]):not(.flowItem:is(:empty, [data-chat-empty]))):is(
     .flowItem:not([data-chat-flow-kind="user"]):not([data-chat-flow-kind="steering"]):not(
         [data-chat-flow-kind="turn-trigger"]
       ),
@@ -222,9 +235,33 @@
 }
 
 .openError {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid
+    color-mix(in srgb, var(--dsw-alias-state-error-primary) 24%, var(--dsw-alias-border-l2));
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(
+    in srgb,
+    var(--dsw-alias-state-error-primary) 6%,
+    var(--dsw-alias-bg-layer-1)
+  );
   color: var(--dsw-alias-state-error-primary);
   font-size: var(--dsh-content-font-size-secondary, 13px);
   line-height: calc(18px + var(--dsh-content-font-delta-secondary, 0px));
+}
+
+.openErrorText {
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.openErrorAction {
+  flex: none;
 }
 
 .older {
@@ -234,8 +271,11 @@
   flex-wrap: wrap;
   gap: 8px;
   min-height: 28px;
+  overflow-anchor: none;
   font-size: 12px;
   color: var(--dsw-alias-label-secondary);
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 .older button {
@@ -260,10 +300,10 @@
   right: 0;
   bottom: 16px;
   left: 0;
-  /* Above the sticky composer (z-index 7) so the control stays clickable and
-     visible over the input card. Exception: while an @/slash menu is open the
-     seat lifts to 9 (ui-conversation ConversationRoot) so the menu is never
-     covered by this control. */
+  /* Above transcript sticky chrome (CodeBlock banners 6, the pinned compaction
+     header and turn rail 7) and below the composer seat (9, ui-conversation
+     ConversationRoot), so upward menus opened from the composer cover this
+     control. At rest the control sits 16px above the input card. */
   z-index: 8;
   height: 0;
   display: flex;
@@ -273,6 +313,8 @@
     calc((100% - var(--dsh-chat-content-width)) / 2)
   );
   pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 :global([data-conversation-scroll]) .toBottomSlot {

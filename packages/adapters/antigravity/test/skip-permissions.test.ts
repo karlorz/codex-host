@@ -9,13 +9,12 @@ import type {
   AntigravityAcpTransportLike,
   AntigravityAcpTransportOptions,
 } from "../src/acp-types.js";
-import { antigravityDelegationInstructions } from "../src/delegation.js";
 import { minimalTrajectoryMetadataBlob } from "../src/fork.js";
 import {
   answerStep,
   createNativeHistoryDatabase,
   userStep,
-} from "./support/native-history-fixture.js";
+} from "../../../../tests/fixtures/antigravity/native-history-fixture.js";
 const adapters: AntigravityAdapter[] = [];
 const homes: string[] = [];
 afterEach(async () => {
@@ -69,6 +68,7 @@ describe("unattended native policy", () => {
             skipPermissions: options.skipPermissions === true,
             initialize: async () => ({ protocolVersion: 1, agentCapabilities: {} }),
             setSessionEventHandler: () => {},
+            setSessionInteractionHandler: () => {},
             openSession: async (input) => {
               opens.push(input);
               return { opened: { sessionId: input.sessionId ?? randomUUID() } };
@@ -76,6 +76,7 @@ describe("unattended native policy", () => {
             setMode: async () => {},
             setConfigOption: async () => [],
             prompt: async () => ({ stopReason: "end_turn" }),
+            steer: async () => ({ stopReason: "end_turn" }),
             cancel: async () => {},
             closeSession: async () => {},
             close: async () => {},
@@ -117,10 +118,10 @@ describe("unattended native policy", () => {
         skipPermissions: true,
         environment: { CODEXHOST_THREAD_ID: "derived" },
       });
-      expect(writableOpen).toMatchObject({
+      expect(writableOpen).toEqual({
         kind: "resume",
+        sessionId: expect.any(String),
         cwd: home,
-        systemPromptAppend: expect.stringContaining("CODEXHOST_RUNTIME_TOKEN"),
       });
       expect(JSON.stringify(opens)).not.toContain("private-token");
       expect(result.value.initialState.nativeRef?.locator).toMatchObject({
@@ -134,12 +135,4 @@ describe("unattended native policy", () => {
       ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
     },
   );
-  it("does not advertise delegation with an incomplete environment", () => {
-    expect(
-      antigravityDelegationInstructions({
-        CODEXHOST_CLI_PATH: "private-cli",
-        CODEXHOST_RUNTIME_TOKEN: "secret",
-      }),
-    ).toBeUndefined();
-  });
 });

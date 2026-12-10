@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdir, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, rmdir, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -15,10 +15,25 @@ import {
 import { DelegationControlError } from "./delegation-types.js";
 import { canonicalizeWorkspaces } from "./external-client-workspace.js";
 
+/** `read` observes; `dispatch` may also start, steer, answer, export, cancel and watch work. */
+export type ClientScope = "read" | "dispatch";
+
+const CLIENT_SCOPES: readonly ClientScope[] = ["read", "dispatch"];
+
+/** New clients, clients registered before scopes existed, and the local CLI. */
+const DEFAULT_SCOPE: ClientScope = "dispatch";
+
 /** A named process outside the Host that may call the delegation API with its own token. */
 export interface ExternalClient {
   name: string;
   createdAt: string;
+  scope: ClientScope;
+}
+
+/** The caller a token belongs to. */
+export interface AuthenticatedClient {
+  name: string;
+  scope: ClientScope;
 }
 
 export interface ExternalClientRecord extends ExternalClient {
@@ -37,11 +52,14 @@ export interface ExternalClientWriteOptions {
   dispatchGrant?: ExternalClientDispatchGrant;
   oauthClientId?: string | null;
   directUrl?: string | null;
+  scope?: ClientScope;
 }
 
 interface StoredClient {
   name: string;
   createdAt: string;
+  /** Absent for clients registered before scopes existed. */
+  scope?: ClientScope;
   salt: string;
   /** sha256(salt + token), hex. Tokens are 32 random bytes, so a fast hash is sufficient. */
   tokenHash: string;
@@ -104,7 +122,8 @@ function parseClientsFile(text: string): ClientsFile {
       !EXTERNAL_CLIENT_NAME_PATTERN.test(client.name) ||
       typeof client.createdAt !== "string" ||
       typeof client.salt !== "string" ||
-      typeof client.tokenHash !== "string"
+      typeof client.tokenHash !== "string" ||
+      (client.scope !== undefined && !CLIENT_SCOPES.includes(client.scope))
     ) {
       throw new Error("unrecognized external client registry entry");
     }
@@ -136,6 +155,7 @@ function recordOf(stored: StoredClient): ExternalClientRecord {
   return {
     name: stored.name,
     createdAt: stored.createdAt,
+    scope: stored.scope ?? DEFAULT_SCOPE,
     access: stored.access ?? defaults.access,
     workspaces: stored.workspaces ?? defaults.workspaces,
     connectionMode: stored.connectionMode ?? defaults.connectionMode,
@@ -149,6 +169,7 @@ function localCliRecord(): ExternalClientRecord {
   return {
     name: LOCAL_CLI_CLIENT_NAME,
     createdAt: new Date(0).toISOString(),
+    scope: DEFAULT_SCOPE,
     access: "all-threads",
     workspaces: [],
     connectionMode: "local",
@@ -171,6 +192,7 @@ function invalidNameError(): DelegationControlError {
 export class ExternalClientRegistry {
   readonly #filePath: string;
   readonly #cliTokenHash: string | undefined;
+  #cache: { mtimeMs: number; size: number; clients: StoredClient[] } | undefined;
 
   constructor(filePath: string, localCliToken?: string) {
     this.#filePath = filePath;
@@ -179,12 +201,18 @@ export class ExternalClientRegistry {
 
   async add(
     name: string,
+    scope: ClientScope = DEFAULT_SCOPE,
     now: Date = new Date(),
     options: ExternalClientWriteOptions = {},
   ): Promise<{ client: ExternalClient; token: string }> {
-    const created = await this.create(name, options, now);
+    validScope(scope);
+    const created = await this.create(name, { ...options, scope }, now);
     return {
-      client: { name: created.record.name, createdAt: created.record.createdAt },
+      client: {
+        name: created.record.name,
+        createdAt: created.record.createdAt,
+        scope: created.record.scope,
+      },
       token: created.token,
     };
   }
@@ -201,6 +229,8 @@ export class ExternalClientRegistry {
         "Client name 'local-cli' is reserved for the local CLI",
       );
     }
+    const scope = options.scope ?? DEFAULT_SCOPE;
+    validScope(scope);
     return this.#withWriteLock(async () => {
       const clients = await this.#read();
       if (clients.some((client) => client.name === name)) {
@@ -212,6 +242,7 @@ export class ExternalClientRegistry {
       const stored: StoredClient = {
         name,
         createdAt: now.toISOString(),
+        scope,
         salt,
         tokenHash: hashToken(salt, token),
         revision: randomBytes(32).toString("hex"),
@@ -233,6 +264,7 @@ export class ExternalClientRegistry {
         "The local CLI identity cannot be updated here",
       );
     }
+    if (options.scope !== undefined) validScope(options.scope);
     return this.#withWriteLock(async () => {
       const clients = await this.#read();
       const index = clients.findIndex((client) => client.name === name);
@@ -250,6 +282,7 @@ export class ExternalClientRegistry {
       const stored: StoredClient = {
         ...current,
         ...policy,
+        ...(options.scope !== undefined ? { scope: options.scope } : {}),
         revision: randomBytes(32).toString("hex"),
       };
       if (options.oauthClientId === null) delete stored.oauthClientId;
@@ -270,7 +303,25 @@ export class ExternalClientRegistry {
   }
 
   async list(): Promise<ExternalClient[]> {
-    return (await this.#read()).map(({ name, createdAt }) => ({ name, createdAt }));
+    return (await this.#read()).map(publicClient);
+  }
+
+  /** Takes effect on the client's next request; the token is unchanged. */
+  async setScope(name: string, scope: ClientScope): Promise<ExternalClient> {
+    validScope(scope);
+    return this.#withWriteLock(async () => {
+      const clients = await this.#read();
+      const current = clients.find((client) => client.name === name);
+      if (!current)
+        throw new DelegationControlError("INVALID_ARGUMENT", `Client '${name}' does not exist`);
+      const updated: StoredClient = {
+        ...current,
+        scope,
+        revision: randomBytes(32).toString("hex"),
+      };
+      await this.#write(clients.map((client) => (client.name === name ? updated : client)));
+      return publicClient(updated);
+    });
   }
 
   async listRecords(): Promise<ExternalClientRecord[]> {
@@ -293,14 +344,15 @@ export class ExternalClientRegistry {
   }
 
   /** The client the token belongs to, or undefined. Every entry is compared, so timing reveals nothing. */
-  async authenticate(token: string | undefined): Promise<string | undefined> {
+  async authenticate(token: string | undefined): Promise<AuthenticatedClient | undefined> {
     if (!token?.startsWith(TOKEN_PREFIX)) return undefined;
-    let match =
+    let match: AuthenticatedClient | undefined =
       this.#cliTokenHash && sameHash(hashToken("", token), this.#cliTokenHash)
-        ? LOCAL_CLI_CLIENT_NAME
+        ? { name: LOCAL_CLI_CLIENT_NAME, scope: DEFAULT_SCOPE }
         : undefined;
     for (const client of await this.#current()) {
-      if (sameHash(hashToken(client.salt, token), client.tokenHash)) match = client.name;
+      if (sameHash(hashToken(client.salt, token), client.tokenHash))
+        match = { name: client.name, scope: client.scope ?? DEFAULT_SCOPE };
     }
     return match;
   }
@@ -371,7 +423,18 @@ export class ExternalClientRegistry {
   }
 
   async #current(): Promise<StoredClient[]> {
-    return this.#read();
+    let info: { mtimeMs: number; size: number };
+    try {
+      info = await stat(this.#filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+    if (this.#cache?.mtimeMs === info.mtimeMs && this.#cache.size === info.size)
+      return this.#cache.clients;
+    const clients = await this.#read();
+    this.#cache = { mtimeMs: info.mtimeMs, size: info.size, clients };
+    return clients;
   }
 
   /** Cooperating writers serialize by atomic mkdir. Never guess whether a lock is stale. */
@@ -418,6 +481,7 @@ export class ExternalClientRegistry {
     } finally {
       await rm(temporary, { force: true });
     }
+    this.#cache = undefined;
   }
 }
 
@@ -458,6 +522,15 @@ export function assertFullDispatchClient(
     );
   }
   return record;
+}
+
+function validScope(scope: string): asserts scope is ClientScope {
+  if (!CLIENT_SCOPES.includes(scope as ClientScope))
+    throw new DelegationControlError("INVALID_ARGUMENT", "--scope must be read or dispatch");
+}
+
+function publicClient(client: StoredClient): ExternalClient {
+  return { name: client.name, createdAt: client.createdAt, scope: client.scope ?? DEFAULT_SCOPE };
 }
 
 export function bearerToken(header: string | undefined): string | undefined {

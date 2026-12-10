@@ -6,7 +6,9 @@ import {
 } from "../src/renderer-scoped-draft-model.js";
 
 const mode = (model: string) => ({ collaborationMode: { settings: { model } } });
-const warmed = (id: string, model: string) => ({ response: { thread: { id }, model } });
+const warmed = (id: string, model: string, projectId?: string) => ({
+  response: { thread: { id, ...(projectId === undefined ? {} : { projectId }) }, model },
+});
 function fixture() {
   const consume = vi.fn<(...args: unknown[]) => Promise<unknown>>();
   const deleted = vi.fn();
@@ -43,6 +45,30 @@ describe("native prewarm consumption isolation", () => {
     expect(f.consume.mock.contexts[0]).toBe(f.pool);
     expect(f.discarded).not.toHaveBeenCalled();
     expect(f.deleted).not.toHaveBeenCalled();
+  });
+  it("reuses an external prewarm only for the selected project at the same cwd", async () => {
+    const f = fixture();
+    const model = "codexhost/pi-native";
+    const projectB = {
+      ...mode(model),
+      projectAssignment: { projectKind: "local", projectId: "b" },
+    };
+    const matching = warmed("matching", model, "b");
+    f.consume
+      .mockResolvedValueOnce(warmed("other-project", model, "a"))
+      .mockResolvedValueOnce(warmed("no-project", model))
+      .mockResolvedValueOnce(matching)
+      .mockResolvedValueOnce(warmed("previous-project", model, "b"));
+
+    await expect(f.creation.createConversation(projectB)).resolves.toBeNull();
+    await expect(f.creation.createConversation(projectB)).resolves.toBeNull();
+    await expect(f.creation.createConversation(projectB)).resolves.toEqual(matching);
+    await expect(f.creation.createConversation(mode(model))).resolves.toBeNull();
+    expect(f.discarded.mock.calls.flat()).toEqual([
+      "other-project",
+      "no-project",
+      "previous-project",
+    ]);
   });
   it("does not let the official entry consume an external draft at the same cwd", async () => {
     const f = fixture();
@@ -138,6 +164,10 @@ it("binds the reviewed draft setter tuple to its exact client identity", () => {
     update,
     usesAccountPreferences: true,
   });
+  data.push([...row], [...modelRow]);
+  expect(findScopedDraftModelBinding(element, "client-new-thread:a")?.update).toBe(update);
+  data.pop();
+  data.pop();
   const otherUpdate = vi.fn();
   const otherDraftRow = Object.assign([...row], {
     9: otherUpdate,
@@ -145,9 +175,7 @@ it("binds the reviewed draft setter tuple to its exact client identity", () => {
     13: { draftSettings: draft, isNewThreadDraft: true, updateDraftSettings: otherUpdate },
   });
   data.push(otherDraftRow, Object.assign([...modelRow], { 13: otherUpdate }));
-  expect(findScopedDraftModelBinding(element, "client-new-thread:a")).toMatchObject({
-    usesAccountPreferences: true,
-  });
+  expect(findScopedDraftModelBinding(element, "client-new-thread:a")).toBeNull();
   data.pop();
   data.pop();
   const root = { parentElement: null, querySelector: () => element, __reactFiber$root: {} };
@@ -223,6 +251,347 @@ it("binds the Desktop 26.1106 model tuple without changing another draft or nati
   model[21] = vi.fn();
   expect(findScopedDraftModelBinding(element, "client-new-thread:mac")).toBeNull();
 });
+
+it.each(["52-slot", "26.1103 (53-slot)", "55-slot", "reshuffled"] as const)(
+  "binds the unique submit owner with a %s layout",
+  (layout) => {
+    const current = layout === "55-slot" || layout === "reshuffled";
+    const draftId = "client-new-thread:current";
+    const store = { get() {}, set() {} };
+    const original = { modelSettings: { model: "native", reasoningEffort: "high" } };
+    let draft = original as Record<string, unknown>;
+    const update = (apply: (value: typeof draft) => typeof draft) => {
+      draft = apply(draft);
+    };
+    const otherUpdate = () => {
+      throw new Error("not the creation writer");
+    };
+    const modelCallback = () => {
+      throw new Error("not a draft-only setter");
+    };
+    const settings = { model: "native", reasoning_effort: "high" };
+    const activeMode = { mode: "default", settings };
+    const tuple = (length: number, slots: Record<number, unknown>) => {
+      const row = Object.assign(
+        Array<unknown>(length).fill(Symbol.for("react.memo_cache_sentinel")),
+        slots,
+      );
+      return layout === "reshuffled" ? [null, ...row.toReversed(), "unrelated"] : row;
+    };
+    const projected = { ...original.modelSettings, profile: null, isLoading: false };
+    const identity = (setter: typeof update, storeView = store, draftSettings = original) =>
+      tuple(14, {
+        6: draftId,
+        7: draftId,
+        8: storeView,
+        9: setter,
+        10: draftSettings,
+        11: true,
+        12: setter,
+        13: { draftSettings, isNewThreadDraft: true, updateDraftSettings: setter },
+      });
+    const model = (setter: typeof update, usesAccountPreferences = false) => {
+      const context = { usesAccountPreferences, modelSettings: original.modelSettings };
+      const result = {
+        ...context,
+        modelSettings: projected,
+        setModelAndReasoningEffort: modelCallback,
+      };
+      return current
+        ? tuple(37, {
+            16: null,
+            21: true,
+            24: setter,
+            25: usesAccountPreferences,
+            27: modelCallback,
+            32: projected,
+            33: modelCallback,
+            34: context,
+            36: result,
+          })
+        : tuple(24, {
+            7: null,
+            10: true,
+            12: context,
+            13: setter,
+            14: modelCallback,
+            20: modelCallback,
+            21: context,
+            23: result,
+          });
+    };
+    const creation = (mode = activeMode) =>
+      current
+        ? tuple(55, {
+            42: "native",
+            43: "high",
+            44: settings,
+            46: settings,
+            47: mode,
+            52: mode,
+            54: { activeMode: mode },
+          })
+        : layout === "26.1103 (53-slot)"
+          ? tuple(53, {
+              40: "native",
+              41: "high",
+              42: settings,
+              45: mode,
+              50: mode,
+              52: { activeMode: mode },
+            })
+          : tuple(52, {
+              39: "native",
+              40: "high",
+              41: settings,
+              44: mode,
+              49: mode,
+              51: { activeMode: mode },
+            });
+    const unrelated = { ...activeMode };
+    const onPendingThreadCreated = current ? vi.fn() : undefined;
+    const submitters = { handleSubmitLocal: vi.fn(), handleNewWorktreeConversation: vi.fn() };
+    const submit = current
+      ? tuple(263, { 82: activeMode, 85: draftId, 100: onPendingThreadCreated, 115: submitters })
+      : tuple(264, { 80: activeMode, 83: draftId, 98: onPendingThreadCreated, 113: submitters });
+    const owningCreation = creation();
+    const sameFiberBypass = () => {
+      throw new Error("not the submit writer");
+    };
+    const data = [
+      owningCreation,
+      ...(layout === "reshuffled" ? [["unrelated memo row"]] : []),
+      model(update),
+      identity(update),
+      creation(unrelated),
+      model(sameFiberBypass),
+      identity(sameFiberBypass, { ...store }),
+      model(update),
+      identity(update, { ...store }),
+    ];
+    if (layout === "reshuffled") data.push(submit);
+    else data.unshift(submit);
+    const creationOwner = {
+      memoizedProps: {
+        onLocalSubmitStart: undefined,
+        submitDisabled: false,
+        onPendingThreadCreated,
+      },
+      updateQueue: { memoCache: { data } },
+    };
+    const bypassStore = current ? { ...store } : store;
+    const bypass = [creation(), model(otherUpdate), identity(otherUpdate, bypassStore)];
+    const element = {
+      parentElement: null,
+      __reactFiber$fixture: {
+        updateQueue: { memoCache: { data: bypass } },
+        return: creationOwner,
+      },
+    };
+    const binding = findScopedDraftModelBinding(element, draftId);
+    expect(binding?.update).toBe(update);
+    expect(binding?.creationModes?.[0]).toBe(activeMode);
+    if (!binding) throw new Error("Missing verified creation writer");
+    const writer = createScopedDraftModelWriter();
+    writer.apply(draftId, binding, "codexhost/pi-native");
+    expect(draft.modelSettings).toMatchObject({ model: "codexhost/pi-native" });
+    expect(draft.modelSettingsPersistAsDefault).toBe(false);
+    writer.apply(draftId, binding, null);
+    expect(draft.modelSettings).toBe(original.modelSettings);
+    const size = data.length;
+    data.push(creation(), model(otherUpdate), identity(otherUpdate, { ...store }));
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    data.splice(size);
+
+    bypass[2] = identity(otherUpdate, bypassStore, { ...original });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    bypass[2] = identity(otherUpdate, bypassStore);
+    bypass[1] = model(otherUpdate, true);
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    bypass[1] = model(otherUpdate);
+
+    const ownerIndex = data.indexOf(owningCreation);
+    data[ownerIndex] = creation(unrelated);
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    data[ownerIndex] = owningCreation;
+
+    submit.push(unrelated);
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    submit.pop();
+    Object.freeze(activeMode);
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+  },
+);
+
+it.each([false, true])(
+  "binds the Desktop 26.1204 inlined model hook and rejects unverified or conflicting writers (usesAccountPreferences=%s)",
+  (usesAccountPreferences) => {
+    const draftId = "client-new-thread:261204";
+    const store = { get() {}, set() {} };
+    const original = { modelSettings: { model: "native", reasoningEffort: "high" } };
+    let draft = original as Record<string, unknown>;
+    const update = (apply: (value: typeof draft) => typeof draft) => {
+      draft = apply(draft);
+    };
+    const otherUpdate = () => {
+      throw new Error("not the creation writer");
+    };
+    const projected = { ...original.modelSettings, profile: null, isLoading: false };
+    const settings = { model: "native", reasoning_effort: "high" };
+    const activeMode = { mode: "default", settings };
+    const tuple = (length: number, slots: Record<number, unknown>) =>
+      Object.assign(Array<unknown>(length).fill(Symbol.for("react.memo_cache_sentinel")), slots);
+
+    const identity = (setter: typeof update, draftSettings = original) =>
+      tuple(14, {
+        6: draftId,
+        7: draftId,
+        8: store,
+        9: setter,
+        10: draftSettings,
+        11: true,
+        12: setter,
+        13: { draftSettings, isNewThreadDraft: true, updateDraftSettings: setter },
+      });
+
+    const inlinedModel = (
+      setter: typeof update,
+      options: {
+        defaultMode?: unknown;
+        callbackMode?: unknown;
+        extraDefaultBool?: boolean;
+        extraCallbackBool?: boolean;
+        storeInResult?: unknown;
+        setterOutsideDeps?: boolean;
+      } = {},
+    ) => {
+      const defaultMode = "defaultMode" in options ? options.defaultMode : usesAccountPreferences;
+      const callbackMode =
+        "callbackMode" in options ? options.callbackMode : usesAccountPreferences;
+      const storeInResult = "storeInResult" in options ? options.storeInResult : store;
+      const unmapModel = vi.fn();
+      const showError = vi.fn();
+      const nextTurnRaw = vi.fn();
+      const nextTurn = vi.fn();
+      const setDefaultModel = vi.fn();
+      const setModel = vi.fn();
+      const result = {
+        modelSettings: projected,
+        setDefaultModelAndReasoningEffort: setDefaultModel,
+        setModelAndReasoningEffortForNextTurn: vi.fn(),
+        setModelAndReasoningEffort: setModel,
+      };
+      return tuple(125, {
+        50: options.setterOutsideDeps ? setter : null,
+        64: projected,
+        90: true,
+        91: true,
+        92: false,
+        95: store,
+        96: showError,
+        97: options.extraDefaultBool ? true : null,
+        98: defaultMode,
+        99: null,
+        100: setDefaultModel,
+        101: unmapModel,
+        102: null,
+        105: true,
+        108: store,
+        109: setDefaultModel,
+        110: ["default", "local", "/repo"],
+        111: options.extraCallbackBool ? false : undefined,
+        112: options.setterOutsideDeps ? vi.fn() : setter,
+        113: callbackMode,
+        114: nextTurn,
+        115: nextTurnRaw,
+        116: setModel,
+        117: unmapModel,
+        118: null,
+        119: projected,
+        120: storeInResult,
+        121: setDefaultModel,
+        122: setModel,
+        123: nextTurn,
+        124: result,
+      });
+    };
+
+    const creation = (mode = activeMode) =>
+      tuple(57, {
+        41: "native",
+        42: "high",
+        43: settings,
+        46: mode,
+        53: mode,
+        56: { activeMode: mode },
+      });
+    const submitters = { handleSubmitLocal: vi.fn(), handleNewWorktreeConversation: vi.fn() };
+    const submit = tuple(263, { 82: activeMode, 85: draftId, 115: submitters });
+
+    const modelRow = inlinedModel(update);
+    const data = [submit, creation(), modelRow, identity(update)];
+    const element = {
+      parentElement: null,
+      __reactFiber$261204: { updateQueue: { memoCache: { data } } },
+    };
+
+    const binding = findScopedDraftModelBinding(element, draftId);
+    expect(binding).toEqual({
+      update,
+      usesAccountPreferences,
+      creationModes: [activeMode],
+    });
+    if (!binding) throw new Error("Missing Desktop 26.1204 draft binding");
+
+    const writer = createScopedDraftModelWriter();
+    writer.apply(draftId, binding, "codexhost/claude-code-native");
+    expect(draft.modelSettings).toMatchObject({
+      model: "codexhost/claude-code-native",
+      usesAccountPreferences,
+    });
+    expect(draft.modelSettingsPersistAsDefault).toBe(false);
+    writer.apply(draftId, binding, null);
+    expect(draft.modelSettings).toBe(original.modelSettings);
+
+    // Wrong draft ID is rejected.
+    expect(findScopedDraftModelBinding(element, "client-new-thread:other")).toBeNull();
+
+    // Setter outside setModelAndReasoningEffort's captured dependency block is rejected.
+    data[2] = inlinedModel(update, { setterOutsideDeps: true });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+
+    // Conflicting usesAccountPreferences between default and draft callbacks is rejected.
+    data[2] = inlinedModel(update, { callbackMode: !usesAccountPreferences });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+
+    // Missing usesAccountPreferences in either callback block is rejected.
+    data[2] = inlinedModel(update, { defaultMode: undefined });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    data[2] = inlinedModel(update, { callbackMode: undefined });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+
+    // Ambiguous extra boolean in either callback block is rejected.
+    data[2] = inlinedModel(update, { extraDefaultBool: true });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+    data[2] = inlinedModel(update, { extraCallbackBool: true });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+
+    // Unverified store reference is rejected.
+    data[2] = inlinedModel(update, { storeInResult: { get() {}, set() {} } });
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+
+    // Restore valid row and verify a second writer with a conflicting mode is rejected.
+    data[2] = modelRow;
+    data.push(
+      inlinedModel(otherUpdate, {
+        defaultMode: !usesAccountPreferences,
+        callbackMode: !usesAccountPreferences,
+      }),
+      identity(otherUpdate),
+    );
+    expect(findScopedDraftModelBinding(element, draftId)).toBeNull();
+  },
+);
 
 it("keeps drafts independent and restores native settings without default persistence", () => {
   const writer = createScopedDraftModelWriter();

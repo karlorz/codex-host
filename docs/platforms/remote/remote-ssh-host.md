@@ -13,6 +13,12 @@ Use Claude Code, Pi, and other Harnesses (AI coding tools) installed and signed 
 
 Update local codexhost to the latest version before installing the remote end below.
 
+### Using Harnesses installed in WSL
+
+Windows-native codexhost does not discover Harnesses installed inside WSL. If the local connection reports that codexhost Harnesses are unavailable and **Agent environment** is set to **WSL**, switch it to **Windows** in Codex Settings → General and restart Desktop through codexhost.
+
+To run Harnesses installed in WSL, keep the Desktop setting on **Windows** and connect to the distro over Remote SSH. The [issue reporter verified this workaround](https://github.com/BytePioneer-AI/codex-host/issues/512#issuecomment-6067959243) with WSL2 Ubuntu 24.04 and Pi. Install the same codexhost version and the Harness inside the distro, use a POSIX-compatible SSH login shell, and follow the SSH setup below. If a stock Codex daemon already owns the distro's app-server socket, first verify its ownership and stop it from WSL with `codex app-server daemon stop` when it is safe to interrupt its work. This is an SSH connection, not native WSL Agent environment support.
+
 ## Step 1: Check SSH login
 
 Log in to the remote computer once through SSH from your local terminal and confirm its identity. The page uses your existing SSH key or alias and does not show a password prompt.
@@ -48,6 +54,8 @@ New external Harness conversations on the remote computer share the same indepen
 If you only use Codex's built-in remote coding features, you do not need codexhost on the remote computer.
 
 If Desktop or Web uses a custom Host data directory, run `codexhost remote install --shared-data /absolute/path/to/host-data` on that computer, then restart the SSH listener. Installation captures `CODEXHOST_SHARED_DATA_DIR` (or a non-SSH `CODEXHOST_DATA_DIR`) when no option is supplied and preserves the saved selection on reinstall. This shared directory is stored in the remote manifest and SSH profile; it never replaces the separate SSH-only data directory. Native agents use the shared owner for delegation reads, sends, cancellation and waits too; historical SSH-owned parents keep their local delegation owner.
+
+To run native Codex on the same Host as local Desktop and Web, run `codexhost remote install --native-host shared` on the remote machine and restart the SSH listener. Both runtimes must support the native relay. Each viewer attaches to the same native backend. If the shared Host is unavailable, native requests fail until it is ready. Historical SSH-only external Threads keep their existing owner.
 
 ### Image and file attachments
 
@@ -94,11 +102,16 @@ Each computer shows its own available actions. Operations run only when you clic
 - **Match local version** appears for older remote versions. Click to update and restart immediately.
 - **Update remote service** appears when the remote end is too old to report its version. Click to install the local version over SSH, then reconfigure and start the remote service.
 - **Restart and connect** appears when a newer build is installed but an older build is running. Click to restart immediately.
+- **Restart remote service** is available for an installed SSH connection, including when the installed and running versions match. It uses a fresh SSH login to restart the managed listener and its existing Shared Host. It keeps the installation and history. Use it after changing network or shell configuration that long-running processes may still hold.
 - **Reconnect** appears when a connection fails. It disconnects and connects again right away.
-- **Repair remote service** appears only when remote status is unavailable, the connection failed, or an update failed. It stops the service, removes its connection setup, configures it again and starts it. It does not uninstall or update the codexhost package.
+- **Repair remote service** appears only when remote status is unavailable, the connection failed, or an update failed. It stops the service, removes its connection setup, configures it again and starts it. It does not uninstall or update the codexhost package; if the remote platform package is missing, repair reports the missing package without modifying npm packages.
 - **Check again** retries an unavailable remote status. A failed check does not mean the service is missing.
 
-Updates, restarts and repairs run immediately and may interrupt active conversations. There is no task-completion wait.
+Installations and updates first download both the target CLI package and the matching platform package into npm's cache on the remote computer. If either package is not yet available on npm or fails to download, the existing installation and running service stay untouched.
+
+Once ready, updates, restarts and repairs run immediately and may interrupt active conversations. There is no task-completion wait.
+
+Restarting a Shared Host may also interrupt work from Desktop, Web, or other SSH connections to the same server. The standalone restart requires a remote CLI that supports `codexhost remote restart`. If the Shared Host belongs to a different codexhost installation, restart it from that installation.
 
 The page does not install or update in the background. These actions update codexhost software, not project files or conversation history.
 

@@ -65,7 +65,7 @@ describe("external client Host console methods", () => {
     expect(updated).toMatchObject({
       result: { access: "selected-workspaces", oauthClientId: "fixture-oauth" },
     });
-    expect(await registry.authenticate(created.token)).toBe("muse");
+    expect(await registry.authenticate(created.token)).toEqual({ name: "muse", scope: "dispatch" });
   });
 
   it("updates a client's scope without replacing its credential, grant, connection or OAuth binding", async () => {
@@ -106,7 +106,10 @@ describe("external client Host console methods", () => {
       },
     });
     expect(JSON.stringify(updated)).not.toContain(created.token);
-    await expect(registry.authenticate(created.token)).resolves.toBe("muse");
+    await expect(registry.authenticate(created.token)).resolves.toEqual({
+      name: "muse",
+      scope: "dispatch",
+    });
     const restored = await handleExternalClientHostRequest({
       environment,
       registry,
@@ -122,7 +125,10 @@ describe("external client Host console methods", () => {
         oauthClientId: "fixture-oauth",
       },
     });
-    await expect(registry.authenticate(created.token)).resolves.toBe("muse");
+    await expect(registry.authenticate(created.token)).resolves.toEqual({
+      name: "muse",
+      scope: "dispatch",
+    });
   });
 
   it("lists, creates and revokes token-free operator views and migrates v1 records", async () => {

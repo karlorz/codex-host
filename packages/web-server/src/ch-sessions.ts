@@ -1,43 +1,90 @@
+import type { WorkspaceFileApplication } from "./workspace-file-actions.ts";
+import {
+  projectHarnessId as resolveProjectHarnessId,
+  registerProjectHarnessDefault,
+} from "./project-harness-default.ts";
 import { draftPermissionMode, type DraftConfiguration } from "./draft-configuration.ts";
 /** CH-backed Web facade: canonical Threads are owned/persisted by CH, Web holds only rendering buffers. */
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
+  CLIENT_THREAD_SECTION_MUTATIONS,
+  NATIVE_CODEX_GOAL_METHOD,
   THREAD_ARCHIVE_CONFIRM_METHOD,
+  THREAD_SECTION_CAPABILITY,
+  THREAD_STEER_STRICT_TARGET_FIELD,
+  THREAD_STEER_STRICT_TARGET_PARAM,
+  WEB_ACTIVE_TURN_PROJECTION,
   WEB_FOLLOW_PROJECTION_KEYS,
+  WEB_HANDOFF_PROJECTION,
+  catalogModelForRef,
+  clientThreadSectionsSchema,
+  type ClientThreadSections,
+  clientThreadSectionMoveSchema,
+  desktopProjectPathKey,
+  clientThreadSectionMutationResultSchema,
   webTurnDiffsRequestSchema,
   webToolOutputReferenceSchema,
   encodeHarnessPluginRoute,
   harnessPluginRouteSchema,
   harnessModelSelectionStateSchema,
+  harnessInspectParamsSchema,
+  harnessModelRefFromKey,
+  harnessModelRefKey,
+  nativeCodexGoalResultSchema,
+  nativeCodexGoalRequestSchema,
+  nativeCodexGoalInvocation,
+  queueReorderItemIdsSchema,
+  sameHarnessModelRef,
   threadInspectionSchema,
+  threadOwnershipSchema,
   threadArchiveConfirmResultSchema,
   threadUsageInspectionSchema,
+  ROLES_GET_METHOD,
+  roleModelToSelectionKey,
+  roleSlugSchema,
+  rolesGetResultSchema,
+  threadRoleSnapshotSchema,
   type HarnessDisplayEntries,
+  type HarnessInspection,
+  type HarnessModelRef,
+  type ThreadCatalogReadParams,
+  type ThreadHandoffMetadata,
+  type ThreadRoleSnapshot,
 } from "@codexhost/shared-contracts";
 import type { ChHostClient, ChProjectSnapshot } from "./ch-host-client.ts";
 import { ChHarnessCatalog, type ModelSelection } from "./ch-harness-catalog.ts";
 import type { ChThread } from "./ch-thread-view.ts";
 import type { Inspection } from "./harnesses.ts";
 import { nativePermissionView } from "./session-presentation.ts";
-import { projectGroupRoot } from "./ch-project-groups.ts";
+import {
+  insideProjectFolder,
+  nativeProjectRootOwners,
+  projectGroupRoot,
+} from "./ch-project-groups.ts";
 import { projectRootTitles } from "./workspaces.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
+import { threadRecencyMs } from "./ch-thread-time.ts";
 import { ChThreadHistory } from "./ch-thread-history.ts";
 import { WebThreadStates, type UsageLoad } from "./web-thread-state.ts";
-import { ChHarnessCommands } from "./ch-harness-commands.ts";
+import { ChHarnessCommands, codexPlanCommand, permissionCommand } from "./ch-harness-commands.ts";
+import { ChNativeGoals, goalCommand, goalReceipt, parseGoalArguments } from "./ch-native-goal.ts";
 import { WebSkills } from "./skills.ts";
 import { hostThreadIdSchema } from "@codexhost/shared-contracts";
 import { ChThreadEditing } from "./ch-thread-edit.ts";
+import { canEditQueuedInput, takeQueuedItemForEdit } from "./ch-queue-edit.ts";
 import { editedNativeInput } from "./native-user-input.ts";
 import { forkChThread, forkUnavailable } from "./ch-thread-fork.ts";
+import { handoffChThread, handoffUnavailable } from "./ch-thread-handoff.ts";
 import { ChPinnedThreads } from "./ch-pinned-threads.ts";
 import { ChThreadTree } from "./ch-thread-tree.ts";
 import { type WebImages, WEB_IMAGE_INPUT, WEB_IMAGE_LIMITS } from "./web-images.ts";
 import { ChAttachments } from "./ch-attachments.ts";
 import { ChFileInputs, type FileUploadTiming } from "./ch-file-inputs.ts";
-import { WebFileReferences } from "./file-references.ts";
+import { registerDroppedFolders } from "./dropped-folders.ts";
+import { WebFileReferences, type RemoteFileReferencesSearch } from "./file-references.ts";
+import type { WorkspaceFileSearchCache } from "./workspace-file-search.ts";
 import { type WebFiles, WEB_FILE_INPUT } from "./web-files.ts";
 import { ChRealtime } from "./ch-realtime.ts";
 import { ChInteractions } from "./ch-interactions.ts";
@@ -50,14 +97,43 @@ import {
   type StreamRegistry,
   type StreamSink,
 } from "./transport.ts";
-import type { Workspaces } from "./workspaces.ts";
+import type { ThreadSectionView, Workspaces } from "./workspaces.ts";
 import { defaultProjections } from "./session-log.ts";
 import { applyUsageProjections } from "./usage-projection.ts";
-import { readToolOutput, toolOutputRecords, toolOutputSink } from "./tool-output.ts";
+import { toolOutputRecords, toolOutputSink } from "./tool-output.ts";
 import type { WireEvent } from "./session-log.ts";
 import { SessionListTiming } from "./session-list-timing.ts";
 import { readSessionPage, nextCatalogCursor, type CatalogPage } from "./ch-session-page.ts";
 import { tryGenerateThreadTitle } from "./ch-thread-titles.ts";
+import {
+  REMOTE_CHILDREN_MAX_PAGE_SIZE,
+  REMOTE_CHILDREN_PAGE_SIZE,
+  encodeRemoteChildrenCursor,
+  parseRemoteListCursor,
+} from "./remote-session-list.ts";
+import {
+  collectThreadTreeDescendants,
+  computeThreadTreeDescendantCounts,
+  type ThreadTreeCountNode,
+} from "./thread-tree-counts.ts";
+import type { WebGroupsSidebarVisibility } from "./groups.ts";
+
+type CatalogScope = NonNullable<ThreadCatalogReadParams["scope"]>;
+type WorkspaceCatalog = { workspaceId: string; scope: CatalogScope };
+type CatalogRefresh = CatalogPage & {
+  workspaceItems?: Awaited<ReturnType<ChSessions["summary"]>>[];
+  sectionFailure?: { error: unknown } | undefined;
+};
+
+function catalogOwnership(page: CatalogPage, rows: ReadonlyMap<string, ChThread>) {
+  const ownership = new Map<string, string>();
+  for (const item of page.ownership) {
+    if (item.owner === "codex") ownership.set(item.threadId, "codex");
+    else if (item.harnessId && rows.get(item.threadId)?.modelProvider === "codexhost")
+      ownership.set(item.threadId, item.harnessId);
+  }
+  return ownership;
+}
 
 function globalProjectionValues(values: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(
@@ -68,16 +144,55 @@ function globalProjectionValues(values: Record<string, unknown>): Record<string,
 interface Draft {
   id: string;
   cwd?: string;
+  projectId?: string;
+  projectHarnessId?: string;
   selection: ModelSelection;
   permissionModeId?: string;
+  codexPlanMode?: boolean;
   createdAt: number;
   canonicalId?: string;
   creating?: Promise<string>;
+  /** Host-confirmed Thread awaiting project assignment; retries reuse it instead of starting another. */
+  started?: { thread: ChThread; harnessId: string };
   titleRequested?: boolean;
+  /** Agent Role the first prompt starts with; its Model choices are already in `selection`. */
+  roleSlug?: string;
+  /** True once the user explicitly selected a Role, Harness, or Model on this blank draft. */
+  explicitSelection?: boolean;
+  /** Custom Thread section the started Thread joins (New conversation from a section heading). */
+  sectionId?: string;
+}
+
+interface OwnerConfigurationSnapshot {
+  effectiveModel?: HarnessModelRef | undefined;
+  effectiveThinkingOptionId?: string | undefined;
+  effectivePermissionModeId?: string | undefined;
+}
+
+/** Absent and `null` both mean "no Role"; anything else must be a valid slug. */
+function requestedRoleSlug(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return value;
+  const parsed = roleSlugSchema.safeParse(value);
+  if (!parsed.success) throw new RpcError("session/role-invalid", "Choose a valid Agent Role.");
+  return parsed.data;
+}
+
+function modelSupportsThinkingOption(
+  inspection: Extract<HarnessInspection, { status: "ready" }>,
+  model: HarnessModelRef,
+  thinkingOptionId: string,
+): boolean {
+  const catalogModel = catalogModelForRef(inspection.catalog, model);
+  if (!catalogModel) return true;
+  if (!inspection.capabilities.configuration.selectThinkingOption) return false;
+  if (catalogModel.supportedThinkingOptionIds !== undefined) {
+    return catalogModel.supportedThinkingOptionIds.some((id) => id === thinkingOptionId);
+  }
+  return inspection.catalog.thinkingOptionsScope === "activeModel";
 }
 
 export class ChSessions {
-  private readonly fileReferences = new WebFileReferences((id) => this.fileWorkspaceRoot(id));
+  private readonly fileReferences: WebFileReferences;
   readonly catalog: ChHarnessCatalog;
   private readonly editing = new ChThreadEditing();
   private readonly pins: ChPinnedThreads;
@@ -86,25 +201,43 @@ export class ChSessions {
   private readonly fileInputs: ChFileInputs | undefined;
   private rows = new Map<string, ChThread>();
   private publishedCatalog: Map<string, string> | undefined;
+  private readonly handoffs = new Map<string, ThreadHandoffMetadata | null>();
+  /** Role identities confirmed by owner inspection, for reads whose Thread object omits them. */
+  private readonly roleSnapshots = new Map<string, ThreadRoleSnapshot>();
+  /** Latest confirmed Thread configuration, so initial views project modelSelection without waiting for Harness discovery. */
+  private readonly ownerConfigurations = new Map<string, OwnerConfigurationSnapshot>();
   /** Loaded rows accumulate across partial official pages; drafts are not Host Threads. */
   private readonly threads = new WebThreadStates();
+  private readonly nativeGoals: ChNativeGoals;
   private drafts = new Map<string, Draft>();
   private controls = new Set<StreamSink>();
-  private refreshing: Promise<CatalogPage | undefined> | undefined;
+  private readonly planChanges = new Set<string>();
+  private refreshing: Promise<CatalogRefresh | undefined> | undefined;
   private refreshingCatalog = false;
   private refreshingArchives = false;
   private refreshingArchiveChanges: Map<string, boolean> | undefined;
+  private refreshingDeletedIds: Set<string> | undefined;
+  private archiveRevision = 0;
+  private refreshingProjectAssignments: Map<string, string> | undefined;
   private readonly archiveOperations = new Map<string, symbol>();
+  private readonly queueOperations = new Map<string, Promise<void>>();
   private refreshingTiming: SessionListTiming | undefined;
   private catalogReadAt = -Infinity;
   private timer?: NodeJS.Timeout;
+  private idleViewTimer?: NodeJS.Timeout;
   private closed = false;
   private readonly realtime: ChRealtime | undefined;
   private readonly skills: WebSkills;
   private readonly titleRequests = new Set<string>();
   private readonly interactions: ChInteractions | undefined;
+  private readonly interactionReads = new Map<
+    string,
+    { dirty: boolean; cancelled: boolean; promise: Promise<void> }
+  >();
+  private readonly syncedRunningInteractions = new Set<string>();
   private hostOnline = true;
   private hostEpoch: string | undefined;
+  private hiddenGroupVisibilityProvider?: () => WebGroupsSidebarVisibility;
   constructor(
     private readonly host: ChHostClient,
     private readonly workspaces: Workspaces,
@@ -114,8 +247,20 @@ export class ChSessions {
     displayEntries?: () => Promise<HarnessDisplayEntries>,
     private readonly preferences?: WebHarnessPreferences,
     harnesses?: ReadonlySet<string>,
-    private readonly openFile?: (path: unknown, action?: "reveal") => Promise<{ opened: true }>,
+    private readonly openFile?: (
+      path: unknown,
+      action?: "reveal",
+      application?: string,
+    ) => Promise<{ opened: true }>,
+    fileSearchCache?: WorkspaceFileSearchCache,
+    private readonly fileApplications?: (path: unknown) => Promise<WorkspaceFileApplication[]>,
   ) {
+    this.fileReferences = new WebFileReferences(
+      (id) => this.fileWorkspaceRoot(id),
+      undefined,
+      fileSearchCache,
+    );
+    this.nativeGoals = new ChNativeGoals(host);
     this.catalog = new ChHarnessCatalog(host, events, displayEntries, preferences, harnesses);
     this.attachments = images ? new ChAttachments(images, files) : undefined;
     this.fileInputs =
@@ -124,15 +269,10 @@ export class ChSessions {
             id = this.id(id);
             if (this.closed) throw new RpcError("host/offline", "The Web connection is closed.");
             if (this.drafts.has(id)) return id;
-            await this.owner(id);
+            await this.readOwnership(id);
             if (!this.rows.has(id)) await this.refresh();
-            if (!this.threads.hasHarness(id))
-              throw new RpcError("session/not-found", "CH Thread not found.");
-            if (this.rows.get(id)?.parentThreadId)
-              throw new RpcError(
-                "subagent/attachment-invalid",
-                "Subagent file uploads are unavailable.",
-              );
+            const error = this.attachmentThreadError(id);
+            if (error) throw error;
             return id;
           })
         : undefined;
@@ -146,7 +286,7 @@ export class ChSessions {
           throw new RpcError("skills/unavailable", "Codex uses its native Skills.");
         return draft.cwd ? { cwd: draft.cwd } : {};
       }
-      const owner = await this.owner(id);
+      const owner = await this.readOwnership(id);
       const row = this.rows.get(id);
       if (owner.harnessId === "codex" || row?.parentThreadId || row?.canAcceptDirectInput === false)
         throw new RpcError(
@@ -166,17 +306,28 @@ export class ChSessions {
     this.realtime = host.realtime
       ? new ChRealtime(host.realtime, {
           thread: (id) => this.view(id),
-          catalog: async () => {
-            await this.refresh();
+          interaction: (id) => this.reconcileBackgroundInteractions(id),
+          usage: (id) => {
+            const view = this.threads.view(id);
+            if (view) this.loadUsage(view, true);
           },
+          catalog: async (_reason, requireSections) => {
+            await this.refreshing?.catch(() => undefined);
+            await this.refresh(undefined, false, undefined, undefined, requireSections);
+          },
+          sections: () => this.refreshSectionMove(),
           archived: (id, archived) => {
             this.archiveOperations.delete(id);
             this.updateArchive(id, archived);
+          },
+          deleted: (id) => {
+            this.forgetDeleted(id);
           },
           connection: (online) => {
             this.hostOnline = online;
             if (!online) {
               this.archiveOperations.clear();
+              this.syncedRunningInteractions.clear();
               this.interactions?.clear();
             }
             for (const [, view] of this.threads.views())
@@ -186,8 +337,10 @@ export class ChSessions {
           },
           reset: (epoch, full) => {
             this.archiveOperations.clear();
+            if (full) this.syncedRunningInteractions.clear();
             if (full && this.hostEpoch === epoch) this.threads.forgetKnownTurns();
             if (this.hostEpoch && this.hostEpoch !== epoch) {
+              this.syncedRunningInteractions.clear();
               this.interactions?.clear();
               for (const view of this.threads.newHostGeneration()) view.log.reconnectFollowers();
             }
@@ -204,14 +357,127 @@ export class ChSessions {
       : undefined;
   }
 
+  setHiddenGroupVisibilityProvider(provider: () => WebGroupsSidebarVisibility): void {
+    this.hiddenGroupVisibilityProvider = provider;
+  }
+
+  private buildCountNodes(
+    archivedOverride?: ReadonlySet<string>,
+    sectionedOverride?: ReadonlySet<string>,
+  ): ThreadTreeCountNode[] {
+    const archived = archivedOverride ?? new Set(this.workspaces.localArchivedSessionIds());
+    const pinned = new Set(this.workspaces.localPinnedSessionIds());
+    const sectioned = sectionedOverride ?? this.workspaces.sectionMemberIds();
+    const ids = new Set<string>(this.rows.keys());
+    for (const [childId, parentId] of this.tree.parentEntries()) {
+      ids.add(childId);
+      ids.add(parentId);
+    }
+    const nodes: ThreadTreeCountNode[] = [];
+    for (const id of ids) {
+      const row = this.rows.get(id);
+      nodes.push({
+        id,
+        parentId: this.tree.parent(id),
+        archived: archived.has(id) || row?.archived === true,
+        pinned: pinned.has(id),
+        sectioned: sectioned.has(id),
+        subagent: Boolean(row?.parentThreadId),
+      });
+    }
+    return nodes;
+  }
+
+  private computeDescendantCounts(
+    archivedOverride?: ReadonlySet<string>,
+    sectionedOverride?: ReadonlySet<string>,
+  ): Map<string, number> {
+    const visibility = this.hiddenGroupVisibilityProvider?.();
+    return computeThreadTreeDescendantCounts(
+      this.buildCountNodes(archivedOverride, sectionedOverride),
+      {
+        ...(visibility !== undefined
+          ? {
+              hiddenGroupMemberIds: visibility.hiddenIds,
+              visibleGroupMemberIds: visibility.visibleIds,
+            }
+          : {}),
+      },
+    );
+  }
+
   private id(id: string): string {
     return this.drafts.get(id)?.canonicalId ?? id;
   }
+  private attachmentThreadError(id: string): RpcError | undefined {
+    if (!this.threads.hasHarness(id))
+      return new RpcError("session/not-found", "CH Thread not found.");
+    if ((this.rows.get(id) ?? this.threads.view(id)?.thread)?.parentThreadId)
+      return new RpcError("subagent/attachment-invalid", "Subagent file uploads are unavailable.");
+    return undefined;
+  }
+  private runQueuedOperation<T>(threadId: string, work: () => Promise<T>): Promise<T> {
+    const previous = this.queueOperations.get(threadId) ?? Promise.resolve();
+    const current = previous.then(work, work);
+    const tracked = current
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        if (this.queueOperations.get(threadId) === tracked) this.queueOperations.delete(threadId);
+      });
+    this.queueOperations.set(threadId, tracked);
+    return current;
+  }
+  private async acknowledgeQueueMutation(threadId: string) {
+    try {
+      await this.view(threadId);
+    } catch {
+      // A failed projection read cannot undo an acknowledged queue mutation.
+      this.realtime?.invalidate(threadId);
+    }
+    return { accepted: true };
+  }
+  async refreshProjects(): Promise<void> {
+    await this.refreshing?.catch(() => undefined);
+    await this.refresh();
+  }
+  /** Assign a conversation to a native project, confirmed by Codex before Web shows the move. */
+  async assignNativeProject(sessionId: string, projectId: string): Promise<void> {
+    const draft = this.drafts.get(sessionId);
+    if (draft && !draft.canonicalId) {
+      if (draft.creating)
+        throw new RpcError(
+          "session/busy",
+          "This conversation is starting; move it once it starts.",
+        );
+      draft.projectId = projectId;
+      return;
+    }
+    const threadId = this.id(sessionId);
+    const updated = await this.host.request<{ thread: ChThread }>("thread/metadata/update", {
+      threadId,
+      projectId,
+    });
+    if (updated.thread.projectId !== projectId)
+      throw new RpcError(
+        "workspace/assignment-unconfirmed",
+        "Codex did not confirm the conversation's project.",
+      );
+    this.refreshingProjectAssignments?.set(threadId, projectId);
+    const row = this.rows.get(threadId);
+    if (row) row.projectId = projectId;
+  }
+  /** A `scope` reads an explicit page on until it reaches a Thread of that folder. */
   private async refresh(
     timing?: SessionListTiming,
     includeArchived = false,
     cursor?: string,
-  ): Promise<CatalogPage | undefined> {
+    workspace?: WorkspaceCatalog,
+    requireSections = false,
+    sectionSnapshot?: ClientThreadSections | null,
+  ): Promise<CatalogRefresh | undefined> {
     if (this.closed) return;
     if (
       this.refreshing &&
@@ -222,7 +488,7 @@ export class ChSessions {
       const stage = this.refreshingCatalog ? "catalog_wait" : "workspace_wait";
       const pending = this.refreshing.catch(() => undefined);
       await (timing ? timing.measure(stage, () => pending) : pending);
-      return this.refresh(timing, includeArchived, cursor);
+      return this.refresh(timing, includeArchived, cursor, workspace, requireSections);
     }
     const mode = this.refreshing ? "joined" : "started";
     if (!this.refreshing) {
@@ -231,60 +497,311 @@ export class ChSessions {
       this.refreshingTiming = new SessionListTiming();
       const archiveChanges = new Map<string, boolean>();
       this.refreshingArchiveChanges = archiveChanges;
-      this.refreshing = this.listAll(
-        this.refreshingTiming,
-        includeArchived,
-        archiveChanges,
-        cursor,
-      ).finally(() => {
+      const deletedIds = new Set<string>();
+      this.refreshingDeletedIds = deletedIds;
+      this.refreshingProjectAssignments = new Map();
+      const load = workspace
+        ? this.listWorkspacePage(
+            this.refreshingTiming,
+            includeArchived,
+            archiveChanges,
+            deletedIds,
+            cursor,
+            workspace,
+          )
+        : this.listAll(
+            this.refreshingTiming,
+            includeArchived,
+            archiveChanges,
+            deletedIds,
+            cursor,
+            sectionSnapshot,
+          );
+      this.refreshing = load.finally(() => {
         this.refreshing = undefined;
         this.refreshingCatalog = false;
         this.refreshingArchives = false;
         this.refreshingArchiveChanges = undefined;
+        this.refreshingDeletedIds = undefined;
+        this.refreshingProjectAssignments = undefined;
         this.refreshingTiming = undefined;
       });
     }
     const pending = this.refreshing;
     const catalogTiming = this.refreshingTiming;
     try {
-      return await (timing ? timing.measure("catalog_wait", () => pending) : pending);
+      const result = await (timing ? timing.measure("catalog_wait", () => pending) : pending);
+      if (requireSections && result?.sectionFailure) throw result.sectionFailure.error;
+      return result;
     } finally {
       if (timing && catalogTiming) timing.catalog = { mode, ...catalogTiming.snapshot() };
     }
   }
+  /** An invalidation cannot join a catalog read that began before it. */
+  private async refreshAfterCurrent(): Promise<void> {
+    await this.refreshing?.catch(() => undefined);
+    await this.refresh();
+  }
+
+  private async readThreadSections() {
+    const snapshot = clientThreadSectionsSchema.parse(
+      await this.host.request("codexhost/thread/sections/list", {
+        [THREAD_SECTION_CAPABILITY]: true,
+        requireComplete: true,
+      }),
+    );
+    if (snapshot.complete === false)
+      throw new RpcError("host/sections-incomplete", "Complete Thread sections are unavailable.");
+    return snapshot;
+  }
+
+  private async refreshSectionMove(move?: { threadId: string; sectionId: string | null }) {
+    // Publish after any catalog read already in flight, never over its older section snapshot.
+    while (this.refreshing) await this.refreshing.catch(() => undefined);
+    if (this.closed) return;
+    const archiveRevision = this.archiveRevision;
+    const read = this.readThreadSections();
+    this.refreshing = read.then(
+      () => undefined,
+      () => undefined,
+    );
+    let snapshot: ClientThreadSections | null | undefined;
+    try {
+      snapshot = await read;
+      if (this.closed) return;
+      if (this.archiveRevision !== archiveRevision) snapshot = undefined;
+      else if (this.applySectionMove(snapshot, move)) return;
+    } catch (error) {
+      const unsupported =
+        error instanceof RpcError &&
+        (error.code === "host/method-unavailable" ||
+          ("hostCode" in error.details && error.details.hostCode === -32601));
+      if (unsupported) snapshot = null;
+      else if (!move) throw error;
+    } finally {
+      this.refreshing = undefined;
+    }
+    await this.refresh(undefined, false, undefined, undefined, !move, snapshot);
+  }
+
+  private applySectionMove(
+    snapshot: ClientThreadSections,
+    move?: { threadId: string; sectionId: string | null },
+  ): boolean {
+    const archived = new Set(this.workspaces.localArchivedSessionIds());
+    const sections: Array<Omit<ThreadSectionView, "workspaceIds">> = [];
+    const capability = snapshot[THREAD_SECTION_CAPABILITY];
+    const referenced = this.workspaces.sectionMemberIds();
+    let destination: string | null = null;
+    for (const { id, name, appearance, threads } of snapshot.sections) {
+      const threadIds: string[] = [];
+      for (const thread of threads) {
+        if (thread.archived === true) continue;
+        if (
+          typeof thread.id !== "string" ||
+          archived.has(thread.id) ||
+          !referenced.has(thread.id) ||
+          !this.publishedCatalog?.has(thread.id) ||
+          !this.threads.hasHarness(thread.id)
+        )
+          return false;
+        threadIds.push(thread.id);
+        if (thread.id === move?.threadId) destination = id;
+      }
+      sections.push(
+        capability && appearance !== undefined
+          ? { id, name, appearance, threadIds }
+          : { id, name, threadIds },
+      );
+    }
+    return (
+      (!move || destination === move.sectionId) &&
+      this.workspaces.applyThreadSectionMove(sections, capability, move?.threadId)
+    );
+  }
+
+  private refreshPins(): Promise<string[]> {
+    return this.pins.refresh().catch((error: unknown) => {
+      console.error("[session/list] native pins unavailable", error);
+      return this.workspaces.localPinnedSessionIds();
+    });
+  }
+  private async listWorkspacePage(
+    timing: SessionListTiming,
+    includeArchived: boolean,
+    archiveChanges: ReadonlyMap<string, boolean>,
+    deletedIds: ReadonlySet<string>,
+    cursor: string | undefined,
+    { workspaceId, scope }: WorkspaceCatalog,
+  ): Promise<CatalogRefresh | undefined> {
+    const [{ page }] = await Promise.all([
+      readSessionPage(this.host, timing, includeArchived, cursor, async () => [], scope),
+      timing.measure("thread_tree", () => this.tree.refresh()),
+    ]);
+    const target = this.workspaces.get(workspaceId);
+    if (this.closed || !target) return;
+    const candidates = page.threads.filter((row) =>
+      "projectId" in scope
+        ? row.projectId === scope.projectId ||
+          scope.legacyThreadIds.includes(row.id) ||
+          (row.cwd &&
+            scope.rootPaths?.some(
+              (root) => desktopProjectPathKey(root) === desktopProjectPathKey(row.cwd),
+            ))
+        : row.cwd &&
+          insideProjectFolder(scope.cwd, row.cwd) &&
+          !scope.excludeCwds.some((root) => insideProjectFolder(root, row.cwd)),
+    );
+    if (candidates.length === 0) return { ...page, workspaceItems: [] };
+    const projects = await timing.measure("projects", () =>
+      this.host.projects(candidates.map((row) => row.id)),
+    );
+    const projectFor = this.nativeProjectResolver(projects);
+    const indexed = new Map(page.threads.map((row) => [row.id, row]));
+    const ownership = catalogOwnership(page, indexed);
+    const members = new Map<string, ChThread>();
+    for (const row of candidates) {
+      if (!ownership.has(row.id)) continue;
+      const moved = this.refreshingProjectAssignments?.get(row.id);
+      if (moved !== undefined) row.projectId = moved;
+      if (target.projectId) {
+        if (!projects.nativeProjects) continue;
+        const projectId = projectFor(row);
+        if (projectId !== target.projectId) continue;
+      } else {
+        if (
+          !row.cwd ||
+          (row.workspaceKind === "projectless" &&
+            !row.projectId &&
+            !projects.assignments[row.id]) ||
+          projectGroupRoot(projects, row.id, row.cwd) !== target.path
+        )
+          continue;
+      }
+      members.set(row.id, row);
+    }
+    const rows = new Map(members);
+    const archived = new Set<string>(page.archivedThreadIds);
+    await this.tree.supplement(rows, async (id) => {
+      const scanned = indexed.get(id);
+      if (scanned && ownership.has(id)) return scanned;
+      const { thread, harnessId } = await this.readThread(id);
+      ownership.set(id, harnessId);
+      if (thread.archived === true) archived.add(id);
+      return thread;
+    });
+    if (this.closed || !this.workspaces.get(workspaceId)) return;
+    for (const [id, row] of members) {
+      if (deletedIds.has(id)) {
+        members.delete(id);
+        rows.delete(id);
+        continue;
+      }
+      const moved = this.refreshingProjectAssignments?.get(id);
+      if (target.projectId && moved !== undefined && moved !== target.projectId) {
+        members.delete(id);
+        continue;
+      }
+      const harnessId = ownership.get(id);
+      if (!harnessId) continue;
+      this.rows.set(id, row);
+      this.threads.setHarness(id, harnessId);
+    }
+    this.workspaces.addCatalogMembers(workspaceId, [...members.keys()]);
+    const localArchives = new Set(this.workspaces.localArchivedSessionIds());
+    const included = this.tree.withAncestors(members.keys());
+    for (const [id, row] of rows) {
+      if (!included.has(id) || deletedIds.has(id)) continue;
+      // A supplemented ancestor may omit archive state on thread/read.
+      const isArchived =
+        archived.has(id) || (!indexed.has(id) && (row.archived ?? localArchives.has(id)));
+      if (archiveChanges.get(id) ?? isArchived) localArchives.add(id);
+      else localArchives.delete(id);
+    }
+    for (const id of deletedIds) localArchives.delete(id);
+    this.workspaces.setReferenceArchives([...localArchives].sort());
+    const descendantCounts = this.computeDescendantCounts(localArchives);
+    const workspaceItems = await timing.measure("summaries", () =>
+      Promise.all(
+        [...rows.values()]
+          .filter(
+            (row) =>
+              !deletedIds.has(row.id) &&
+              included.has(row.id) &&
+              (includeArchived || !localArchives.has(row.id)),
+          )
+          .map((row) => this.summary(row, ownership.get(row.id), descendantCounts)),
+      ),
+    );
+    return { ...page, workspaceItems };
+  }
+
   private async listAll(
     timing: SessionListTiming,
     includeArchived: boolean,
     archiveChanges: ReadonlyMap<string, boolean>,
+    deletedIds: ReadonlySet<string>,
     cursor?: string,
-  ): Promise<CatalogPage | undefined> {
+    sectionSnapshot?: ClientThreadSections | null,
+  ): Promise<CatalogRefresh | undefined> {
     const known = new Set(this.rows.keys());
-    const [{ page: snapshot }, definitions] = await Promise.all([
-      readSessionPage(this.host, timing, includeArchived, cursor, () =>
-        this.pins.refresh().catch((error: unknown) => {
-          console.error("[session/list] native pins unavailable", error);
-          return [...this.workspaces.pinnedSessionIds()];
-        }),
-      ),
+    let sectionFailure: CatalogRefresh["sectionFailure"];
+    let sectionsUnsupported = false;
+    const [{ page: snapshot }, definitions, , sections] = await Promise.all([
+      readSessionPage(this.host, timing, includeArchived, cursor, () => this.refreshPins()),
       timing.measure("project_definitions", () => this.host.projects([])),
       timing.measure("thread_tree", () => this.tree.refresh()),
+      timing.measure("thread_sections", async () => {
+        if (sectionSnapshot === null) {
+          sectionsUnsupported = true;
+          return undefined;
+        }
+        try {
+          return sectionSnapshot ?? (await this.readThreadSections());
+        } catch (error) {
+          sectionsUnsupported =
+            error instanceof RpcError &&
+            (error.code === "host/method-unavailable" ||
+              ("hostCode" in error.details && error.details.hostCode === -32601));
+          if (!sectionsUnsupported) sectionFailure = { error };
+          return undefined;
+        }
+      }),
     ]);
     if (this.closed) return;
     const found = new Map(snapshot.threads.map((row) => [row.id, row]));
+    const headIds =
+      cursor === undefined && !includeArchived ? this.tree.withAncestors(found.keys()) : null;
     const snapshotArchives = new Set<string>(snapshot.archivedThreadIds);
     const archivedIds = new Set(this.workspaces.localArchivedSessionIds());
     for (const id of snapshotArchives) archivedIds.add(id);
     for (const id of found.keys()) if (!snapshotArchives.has(id)) archivedIds.delete(id);
-    const ownership = new Map<string, string>();
-    for (const item of snapshot.ownership) {
-      if (
-        item.owner === "external" &&
-        item.harnessId &&
-        found.get(item.threadId)?.modelProvider === "codexhost"
-      )
-        ownership.set(item.threadId, item.harnessId);
-      else if (item.owner === "codex") ownership.set(item.threadId, "codex");
-    }
+    const ownership = catalogOwnership(snapshot, found);
+    const threadSectionsV1 = sections?.[THREAD_SECTION_CAPABILITY];
+    const threadSections = sections?.sections.map(({ id, name, appearance, threads }) => {
+      const threadIds: string[] = [];
+      for (const thread of threads) {
+        const threadId = thread.id;
+        if (typeof threadId !== "string" || thread.archived === true) continue;
+        if (found.has(threadId)) {
+          if (!ownership.has(threadId)) continue;
+        } else if (thread.modelProvider === "codexhost") {
+          // Official continuation pages omit External rows; their head-page ownership still applies.
+          const harnessId = cursor === undefined ? undefined : this.threads.harnessId(threadId);
+          if (!harnessId || harnessId === "codex") continue;
+        } else {
+          const row = thread as unknown as ChThread;
+          found.set(threadId, row);
+          ownership.set(threadId, "codex");
+        }
+        if (thread.archived === false && !snapshotArchives.has(threadId))
+          archivedIds.delete(threadId);
+        threadIds.push(threadId);
+      }
+      return threadSectionsV1 && appearance !== undefined
+        ? { id, name, threadIds, appearance }
+        : { id, name, threadIds };
+    });
     timing.count("ownershipIds", ownership.size);
     timing.count(
       "archivedRows",
@@ -294,13 +811,14 @@ export class ChSessions {
       "unarchivedRows",
       snapshot.threads.filter((row) => !snapshotArchives.has(row.id)).length,
     );
-    const rows = new Map([...found].filter(([id]) => ownership.has(id)));
+    const rows = new Map([...found].filter(([id]) => ownership.has(id) && !deletedIds.has(id)));
     for (const [id, row] of this.rows) {
       const harnessId = this.threads.harnessId(id);
-      if (found.has(id) || !harnessId) continue;
+      if (found.has(id) || !harnessId || deletedIds.has(id)) continue;
       // Omission from an official page is not deletion or archive evidence.
-      // External metadata is complete for this scope, so its missing rows may leave.
+      // External metadata is complete on the head page, so missing rows may leave only when cursor is undefined.
       if (
+        cursor === undefined &&
         harnessId !== "codex" &&
         known.has(id) &&
         !archiveChanges.has(id) &&
@@ -319,24 +837,82 @@ export class ChSessions {
     const assignments = await timing.measure("projects", () =>
       this.host.projects([...rows.keys()]),
     );
-    const projects = { ...assignments, projects: definitions.projects };
+    const pinnedProjects = assignments.pinnedProjects ?? definitions.pinnedProjects;
+    const projects = {
+      ...assignments,
+      projects: definitions.projects,
+      ...(pinnedProjects !== undefined ? { pinnedProjects } : {}),
+    };
     if (this.closed) return;
+    for (const id of deletedIds) {
+      rows.delete(id);
+      ownership.delete(id);
+      archivedIds.delete(id);
+    }
+    // A Host-confirmed move supersedes project metadata from this in-flight read.
+    for (const [id, projectId] of this.refreshingProjectAssignments ?? []) {
+      const row = rows.get(id);
+      if (row) row.projectId = projectId;
+    }
     this.threads.replaceHarnesses(ownership);
     this.rows = rows;
+    if (this.host.realtime && this.hostOnline && !this.closed) {
+      this.syncBackgroundRunningInteractions();
+    }
     timing.count("visibleRows", rows.size);
     await this.syncWorkspace(timing, projects);
     if (this.closed) return;
-    // Notifications received during catalog or ancestor reads supersede their membership.
-    for (const [id, archived] of archiveChanges) {
-      if (archived) archivedIds.add(id);
-      else archivedIds.delete(id);
-    }
-    timing.measureSync("archive_sync", () =>
-      this.workspaces.setReferenceArchives([...archivedIds].sort()),
+    const projectedSections =
+      threadSections && (!this.workspaces.usesNativeProjects || projects.nativeProjects)
+        ? threadSections
+        : undefined;
+    const before = this.publishedCatalog;
+    const sectionIds = projectedSections
+      ? new Set(projectedSections.flatMap(({ threadIds }) => threadIds))
+      : this.workspaces.sectionMemberIds();
+    if (!projectedSections)
+      for (const id of sectionIds) if (!before?.has(id)) sectionIds.delete(id);
+    await timing.measure("catalog_publish", () =>
+      this.publishCatalogChanges(
+        timing,
+        headIds,
+        sectionIds,
+        archivedIds,
+        archiveChanges,
+        deletedIds,
+      ),
     );
-    await timing.measure("catalog_publish", () => this.publishCatalogChanges(cursor !== undefined));
+    if (this.closed) return;
+    // Project members resolve to Workspaces, which exist once their roots are synced.
+    if (projectedSections) {
+      const archived = new Set(this.workspaces.localArchivedSessionIds());
+      this.workspaces.setReferenceThreadSections(
+        projectedSections.map((section) => ({
+          ...section,
+          threadIds: section.threadIds.filter(
+            (id) => !archived.has(id) && !deletedIds.has(id) && this.publishedCatalog?.has(id),
+          ),
+        })),
+        definitions.projects,
+        definitions.sectionProjects,
+        threadSectionsV1,
+      );
+    } else if (sectionsUnsupported || (threadSections && !threadSectionsV1)) {
+      this.workspaces.setReferenceThreadSections(undefined);
+    }
+    const pageIds = new Set(snapshot.threads.map(({ id }) => id));
+    for (const id of sectionIds) {
+      const row = rows.get(id);
+      if (
+        row &&
+        this.publishedCatalog?.has(id) &&
+        (cursor === undefined || !before?.has(id)) &&
+        !pageIds.has(id)
+      )
+        snapshot.threads.push(row);
+    }
     this.catalogReadAt = Date.now();
-    return snapshot;
+    return { ...snapshot, sectionFailure };
   }
   private async syncWorkspace(
     timing = new SessionListTiming(),
@@ -349,6 +925,17 @@ export class ChSessions {
     if (this.closed) return;
     timing.measureSync("workspace_sync", () => {
       const groups = new Map<string, string | undefined>();
+      if (projects.nativeProjects) {
+        const roots = nativeProjectRootOwners(projects.projects);
+        const projectFor = this.nativeProjectResolver(projects, roots);
+        for (const row of this.rows.values()) groups.set(row.id, projectFor(row));
+        for (const draft of this.drafts.values())
+          if (!draft.canonicalId) groups.set(draft.id, draft.projectId);
+        this.workspaces.syncNativeProjects(projects.projects, groups, projects.assignments, roots);
+        this.workspaces.setReferencePinnedProjects(projects.projects, projects.pinnedProjects);
+        return;
+      }
+      if (this.workspaces.usesNativeProjects) return;
       const references: Array<{ sessionId: string; cwd: string; title?: string }> = [];
       const rootTitles = projectRootTitles(projects.projects);
       const projectless = new Set(projects.projectless.filter((id) => !projects.assignments[id]));
@@ -380,70 +967,225 @@ export class ChSessions {
       }
       timing.count("workspaceReferences", references.length);
       this.workspaces.syncReferencedSessions(references, groups, projectless, projects.projects);
+      this.workspaces.setReferencePinnedProjects(projects.projects, projects.pinnedProjects);
     });
+  }
+  private nativeProjectResolver(
+    projects: ChProjectSnapshot,
+    roots = nativeProjectRootOwners(projects.projects),
+  ): (row: ChThread) => string | undefined {
+    const known = new Set(projects.projects.map((project) => project.id));
+    const projectless = new Set(projects.projectless);
+    return (row) => {
+      const explicit = [row.projectId, projects.assignments[row.id]].find(
+        (id): id is string => typeof id === "string" && known.has(id),
+      );
+      if (explicit || !row.cwd || row.workspaceKind === "projectless" || projectless.has(row.id))
+        return explicit;
+      return roots.get(desktopProjectPathKey(row.cwd))?.projectId;
+    };
+  }
+  private archiveForkParent(
+    row: ChThread,
+    harnessId = this.threads.harnessId(row.id),
+  ): string | null {
+    return harnessId === "codex" &&
+      !row.parentThreadId &&
+      typeof row.forkedFromId === "string" &&
+      !this.workspaces.pinnedSessionIds().includes(row.id)
+      ? row.forkedFromId
+      : null;
   }
   /** Only fields used by the list summary; projections have their own
    * streams. Re-emitting every row makes each browser rebuild its entire
    * catalog thousands of times and starves interactive history frames.
    */
-  private catalogKey(row: ChThread): string {
+  private catalogKey(row: ChThread, descendantCounts?: ReadonlyMap<string, number>): string {
     return JSON.stringify([
       threadListTitle(row),
       row.cwd,
-      row.updatedAt,
+      threadRecencyMs(row),
       row.status.type,
       row.parentThreadId ?? null,
       this.tree.parent(row.id),
+      descendantCounts?.get(row.id) ?? 0,
+      this.archiveForkParent(row),
       row.canAcceptDirectInput !== false,
       row.codexhostImportSource ?? null,
       this.threads.harnessId(row.id),
+      this.roleSnapshotOf(row),
     ]);
   }
-  private async publishCatalogChanges(explicitPage = false): Promise<void> {
+  private roleSnapshotOf(row: ChThread): ThreadRoleSnapshot | null {
+    const parsed = threadRoleSnapshotSchema.safeParse(row.roleSnapshot);
+    return parsed.success ? parsed.data : (this.roleSnapshots.get(row.id) ?? null);
+  }
+  private catalogProjections(row: ChThread, descendantCounts?: ReadonlyMap<string, number>) {
+    return {
+      title: threadListTitle(row),
+      threadTreeParent: this.tree.parent(row.id),
+      threadTreeDescendantCount:
+        (descendantCounts ?? this.computeDescendantCounts()).get(row.id) ?? 0,
+      archiveForkParent: this.archiveForkParent(row),
+      codexhostImportSource: row.codexhostImportSource ?? null,
+      roleSnapshot: this.roleSnapshotOf(row),
+    };
+  }
+  private publishDroppedCatalog(
+    row: ChThread,
+    descendantCounts?: ReadonlyMap<string, number>,
+  ): number | undefined {
+    const seq = this.threads.reserveDroppedProjectionSeq(row.id);
+    if (seq === undefined) return;
+    for (const [key, value] of Object.entries(this.catalogProjections(row, descendantCounts)))
+      for (const sink of this.controls)
+        sink.push({ type: "projection", sessionId: row.id, key, value, seq });
+    return seq;
+  }
+  private async publishCatalogChanges(
+    timing: SessionListTiming,
+    headIds: ReadonlySet<string> | null,
+    sectionIds: ReadonlySet<string>,
+    archivedIds: Set<string>,
+    archiveChanges: ReadonlyMap<string, boolean>,
+    deletedIds: ReadonlySet<string>,
+  ): Promise<void> {
     const before = this.publishedCatalog;
-    const next = new Map([...this.rows].map(([id, row]) => [id, this.catalogKey(row)]));
-    // First load is already delivered by session/list. Subsequent refreshes,
-    // including ones requested by a second browser, publish actual deltas only.
-    const changed =
-      before === undefined
-        ? []
-        : await Promise.all(
-            [...this.rows.values()]
-              .filter(
-                (row) =>
-                  before.get(row.id) !== next.get(row.id) && (!explicitPage || before.has(row.id)),
-              )
-              .map((row) => this.summary(row)),
-          );
+    const next = new Map<string, string>();
+    const changed: ChThread[] = [];
+    const descendantCounts = this.computeDescendantCounts(archivedIds, sectionIds);
+    for (const row of this.rows.values()) {
+      const priorKey = before?.get(row.id);
+      const sectionMember = sectionIds.has(row.id);
+      if (!sectionMember) {
+        if (headIds === null) {
+          if (priorKey === undefined) continue;
+        } else if (!headIds.has(row.id)) {
+          continue;
+        }
+      }
+      const key = this.catalogKey(row, descendantCounts);
+      next.set(row.id, key);
+      // The first head is delivered by session/list; section frames have no summaries.
+      if (priorKey !== key && (before || sectionMember)) changed.push(row);
+    }
+    const summaries = await Promise.all(
+      changed.map((row) => this.summary(row, undefined, descendantCounts)),
+    );
+    if (this.closed) return;
+    // Notifications received during catalog, ancestor, or summary reads supersede their archive state.
+    for (const [id, archived] of archiveChanges) {
+      if (archived) archivedIds.add(id);
+      else archivedIds.delete(id);
+    }
+    for (const id of deletedIds) {
+      archivedIds.delete(id);
+      next.delete(id);
+    }
+    for (const id of archivedIds) next.delete(id);
+    timing.measureSync("archive_sync", () =>
+      this.workspaces.setReferenceArchives([...archivedIds].sort()),
+    );
     this.publishedCatalog = next;
     // Previously opened Threads retain sequenced browser projections even after
     // unfollow. Cached catalog hints cannot replace them. Push the authoritative
     // metadata through the existing control stream without rereading any history.
+    const finalCounts =
+      archiveChanges.size > 0 || deletedIds.size > 0
+        ? this.computeDescendantCounts(archivedIds, sectionIds)
+        : descendantCounts;
     for (const [id, row] of this.rows) {
       const log = this.threads.view(id)?.log;
-      log?.setProjection("title", threadListTitle(row));
-      log?.setProjection("threadTreeParent", this.tree.parent(id));
-      log?.setProjection("codexhostImportSource", row.codexhostImportSource ?? null);
+      if (!log) continue;
+      for (const [key, value] of Object.entries(this.catalogProjections(row, finalCounts)))
+        log.setProjection(key, value);
     }
-    for (const row of changed) this.events.emit("api-session/added", row);
+    // A Thread whose view was dropped has no journal to publish through, yet browsers
+    // keep its sequenced values. Advance the reserved sequence below its next view.
+    if (this.controls.size > 0) {
+      for (const { sessionId } of summaries) {
+        if (!next.has(sessionId)) continue;
+        const row = this.rows.get(sessionId);
+        if (row) this.publishDroppedCatalog(row, finalCounts);
+      }
+    }
+    for (const row of summaries)
+      if (next.has(row.sessionId)) this.events.emit("api-session/added", row);
+    // Cached history can slide out of a head page without being deleted.
     if (before)
       for (const id of before.keys())
-        if (!next.has(id)) this.events.emit("api-session/removed", id);
+        if (!this.rows.has(id)) {
+          this.handoffs.delete(id);
+          this.roleSnapshots.delete(id);
+          this.ownerConfigurations.delete(id);
+          this.events.emit("api-session/removed", id);
+        }
+  }
+  private async readOwnership(id: string) {
+    const resolved = this.id(id);
+    if (resolved.startsWith("draft-"))
+      throw new RpcError("session/not-found", "Draft Session is no longer available.");
+    const reply = await this.host.request<{ threads: unknown[] }>(
+      "codexhost/thread/ownership/list",
+      { threadIds: [resolved] },
+    );
+    const ownership = threadOwnershipSchema.parse(reply.threads[0]);
+    if (ownership.threadId !== resolved)
+      throw new RpcError("session/ownership-unconfirmed", "CH did not confirm Thread ownership.");
+    return {
+      owner: ownership.owner,
+      harnessId: ownership.owner === "codex" ? "codex" : ownership.harnessId,
+    };
   }
   private async owner(id: string) {
+    const resolved = this.id(id);
+    if (resolved.startsWith("draft-"))
+      throw new RpcError("session/not-found", "Draft Session is no longer available.");
     const inspection = threadInspectionSchema.parse(
-      await this.host.request("codexhost/thread/inspect", { threadId: this.id(id) }),
+      await this.host.request("codexhost/thread/inspect", { threadId: resolved }),
     );
+    this.handoffs.set(resolved, inspection.handoff ?? null);
+    this.ownerConfigurations.set(resolved, {
+      effectiveModel: inspection.effectiveModel,
+      effectiveThinkingOptionId: inspection.effectiveThinkingOptionId,
+      effectivePermissionModeId: inspection.effectivePermissionModeId,
+    });
+    if (inspection.roleSnapshot) {
+      this.roleSnapshots.set(resolved, inspection.roleSnapshot);
+      const view = this.threads.view(resolved);
+      if (view && !threadRoleSnapshotSchema.safeParse(view.thread.roleSnapshot).success)
+        view.log.setProjection("roleSnapshot", inspection.roleSnapshot);
+    }
     return {
       ...inspection,
       harnessId: inspection.owner === "codex" ? "codex" : inspection.harnessId,
     };
   }
-  private view(id: string, reuseIdle = false): Promise<ChThreadHistory> {
+  private view(
+    id: string,
+    reuseIdle = false,
+    options?: { swr?: boolean; expectedView?: ChThreadHistory },
+  ): Promise<ChThreadHistory> {
     id = this.id(id);
+    const swr = options?.swr === true;
+    const expectedView = options?.expectedView;
     const state = this.threads.get(id);
     const existing = state?.reading;
-    if (existing) return reuseIdle ? existing : existing.then(() => this.view(id));
+    if (existing) {
+      if (reuseIdle) return existing;
+      if (swr) {
+        if (state?.swrReading && (!expectedView || state.view === expectedView)) return existing;
+        return existing.then(() => {
+          if (this.closed) return expectedView ?? this.threads.view(id)!;
+          const current = this.threads.view(id);
+          if (expectedView && (current !== expectedView || !expectedView.log.hasFollowers)) {
+            return expectedView;
+          }
+          return this.view(id, false, options);
+        });
+      }
+      return existing.then(() => this.view(id));
+    }
     const cached = state?.view;
     const row = this.rows.get(id);
     if (
@@ -457,7 +1199,7 @@ export class ChSessions {
       Date.now() - (state?.historyReadAt ?? 0) < 30_000
     )
       return Promise.resolve(cached);
-    const reading = this.readView(id, !reuseIdle)
+    const reading = this.readView(id, !reuseIdle, swr)
       .catch((error: unknown) => {
         if (
           !this.closed &&
@@ -466,26 +1208,31 @@ export class ChSessions {
           (error.code === "host/resync" || error.code === -32094)
         ) {
           this.finishReading(id, reading);
-          return this.view(id, reuseIdle);
+          if (swr && expectedView && !expectedView.log.hasFollowers) return expectedView;
+          return this.view(id, reuseIdle, options);
         }
         throw error;
       })
       .finally(() => this.finishReading(id, reading));
-    this.threads.ensure(id).reading = reading;
+    const tracked = this.threads.ensure(id);
+    tracked.reading = reading;
+    if (swr) tracked.swrReading = true;
+    else delete tracked.swrReading;
     return reading;
   }
   private finishReading(id: string, reading: Promise<ChThreadHistory>): void {
     const state = this.threads.get(id);
     if (state?.reading !== reading) return;
     delete state.reading;
+    delete state.swrReading;
     this.threads.prune(id);
   }
-  private async readView(id: string, force: boolean): Promise<ChThreadHistory> {
+  private async readView(id: string, force: boolean, swr = false): Promise<ChThreadHistory> {
     const configurationRevision = this.threads.get(id)?.configurationRevision ?? 0;
     let row = this.rows.get(id) ?? this.threads.view(id)?.thread;
     let harnessId = this.threads.harnessId(id);
     if (!row || !harnessId) {
-      const owner = await this.owner(id);
+      const owner = await this.readOwnership(id);
       harnessId = owner.harnessId;
       if (!harnessId)
         throw new RpcError("session/ownership-unconfirmed", "CH did not confirm Thread ownership.");
@@ -499,6 +1246,7 @@ export class ChSessions {
         throw new RpcError("session/ownership-unconfirmed", "CH did not confirm Thread identity.");
       this.threads.setHarness(id, harnessId);
     }
+    if (harnessId === "codex") await this.realtime?.waitForFollow(id);
     let view = this.threads.view(id);
     if (!view) {
       const history: ChThreadHistory = new ChThreadHistory(
@@ -517,51 +1265,122 @@ export class ChSessions {
         this.attachments
           ? (content) => this.attachments?.project(id, content) ?? content
           : undefined,
+        this.attachments
+          ? (path, projectionKey) => this.attachments?.projectImageView(id, path, projectionKey)
+          : undefined,
+        {
+          canEditQueueItem: (input, projected, allowsAttachments) =>
+            canEditQueuedInput(input, projected, allowsAttachments, {
+              ...(this.images ? { images: this.images } : {}),
+              ...(this.files ? { files: this.files } : {}),
+            }),
+          ...(this.attachments
+            ? {
+                prewarmImages: (turns) => this.attachments?.prewarm(id, turns) ?? Promise.resolve(),
+              }
+            : {}),
+        },
       );
       view = history;
       view.log.setProjection("threadReference", { hostId: "local" });
       view.log.setProjection("threadTreeParent", this.tree.parent(id));
+      view.log.setProjection(
+        "threadTreeDescendantCount",
+        this.computeDescendantCounts().get(id) ?? 0,
+      );
       if (this.images) {
         view.log.setProjection("attachmentInput", this.files ? WEB_FILE_INPUT : WEB_IMAGE_INPUT);
         view.log.setProjection("imageLimits", WEB_IMAGE_LIMITS);
       }
       this.threads.ensure(id).view = view;
     }
-    try {
-      await view.refresh(force);
-    } catch (error) {
-      if (
-        error instanceof RpcError &&
-        (error.code === "host/history-changed" || error.code === "host/items-replaced")
-      ) {
-        console.warn(
-          `[ch] rebuilding history follow: thread=${id} harness=${harnessId} reason=${String(error.code)}`,
-        );
-        // Browsers retain per-key projection watermarks across Thread reopening.
-        // Rebuilt history must not make fresh queue/control values look stale.
-        this.threads.discardView(id, view);
-        view.log.reconnectFollowers();
-        return this.readView(id, true);
+    const MAX_UNLOADED_REFRESH_RETRIES = 4;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await view.refresh(force || attempt > 0);
+      } catch (error) {
+        if (
+          error instanceof RpcError &&
+          (error.code === "host/history-changed" || error.code === "host/items-replaced")
+        ) {
+          console.warn(
+            `[ch] rebuilding history follow: thread=${id} harness=${harnessId} reason=${String(error.code)}`,
+          );
+          // Browsers retain per-key projection watermarks across Thread reopening.
+          // Rebuilt history must not make fresh queue/control values look stale.
+          this.threads.discardView(id, view);
+          view.log.reconnectFollowers();
+          return this.readView(id, true);
+        }
+        throw error;
       }
-      throw error;
+      if (this.threads.view(id) !== view)
+        throw new RpcError("host/resync", "Host snapshot was superseded by a new generation");
+      if (view.isLoaded) break;
+      if (this.closed || attempt >= MAX_UNLOADED_REFRESH_RETRIES) {
+        throw new RpcError(
+          "host/disconnected",
+          "Host snapshot was invalidated repeatedly before history loaded",
+        );
+      }
     }
-    if (this.threads.view(id) !== view)
-      throw new RpcError("host/resync", "Host snapshot was superseded by a new generation");
+    view.log.setProjection(
+      "archiveForkParent",
+      this.archiveForkParent(this.rows.get(id) ?? view.thread),
+    );
     view.log.setProjection(
       "nativeDiscovery",
       !view.thread.parentThreadId && view.thread.canAcceptDirectInput !== false,
     );
-    if (view.ownerSnapshot && this.hostOnline && !this.closed)
+    view.log.setProjection("roleSnapshot", this.roleSnapshotOf(view.thread));
+    if (view.ownerSnapshot) {
+      this.handoffs.set(id, view.ownerSnapshot.handoff ?? null);
+      view.log.setProjection(WEB_HANDOFF_PROJECTION, view.ownerSnapshot.handoff ?? null);
+    } else if (this.handoffs.has(id)) {
+      view.log.setProjection(WEB_HANDOFF_PROJECTION, this.handoffs.get(id) ?? null);
+    }
+    if ((this.threads.get(id)?.configurationRevision ?? 0) === configurationRevision) {
+      const mode = view.ownerSnapshot?.configuration.codexCollaborationMode;
+      this.projectCodexPlanMode(
+        view,
+        harnessId === "codex" &&
+          !view.thread.parentThreadId &&
+          view.thread.canAcceptDirectInput !== false &&
+          mode !== undefined
+          ? mode === "plan"
+          : null,
+      );
+      const ownerConfig = view.ownerSnapshot?.configuration ?? this.ownerConfigurations.get(id);
+      if (ownerConfig) {
+        if (view.ownerSnapshot) {
+          this.ownerConfigurations.set(id, {
+            effectiveModel: ownerConfig.effectiveModel,
+            effectiveThinkingOptionId: ownerConfig.effectiveThinkingOptionId,
+            effectivePermissionModeId: ownerConfig.effectivePermissionModeId,
+          });
+        }
+        this.projectOwnerConfiguration(view, harnessId, ownerConfig);
+      }
+    }
+    if (view.ownerSnapshot && this.hostOnline && !this.closed) {
+      this.syncedRunningInteractions.add(id);
       this.interactions?.update(view.ownerSnapshot);
+    }
     if (this.realtime)
       view.log.setProjection("nativeConnection", {
         state: this.hostOnline ? "connected" : "reconnecting",
       });
-    this.threads.ensure(id).historyReadAt = Date.now();
+    // Background SWR reconciliation must not extend idle eviction after all followers left.
+    if (!swr || view.log.hasFollowers) {
+      this.threads.ensure(id).historyReadAt = Date.now();
+    }
     const name = await this.catalog.name(harnessId);
     if (this.threads.view(id) !== view)
       throw new RpcError("host/resync", "Host snapshot was superseded by a new generation");
     view.log.setProjection("harnessIdentity", { id: harnessId, name });
+    if (this.currentGoalView(view))
+      void this.nativeGoals.refresh(view, () => this.currentGoalView(view));
+    else view.log.setProjection("codexGoal", null);
     this.loadControls(view, harnessId, force, configurationRevision);
     this.loadUsage(view, force);
     // History and running state must converge even when a live status notification
@@ -583,27 +1402,47 @@ export class ChSessions {
       dirty: false,
       operation: Promise.resolve(),
     };
+    const isCurrent = () =>
+      !this.closed && this.threads.view(id) === view && this.threads.get(id)?.usage === state;
+    this.threads.ensure(id).usage = state;
     state.operation = (async () => {
-      do {
-        state.dirty = false;
-        const result = threadUsageInspectionSchema.parse(
-          await this.host.request("codexhost/thread/usage/inspect", { threadId: id }),
-        );
-        if (this.closed || this.threads.view(id) !== view || this.threads.get(id)?.usage !== state)
-          return;
-        applyUsageProjections(view.log, result);
-        this.threads.ensure(id).usageReadAt = Date.now();
-      } while (state.dirty);
-    })()
-      .catch(() => {
-        // Usage is optional metadata. Preserve the latest confirmed projection;
-        // history and input remain usable, and the next invalidation retries.
-      })
-      .finally(() => {
+      try {
+        while (isCurrent()) {
+          state.dirty = false;
+          try {
+            const result = threadUsageInspectionSchema.parse(
+              await this.host.request("codexhost/thread/usage/inspect", { threadId: id }),
+            );
+            if (!isCurrent()) return;
+            applyUsageProjections(view.log, result);
+            this.threads.ensure(id).usageReadAt = Date.now();
+          } catch {
+            // Preserve the latest confirmed projection. Only a pending invalidation retries.
+          }
+          if (!state.dirty) return;
+        }
+      } finally {
         const current = this.threads.get(id);
         if (current?.usage === state) delete current.usage;
-      });
-    this.threads.ensure(id).usage = state;
+      }
+    })();
+  }
+  private projectOwnerConfiguration(
+    view: ChThreadHistory,
+    harnessId: string,
+    owner: OwnerConfigurationSnapshot,
+  ): void {
+    view.log.setProjection("permissions", {
+      currentValue: owner.effectivePermissionModeId ?? "",
+    });
+    const selection = {
+      provider: harnessId,
+      model: owner.effectiveModel ? harnessModelRefKey(owner.effectiveModel) : "harness",
+      ...(owner.effectiveThinkingOptionId
+        ? { reasoningEffort: owner.effectiveThinkingOptionId }
+        : {}),
+    };
+    view.log.setProjection("modelSelection", { lastUsed: selection, next: selection });
   }
   private loadControls(
     view: ChThreadHistory,
@@ -614,58 +1453,61 @@ export class ChSessions {
     const id = view.thread.id;
     if ((this.threads.get(id)?.configurationRevision ?? 0) !== configurationRevision) return;
     if (!force && this.threads.get(id)?.controls) return;
-    // Runtime inspection/config discovery must not gate the history snapshot.
-    const loading = Promise.all([
-      view.ownerSnapshot ? Promise.resolve(view.ownerSnapshot.configuration) : this.owner(id),
-      this.catalog.inspect(harnessId, view.thread.cwd),
-    ])
-      .then(([owner, inspection]) => {
-        if (
-          this.closed ||
-          this.threads.view(id) !== view ||
-          this.threads.get(id)?.controls !== loading ||
-          (this.threads.get(id)?.configurationRevision ?? 0) !== configurationRevision
-        )
-          return;
-        const target = view.editableMessage();
-        view.log.setProjection("sentMessageEdit", {
-          seq:
-            target &&
-            inspection.status === "ready" &&
-            inspection.capabilities.history.rollbackLastTurn &&
-            !view.thread.parentThreadId &&
-            view.thread.canAcceptDirectInput !== false &&
-            editedNativeInput(target.input, "")
-              ? target.seq
-              : null,
+    const loading: Promise<void> = (async () => {
+      const isCurrent = () =>
+        !this.closed &&
+        this.threads.view(id) === view &&
+        this.threads.get(id)?.controls === loading &&
+        (this.threads.get(id)?.configurationRevision ?? 0) === configurationRevision;
+      // Decouple confirmed Thread configuration from Harness discovery so slow or
+      // failing `catalog.inspect` never delays or hides modelSelection.
+      const ownerTask = view.ownerSnapshot
+        ? Promise.resolve()
+        : this.owner(id)
+            .then((owner) => {
+              if (!isCurrent()) return;
+              view.log.setProjection(WEB_HANDOFF_PROJECTION, owner.handoff ?? null);
+              this.projectOwnerConfiguration(view, harnessId, owner);
+            })
+            .catch(() => {
+              // Preserve confirmed configuration on failure; later reads retry.
+            });
+      const inspectTask = this.catalog
+        .inspect(harnessId, view.thread.cwd)
+        .then((inspection: HarnessInspection) => {
+          if (!isCurrent()) return;
+          const target = view.editableMessage();
+          view.log.setProjection("sentMessageEdit", {
+            seq:
+              target &&
+              inspection.status === "ready" &&
+              inspection.capabilities.history.rollbackLastTurn &&
+              !view.thread.parentThreadId &&
+              view.thread.canAcceptDirectInput !== false &&
+              editedNativeInput(target.input, "")
+                ? target.seq
+                : null,
+          });
+          view.log.setProjection(
+            "nativePermissions",
+            nativePermissionView(harnessId, inspection as Inspection, true),
+          );
+        })
+        .catch(() => {
+          // Controls remain absent on failure; history stays usable and later reads retry.
         });
-        view.log.setProjection("permissions", {
-          currentValue: owner.effectivePermissionModeId ?? "",
-        });
-        view.log.setProjection(
-          "nativePermissions",
-          nativePermissionView(harnessId, inspection as Inspection, true),
-        );
-        const selection = {
-          provider: harnessId,
-          model: owner.effectiveModel?.id ?? "harness",
-          ...(owner.effectiveThinkingOptionId
-            ? { reasoningEffort: owner.effectiveThinkingOptionId }
-            : {}),
-        };
-        view.log.setProjection("modelSelection", { lastUsed: selection, next: selection });
-      })
-      .catch(() => {
-        // Controls remain absent on failure; history stays usable and later reads retry.
-      })
-      .finally(() => {
-        const current = this.threads.get(id);
-        if (current?.controls === loading) delete current.controls;
-      });
+      await Promise.all([ownerTask, inspectTask]);
+    })().finally(() => {
+      const current = this.threads.get(id);
+      if (current && current.controls === loading) delete current.controls;
+    });
     this.threads.ensure(id).controls = loading;
   }
-  private async summary(row: ChThread) {
-    const harnessId = this.threads.harnessId(row.id);
+  private async summary(
+    row: ChThread,
+    harnessId = this.threads.harnessId(row.id),
+    descendantCounts?: ReadonlyMap<string, number>,
+  ) {
     if (!harnessId)
       throw new RpcError("session/ownership-unconfirmed", "CH did not confirm Thread ownership.");
     const projections = this.threads.view(row.id)?.log.projections ?? {};
@@ -674,6 +1516,7 @@ export class ChSessions {
       "nativeConnection",
       "nativeInteractionError",
       "subagentCatalog",
+      WEB_HANDOFF_PROJECTION,
       ...(row.parentThreadId ? ["subagent", "subagentTiming", "tokenUsage"] : []),
     ];
     const values = {
@@ -682,18 +1525,25 @@ export class ChSessions {
           .filter((key) => Object.hasOwn(projections, key))
           .map((key) => [key, projections[key]]),
       ),
+      ...(this.handoffs.has(row.id) && !Object.hasOwn(projections, WEB_HANDOFF_PROJECTION)
+        ? { [WEB_HANDOFF_PROJECTION]: this.handoffs.get(row.id) ?? null }
+        : {}),
       threadTreeParent: this.tree.parent(row.id),
+      threadTreeDescendantCount:
+        (descendantCounts ?? this.computeDescendantCounts()).get(row.id) ?? 0,
+      archiveForkParent: this.archiveForkParent(row, harnessId),
       nativeDiscovery: !row.parentThreadId && row.canAcceptDirectInput !== false,
       threadReference: { hostId: "local" },
       title: threadListTitle(row),
       codexhostImportSource: row.codexhostImportSource ?? null,
+      roleSnapshot: this.roleSnapshotOf(row),
       harnessIdentity: { id: harnessId, name: await this.catalog.name(harnessId) },
-      sessionListMetadata: { blank: false, lastPromptAt: row.updatedAt * 1000 },
+      sessionListMetadata: { blank: false, lastPromptAt: threadRecencyMs(row) },
     };
     return {
       sessionId: row.id,
       cwd: row.cwd,
-      updatedAt: row.updatedAt * 1000,
+      updatedAt: threadRecencyMs(row),
       running: row.status.type === "active",
       blank: false,
       agentAvailable: true,
@@ -701,11 +1551,67 @@ export class ChSessions {
       projections: { kind: "cached", asOfSeq: 0, values },
     };
   }
-  private async draftSummary(draft: Draft, includeControls = true) {
-    // Catalog rows need only saved draft metadata; controls load when the draft is opened.
-    const inspection = includeControls
-      ? await this.catalog.inspect(draft.selection.provider, draft.cwd)
-      : undefined;
+  private async supportsCodexPlanMode(): Promise<boolean> {
+    if (!this.realtime) return false;
+    const result = await this.host
+      .request<{ data?: { mode?: string }[] }>("collaborationMode/list", {})
+      .catch(() => undefined);
+    return (
+      Array.isArray(result?.data) &&
+      result.data.some((entry) => entry?.mode === "plan") &&
+      result.data.some((entry) => entry?.mode === "default")
+    );
+  }
+  private codexPlanSelection(sessionId: string): boolean | undefined {
+    const draft = this.drafts.get(sessionId);
+    if (draft && !draft.canonicalId)
+      return draft.selection.provider === "codex" ? draft.codexPlanMode === true : undefined;
+    const projected = this.threads.view(this.id(sessionId))?.log.projections.codexPlanMode;
+    return typeof projected === "boolean" ? projected : undefined;
+  }
+  private projectCodexPlanMode(view: ChThreadHistory, active: boolean | null): void {
+    const previous = view.log.projections.codexPlanMode;
+    view.log.setProjection("codexPlanMode", active);
+    if (previous !== undefined && (typeof previous === "boolean") !== (active !== null))
+      this.events.emit("commands/change", view.thread.id);
+  }
+  private async selectCodexPlanMode(id: string, active: boolean): Promise<void> {
+    const mode = active ? "plan" : "default";
+    if (this.planChanges.has(id))
+      throw new RpcError("session/busy", "Codex is already changing plan mode.");
+    this.planChanges.add(id);
+    const epoch = this.hostEpoch;
+    try {
+      const confirmed = await this.host.request<{ mode?: string }>(
+        "codexhost/thread/collaboration-mode/select",
+        { threadId: id, mode },
+      );
+      if (this.closed || epoch !== this.hostEpoch || confirmed?.mode !== mode)
+        throw new RpcError(
+          "session/plan-unconfirmed",
+          "Codex did not confirm the mode. Refresh the conversation.",
+        );
+      const state = this.threads.ensure(id);
+      state.configurationRevision = (state.configurationRevision ?? 0) + 1;
+      if (state.view) this.projectCodexPlanMode(state.view, active);
+    } finally {
+      this.planChanges.delete(id);
+      this.realtime?.invalidate(id);
+    }
+  }
+  private async draftSummary(draft: Draft, includeControls = true, includeClearedRole = false) {
+    // Finish asynchronous reads before constructing a coherent draft snapshot.
+    let controls;
+    do {
+      const provider = draft.selection.provider;
+      const [inspection, supportsPlan, name] = await Promise.all([
+        includeControls ? this.catalog.inspect(provider, draft.cwd) : undefined,
+        includeControls && provider === "codex" ? this.supportsCodexPlanMode() : false,
+        this.catalog.name(provider),
+      ]);
+      controls = { provider, inspection, supportsPlan, name };
+    } while (controls.provider !== draft.selection.provider);
+    const { inspection, supportsPlan, name } = controls;
     return {
       sessionId: draft.id,
       cwd: draft.cwd,
@@ -727,11 +1633,19 @@ export class ChSessions {
                     }
                   : {}),
                 modelSelection: { lastUsed: null, next: draft.selection },
+                codexPlanMode:
+                  draft.selection.provider === "codex" && supportsPlan
+                    ? draft.codexPlanMode === true
+                    : null,
+                draftRoleSlug: draft.roleSlug ?? null,
+                draftSelectionExplicit: draft.explicitSelection === true,
               }
-            : {}),
+            : draft.roleSlug !== undefined || includeClearedRole
+              ? { draftRoleSlug: draft.roleSlug ?? null }
+              : {}),
           harnessIdentity: {
             id: draft.selection.provider,
-            name: await this.catalog.name(draft.selection.provider),
+            name,
           },
           ...(inspection
             ? {
@@ -753,26 +1667,108 @@ export class ChSessions {
     args: Record<string, unknown>,
     configuration?: DraftConfiguration,
   ): Promise<{ sessionId: string; agentPreset: string }> {
-    const request = requestOf<{ cwd?: string; workspaceId?: string; sessionId?: string }>(args);
-    const cwd =
-      request.cwd ??
-      (request.workspaceId ? this.workspaces.get(request.workspaceId)?.path : undefined);
+    const request = requestOf<{
+      cwd?: string;
+      workspaceId?: string;
+      sessionId?: string;
+      matchProjectDefault?: boolean;
+      roleSlug?: unknown;
+    }>(args);
+    const roleSlug = configuration ? undefined : requestedRoleSlug(request.roleSlug);
+    const workspace = request.workspaceId ? this.workspaces.get(request.workspaceId) : undefined;
+    const cwd = request.cwd ?? workspace?.path;
+    const byCwd = cwd ? this.workspaces.byPath(resolve(cwd)) : undefined;
+    const projectId =
+      workspace?.projectId ??
+      (cwd && this.workspaces.usesNativeProjects ? byCwd?.projectId : undefined);
+    const project = workspace ?? byCwd;
+    const projectHarnessId =
+      !configuration && project
+        ? resolveProjectHarnessId(this.workspaces, project.workspaceId)
+        : undefined;
     if ((request.workspaceId !== undefined || request.cwd !== undefined) && !cwd)
       throw new RpcError("workspace/invalid-path", "Choose a valid computer working directory.");
     const id = request.sessionId ?? `draft-${randomUUID()}`;
     const existing = this.drafts.get(id);
-    if (existing && !existing.canonicalId && !existing.creating && existing.cwd === cwd)
+    if (
+      existing &&
+      !existing.canonicalId &&
+      !existing.creating &&
+      !existing.started &&
+      existing.cwd === cwd &&
+      existing.projectId === projectId
+    ) {
+      // Reusing a blank candidate for a new draft must match the project default; restoring keeps its own.
+      // A requested Role (or an explicit `null`/project-default request) must match the candidate's Role.
+      if (
+        !configuration &&
+        (typeof roleSlug === "string"
+          ? existing.roleSlug !== roleSlug
+          : (roleSlug === null || request.matchProjectDefault === true) &&
+            existing.roleSlug !== undefined)
+      )
+        throw new RpcError("session/writer-held", "Start a new draft with this Agent Role.", {
+          sessionId: id,
+        });
+      if (!configuration && request.matchProjectDefault && typeof roleSlug !== "string") {
+        if (existing.projectHarnessId !== projectHarnessId)
+          throw new RpcError("session/writer-held", "Start a new draft with the project default.", {
+            sessionId: id,
+          });
+        if (projectHarnessId !== undefined) {
+          const preferences = this.preferences?.get().catch(() => undefined);
+          const expected = (
+            await this.catalog.models(false, undefined, preferences, projectHarnessId)
+          ).default;
+          if (this.closed) throw new RpcError("session/closed", "Web sessions are closing.");
+          if (
+            this.drafts.get(id) !== existing ||
+            existing.canonicalId ||
+            existing.creating ||
+            existing.started
+          )
+            throw new RpcError("session/busy", "This Session already exists; start a new draft.");
+          if (
+            (project
+              ? resolveProjectHarnessId(this.workspaces, project.workspaceId)
+              : undefined) !== projectHarnessId ||
+            existing.selection.provider !== expected?.provider
+          )
+            throw new RpcError(
+              "session/writer-held",
+              "Start a new draft with the project default.",
+              { sessionId: id },
+            );
+        }
+      }
       return { sessionId: id, agentPreset: "standard" };
+    }
     if (existing || this.rows.has(id))
       throw new RpcError("session/busy", "This Session already exists; start a new draft.");
-    const selection = configuration?.selection ?? (await this.catalog.models()).default;
-    const draft: Draft = { id, ...(cwd ? { cwd } : {}), selection, createdAt: Date.now() };
+    const preferences = configuration ? undefined : this.preferences?.get().catch(() => undefined);
+    const selection =
+      configuration?.selection ??
+      (typeof roleSlug === "string"
+        ? await this.roleSelection(roleSlug, preferences)
+        : (await this.catalog.models(false, undefined, preferences, projectHarnessId)).default);
+    if (!selection)
+      throw new RpcError(
+        "host/no-harness",
+        "No models are available. Re-detect the Harness in Connections to authorize access.",
+      );
+    const draft: Draft = {
+      id,
+      ...(cwd ? { cwd } : {}),
+      ...(projectId ? { projectId } : {}),
+      ...(projectHarnessId ? { projectHarnessId } : {}),
+      ...(typeof roleSlug === "string" ? { roleSlug, explicitSelection: true } : {}),
+      selection,
+      createdAt: Date.now(),
+    };
     if (configuration) {
       if (configuration.permissionModeId) draft.permissionModeId = configuration.permissionModeId;
     } else {
-      const config = await this.preferences
-        ?.configuration(selection.provider)
-        .catch(() => undefined);
+      const config = (await preferences)?.values.newThread?.byHarness[selection.provider];
       const inspection = await this.catalog.inspect(selection.provider, cwd);
       const permissionModeId = draftPermissionMode(
         selection.provider,
@@ -785,10 +1781,49 @@ export class ChSessions {
     if (this.drafts.has(id)) return this.create(args, configuration);
     this.drafts.set(id, draft);
     if (cwd && selection.provider !== "codex") this.skills.prepare(cwd);
-    if (cwd) this.workspaces.attachReferencedSession(id, cwd);
-    this.workspaces.addDraftReference(id, cwd);
+    if (this.workspaces.usesNativeProjects) {
+      this.workspaces.updateNativeProjectMember(id, projectId);
+    } else {
+      if (cwd) this.workspaces.attachReferencedSession(id, cwd);
+      this.workspaces.addDraftReference(id, cwd);
+    }
     this.events.emit("api-session/added", await this.draftSummary(draft, false));
     return { sessionId: id, agentPreset: "standard" };
+  }
+  /** Draft selection from a Role: its Harness, its Model or that Harness's new-thread default. */
+  private async roleSelection(
+    slug: string,
+    preferences: Parameters<ChHarnessCatalog["models"]>[2],
+  ): Promise<ModelSelection> {
+    const { role } = rolesGetResultSchema.parse(
+      await this.host.request(ROLES_GET_METHOD, { slug }),
+    );
+    if (!role)
+      throw new RpcError("session/role-not-found", "This Agent Role no longer exists.", {
+        roleSlug: slug,
+      });
+    const catalog = await this.catalog.models(false, undefined, preferences, role.harnessId);
+    const fallback = catalog.default;
+    if (fallback?.provider !== role.harnessId)
+      throw new RpcError(
+        "host/no-harness",
+        "The Agent Role's Harness has no available models. Re-detect it in Connections.",
+        { harnessId: role.harnessId },
+      );
+    const model = role.model ? roleModelToSelectionKey(role.model) : fallback.model;
+    const catalogModel = catalog.groups
+      .find((group) => group.id === role.harnessId)
+      ?.models.find((candidate) => candidate.id === model);
+    const roleThinking =
+      role.thinkingOptionId !== undefined &&
+      (catalogModel === undefined ||
+        (catalogModel.reasoning?.efforts.some((option) => option.id === role.thinkingOptionId) ??
+          false))
+        ? role.thinkingOptionId
+        : undefined;
+    const reasoningEffort =
+      roleThinking ?? (model === fallback.model ? fallback.reasoningEffort : undefined);
+    return { provider: role.harnessId, model, ...(reasoningEffort ? { reasoningEffort } : {}) };
   }
   /** Materialize a source-neutral draft without reading or writing global defaults. */
   async prepareDraft(
@@ -797,7 +1832,14 @@ export class ChSessions {
   ): Promise<void> {
     await this.create({ request }, configuration);
     const draft = this.drafts.get(request.sessionId);
-    if (!draft || draft.creating || draft.canonicalId || draft.cwd !== request.cwd || this.closed)
+    if (
+      !draft ||
+      draft.creating ||
+      draft.started ||
+      draft.canonicalId ||
+      draft.cwd !== request.cwd ||
+      this.closed
+    )
       throw new RpcError("session/busy", "Draft is already in use.");
     draft.selection = { ...configuration.selection };
     delete draft.permissionModeId;
@@ -806,21 +1848,37 @@ export class ChSessions {
 
   private async commit(draft: Draft, prompt: string): Promise<string> {
     if (draft.canonicalId) return draft.canonicalId;
-    draft.creating ??= (async () => {
+    if (!draft.creating) {
+      const creating = this.startThread(draft, prompt);
+      draft.creating = creating;
+      // Only a failed project assignment reopens the draft: the retry reuses the started Thread.
+      creating.catch(() => {
+        if (draft.started && draft.creating === creating) delete draft.creating;
+      });
+    }
+    // No automatic retry after creation failure: the Host may already have allocated an identity.
+    return draft.creating;
+  }
+
+  private async startThread(draft: Draft, prompt: string): Promise<string> {
+    if (!draft.started) {
       const plugin = (await this.catalog.list()).some(
         (item) => item.id === draft.selection.provider,
       );
       const result = await this.host.request<{ thread: ChThread }>("thread/start", {
         historyMode: "paginated",
+        ...(draft.roleSlug ? { roleSlug: draft.roleSlug } : {}),
+        ...(draft.projectId ? { projectId: draft.projectId } : {}),
         ...(draft.cwd
           ? { cwd: draft.cwd }
           : { projectlessWorkspace: { prompt: prompt.slice(0, 16_384) } }),
+        ...(draft.roleSlug && !draft.selection.reasoningEffort ? { thinkingOptionId: null } : {}),
         ...(plugin
           ? {
               model: encodeHarnessPluginRoute(
                 harnessPluginRouteSchema.parse({
                   harnessId: draft.selection.provider,
-                  model: { id: draft.selection.model },
+                  model: harnessModelRefFromKey(draft.selection.model),
                   ...(draft.selection.reasoningEffort
                     ? { thinkingOptionId: draft.selection.reasoningEffort }
                     : {}),
@@ -829,7 +1887,7 @@ export class ChSessions {
               ),
             }
           : {
-              model: { id: draft.selection.model },
+              model: harnessModelRefFromKey(draft.selection.model),
               ...(draft.selection.reasoningEffort
                 ? { config: { model_reasoning_effort: draft.selection.reasoningEffort } }
                 : {}),
@@ -850,28 +1908,74 @@ export class ChSessions {
             actualHarnessId: owner.harnessId,
           },
         );
-      draft.canonicalId = result.thread.id;
-      this.files?.bind(draft.id, result.thread.id);
-      this.rows.set(result.thread.id, result.thread);
-      this.threads.setHarness(result.thread.id, owner.harnessId);
-      this.workspaces.detachSession(draft.id);
-      if (draft.cwd) {
-        this.workspaces.selectReferenceWorkspace(draft.cwd);
-        this.workspaces.attachReferencedSession(result.thread.id, result.thread.cwd);
-        this.workspaces.addDraftReference(result.thread.id, draft.cwd);
-      } else {
-        this.workspaces.addDraftReference(result.thread.id, undefined);
-      }
-      this.events.emit("api-session/added", await this.summary(result.thread));
-      this.publishedCatalog?.set(result.thread.id, this.catalogKey(result.thread));
-      this.events.emit("codexhost/session-bound", draft.id, result.thread.id);
-      // Navigation reads the retained draft during binding; remove its row only afterward.
-      // Keep the alias for in-flight requests, without deleting the native Thread.
-      this.events.emit("api-session/removed", draft.id);
-      return result.thread.id;
-    })();
-    // No automatic retry after creation failure: the Host may already have allocated an identity.
-    return draft.creating;
+      draft.started = { thread: result.thread, harnessId: owner.harnessId };
+    }
+    const { thread, harnessId } = draft.started;
+    if (draft.projectId && thread.projectId !== draft.projectId) {
+      const updated = await this.host.request<{ thread: ChThread }>("thread/metadata/update", {
+        threadId: thread.id,
+        projectId: draft.projectId,
+      });
+      if (updated.thread.projectId !== draft.projectId)
+        throw new RpcError(
+          "workspace/assignment-unconfirmed",
+          "Codex did not confirm the conversation's project.",
+        );
+      thread.projectId = updated.thread.projectId;
+      this.refreshingProjectAssignments?.set(thread.id, draft.projectId);
+    }
+    if (draft.codexPlanMode !== undefined) {
+      await this.selectCodexPlanMode(thread.id, draft.codexPlanMode);
+      delete draft.codexPlanMode;
+    }
+    draft.canonicalId = thread.id;
+    this.files?.bind(draft.id, thread.id);
+    this.rows.set(thread.id, thread);
+    this.threads.setHarness(thread.id, harnessId);
+    this.workspaces.detachSession(draft.id);
+    if (this.workspaces.usesNativeProjects) {
+      this.workspaces.updateNativeProjectMember(thread.id, draft.projectId);
+    } else if (draft.cwd) {
+      this.workspaces.selectReferenceWorkspace(draft.cwd);
+      this.workspaces.attachReferencedSession(thread.id, thread.cwd);
+      this.workspaces.addDraftReference(thread.id, draft.cwd);
+    } else {
+      this.workspaces.addDraftReference(thread.id, undefined);
+    }
+    this.events.emit("api-session/added", await this.summary(thread));
+    if (!this.workspaces.isArchived(thread.id))
+      this.publishedCatalog?.set(thread.id, this.catalogKey(thread));
+    this.events.emit("codexhost/session-bound", draft.id, thread.id);
+    // Navigation reads the retained draft during binding; remove its row only afterward.
+    // Keep the alias for in-flight requests, without deleting the native Thread.
+    this.events.emit("api-session/removed", draft.id);
+    if (draft.sectionId) void this.placeStartedThreadInSection(thread.id, draft.sectionId);
+    return thread.id;
+  }
+
+  /**
+   * Append a just-started Thread to the section its draft was created from.
+   * Runs after binding so the first prompt is never held back; a failure leaves
+   * the Thread where Codex put it, which the sidebar already shows.
+   */
+  private async placeStartedThreadInSection(threadId: string, sectionId: string): Promise<void> {
+    if (
+      this.closed ||
+      !this.workspaces.hasThreadSection(sectionId) ||
+      this.workspaces.isArchived(threadId) ||
+      this.workspaces.pinnedSessionIds().includes(threadId)
+    )
+      return;
+    try {
+      await this.host.request("codexhost/thread/sections/move", {
+        threadId,
+        sectionId,
+        beforeThreadId: null,
+      });
+      await this.refreshSectionMove({ threadId, sectionId }).catch(() => undefined);
+    } catch (error) {
+      console.warn("[ch-sessions] could not place the new Thread in its section:", error);
+    }
   }
 
   /**
@@ -886,6 +1990,40 @@ export class ChSessions {
     const id = this.id(sessionId);
     if (this.drafts.has(id)) return undefined;
     return this.rows.get(id)?.cwd ?? this.threads.view(id)?.thread.cwd;
+  }
+
+  /**
+   * Resolve a Host-confirmed local Thread's working directory, loading its metadata
+   * from the Host if this Web process has not listed it yet (e.g. headless Peer startup
+   * or older catalog pages). Never creates a Thread and never resolves drafts.
+   */
+  async ensureLocalWorkspaceRoot(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    if (signal?.aborted) return undefined;
+    const existing = this.localWorkspaceRoot(sessionId);
+    if (existing !== undefined) return existing;
+    if (
+      this.closed ||
+      !sessionId ||
+      sessionId.startsWith("web-remote:") ||
+      sessionId.startsWith("remote-control:") ||
+      sessionId.startsWith("draft-")
+    ) {
+      return undefined;
+    }
+    const id = this.id(sessionId);
+    if (this.drafts.has(id)) return undefined;
+    try {
+      const { thread, harnessId } = await this.readThread(id);
+      if (this.closed || signal?.aborted) return undefined;
+      this.rows.set(thread.id, thread);
+      this.threads.setHarness(thread.id, harnessId);
+      return thread.cwd;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -905,6 +2043,10 @@ export class ChSessions {
   fileWorkspaceRoot(sessionId: string): string | undefined {
     const id = this.id(sessionId);
     return this.drafts.get(id)?.cwd ?? this.localWorkspaceRoot(id);
+  }
+
+  setRemoteFileSearch(search: RemoteFileReferencesSearch | undefined): void {
+    this.fileReferences.setRemoteSearch(search);
   }
 
   uploadFile(
@@ -933,20 +2075,143 @@ export class ChSessions {
   discardUnsubmittedDraft(id: string): void {
     const draft = this.drafts.get(id);
     if (!draft) return;
-    if (draft.canonicalId || draft.creating)
+    if (draft.canonicalId || draft.creating || draft.started)
       throw new RpcError("session/busy", "A submitted Thread cannot change Session source.");
     this.drafts.delete(id);
   }
 
+  /** Reconcile pending interactions for an unwatched Thread via a bounded snapshot without creating a history view. */
+  private reconcileBackgroundInteractions(threadId: string): Promise<void> {
+    if (this.closed || !this.hostOnline || !this.host.realtime || !this.interactions) {
+      return Promise.resolve();
+    }
+    const active = this.interactionReads.get(threadId);
+    if (active) {
+      active.dirty = true;
+      return active.promise;
+    }
+    const realtime = this.host.realtime;
+    const state = { dirty: true, cancelled: false, promise: Promise.resolve() };
+    this.interactionReads.set(threadId, state);
+    state.promise = (async () => {
+      try {
+        while (state.dirty && !state.cancelled && !this.closed && this.hostOnline) {
+          state.dirty = false;
+          const startEpoch = this.hostEpoch;
+          let snapshot;
+          try {
+            snapshot = await realtime.snapshot(threadId, { truncateToolOutput: true });
+          } catch {
+            return;
+          }
+          if (
+            state.cancelled ||
+            this.closed ||
+            !this.hostOnline ||
+            this.refreshingDeletedIds?.has(threadId)
+          ) {
+            return;
+          }
+          if (
+            (startEpoch !== undefined && snapshot.cursor.epoch !== startEpoch) ||
+            (this.hostEpoch !== undefined && snapshot.cursor.epoch !== this.hostEpoch)
+          ) {
+            continue;
+          }
+          this.interactions?.update(snapshot);
+          if (this.rows.get(threadId)?.status.type === "active") {
+            this.syncedRunningInteractions.add(threadId);
+          }
+        }
+      } finally {
+        if (this.interactionReads.get(threadId) === state) {
+          this.interactionReads.delete(threadId);
+        }
+      }
+    })();
+    return state.promise;
+  }
+
+  private syncBackgroundRunningInteractions(): void {
+    for (const row of this.rows.values()) {
+      if (row.status.type === "active") {
+        if (
+          !this.syncedRunningInteractions.has(row.id) &&
+          !this.interactionReads.has(row.id) &&
+          !this.threads.view(row.id)
+        ) {
+          void this.reconcileBackgroundInteractions(row.id);
+        }
+      } else {
+        const wasSyncedRunning = this.syncedRunningInteractions.delete(row.id);
+        if (
+          wasSyncedRunning &&
+          this.interactions?.hasPending(row.id) &&
+          !this.threads.view(row.id)
+        ) {
+          void this.reconcileBackgroundInteractions(row.id);
+        }
+      }
+    }
+  }
+
+  private forgetDeleted(id: string): void {
+    this.refreshingDeletedIds?.add(id);
+    this.archiveOperations.delete(id);
+    this.queueOperations.delete(id);
+    this.titleRequests.delete(id);
+    this.syncedRunningInteractions.delete(id);
+    const activeRead = this.interactionReads.get(id);
+    if (activeRead) {
+      activeRead.cancelled = true;
+      activeRead.dirty = false;
+      this.interactionReads.delete(id);
+    }
+    this.interactions?.clearSession(id);
+    this.rows.delete(id);
+    this.handoffs.delete(id);
+    this.roleSnapshots.delete(id);
+    this.ownerConfigurations.delete(id);
+    this.threads.delete(id);
+    this.tree.forget(id);
+    const archived = this.workspaces.localArchivedSessionIds();
+    if (archived.includes(id))
+      this.workspaces.setReferenceArchives(archived.filter((item) => item !== id));
+    const pinned = this.workspaces.localPinnedSessionIds();
+    if (pinned.includes(id)) this.workspaces.setReferencePins(pinned.filter((item) => item !== id));
+    this.workspaces.forgetSession(id);
+    this.publishedCatalog?.delete(id);
+    this.events.emit("api-session/removed", id);
+  }
+
+  private async deleteSession(sessionId: string): Promise<void> {
+    const draft = this.drafts.get(sessionId);
+    if (draft && !draft.canonicalId) {
+      this.discardUnsubmittedDraft(sessionId);
+      this.events.emit("api-session/removed", sessionId);
+      return;
+    }
+    const id = this.id(sessionId);
+    await this.host.request("thread/delete", { threadId: id });
+    this.forgetDeleted(id);
+    await this.refresh().catch(() => undefined);
+  }
+
   private updateArchive(id: string, archived: boolean): void {
+    this.archiveRevision++;
     this.refreshingArchiveChanges?.set(id, archived);
     const ids = new Set(this.workspaces.localArchivedSessionIds());
-    if (archived) ids.add(id);
-    else ids.delete(id);
+    if (archived) {
+      ids.add(id);
+      this.publishedCatalog?.delete(id);
+    } else ids.delete(id);
     this.workspaces.setReferenceArchives([...ids].sort());
   }
 
-  private async setArchived(sessionId: string, archived: boolean): Promise<void> {
+  private async setArchived(
+    sessionId: string,
+    archived: boolean,
+  ): Promise<"archived" | "deleted" | "superseded"> {
     const id = this.id(sessionId);
     const operation = Symbol();
     this.archiveOperations.set(id, operation);
@@ -961,10 +2226,15 @@ export class ChSessions {
         this.rows.set(id, thread);
         this.threads.setHarness(id, harnessId);
       }
-      const owner = await this.owner(id);
-      if (this.archiveOperations.get(id) !== operation) return;
+      const owner = await this.readOwnership(id);
+      if (this.archiveOperations.get(id) !== operation) {
+        return archived && !this.threads.hasHarness(id) ? "deleted" : "superseded";
+      }
+      let reply: unknown;
       try {
-        await this.host.request(archived ? "thread/archive" : "thread/unarchive", { threadId: id });
+        reply = await this.host.request(archived ? "thread/archive" : "thread/unarchive", {
+          threadId: id,
+        });
       } catch (error) {
         if (
           !archived ||
@@ -990,26 +2260,39 @@ export class ChSessions {
         )
           throw error;
         this.updateArchive(id, true);
-        return;
+        return "archived";
+      }
+      if (
+        archived &&
+        typeof reply === "object" &&
+        reply !== null &&
+        "deleted" in reply &&
+        (reply as { deleted?: unknown }).deleted === true
+      ) {
+        this.forgetDeleted(id);
+        return "deleted";
       }
       // A failed read cannot reject an acknowledged mutation. Newer operations
       // and realtime notifications, however, supersede this completion.
       await this.refreshing?.catch(() => undefined);
-      if (this.archiveOperations.get(id) === operation) this.updateArchive(id, archived);
+      if (this.archiveOperations.get(id) === operation) {
+        this.updateArchive(id, archived);
+        return "archived";
+      }
+      return archived && !this.threads.hasHarness(id) ? "deleted" : "superseded";
     } finally {
       if (this.archiveOperations.get(id) === operation) this.archiveOperations.delete(id);
     }
   }
 
   private async readThread(id: string) {
-    const owner = await this.owner(id);
-    const { thread } = await this.host.request<{ thread: ChThread & { archived?: boolean } }>(
-      "thread/read",
-      {
+    const [owner, { thread }] = await Promise.all([
+      this.readOwnership(id),
+      this.host.request<{ thread: ChThread & { archived?: boolean } }>("thread/read", {
         threadId: id,
         includeTurns: false,
-      },
-    );
+      }),
+    ]);
     if (thread.id !== id || (owner.owner === "external" && thread.modelProvider !== "codexhost"))
       throw new RpcError("session/ownership-unconfirmed", "Thread identity was not confirmed.");
     return { thread, harnessId: owner.harnessId };
@@ -1017,15 +2300,20 @@ export class ChSessions {
 
   register(rpc: RpcRegistry, streams: StreamRegistry): void {
     this.fileReferences.register(rpc);
+    registerDroppedFolders(rpc, (id) => this.fileWorkspaceRoot(id));
     this.fileInputs?.register(rpc);
     rpc.register("codexhost/turnDiffs", async (args) => {
       const parsed = webTurnDiffsRequestSchema.safeParse(requestOf(args));
       if (!parsed.success) throw new RpcError("session/diff-invalid", "Invalid Turn diff request.");
       const { sessionId, turn, path } = parsed.data;
       const id = this.id(sessionId);
-      await this.owner(id);
+      await this.readOwnership(id);
       const view = this.threads.view(id) ?? (await this.view(id, true));
-      return { diffs: view.turnDiffs(turn, path) };
+      return {
+        diffs: await this.threads.trackPageRead(view.thread.id, view, () =>
+          view.turnDiffsAsync(turn, path),
+        ),
+      };
     });
     rpc.register("codexhost/editMessage", async (args) => {
       const request = requestOf<{ sessionId: string; atSeq: number; text: string }>(args);
@@ -1072,22 +2360,136 @@ export class ChSessions {
             "Send the first message before pinning this Thread.",
           );
         if (!this.threads.hasHarness(id)) await this.refresh();
-        await this.owner(id);
+        await this.readOwnership(id);
         if (!this.threads.hasHarness(id))
           throw new RpcError("session/not-found", "This Thread is not in the shared catalog.");
-        const pinnedSessionIds = await this.pins.sync({ threadId: id, pinned });
+        await this.pins.sync({ threadId: id, pinned });
         await this.refresh().catch(() => undefined);
-        return { pinnedSessionIds };
+        return { pinnedSessionIds: this.workspaces.pinnedSessionIds() };
       });
     }
+    for (const [method, mutation] of [
+      ["workspace/createThreadSection", CLIENT_THREAD_SECTION_MUTATIONS.create],
+      ["workspace/updateThreadSection", CLIENT_THREAD_SECTION_MUTATIONS.update],
+      ["workspace/deleteThreadSection", CLIENT_THREAD_SECTION_MUTATIONS.delete],
+    ] as const) {
+      rpc.register(method, async (args) => {
+        const params = mutation.params.safeParse(requestOf(args));
+        if (!params.success)
+          throw new RpcError("workspace/section-invalid", "Invalid Thread section request.");
+        const value = await this.host
+          .request(mutation.method, params.data)
+          .catch((error: unknown) => {
+            if (error instanceof RpcError) {
+              const { code, details } = error;
+              const hostCode = "hostCode" in details ? details.hostCode : undefined;
+              // A lost or obsolete reply does not establish whether Host applied the write.
+              if (
+                code === "host/disconnected" ||
+                code === "host/resync" ||
+                code === "remote/offline" ||
+                (code === "host/rejected" && (hostCode === -32093 || hostCode === -32094))
+              )
+                return { status: "unknown" };
+            }
+            throw error;
+          });
+        const result = clientThreadSectionMutationResultSchema.safeParse(value);
+        // An invalid response also cannot confirm or reject an already-submitted write.
+        await this.refreshAfterCurrent().catch(() => undefined);
+        return result.success ? result.data : { status: "unknown" };
+      });
+    }
+    rpc.register("workspace/setDraftSection", (args) => {
+      const input = requestOf<{ sessionId?: unknown; sectionId?: unknown }>(args);
+      const { sessionId, sectionId } = input;
+      if (
+        typeof sessionId !== "string" ||
+        !sessionId ||
+        (sectionId !== null && (typeof sectionId !== "string" || !sectionId))
+      )
+        throw new RpcError("workspace/section-invalid", "Invalid draft section.");
+      const draft = this.drafts.get(sessionId);
+      if (!draft || draft.creating || draft.started || draft.canonicalId)
+        throw new RpcError(
+          "workspace/section-unavailable",
+          "This conversation has already started or is no longer a draft.",
+        );
+      if (sectionId !== null && !this.workspaces.hasThreadSection(sectionId))
+        throw new RpcError("workspace/section-unavailable", "This section is unavailable.");
+      if (sectionId === null) delete draft.sectionId;
+      else draft.sectionId = sectionId;
+      return { sectionId };
+    });
+    rpc.register("workspace/moveSessionToSection", async (args) => {
+      const input = requestOf<{
+        sessionId: string;
+        sectionId: string | null;
+        beforeSessionId?: string | null;
+        expectedSourceSectionId?: string;
+      }>(args);
+      const move = clientThreadSectionMoveSchema.safeParse({
+        threadId: input.sessionId,
+        sectionId: input.sectionId,
+        beforeThreadId: input.beforeSessionId,
+        expectedSourceSectionId: input.expectedSourceSectionId,
+      });
+      if (!move.success)
+        throw new RpcError("workspace/section-invalid", "Invalid Thread section move.");
+      const { sectionId, beforeThreadId, expectedSourceSectionId } = move.data;
+      const id = this.id(move.data.threadId);
+      const before = typeof beforeThreadId === "string" ? this.id(beforeThreadId) : beforeThreadId;
+      if (typeof before === "string" && (sectionId === null || before === id))
+        throw new RpcError("workspace/section-invalid", "Invalid Thread section anchor.");
+      if (
+        this.drafts.has(id) ||
+        !this.threads.hasHarness(id) ||
+        this.rows.get(id)?.parentThreadId ||
+        this.workspaces.isArchived(id) ||
+        this.workspaces.pinnedSessionIds().includes(id) ||
+        (sectionId !== null && !this.workspaces.hasThreadSection(sectionId))
+      )
+        throw new RpcError(
+          "workspace/section-unavailable",
+          "This Thread or section is unavailable for a move.",
+        );
+      await this.host.request("codexhost/thread/sections/move", {
+        threadId: id,
+        sectionId,
+        ...(before === undefined ? {} : { beforeThreadId: before }),
+        ...(expectedSourceSectionId === undefined ? {} : { expectedSourceSectionId }),
+      });
+      await this.refreshSectionMove({ threadId: id, sectionId }).catch(() => undefined);
+      return { sectionId };
+    });
     rpc.register("session/list", async (args, context) => {
       const {
         includeArchived = false,
         cursor,
         sessionId,
-      } = requestOf<{ includeArchived?: boolean; cursor?: string; sessionId?: string }>(args);
+        workspaceId,
+        parentSessionId,
+        limit,
+      } = requestOf<{
+        includeArchived?: boolean;
+        cursor?: string;
+        sessionId?: string;
+        workspaceId?: string;
+        parentSessionId?: string;
+        limit?: number;
+      }>(args);
+      if (
+        workspaceId !== undefined &&
+        (typeof workspaceId !== "string" || !workspaceId || cursor === undefined)
+      )
+        throw new RpcError("session/list-invalid", "workspaceId only continues a cursor page.");
       if (sessionId !== undefined) {
-        if (typeof sessionId !== "string" || !sessionId || cursor !== undefined)
+        if (
+          typeof sessionId !== "string" ||
+          !sessionId ||
+          cursor !== undefined ||
+          parentSessionId !== undefined
+        )
           throw new RpcError("session/list-invalid", "Invalid direct-link identity.");
         const draft = this.drafts.get(sessionId);
         if (draft && !draft.canonicalId)
@@ -1096,7 +2498,9 @@ export class ChSessions {
             archivedSessionIds: this.workspaces.archivedSessionIds(),
           };
         const id = this.id(sessionId);
-        await this.tree.refresh();
+        if (id.startsWith("draft-"))
+          throw new RpcError("session/not-found", "Draft Session is no longer available.");
+        await Promise.all([this.tree.refresh(), this.refreshPins()]);
         const { thread, harnessId } = await this.readThread(id);
         this.rows.set(thread.id, thread);
         this.threads.setHarness(thread.id, harnessId);
@@ -1108,9 +2512,12 @@ export class ChSessions {
           if (ancestor.thread.archived === true) this.updateArchive(ancestorId, true);
           return ancestor.thread;
         });
+        const counts = this.computeDescendantCounts();
         // Catalog/organization refreshes reconcile project grouping for these retained rows.
         return {
-          items: await Promise.all([...direct.values()].map((row) => this.summary(row))),
+          items: await Promise.all(
+            [...direct.values()].map((row) => this.summary(row, undefined, counts)),
+          ),
           archivedSessionIds: this.workspaces.archivedSessionIds(),
         };
       }
@@ -1119,16 +2526,215 @@ export class ChSessions {
       const timing = context.sessionListTiming ?? new SessionListTiming();
       if (cursor !== undefined && typeof cursor !== "string")
         throw new RpcError("session/list-invalid", "cursor must be a string.");
+      if (parentSessionId !== undefined) {
+        if (typeof parentSessionId !== "string" || !parentSessionId || workspaceId !== undefined) {
+          throw new RpcError("session/list-invalid", "Invalid parentSessionId request.");
+        }
+        if (
+          limit !== undefined &&
+          (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit <= 0)
+        ) {
+          throw new RpcError("session/list-invalid", "limit must be a positive integer.");
+        }
+        const canonicalParentId = this.id(parentSessionId);
+        if (canonicalParentId.startsWith("draft-")) {
+          return {
+            items: [],
+            archivedSessionIds: this.workspaces.archivedSessionIds(),
+            nextCursor: null,
+          };
+        }
+        let offset = 0;
+        let afterId: string | undefined;
+        if (cursor !== undefined) {
+          const parsedCursor = parseRemoteListCursor(cursor);
+          if (
+            parsedCursor?.kind !== "children" ||
+            parsedCursor.parentSessionId !== canonicalParentId ||
+            parsedCursor.includeArchived !== includeArchived
+          ) {
+            throw new RpcError(
+              "session/list-invalid",
+              "Invalid session list cursor or archive scope.",
+            );
+          }
+          offset = parsedCursor.offset;
+          afterId = parsedCursor.afterId;
+        } else {
+          await timing.measure("thread_tree", () => this.tree.refresh());
+        }
+        const pageSize = Math.min(
+          typeof limit === "number" ? limit : REMOTE_CHILDREN_PAGE_SIZE,
+          REMOTE_CHILDREN_MAX_PAGE_SIZE,
+        );
+        const localArchives = new Set(this.workspaces.localArchivedSessionIds());
+        const visibility = this.hiddenGroupVisibilityProvider?.();
+        const descendants = collectThreadTreeDescendants(
+          this.buildCountNodes(localArchives),
+          canonicalParentId,
+          {
+            includeArchived,
+            ...(visibility !== undefined
+              ? {
+                  hiddenGroupMemberIds: visibility.hiddenIds,
+                  visibleGroupMemberIds: visibility.visibleIds,
+                }
+              : {}),
+          },
+        );
+        // Stable descending ID order ensures cursor continuations never skip or duplicate
+        // descendants as `this.rows` grows or newly discovered archived rows are filtered out.
+        descendants.sort((left, right) => right.localeCompare(left));
+        let index =
+          afterId !== undefined
+            ? descendants.findIndex((id) => id.localeCompare(afterId) < 0)
+            : Math.max(0, Math.min(offset, descendants.length));
+        if (index === -1) index = descendants.length;
+        const selected = new Map<string, ChThread>();
+        let lastProcessedId = afterId;
+        let discoveredArchived = false;
+        const isTransientReadError = (error: unknown): boolean =>
+          error instanceof RpcError &&
+          (error.code === "host/disconnected" ||
+            error.code === "host/resync" ||
+            error.code === "remote/offline" ||
+            error.code === "remote/timeout" ||
+            error.code === "host/timeout");
+        while (index < descendants.length && selected.size < pageSize) {
+          const remaining = pageSize - selected.size;
+          const chunk = descendants.slice(index, index + remaining);
+          index += chunk.length;
+          const missingIds: string[] = [];
+          for (const id of chunk) {
+            lastProcessedId = id;
+            const row = this.rows.get(id);
+            if (row && this.threads.hasHarness(id)) {
+              const isArchived = localArchives.has(id) || row.archived === true;
+              if (includeArchived || !isArchived) selected.set(id, row);
+            } else {
+              missingIds.push(id);
+            }
+          }
+          if (missingIds.length > 0) {
+            let cursorIdx = 0;
+            let transientError: unknown;
+            await Promise.all(
+              Array.from({ length: Math.min(4, missingIds.length) }, async () => {
+                while (cursorIdx < missingIds.length && transientError === undefined) {
+                  const id = missingIds[cursorIdx++];
+                  if (id === undefined) break;
+                  try {
+                    const { thread, harnessId } = await this.readThread(id);
+                    this.rows.set(id, thread);
+                    this.threads.setHarness(id, harnessId);
+                    if (thread.archived === true) {
+                      if (!localArchives.has(id)) discoveredArchived = true;
+                      localArchives.add(id);
+                      this.updateArchive(id, true);
+                    }
+                    if (includeArchived || !localArchives.has(id)) {
+                      selected.set(id, thread);
+                    }
+                  } catch (error: unknown) {
+                    if (isTransientReadError(error)) {
+                      transientError ??= error;
+                      break;
+                    }
+                    // Confirmed missing or unconfirmable descendants are skipped without aborting.
+                  }
+                }
+              }),
+            );
+            if (transientError !== undefined) throw transientError;
+          }
+        }
+        if (discoveredArchived && !selected.has(canonicalParentId)) {
+          const parentRow = this.rows.get(canonicalParentId);
+          if (parentRow && this.threads.hasHarness(canonicalParentId)) {
+            selected.set(canonicalParentId, parentRow);
+          }
+        }
+        await this.tree.supplement(selected, async (ancestorId) => {
+          const cached = this.rows.get(ancestorId);
+          if (cached && this.threads.hasHarness(ancestorId)) return cached;
+          const ancestor = await this.readThread(ancestorId);
+          this.rows.set(ancestorId, ancestor.thread);
+          this.threads.setHarness(ancestorId, ancestor.harnessId);
+          if (ancestor.thread.archived === true) {
+            localArchives.add(ancestorId);
+            this.updateArchive(ancestorId, true);
+          }
+          return ancestor.thread;
+        });
+        const archivedSessionIds = this.workspaces.archivedSessionIds();
+        const archived = new Set(archivedSessionIds);
+        const counts = this.computeDescendantCounts(localArchives);
+        if (discoveredArchived) {
+          this.threads
+            .view(canonicalParentId)
+            ?.log.setProjection("threadTreeDescendantCount", counts.get(canonicalParentId) ?? 0);
+        }
+        const items = await timing.measure("summaries", () =>
+          Promise.all(
+            [...selected.values()]
+              .filter(
+                (row) =>
+                  this.threads.hasHarness(row.id) && (includeArchived || !archived.has(row.id)),
+              )
+              .map((row) => this.summary(row, undefined, counts)),
+          ),
+        );
+        timing.count("resultRows", items.length);
+        return {
+          items,
+          archivedSessionIds,
+          nextCursor:
+            index < descendants.length
+              ? encodeRemoteChildrenCursor({
+                  parentSessionId: canonicalParentId,
+                  includeArchived,
+                  offset: index,
+                  ...(lastProcessedId !== undefined ? { afterId: lastProcessedId } : {}),
+                })
+              : null,
+        };
+      }
       // Explicit pages are request-local and are never joined to another browser's refresh.
-      const page = await this.refresh(timing, includeArchived, cursor);
+      // A Workspace's page reads on until it reaches one of that Workspace's Threads.
+      const scope =
+        workspaceId === undefined ? undefined : this.workspaces.catalogScope(workspaceId);
+      if (workspaceId !== undefined && scope === undefined)
+        return {
+          items: [],
+          archivedSessionIds: this.workspaces.archivedSessionIds(),
+          nextCursor: null,
+        };
+      const page = await this.refresh(
+        timing,
+        includeArchived,
+        cursor,
+        workspaceId !== undefined && scope ? { workspaceId, scope } : undefined,
+      );
+      if (workspaceId !== undefined) {
+        const items = page?.workspaceItems ?? [];
+        timing.count("resultRows", items.length);
+        return {
+          items,
+          archivedSessionIds: this.workspaces.archivedSessionIds(),
+          nextCursor: page ? nextCatalogCursor(page, includeArchived) : null,
+        };
+      }
       const pageIds = this.tree.withAncestors(page?.threads.map((row) => row.id) ?? []);
       const archivedSessionIds = this.workspaces.archivedSessionIds();
       const archived = new Set(archivedSessionIds);
+      const counts = this.computeDescendantCounts(
+        new Set(this.workspaces.localArchivedSessionIds()),
+      );
       const items = await timing.measure("summaries", async () => [
         ...(await Promise.all(
           [...this.rows.values()]
             .filter((row) => pageIds.has(row.id) && (includeArchived || !archived.has(row.id)))
-            .map((row) => this.summary(row)),
+            .map((row) => this.summary(row, undefined, counts)),
         )),
         ...(await Promise.all(
           [...this.drafts.values()]
@@ -1144,6 +2750,13 @@ export class ChSessions {
       };
     });
     rpc.register("session/create", (args) => this.create(args));
+    registerProjectHarnessDefault(rpc, this.workspaces, this.catalog);
+    rpc.register("codexhost/harness/inspect", (args) => {
+      const params = harnessInspectParamsSchema.safeParse(args);
+      if (!params.success)
+        throw new RpcError("harness/invalid", "Invalid Harness inspection request");
+      return this.catalog.inspect(params.data.harnessId, params.data.cwd, params.data.refresh);
+    });
     rpc.register("session/fork", async (args) => {
       const request = requestOf<{ sessionId: string; atSeq?: number }>(args);
       if (
@@ -1167,42 +2780,150 @@ export class ChSessions {
       await this.refresh().catch(() => undefined);
       return result;
     });
-    rpc.register("session/modelCatalog", () => this.catalog.models());
+    rpc.register("session/handoff", async (args) => {
+      const request = requestOf<{
+        sessionId: string;
+        atSeq?: number;
+        targetHarnessId: string;
+        targetModel?: string;
+        targetThinkingOptionId?: string;
+        rebindGroupMembers?: boolean;
+        expectedGroupMember?: { roomId?: unknown; memberId?: unknown };
+      }>(args);
+      const rawExpected = request.expectedGroupMember;
+      let expectedGroupMember: { roomId: string; memberId: string } | undefined;
+      if (rawExpected !== undefined) {
+        if (typeof rawExpected !== "object" || rawExpected === null || Array.isArray(rawExpected)) {
+          throw new RpcError("session/handoff-invalid", "Invalid handoff request.");
+        }
+        const keys = Object.keys(rawExpected);
+        if (
+          keys.some((key) => key !== "roomId" && key !== "memberId") ||
+          typeof rawExpected.roomId !== "string" ||
+          !rawExpected.roomId.trim() ||
+          typeof rawExpected.memberId !== "string" ||
+          !rawExpected.memberId.trim()
+        ) {
+          throw new RpcError("session/handoff-invalid", "Invalid handoff request.");
+        }
+        expectedGroupMember = { roomId: rawExpected.roomId, memberId: rawExpected.memberId };
+      }
+      if (
+        typeof request.sessionId !== "string" ||
+        !request.sessionId ||
+        typeof request.targetHarnessId !== "string" ||
+        !request.targetHarnessId.trim() ||
+        (request.atSeq !== undefined &&
+          (!Number.isSafeInteger(request.atSeq) || request.atSeq < 0)) ||
+        (request.targetModel !== undefined &&
+          (typeof request.targetModel !== "string" || !request.targetModel.trim())) ||
+        (request.targetThinkingOptionId !== undefined &&
+          (typeof request.targetThinkingOptionId !== "string" ||
+            !request.targetThinkingOptionId.trim())) ||
+        (request.rebindGroupMembers !== undefined &&
+          typeof request.rebindGroupMembers !== "boolean")
+      )
+        throw new RpcError("session/handoff-invalid", "Invalid handoff request.");
+      const id = this.id(request.sessionId);
+      if (this.drafts.has(id))
+        return handoffUnavailable(id, "Send a message before handing off this session.");
+      const displayed = this.threads.view(id);
+      if (request.atSeq !== undefined && !displayed)
+        return handoffUnavailable(id, "Handoff history expired. Reopen the conversation.");
+      const view = await this.view(id);
+      if (request.atSeq !== undefined && view !== displayed)
+        return handoffUnavailable(id, "Handoff history changed. Reopen the conversation.");
+      const result = await handoffChThread(this.host, view, {
+        ...(request.atSeq !== undefined ? { atSeq: request.atSeq } : {}),
+        targetHarnessId: request.targetHarnessId,
+        ...(request.targetModel !== undefined ? { targetModel: request.targetModel } : {}),
+        ...(request.targetThinkingOptionId !== undefined
+          ? { targetThinkingOptionId: request.targetThinkingOptionId }
+          : {}),
+        ...(request.rebindGroupMembers !== undefined
+          ? { rebindGroupMembers: request.rebindGroupMembers }
+          : {}),
+        ...(expectedGroupMember !== undefined ? { expectedGroupMember } : {}),
+      });
+      this.handoffs.set(result.sessionId, result.handoff);
+      // A failed catalog read must not turn a confirmed handoff into a rejected write.
+      await this.refresh().catch(() => undefined);
+      return result;
+    });
+    rpc.register("session/modelCatalog", (args) => {
+      const request = requestOf<{ refresh?: true; harnessId?: string } | undefined>(args);
+      return this.catalog.models(request?.refresh === true, request?.harnessId);
+    });
     rpc.register("session/selectModel", async (args) => {
-      const request = requestOf<ModelSelection & { sessionId: string }>(args);
+      const { roleSlug: rawRoleSlug, ...request } = requestOf<
+        ModelSelection & { sessionId: string; roleSlug?: unknown }
+      >(args);
+      const model = harnessModelRefFromKey(request.model);
       const draft = this.drafts.get(request.sessionId);
       if (draft && !draft.canonicalId) {
-        if (draft.creating) throw new RpcError("session/busy", "Draft creation is in progress.");
+        const roleSlug = requestedRoleSlug(rawRoleSlug);
+        if (draft.creating || draft.started)
+          throw new RpcError("session/busy", "Draft creation is in progress.");
         const before = draft.selection;
+        let inspection: HarnessInspection | undefined;
         if (before.provider !== request.provider) {
           const config = await this.preferences
             ?.configuration(request.provider)
             .catch(() => undefined);
-          const inspection = await this.catalog.inspect(request.provider, draft.cwd);
-          if (draft.creating || draft.selection !== before)
+          inspection = await this.catalog.inspect(request.provider, draft.cwd);
+          if (draft.creating || draft.started || draft.selection !== before)
             throw new RpcError("session/busy", "Draft selection changed.");
           const permissionModeId = draftPermissionMode(
             request.provider,
             inspection,
             config?.permissionModeId,
           );
+          delete draft.codexPlanMode;
           delete draft.permissionModeId;
           if (permissionModeId) draft.permissionModeId = permissionModeId;
+        } else if (request.reasoningEffort) {
+          inspection = await this.catalog
+            .inspect(request.provider, draft.cwd)
+            .catch(() => undefined);
+          if (draft.creating || draft.started || draft.selection !== before)
+            throw new RpcError("session/busy", "Draft selection changed.");
         }
-        draft.selection = request;
-        await this.preferences
-          ?.remember(request.provider, {
-            model: { id: request.model },
-            thinkingOptionId: request.reasoningEffort,
-            permissionModeId: draft.permissionModeId,
-          })
-          .catch(() =>
-            this.events.emit(
-              "codexhost/preferences-error",
-              "New session defaults could not be saved.",
-            ),
-          );
-        this.events.emit("api-session/added", await this.draftSummary(draft, false));
+        const reasoningEffort =
+          request.reasoningEffort &&
+          (!inspection ||
+            inspection.status !== "ready" ||
+            modelSupportsThinkingOption(inspection, model, request.reasoningEffort))
+            ? request.reasoningEffort
+            : undefined;
+        const nextSelection: ModelSelection = {
+          provider: request.provider,
+          model: request.model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+        };
+        const hadRole = draft.roleSlug !== undefined;
+        draft.selection = nextSelection;
+        draft.explicitSelection = true;
+        if (typeof roleSlug === "string") draft.roleSlug = roleSlug;
+        else if (roleSlug === null || before.provider !== request.provider) delete draft.roleSlug;
+        if (before.provider !== request.provider) this.events.emit("commands/change");
+        // A Role's Model choices must not overwrite the user's per-Harness new-thread defaults.
+        if (!draft.roleSlug)
+          await this.preferences
+            ?.remember(request.provider, {
+              model,
+              thinkingOptionId: nextSelection.reasoningEffort,
+              permissionModeId: draft.permissionModeId,
+            })
+            .catch(() =>
+              this.events.emit(
+                "codexhost/preferences-error",
+                "New session defaults could not be saved.",
+              ),
+            );
+        this.events.emit(
+          "api-session/added",
+          await this.draftSummary(draft, false, hadRole && draft.roleSlug === undefined),
+        );
         for (const sink of this.controls) {
           const s = await this.draftSummary(draft);
           for (const [key, value] of Object.entries(s.projections.values))
@@ -1228,28 +2949,42 @@ export class ChSessions {
         state.configurationRevision = (state.configurationRevision ?? 0) + 1;
         const selection = {
           provider: owner.harnessId,
-          model: configuration.effectiveModel.id,
+          model: harnessModelRefKey(configuration.effectiveModel),
           ...(configuration.effectiveThinkingOptionId
             ? { reasoningEffort: configuration.effectiveThinkingOptionId }
             : {}),
         };
+        const previousConfig = this.ownerConfigurations.get(id);
+        this.ownerConfigurations.set(id, {
+          effectiveModel: configuration.effectiveModel,
+          effectiveThinkingOptionId: configuration.effectiveThinkingOptionId,
+          effectivePermissionModeId: previousConfig?.effectivePermissionModeId,
+        });
         state.view?.log.setProjection("modelSelection", { lastUsed: selection, next: selection });
         return configuration;
       };
+      const switchedModel = !sameHarnessModelRef(owner.effectiveModel, model);
       // Unchanged native settings may not emit a confirmation notification.
       const configuration = publish(
-        owner.owner === "codex" && owner.effectiveModel?.id === request.model
+        owner.owner === "codex" && !switchedModel
           ? {
               effectiveModel: owner.effectiveModel,
               effectiveThinkingOptionId: owner.effectiveThinkingOptionId,
             }
           : await this.host.request("codexhost/thread/model/select", {
               threadId: id,
-              model: { id: request.model },
+              model,
             }),
       );
+      const modelRejectsThinking =
+        switchedModel &&
+        configuration.availableThinkingOptions !== undefined &&
+        !configuration.availableThinkingOptions.some(
+          (option) => option.id === request.reasoningEffort,
+        );
       if (
         request.reasoningEffort &&
+        !modelRejectsThinking &&
         request.reasoningEffort !== configuration.effectiveThinkingOptionId
       )
         publish({
@@ -1269,6 +3004,7 @@ export class ChSessions {
         requestId?: string;
         content: Array<{ type: string; text?: string }>;
         mode?: string;
+        expectedTurnId?: string | null;
       }>(args);
       if (!this.images && request.content.some((part) => part.type !== "text"))
         throw new RpcError(
@@ -1276,7 +3012,45 @@ export class ChSessions {
           "Shared CH input currently accepts text only.",
         );
       const draft = this.drafts.get(request.sessionId);
-      if (!draft || draft.canonicalId) await this.owner(request.sessionId);
+      if (
+        nativeCodexGoalInvocation.test(
+          request.content
+            .filter((part) => part.type === "text")
+            .map((part) => part.text ?? "")
+            .join("\n")
+            .trim(),
+        ) &&
+        (await this.goalScope(request.sessionId)) !== "other"
+      )
+        throw new RpcError(
+          "goal/command-required",
+          "Submit /goal as a command on a local Codex Thread with native goals enabled.",
+        );
+      if (this.planChanges.has(this.id(request.sessionId)))
+        throw new RpcError("session/busy", "Wait for Codex to confirm plan mode before sending.");
+      const existingOwner =
+        !draft || draft.canonicalId ? await this.owner(request.sessionId) : undefined;
+      let steerTurnId: string | undefined;
+      if (request.mode === "steer") {
+        const view = existingOwner && (await this.view(request.sessionId, true));
+        const activeTurnId = view ? view.log.projections[WEB_ACTIVE_TURN_PROJECTION] : null;
+        if (
+          !existingOwner ||
+          !view ||
+          typeof activeTurnId !== "string" ||
+          (request.expectedTurnId !== undefined && request.expectedTurnId !== activeTurnId)
+        )
+          throw new RpcError("remote/turn-changed", "The selected Turn has ended or changed.");
+        if (
+          existingOwner.owner === "external" &&
+          view.thread[THREAD_STEER_STRICT_TARGET_FIELD] !== true
+        )
+          throw new RpcError(
+            "remote/steer-unavailable",
+            "This Host does not support steering with a confirmed Turn target.",
+          );
+        steerTurnId = activeTurnId;
+      }
       // Validate/save before creating a native Thread. Only native path context crosses the Host channel.
       const prepared = this.fileInputs
         ? await this.fileInputs.prepare(this.id(request.sessionId), request.content)
@@ -1299,26 +3073,17 @@ export class ChSessions {
               .join("\n"),
           )
         : this.id(request.sessionId);
-      await this.owner(threadId);
-      if (request.mode === "steer") {
-        const view = await this.view(threadId, true);
-        const expectedTurnId =
-          view.ownerSnapshot?.activeTurnId ??
-          view.thread.turns.find((turn) => turn.status === "inProgress")?.id;
-        if (expectedTurnId) {
-          await this.host.request("turn/steer", {
-            threadId,
-            expectedTurnId,
-            input,
-            ...(request.requestId ? { clientUserMessageId: request.requestId } : {}),
-          });
-        } else {
-          await this.host.request("turn/start", {
-            threadId,
-            input,
-            ...(request.requestId ? { clientUserMessageId: request.requestId } : {}),
-          });
-        }
+      const owner = existingOwner ?? (await this.owner(threadId));
+      if (this.planChanges.has(threadId))
+        throw new RpcError("session/busy", "Wait for Codex to confirm plan mode before sending.");
+      if (steerTurnId) {
+        await this.host.request("turn/steer", {
+          threadId,
+          expectedTurnId: steerTurnId,
+          input,
+          ...(owner.owner === "external" ? { [THREAD_STEER_STRICT_TARGET_PARAM]: true } : {}),
+          ...(request.requestId ? { clientUserMessageId: request.requestId } : {}),
+        });
       } else {
         await this.host.request("turn/start", {
           threadId,
@@ -1328,6 +3093,26 @@ export class ChSessions {
             : {}),
           ...(request.requestId ? { clientUserMessageId: request.requestId } : {}),
         });
+      }
+      // Record only accepted user submissions, including continuations of existing Threads.
+      const row = this.rows.get(threadId);
+      const confirmedProjectId = row?.projectId;
+      const project =
+        row?.workspaceKind === "projectless"
+          ? undefined
+          : ((this.workspaces.usesNativeProjects && confirmedProjectId
+              ? this.workspaces.byProjectId(confirmedProjectId)
+              : undefined) ?? this.workspaces.ownerOf(threadId));
+      if (project) {
+        try {
+          this.workspaces.rememberHarness(project.workspaceId, owner.harnessId);
+        } catch {
+          // Sending already succeeded; a preference failure must not invite a duplicate send.
+          this.events.emit(
+            "codexhost/preferences-error",
+            "The project's last Harness could not be saved.",
+          );
+        }
       }
       if (draft && !draft.titleRequested) {
         draft.titleRequested = true;
@@ -1342,6 +3127,7 @@ export class ChSessions {
             this.host,
             row,
             prompt,
+            owner.owner === "external",
             () => !this.closed && this.titleRequests.has(threadId),
           )
             .then(async (changed) => {
@@ -1370,9 +3156,10 @@ export class ChSessions {
       const parsed = webToolOutputReferenceSchema.safeParse(requestOf(args));
       if (!parsed.success) throw new RpcError("gateway/invalid", "Invalid tool output reference.");
       const ref = parsed.data;
-      await this.owner(ref.sessionId);
-      const view = await this.view(ref.sessionId, true);
-      return readToolOutput(view.log, ref);
+      const id = this.id(ref.sessionId);
+      await this.readOwnership(id);
+      const view = this.threads.view(id) ?? (await this.view(id, true));
+      return this.threads.trackPageRead(view.thread.id, view, () => view.readToolOutput(ref));
     });
     rpc.register("session/attachment", async (args) => {
       const { sessionId, attachmentId } = requestOf<{ sessionId: string; attachmentId: string }>(
@@ -1381,7 +3168,11 @@ export class ChSessions {
       const view = await this.view(sessionId, true);
       if (!this.attachments)
         throw new RpcError("session/attachment-not-found", "Image previews are unavailable.");
-      return this.attachments.read(view, attachmentId);
+      return this.attachments.readAsync(
+        view,
+        attachmentId,
+        view.ownerSnapshot?.queue?.items.map((item) => item.input),
+      );
     });
     rpc.register("session/updateQueue", async (args) => {
       const request = requestOf<{
@@ -1393,40 +3184,110 @@ export class ChSessions {
           | { kind: "steer" };
       }>(args);
       const threadId = this.id(request.sessionId);
-      await this.owner(threadId);
-      if (request.action.kind === "edit") {
-        await this.host.request("thread/queue/update", {
-          threadId,
-          queuedSubmissionId: request.itemId,
-          input: request.action.content.map((part) =>
-            part.type === "text" ? { text_elements: [], ...part } : part,
-          ),
-          presentationInput: request.action.content,
-        });
-      } else if (request.action.kind === "remove") {
-        const result = await this.host.request<{ deleted: boolean }>("thread/queue/delete", {
-          threadId,
-          queuedSubmissionId: request.itemId,
-        });
-        if (!result.deleted)
+      if (this.drafts.has(threadId))
+        throw new RpcError("session/queue-item-not-found", "Queued message is no longer pending.");
+      return this.runQueuedOperation(threadId, async () => {
+        await this.readOwnership(threadId);
+        if (request.action.kind === "edit") {
+          await this.host.request("thread/queue/update", {
+            threadId,
+            queuedSubmissionId: request.itemId,
+            input: request.action.content.map((part) =>
+              part.type === "text" ? { text_elements: [], ...part } : part,
+            ),
+            presentationInput: request.action.content,
+          });
+        } else if (request.action.kind === "remove") {
+          const result = await this.host.request<{ deleted: boolean }>("thread/queue/delete", {
+            threadId,
+            queuedSubmissionId: request.itemId,
+          });
+          if (!result.deleted)
+            throw new RpcError(
+              "session/queue-item-not-found",
+              "Queued message is no longer pending.",
+            );
+        } else {
+          await this.host.request("codexhost/thread/queue/send-now", {
+            threadId,
+            itemId: request.itemId,
+          });
+        }
+        return this.acknowledgeQueueMutation(threadId);
+      });
+    });
+    rpc.register("codexhost/reorderQueue", async (args) => {
+      const request = requestOf<{ sessionId?: unknown; itemIds?: unknown } | null>(args);
+      const session = hostThreadIdSchema.safeParse(request?.sessionId);
+      const ids = queueReorderItemIdsSchema.safeParse(request?.itemIds);
+      if (!session.success || !ids.success)
+        throw new RpcError("session/queue-reorder-invalid", "Invalid queued message order.");
+      const threadId = this.id(session.data);
+      return this.runQueuedOperation(threadId, async () => {
+        await this.owner(threadId);
+        const view = await this.view(threadId, true);
+        if (view.thread.canAcceptDirectInput === false || !view.ownerSnapshot?.queue)
           throw new RpcError(
-            "session/queue-item-not-found",
-            "Queued message is no longer pending.",
+            "session/queue-reorder-unsupported",
+            "This queue cannot be reordered.",
           );
-      } else {
-        await this.host.request("codexhost/thread/queue/send-now", {
+        await this.host.request("thread/queue/reorder", {
           threadId,
-          itemId: request.itemId,
+          queuedSubmissionIds: ids.data,
         });
-      }
-      try {
-        await this.view(threadId, true);
-      } catch {
-        // The mutation was acknowledged. A failed projection read must not
-        // prevent a removed message from being restored to the local composer.
-        this.realtime?.invalidate(threadId);
-      }
-      return { accepted: true };
+        return this.acknowledgeQueueMutation(threadId);
+      });
+    });
+    rpc.register("codexhost/editQueueItem", async (args) => {
+      const request = requestOf<{ sessionId?: unknown; itemId?: unknown; revision?: unknown }>(
+        args,
+      );
+      if (
+        typeof request.sessionId !== "string" ||
+        !request.sessionId ||
+        typeof request.itemId !== "string" ||
+        !request.itemId ||
+        typeof request.revision !== "string" ||
+        !request.revision
+      )
+        throw new RpcError("session/queue-edit-invalid", "Invalid queued message edit request.");
+      const threadId = this.id(request.sessionId);
+      if (this.drafts.has(threadId))
+        throw new RpcError("session/queue-item-not-found", "Queued message is no longer pending.");
+      const itemId = request.itemId;
+      const revision = request.revision;
+      return this.runQueuedOperation(threadId, async () => {
+        if (this.closed) throw new RpcError("host/offline", "The Web connection is closed.");
+        const ownership = await this.readOwnership(threadId);
+        if (!this.rows.has(threadId) && !this.threads.view(threadId)) await this.refresh();
+        const row = this.rows.get(threadId) ?? this.threads.view(threadId)?.thread;
+        if (!row)
+          throw new RpcError(
+            "session/not-found",
+            "Open this Thread before editing its queued messages.",
+          );
+        if (row.canAcceptDirectInput === false)
+          throw new RpcError("session/queue-edit-unsupported", "This Thread is read-only.");
+        const allowsAttachments = Boolean(
+          this.fileInputs && !row.parentThreadId && !this.attachmentThreadError(threadId),
+        );
+        if (ownership.owner === "codex")
+          await this.host.request("thread/resume", { threadId, excludeTurns: true });
+        return takeQueuedItemForEdit({
+          host: this.host,
+          threadId,
+          itemId,
+          revision,
+          allowsAttachments,
+          ...(this.fileInputs ? { fileInputs: this.fileInputs } : {}),
+          refreshView: async () => {
+            await this.view(threadId, true);
+          },
+          invalidateView: () => {
+            this.realtime?.invalidate(threadId);
+          },
+        });
+      });
     });
     rpc.register("session/cancel", async (args) => {
       const { sessionId } = requestOf<{ sessionId: string }>(args);
@@ -1450,14 +3311,28 @@ export class ChSessions {
     });
     rpc.register("session/rename", async (args) => {
       const request = requestOf<{ sessionId: string; title: string }>(args);
-      this.titleRequests.delete(this.id(request.sessionId));
-      await this.owner(request.sessionId);
+      const id = this.id(request.sessionId);
+      this.titleRequests.delete(id);
+      await this.readOwnership(id);
       await this.host.request("thread/name/set", {
-        threadId: this.id(request.sessionId),
+        threadId: id,
         name: request.title,
       });
-      const view = await this.view(request.sessionId);
-      return { title: request.title, seq: view.log.lastSeq };
+      const existing = this.threads.view(id);
+      if (existing) {
+        const view = await this.view(id).catch(() => existing);
+        return { title: request.title, seq: view.log.lastSeq };
+      }
+      const cachedRow = this.rows.get(id);
+      if (cachedRow) {
+        const updated = { ...cachedRow, name: request.title };
+        this.rows.set(id, updated);
+        const seq = this.publishDroppedCatalog(updated) ?? 0;
+        this.publishedCatalog?.set(id, this.catalogKey(updated));
+        this.events.emit("api-session/added", await this.summary(updated));
+        return { title: request.title, seq };
+      }
+      return { title: request.title, seq: 0 };
     });
     rpc.register("session/search", async (args) => {
       const needle = requestOf<{ query: string }>(args).query.toLowerCase();
@@ -1476,7 +3351,7 @@ export class ChSessions {
         ? (await this.draftSummary(draft)).projections
         : (await this.view(sessionId, true)).log.projectionBaseline();
     });
-    rpc.register("session/page", async (args, context) => {
+    rpc.register("session/page", async (args) => {
       const req = requestOf<{
         address: { sessionId: string };
         throughSeq: number;
@@ -1486,36 +3361,64 @@ export class ChSessions {
       const view =
         this.threads.view(this.id(req.address.sessionId)) ??
         (await this.view(req.address.sessionId, true));
-      const page = await view.olderPage(req.throughSeq, req.beforeSeq, req.maxMessages);
-      return context.relay
-        ? {
-            ...page,
-            records: toolOutputRecords(
-              view.log,
-              page.records as Array<{ type: "event"; event: WireEvent }>,
-            ),
-          }
-        : page;
+      const page = await this.threads.trackPageRead(view.thread.id, view, () =>
+        view.olderPage(req.throughSeq, req.beforeSeq, req.maxMessages),
+      );
+      return {
+        ...page,
+        records: toolOutputRecords(
+          view.log,
+          page.records as Array<{ type: "event"; event: WireEvent }>,
+        ),
+      };
     });
-    rpc.register("session/workspacePathApplications", () => ({ applications: [] }));
+    rpc.register("session/workspacePathApplications", async (args, context) => {
+      // Like opening, the list describes the Host desktop; relayed callers do not see it.
+      if (context.relay || !this.fileApplications) return [];
+      const { path } = requestOf<{ path: unknown }>(args);
+      return this.fileApplications(path);
+    });
     rpc.register("session/openWorkspacePath", async (args, context) => {
       if (context.relay)
         throw new RpcError(
           "session/open-unavailable",
           "Remote connections cannot open Host files.",
         );
-      const request = requestOf<{ path: string; action?: string; application?: string }>(args);
+      const request = requestOf<{
+        sessionId?: string;
+        path: string;
+        action?: string;
+        application?: string;
+      }>(args);
       if (
-        (request.action !== undefined && request.action !== "reveal") ||
-        request.application !== undefined
-      )
+        typeof request.sessionId !== "string" ||
+        request.sessionId.length === 0 ||
+        request.sessionId.startsWith("web-remote:") ||
+        request.sessionId.startsWith("remote-control:")
+      ) {
         throw new RpcError(
           "session/open-unavailable",
-          "Only the system default application is supported.",
+          "Opening Host files requires a local session.",
         );
+      }
+      const workspaceRoot =
+        this.fileWorkspaceRoot(request.sessionId) ??
+        (await this.ensureLocalWorkspaceRoot(request.sessionId));
+      if (workspaceRoot === undefined) {
+        throw new RpcError(
+          "session/open-unavailable",
+          "Opening Host files requires a known local session.",
+        );
+      }
+      if (request.action !== undefined && request.action !== "reveal")
+        throw new RpcError("session/open-unavailable", "Unsupported open action.");
       if (!this.openFile)
         throw new RpcError("session/open-unavailable", "The native launcher is unavailable.");
-      return this.openFile(request.path, request.action);
+      return this.openFile(
+        request.path,
+        request.action,
+        request.action === "reveal" ? undefined : request.application,
+      );
     });
     for (const [method, archived] of [
       ["workspace/archiveSession", true],
@@ -1524,21 +3427,44 @@ export class ChSessions {
       ["session/unarchive", false],
     ] as const)
       rpc.register(method, async (args) => {
-        const { sessionId } = requestOf<{ sessionId: string }>(args);
-        this.archiveOperations.delete(this.id(sessionId));
+        const { sessionId, scope } = requestOf<{ sessionId: string; scope?: "single" }>(args);
+        const id = this.id(sessionId);
+        if (scope !== undefined && scope !== "single")
+          throw new RpcError("session/archive-invalid", "Invalid archive scope.");
+        this.archiveOperations.delete(id);
         try {
-          await this.tree.archive(
-            this.id(sessionId),
-            archived,
-            new Set(this.workspaces.localArchivedSessionIds()),
-            (id) => this.setArchived(id, archived),
-          );
+          if (scope === "single") {
+            const outcome = await this.setArchived(id, archived);
+            if (
+              outcome !== "deleted" &&
+              this.workspaces.localArchivedSessionIds().includes(id) !== archived
+            )
+              throw new RpcError(
+                "session/archive-unconfirmed",
+                "The requested archive state was not confirmed.",
+              );
+          } else {
+            await this.tree.archive(
+              id,
+              archived,
+              new Set(this.workspaces.localArchivedSessionIds()),
+              async (member) => {
+                await this.setArchived(member, archived);
+              },
+            );
+          }
         } finally {
           await this.refresh().catch(() => undefined);
         }
         return method.startsWith("workspace/")
           ? { archivedSessionIds: this.workspaces.archivedSessionIds() }
           : {};
+      });
+    for (const method of ["workspace/deleteSession", "session/delete"] as const)
+      rpc.register(method, async (args) => {
+        const { sessionId } = requestOf<{ sessionId: string }>(args);
+        await this.deleteSession(sessionId);
+        return {};
       });
     streams.register("session/control", async (_args, sink) => {
       const projections: Record<string, unknown> = {};
@@ -1561,6 +3487,17 @@ export class ChSessions {
       this.controls.add(sink);
       sink.onClose(() => this.controls.delete(sink));
       sink.push({ type: "baseline", value: { projections } });
+      // Dropped views stay out of `baseline` so `ProjectionStore.seed` does not
+      // clear non-catalog global projections; replay current catalog values as
+      // live frames above the retired sequence watermark instead.
+      for (const id of this.threads.droppedViewIds()) {
+        if (sink.closed) break;
+        const row = this.rows.get(id);
+        const seq = row ? this.threads.reserveDroppedProjectionSeq(id) : undefined;
+        if (!row || seq === undefined) continue;
+        for (const [key, value] of Object.entries(this.catalogProjections(row)))
+          sink.push({ type: "projection", sessionId: id, key, value, seq });
+      }
     });
     streams.register("session/follow", async (args, sink) => {
       const request = requestOf<{ address: { sessionId: string }; assistantStream?: boolean }>(
@@ -1587,14 +3524,66 @@ export class ChSessions {
         });
         return;
       }
-      const unfollow = this.realtime?.follow(this.id(request.address.sessionId));
+      const threadId = this.id(request.address.sessionId);
+      const unfollow = this.realtime?.follow(threadId);
       sink.onClose(() => unfollow?.());
+      const cachedState = this.threads.get(threadId);
+      const cachedView =
+        this.realtime &&
+        cachedState?.followedOnce &&
+        cachedState.view?.isLoaded &&
+        (!cachedState.reading || cachedState.swrReading)
+          ? cachedState.view
+          : undefined;
+      if (cachedView) {
+        const followAt = Date.now();
+        cachedState!.historyReadAt = followAt;
+        if (cachedState?.usageReadAt !== undefined && !cachedState.usage)
+          this.loadUsage(cachedView, true);
+        cachedView.log.follow(toolOutputSink(cachedView.log, sink), request);
+        // Push the cached window immediately (SWR) and reconcile against Host in the background
+        // so changes made while unfollowed stream in cursor order without blocking first paint.
+        const onReconcileError = (error: unknown) => {
+          if (sink.closed || this.closed) return;
+          sink.fail(
+            error instanceof RpcError ? error.code : "host/disconnected",
+            error instanceof Error ? error.message : "CH is unavailable; refresh to reconnect.",
+            error instanceof RpcError ? error.details : undefined,
+          );
+        };
+        if (cachedState?.swrReading && cachedState.reading) {
+          void cachedState.reading.catch(onReconcileError);
+        } else {
+          // Schedule via setImmediate so rapid switch-away / immediate sink close cancels
+          // cleanly before issuing a Host snapshot, matching prefetchOlder().
+          const reconcile = setImmediate(() => {
+            if (
+              sink.closed ||
+              this.closed ||
+              this.threads.view(threadId) !== cachedView ||
+              !cachedView.log.hasFollowers
+            )
+              return;
+            void this.view(request.address.sessionId, false, {
+              swr: true,
+              expectedView: cachedView,
+            }).catch(onReconcileError);
+          });
+          sink.onClose(() => clearImmediate(reconcile));
+        }
+        const prefetch = setImmediate(() => {
+          if (!sink.closed && !this.closed) void cachedView.prefetchOlder().catch(() => {});
+        });
+        sink.onClose(() => clearImmediate(prefetch));
+        return;
+      }
       // A read started before follow can miss changes made before subscription.
       // Reconcile after that read instead of adopting its potentially stale queue.
       const view = await this.view(request.address.sessionId, !this.realtime);
       // Reopening a Thread must not retain a snapshot that went stale while it
       // had no realtime follower. The initial open already has a read in flight.
       const tracked = this.threads.get(view.thread.id);
+      if (tracked && tracked.view === view) tracked.followedOnce = true;
       if (tracked?.usageReadAt !== undefined && !tracked.usage) this.loadUsage(view, true);
       view.log.follow(toolOutputSink(view.log, sink), request);
       // Publish first; prefetch just one older page, never drain all history.
@@ -1633,6 +3622,71 @@ export class ChSessions {
       }
     }, 10000);
     this.timer.unref();
+    this.idleViewTimer = setInterval(() => {
+      this.threads.discardIdleViews(
+        Date.now(),
+        (id) =>
+          this.rows.get(id)?.status.type === "active" || Boolean(this.interactions?.hasPending(id)),
+      );
+    }, 60_000);
+    this.idleViewTimer.unref();
+  }
+
+  private currentGoalView(view: ChThreadHistory): boolean {
+    const id = view.thread.id;
+    const row = this.rows.get(id) ?? view.thread;
+    return (
+      !this.closed &&
+      this.hostOnline &&
+      this.threads.view(id) === view &&
+      this.threads.harnessId(id) === "codex" &&
+      !this.workspaces.isArchived(id) &&
+      !row.archived &&
+      !row.parentThreadId &&
+      row.canAcceptDirectInput !== false &&
+      !view.thread.archived &&
+      !view.thread.parentThreadId &&
+      view.thread.canAcceptDirectInput !== false
+    );
+  }
+
+  private async supportsDraftGoals(): Promise<boolean> {
+    const features = await this.host.request<{ data?: { name: string; enabled: boolean }[] }>(
+      "experimentalFeature/list",
+      {},
+    );
+    return features.data?.some((feature) => feature.name === "goals" && feature.enabled) === true;
+  }
+
+  private async goalScope(sessionId: string): Promise<"local" | "draft" | "unavailable" | "other"> {
+    const draft = this.drafts.get(sessionId);
+    if (draft && !draft.canonicalId)
+      return draft.selection.provider !== "codex"
+        ? "other"
+        : this.closed || !this.hostOnline
+          ? "unavailable"
+          : "draft";
+    const id = this.id(sessionId);
+    if (!id || id.startsWith("draft-") || id.startsWith("web-remote:")) return "other";
+    let harness = this.threads.harnessId(id);
+    if (!harness && this.hostOnline && !this.closed) {
+      const reply = await this.host
+        .request<{ threads: unknown[] }>("codexhost/thread/ownership/list", { threadIds: [id] })
+        .catch(() => undefined);
+      const owner = threadOwnershipSchema.safeParse(reply?.threads?.[0]);
+      if (owner.success && owner.data.threadId === id && owner.data.owner === "codex")
+        harness = "codex";
+    }
+    if (harness !== "codex") return "other";
+    const row = this.rows.get(id) ?? this.threads.view(id)?.thread;
+    return this.closed ||
+      !this.hostOnline ||
+      row?.parentThreadId ||
+      row?.archived ||
+      this.workspaces.isArchived(id) ||
+      row?.canAcceptDirectInput === false
+      ? "unavailable"
+      : "local";
   }
 
   registerCommands(rpc: RpcRegistry): void {
@@ -1647,7 +3701,7 @@ export class ChSessions {
         throw new RpcError("command/unavailable", "Commands require an existing Thread.");
       if (this.closed || !this.hostOnline)
         throw new RpcError("host/offline", "The Host is disconnected.");
-      await this.owner(id);
+      await this.readOwnership(id);
       const { thread } = await this.host.request<{ thread: ChThread }>("thread/read", {
         threadId: id,
         includeTurns: false,
@@ -1656,9 +3710,17 @@ export class ChSessions {
         throw new RpcError("command/unavailable", "Commands require an editable local Thread.");
       return thread;
     });
-    rpc.register("codexhost/threadCommands", (args) =>
-      native.inspect(requestOf<{ sessionId: string }>(args).sessionId),
-    );
+    rpc.register("codexhost/threadCommands", (args) => {
+      const { sessionId } = requestOf<{ sessionId: string }>(args);
+      const draft = this.drafts.get(sessionId);
+      // Only official Codex lists a draft's Skills; other Harnesses use the Skill Library.
+      if (draft && !draft.canonicalId && draft.selection.provider === "codex") {
+        if (this.closed || !this.hostOnline)
+          throw new RpcError("host/offline", "The Host is disconnected.");
+        return native.inspectDraft("codex", draft.cwd);
+      }
+      return native.inspect(sessionId);
+    });
     rpc.register("codexhost/executeThreadCommand", (args) => {
       const { sessionId, commandId } = requestOf<{ sessionId: string; commandId: string }>(args);
       return native.execute(sessionId, commandId);
@@ -1670,22 +3732,168 @@ export class ChSessions {
     }));
     // /model is a client-owned contribution backed by the model-selection API,
     // not an executable Host command. Advertising it here breaks the menu roster.
-    rpc.register("commands/list", () => [
-      {
-        definitionId: "@deepseek-ai/dsh-permission-presets",
-        name: "permission",
-        description: "Select a native permission mode",
-        input: { hint: "<mode>" },
-      },
-    ]);
+    rpc.register("commands/list", async (args) => {
+      const id = String(args.agentId ?? "");
+      const commands =
+        this.codexPlanSelection(id) !== undefined &&
+        !this.closed &&
+        this.hostOnline &&
+        (await this.supportsCodexPlanMode()) &&
+        this.codexPlanSelection(id) !== undefined
+          ? [permissionCommand, codexPlanCommand]
+          : [permissionCommand];
+      try {
+        const scope = await this.goalScope(id);
+        if (
+          scope === "draft" &&
+          (await this.supportsDraftGoals()) &&
+          (await this.goalScope(id)) === "draft"
+        )
+          return [...commands, goalCommand];
+        if (scope === "local") {
+          const state = nativeCodexGoalResultSchema.safeParse(
+            await this.host.request(NATIVE_CODEX_GOAL_METHOD, {
+              threadId: this.id(id),
+              action: "get",
+            }),
+          );
+          if (state.success) return [...commands, goalCommand];
+        }
+      } catch {
+        // An older Host, a disabled feature, or an unavailable Thread has no Goal row.
+      }
+      return commands;
+    });
     rpc.register("commands/execute", async (args) => {
       const id = String(args.agentId ?? "");
-      const match = /^\/permission\s+(.+)$/u.exec(String(args.line ?? ""));
+      const line = String(args.line ?? "").trim();
+      const draft = this.drafts.get(id);
+      const plan = /^\/plan(?:\s+([\s\S]*))?$/u.exec(line.trim());
+      if (plan) {
+        const threadId = this.id(id);
+        const unboundDraft = draft && !draft.canonicalId ? draft : undefined;
+        const current = this.codexPlanSelection(id);
+        // External Harness slash commands have their own route and catalogs.
+        if (current === undefined) return undefined;
+        if (Array.isArray(args.submittedAttachments) && args.submittedAttachments.length > 0)
+          throw new RpcError("session/plan-attachments", "Remove attachments before using /plan.");
+        if (!this.realtime || this.closed || !this.hostOnline)
+          throw new RpcError(
+            "session/plan-unavailable",
+            "The native Codex connection is unavailable.",
+          );
+        const action = plan[1];
+        if (action !== undefined && action !== "on" && action !== "off")
+          throw new RpcError("session/plan-argument", "Use /plan, /plan on, or /plan off.");
+        if (unboundDraft) {
+          if (!(await this.supportsCodexPlanMode()))
+            throw new RpcError(
+              "session/plan-unavailable",
+              "This Codex version does not support plan mode.",
+            );
+          if (
+            this.drafts.get(id) !== unboundDraft ||
+            this.closed ||
+            !this.hostOnline ||
+            unboundDraft.creating ||
+            unboundDraft.canonicalId ||
+            unboundDraft.selection.provider !== "codex"
+          )
+            throw new RpcError("session/busy", "Draft selection changed.");
+          const active = action === undefined ? !unboundDraft.codexPlanMode : action === "on";
+          unboundDraft.codexPlanMode = active;
+          for (const sink of this.controls)
+            sink.push({
+              type: "projection",
+              sessionId: id,
+              key: "codexPlanMode",
+              value: active,
+              seq: 0,
+            });
+        } else {
+          await this.selectCodexPlanMode(
+            threadId,
+            action === undefined ? !current : action === "on",
+          );
+        }
+        return { commandId: randomUUID(), result: { kind: "success" } };
+      }
+      if (nativeCodexGoalInvocation.test(line)) {
+        const scope = await this.goalScope(id);
+        if (scope === "other") return undefined;
+        if (scope === "unavailable")
+          throw new RpcError("goal/unavailable", "Goals require an editable local Codex Thread.");
+        if (Array.isArray(args.submittedAttachments) && args.submittedAttachments.length)
+          throw new RpcError("goal/attachments", "/goal only accepts text.");
+        const operation = parseGoalArguments(line.slice("/goal".length).trim());
+        let threadId = this.id(id);
+        if (scope === "draft") {
+          const draft = this.drafts.get(id);
+          if (operation.action !== "create")
+            throw new RpcError("goal/objective-required", "Enter an objective: /goal <objective>.");
+          const validated = nativeCodexGoalRequestSchema.safeParse({ threadId: id, ...operation });
+          if (!validated.success)
+            throw new RpcError(
+              "goal/invalid-arguments",
+              validated.error.issues[0]?.message ?? "Invalid goal objective.",
+            );
+          if (!(await this.supportsDraftGoals()))
+            throw new RpcError(
+              "goal/unavailable",
+              "Native goals are not enabled in this Codex version.",
+            );
+          if (
+            !draft ||
+            this.drafts.get(id) !== draft ||
+            draft.selection.provider !== "codex" ||
+            this.closed ||
+            !this.hostOnline ||
+            draft.creating ||
+            draft.started
+          )
+            throw new RpcError("session/busy", "Draft selection changed.");
+          threadId = await this.commit(draft, operation.objective!);
+        }
+        const view = await this.view(threadId, true);
+        const read = operation.action === "get" ? this.nativeGoals.beginRead(view) : undefined;
+        const { goal } = nativeCodexGoalResultSchema.parse(
+          await this.host
+            .request(NATIVE_CODEX_GOAL_METHOD, { threadId, ...operation })
+            .catch((error: unknown) => {
+              if (
+                error instanceof RpcError &&
+                (error.code === "host/method-unavailable" ||
+                  ("hostCode" in error.details && error.details.hostCode === -32601) ||
+                  /goals feature is disabled|ephemeral thread does not support goals/iu.test(
+                    error.message,
+                  ))
+              )
+                throw new RpcError(
+                  "goal/unavailable",
+                  "This Codex Thread does not support native goals.",
+                );
+              throw error;
+            }),
+        );
+        const commandId = randomUUID();
+        if (this.currentGoalView(view)) this.nativeGoals.confirm(view, goal, read);
+        const visible = operation.action === "get" ? view.log.projections.codexGoal : undefined;
+        const text = goalReceipt(
+          visible ? (visible as { goal: typeof goal }).goal : goal,
+          operation.action === "clear",
+        );
+        const log = view?.log;
+        log?.append("command/run", { commandId, name: "goal", source: { kind: "user" } });
+        log?.append("command/done", { commandId, kind: "success", text });
+        return { commandId, result: { kind: "success", text } };
+      }
+      const match = /^\/permission\s+(.+)$/u.exec(line);
       if (!match) return undefined;
       const modeId = match[1] ?? "";
-      const draft = this.drafts.get(id);
       const harnessId =
-        draft && !draft.canonicalId ? draft.selection.provider : (await this.owner(id)).harnessId;
+        draft && !draft.canonicalId
+          ? draft.selection.provider
+          : (await this.readOwnership(id)).harnessId;
       const inspection = await this.catalog.inspect(
         harnessId,
         draft?.cwd ?? this.rows.get(this.id(id))?.cwd,
@@ -1700,22 +3908,34 @@ export class ChSessions {
           "Mode not advertised by this Harness.",
         );
       if (draft && !draft.canonicalId) {
-        if (draft.creating || draft.selection.provider !== harnessId)
+        if (draft.creating || draft.started || draft.selection.provider !== harnessId)
           throw new RpcError("session/busy", "Draft selection changed.");
         draft.permissionModeId = modeId;
-        await this.preferences
-          ?.remember(harnessId, {
-            model: { id: draft.selection.model },
-            thinkingOptionId: draft.selection.reasoningEffort,
-            permissionModeId: modeId,
-          })
-          .catch(() =>
-            this.events.emit(
-              "codexhost/preferences-error",
-              "New session defaults could not be saved.",
-            ),
-          );
-        for (const sink of this.controls)
+        const modelRef = harnessModelRefFromKey(draft.selection.model);
+        let clearedThinking = false;
+        if (
+          draft.selection.reasoningEffort &&
+          inspection.status === "ready" &&
+          !modelSupportsThinkingOption(inspection, modelRef, draft.selection.reasoningEffort)
+        ) {
+          const { reasoningEffort: _cleared, ...rest } = draft.selection;
+          draft.selection = rest;
+          clearedThinking = true;
+        }
+        if (!draft.roleSlug)
+          await this.preferences
+            ?.remember(harnessId, {
+              model: modelRef,
+              thinkingOptionId: draft.selection.reasoningEffort,
+              permissionModeId: modeId,
+            })
+            .catch(() =>
+              this.events.emit(
+                "codexhost/preferences-error",
+                "New session defaults could not be saved.",
+              ),
+            );
+        for (const sink of this.controls) {
           sink.push({
             type: "projection",
             sessionId: id,
@@ -1723,6 +3943,15 @@ export class ChSessions {
             value: { currentValue: modeId },
             seq: 0,
           });
+          if (clearedThinking)
+            sink.push({
+              type: "projection",
+              sessionId: id,
+              key: "modelSelection",
+              value: { lastUsed: null, next: draft.selection },
+              seq: 0,
+            });
+        }
       } else {
         await this.host.request("codexhost/thread/permission-mode/select", {
           threadId: this.id(id),
@@ -1760,11 +3989,15 @@ export class ChSessions {
     this.skills.close();
     this.closed = true;
     this.archiveOperations.clear();
+    this.queueOperations.clear();
     this.titleRequests.clear();
     this.pins.close();
     this.realtime?.close();
+    this.syncedRunningInteractions.clear();
+    this.interactionReads.clear();
     this.interactions?.clear();
     clearInterval(this.timer);
+    clearInterval(this.idleViewTimer);
     this.host.close();
     for (const sink of this.controls) sink.end();
   }

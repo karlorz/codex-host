@@ -7,6 +7,7 @@ import {
   harnessModelCatalogSchema,
 } from "@codexhost/shared-contracts";
 import { workBuddyInvocation } from "./command.js";
+import type { WorkBuddyDistribution } from "./distribution.js";
 
 const MAX_PRODUCT_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const PRODUCT_CONFIG_PATH_ENV = "ACC_PRODUCT_CONFIG_PATH";
@@ -40,14 +41,14 @@ export function parseWorkBuddyProductModels(value: unknown): WorkBuddyProductMod
   if (!Array.isArray(models) || !Array.isArray(agents)) return [];
   const cli = agents.map(record).find((agent) => nonBlank(agent.name) === "cli");
   if (!Array.isArray(cli?.models)) return [];
-  const configuredIds = new Set(cli.models.map(nonBlank).filter((id): id is string => !!id));
+  const configuredIds = new Set(cli.models);
   const parsed: WorkBuddyProductModel[] = [];
   const ids = new Set<string>();
   for (const value of models) {
     const source = record(value);
-    const id = nonBlank(source.id);
+    const id = source.id;
     const name = nonBlank(source.name);
-    if (!id || !name || !configuredIds.has(id) || ids.has(id)) continue;
+    if (typeof id !== "string" || !name || !configuredIds.has(id) || ids.has(id)) continue;
     try {
       modelRef(id);
     } catch {
@@ -80,8 +81,9 @@ function bundledFallbackProductPath(invocation: ReturnType<typeof workBuddyInvoc
 
 export async function loadWorkBuddyProductModels(
   environment: NodeJS.ProcessEnv,
+  distribution: WorkBuddyDistribution,
 ): Promise<WorkBuddyProductModel[]> {
-  const invocation = workBuddyInvocation(environment, true);
+  const invocation = workBuddyInvocation(environment, true, { distribution });
   const productEnvironment = invocation.environment;
   const configuredPath = nonBlank(productEnvironment[PRODUCT_CONFIG_PATH_ENV]);
   if (configuredPath) {
@@ -109,28 +111,24 @@ export async function loadWorkBuddyProductModels(
   }
 }
 
-function normalizedLabel(value: string): string {
-  return value.trim().toLocaleLowerCase();
-}
-
-/** Native ACP Models stay first; product-file duplicates are removed by ID and display label. */
+/** Native ACP Models stay first; product-file duplicates are removed by native ID. */
 export function mergeWorkBuddyProductModels(
   catalog: HarnessModelCatalog,
   productModels: readonly WorkBuddyProductModel[],
 ): HarnessModelCatalog {
   const refs = new Set(catalog.models.map((model) => model.ref.id));
-  const labels = new Set(catalog.models.map((model) => normalizedLabel(model.label)));
-  const models = [...catalog.models];
+  const models: HarnessModelCatalog["models"] = [];
   for (const productModel of productModels) {
     const ref = modelRef(productModel.id);
-    const labelKey = normalizedLabel(productModel.name);
-    if (refs.has(ref.id) || labels.has(labelKey)) continue;
+    if (refs.has(ref.id)) {
+      continue;
+    }
     refs.add(ref.id);
-    labels.add(labelKey);
-    const creditLabel = productModel.credits?.replace(/^x/iu, "").replace(/\s*credits$/iu, "x");
-    const annotatedLabel = creditLabel
-      ? `${productModel.name} · ${creditLabel}`
-      : productModel.name;
+    const creditLabel = productModel.credits
+      ?.trim()
+      .replace(/^x(\d+(?:\.\d+)?)(?:\s+credits)?$/iu, "$1x");
+    const rateLabel = /^0+(?:\.0+)?x$/iu.test(creditLabel ?? "") ? "Free" : creditLabel;
+    const annotatedLabel = rateLabel ? `${productModel.name} · ${rateLabel}` : productModel.name;
     models.push({
       ref,
       label:
@@ -139,5 +137,20 @@ export function mergeWorkBuddyProductModels(
           : productModel.name,
     });
   }
-  return harnessModelCatalogSchema.parse({ ...catalog, models });
+  if (models.length === 0) {
+    return catalog;
+  }
+  return harnessModelCatalogSchema.parse({
+    ...catalog,
+    thinkingOptionsScope: "activeModel",
+    models: [
+      ...catalog.models.map((model) =>
+        catalog.thinkingOptionsScope === "activeModel" ||
+        model.supportedThinkingOptionIds !== undefined
+          ? model
+          : { ...model, supportedThinkingOptionIds: [] },
+      ),
+      ...models,
+    ],
+  });
 }

@@ -71,6 +71,10 @@ class SteerOmpTransport implements OmpTurnTransport {
   async selectModel() {
     return this.state;
   }
+  readonly speedAvailable = false;
+  async selectSpeed(): Promise<never> {
+    throw new Error("Synthetic Provider does not support speed selection");
+  }
   async selectThinkingOption() {
     return this.state;
   }
@@ -546,6 +550,10 @@ class FakeOmpProcess extends EventEmitter {
     }
     if (command.type === "get_messages") {
       this.#respond(command, { messages: this.#messages });
+      return;
+    }
+    if (command.type === "get_available_models") {
+      this.#respond(command, { models: [{ provider: "synthetic", id: "model", reasoning: true }] });
       return;
     }
     if (command.type === "steer") {

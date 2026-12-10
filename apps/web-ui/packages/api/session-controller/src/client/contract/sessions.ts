@@ -85,12 +85,16 @@ export interface ISessions {
   /**
    * Create or adopt a Session on the Host.
    * @param opts - target workspace, directory, and optional preallocated identity.
+   *   `matchProjectDefault` rejects adopting a blank draft whose Harness no longer matches
+   *   the project's current default.
    * @returns the catalogued identity; retain it before borrowing its binding.
    */
   create(opts?: {
     workspaceId?: WorkspaceId;
     cwd?: string;
     sessionId?: SessionId;
+    matchProjectDefault?: boolean;
+    roleSlug?: string;
   }): Promise<SessionId>;
   /**
    * Resolve an already discovered direct-parent address without opening it.
@@ -114,10 +118,24 @@ export interface ISessions {
    * @returns completion of the current or newly started Session-list refresh.
    */
   refresh(): Promise<void>;
-  /** Load one older native catalog page in this browser's archive scope. */
-  loadMore(): Promise<void>;
-  /** Read one direct-link identity without walking the catalog. */
+  /**
+   * Load one older native catalog page in this browser's archive scope.
+   * @param workspaceId - read on until the page reaches a Session of this Workspace.
+   */
+  loadMore(workspaceId?: WorkspaceId): Promise<void>;
+  /**
+   * Load one bounded batch of unloaded descendants for an expanded parent Session.
+   * @param parentSessionId - parent Session whose descendants to paginate.
+   * @param limit - optional batch size cap (defaults to 25).
+   */
+  loadMoreChildren?(parentSessionId: SessionId, limit?: number): Promise<void>;
+  /** Read one direct-link identity without walking the catalog and publish it into `list` before resolving. */
   loadSummary(sessionId: SessionId): Promise<void>;
+  /**
+   * Synchronously project an already-buffered summary for `sessionId` into `list` before the next frame flush.
+   * @returns true once `sessionId` is present in `list.getSnapshot().byId`.
+   */
+  syncSummary?(sessionId: SessionId): boolean;
   /**
    * Set this browser's archive query scope and refresh when it changes.
    * Reconnects and automatic refreshes reuse the choice; no Host-global setting is written.
@@ -178,4 +196,14 @@ export interface ISessions {
    * @returns the live binding, or undefined without a retained generation.
    */
   binding(id: SessionId): SessionBinding | undefined;
+  /**
+   * Hand local submission ownership to a Host-confirmed replacement identity.
+   * Keep the replacement retained until those submissions settle; navigation is caller-owned.
+   */
+  handoffSubmissions(sourceId: SessionId, targetId: SessionId): void;
+  /**
+   * Approximate in-memory byte footprint of a currently retained Session,
+   * or `0` when the Session is not materialized.
+   */
+  estimatedBytes?(id: SessionId): number;
 }

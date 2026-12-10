@@ -1,5 +1,7 @@
 import {
   catalogModelForRef,
+  harnessModelRefKey,
+  sameHarnessModelRef,
   type HarnessModelCatalog,
   type HarnessModelRef,
 } from "@codexhost/shared-contracts";
@@ -56,7 +58,7 @@ export function mountRendererModelFastControl(
   let next: HarnessModelRef | undefined;
   const click = (event: MouseEvent): void => {
     event.stopPropagation();
-    if (next && !button.disabled) onSelect(next.id);
+    if (next && !button.disabled) onSelect(harnessModelRefKey(next));
   };
   button.addEventListener("click", click);
   return {
@@ -64,7 +66,7 @@ export function mountRendererModelFastControl(
     render(catalog, selected, disabled, zh) {
       const model = catalogModelForRef(catalog, selected);
       const available = model?.fastModel !== undefined;
-      const enabled = available && model?.fastModel?.id === selected?.id;
+      const enabled = available && sameHarnessModelRef(model?.fastModel, selected);
       next = available ? (enabled ? model?.ref : model?.fastModel) : undefined;
       button.hidden = !available;
       button.style.display = available ? "inline-flex" : "none";
@@ -76,8 +78,8 @@ export function mountRendererModelFastControl(
       button.setAttribute("aria-pressed", String(enabled));
       tooltip.render(
         zh
-          ? `Fast 已${enabled ? "开启 · 点击关闭" : "关闭 · 点击开启"}\nCodex Fast 模式：优先处理请求，可能增加额度消耗。`
-          : `Fast is ${enabled ? "on · Click to disable" : "off · Click to enable"}\nCodex Fast mode prioritizes requests and may increase usage.`,
+          ? `Fast 已${enabled ? "开启 · 点击关闭" : "关闭 · 点击开启"}\n使用此 Harness 的原生 Fast 模式；可用性和用量取决于 Harness。`
+          : `Fast is ${enabled ? "on · Click to disable" : "off · Click to enable"}\nUses this Harness’s native Fast mode; availability and usage depend on the Harness.`,
       );
     },
     close: tooltip.close,

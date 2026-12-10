@@ -9,6 +9,13 @@ import {
   clientChannelEventSchema,
   clientThreadSnapshotSchema,
   harnessInstallationRequestTimeoutMs,
+  hostExtensionRequestTimeoutMs,
+  AGENT_ROLES_CAPABILITY,
+  GROUP_ROOMS_CAPABILITY,
+  GROUP_TURN_NOTIFICATIONS_CAPABILITY,
+  HARNESS_ACCOUNTS_CHANGED_CAPABILITY,
+  THREAD_SECTION_CAPABILITY,
+  jsonRpcErrorSchema,
   type ClientChannelDescriptor,
   type ClientChannelCursor,
   type ClientChannelEvent,
@@ -133,6 +140,11 @@ export class HostClientChannel {
       if (!descriptor) throw new Error("Host unavailable");
       this.descriptor = descriptor;
       const url = new URL(`http://127.0.0.1:${descriptor.port}/v1/events`);
+      url.searchParams.set(THREAD_SECTION_CAPABILITY, "1");
+      url.searchParams.set(GROUP_ROOMS_CAPABILITY, "1");
+      url.searchParams.set(AGENT_ROLES_CAPABILITY, "1");
+      url.searchParams.set(GROUP_TURN_NOTIFICATIONS_CAPABILITY, "1");
+      url.searchParams.set(HARNESS_ACCOUNTS_CHANGED_CAPABILITY, "1");
       if (this.cursor) {
         url.searchParams.set("epoch", this.cursor.epoch);
         url.searchParams.set("after", String(this.cursor.sequence));
@@ -228,7 +240,8 @@ export class HostClientChannel {
     timeoutMs = 120_000,
     bound?: { port: number; token: string },
   ): Promise<T> {
-    if (!bound && (this.stopped || !this.online))
+    const connection = this.controller;
+    if (!bound && (this.stopped || !this.online || !connection || connection.signal.aborted))
       throw new Error("CH is disconnected; reconnect before submitting an operation");
     const generation = this.generation;
     const port = bound?.port ?? this.descriptor.port;
@@ -244,7 +257,9 @@ export class HostClientChannel {
           "content-type": "application/json",
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: bound
+          ? AbortSignal.timeout(timeoutMs)
+          : AbortSignal.any([connection!.signal, AbortSignal.timeout(timeoutMs)]),
       });
       const parsed: unknown = await response.json();
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
@@ -268,30 +283,34 @@ export class HostClientChannel {
       throw Object.assign(new Error("Obsolete Host reply; resynchronize after reconnecting"), {
         code: -32094,
       });
-    if (value.error || !response.ok) {
-      const error = value.error;
-      const data =
-        error && typeof error === "object" && "data" in error
-          ? (error as { data?: unknown }).data
-          : undefined;
-      const stage =
-        data && typeof data === "object" && data !== null && "stage" in data
-          ? voiceGatewayStage((data as { stage?: unknown }).stage)
-          : undefined;
-      throw Object.assign(new Error(error?.message ?? "Host request failed"), {
-        code: error?.code ?? -32603,
-        ...(stage ? { stage } : {}),
-      });
+    if (Object.hasOwn(value, "error") && !Object.hasOwn(value, "result")) {
+      const error = jsonRpcErrorSchema.safeParse(value.error);
+      if (error.success) {
+        const data = error.data.data;
+        const stage =
+          data && typeof data === "object" && "stage" in data
+            ? voiceGatewayStage(data.stage)
+            : undefined;
+        throw Object.assign(new Error(error.data.message), {
+          code: error.data.code,
+          ...(stage ? { stage } : {}),
+        });
+      }
     }
-    if (!Object.hasOwn(value, "result"))
-      throw new Error("Invalid Host reply; operation outcome may be unknown");
+    if (!response.ok || Object.hasOwn(value, "error") || !Object.hasOwn(value, "result"))
+      throw Object.assign(new Error("Invalid Host reply; operation outcome may be unknown"), {
+        code: -32093,
+      });
     return value.result as T;
   }
-  request<T>(method: string, params: Record<string, unknown>): Promise<T> {
+  request<T>(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<T> {
     return this.post(
       "/v1/rpc",
       { method, params },
-      harnessInstallationRequestTimeoutMs(method, params) ?? 120_000,
+      timeoutMs ??
+        harnessInstallationRequestTimeoutMs(method, params) ??
+        hostExtensionRequestTimeoutMs(method) ??
+        120_000,
     );
   }
   requestVoiceSettings(params: Record<string, unknown>): Promise<unknown> {
@@ -310,6 +329,40 @@ export class HostClientChannel {
   }
   requestRealtimeCall(params: Record<string, unknown>): Promise<unknown> {
     return this.post("/v1/rpc", { method: REALTIME_CALL_METHOD, params }, REALTIME_CALL_TIMEOUT_MS);
+  }
+  async followThread(
+    threadId: string,
+    signal: AbortSignal,
+    onDisconnect?: () => void,
+  ): Promise<void> {
+    if (this.descriptor.capabilities?.nativeThreadFollow !== 1) return;
+    const connection = this.controller;
+    if (!this.online || !connection) throw new Error("CH is disconnected");
+    const url = new URL(`http://127.0.0.1:${this.descriptor.port}/v1/follow`);
+    url.searchParams.set("threadId", threadId);
+    const followSignal = AbortSignal.any([signal, connection.signal]);
+    const response = await fetch(url, {
+      redirect: "error",
+      headers: { authorization: `Bearer ${this.descriptor.token}` },
+      signal: followSignal,
+    });
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error("Host refused Thread observation");
+    }
+    const reader = response.body.getReader();
+    const drain = async () => {
+      // The body carries heartbeat bytes only.
+      while (!(await reader.read()).done) {}
+    };
+    const disconnected = () => {
+      if (!followSignal.aborted) onDisconnect?.();
+    };
+    void drain().then(disconnected, disconnected);
+  }
+
+  get peerDelegationSupported(): boolean {
+    return this.descriptor.capabilities?.peerDelegation === 1;
   }
   get epoch(): string {
     return this.descriptor.epoch;

@@ -7,7 +7,19 @@ import { afterEach, expect, it, vi } from "vitest";
 import { FakeHarnessAdapter } from "@codexhost/harness-adapter/testing";
 import { MappingStore } from "@codexhost/mapping-store";
 import { HostClientChannel } from "@codexhost/desktop-control";
-import { encodeHarnessPluginRoute, harnessIdSchema } from "@codexhost/shared-contracts";
+import {
+  CONSOLE_OPEN_METHOD,
+  DESKTOP_SHELL_OPEN_METHOD,
+  HOST_EXTENSIONS_RPC,
+  encodeHarnessPluginRoute,
+  harnessIdSchema,
+  hostThreadIdSchema,
+  THREAD_TREE_WATCH_METHOD,
+  THREAD_TREE_SNAPSHOT_METHOD,
+  threadTreeWatchResultSchema,
+} from "@codexhost/shared-contracts";
+import { OfficialRuntimeClient } from "../src/codex-runtime/official-runtime-scope.js";
+import { PINNED_THREAD_SECTION_ID } from "../src/external-thread-pins.js";
 import type { JsonObject } from "@codexhost/protocol-core";
 import { AppServerHost } from "../src/app-server-host.js";
 import { SharedThreadOwner } from "../src/shared-thread-owner.js";
@@ -42,6 +54,7 @@ afterEach(async () => {
 
 async function setup(
   desktopSession?: Parameters<typeof startClientChannelServer>[0]["desktopSession"],
+  environment: NodeJS.ProcessEnv = {},
 ) {
   const root = mkdtempSync(path.join(tmpdir(), "local-shared-owner-"));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -53,6 +66,12 @@ async function setup(
     stockCodexPath: "/unused",
     arguments: [],
     externalOnly: true,
+    environment: {
+      HOME: root,
+      CODEX_HOME: path.join(root, ".codex"),
+      CODEXHOST_DATA_DIR: root,
+      ...environment,
+    },
     desktopInput: owner.input,
     desktopOutput: owner.output,
     diagnosticOutput: new PassThrough(),
@@ -131,6 +150,33 @@ it("exits 0 when the Independent Host closes the Desktop socket on planned shutd
   }
 });
 
+it("lists Host extensions through the local shared Host client channel", async () => {
+  const { web } = await setup();
+  await expect(web.request(HOST_EXTENSIONS_RPC.list, {})).resolves.toMatchObject({
+    configuration: { revision: 0, enabled: [] },
+    extensions: [],
+  });
+});
+
+it("rejects extension management through the SSH-managed shared Host client channel", async () => {
+  const { web } = await setup(undefined, { CODEXHOST_REMOTE_SSH_MANAGED: "1" });
+  await expect(web.request(HOST_EXTENSIONS_RPC.list, {})).rejects.toMatchObject({
+    code: -32601,
+    message: "Extension management is only available on the local Host",
+  });
+});
+
+it("keeps unlisted Desktop methods unavailable on the shared Host", async () => {
+  const { owner } = await setup();
+  const desktop = owner.connect();
+  cleanup.push(() => desktop.close());
+  for (const method of [CONSOLE_OPEN_METHOD, "codexhost/extensions/unknown"]) {
+    await expect(desktop.request(method, {})).resolves.toMatchObject({
+      error: { code: -32601, message: "Method is unavailable on the shared Thread service" },
+    });
+  }
+});
+
 it("returns an actionable failure when authenticated Desktop admission finds a removed runtime", async () => {
   const register = vi.fn();
   const connected = new Set<AppServerHost>();
@@ -201,9 +247,10 @@ it("returns an actionable failure when authenticated Desktop admission finds a r
   }
 });
 
-it.each([true, false])("forwards current Desktop browser access (%s)", async (enabled) => {
+it.each([true, false])("forwards current Desktop runtime context (%s)", async (enabled) => {
   const pipe = path.join(tmpdir(), "codex-app-tools-synthetic.sock");
-  const browserAccess = {
+  const desktopContext = {
+    CODEX_INTERNAL_ORIGINATOR_OVERRIDE: "native-desktop-fixture",
     BROWSER_USE_ACCESS_EXECUTOR_ID: "synthetic-executor",
     BROWSER_USE_ACCESS_PIPE_PATH: path.join(tmpdir(), "browser-access-synthetic.sock"),
     BROWSER_USE_ACCESS_VERIFYING_IDENTITY: "synthetic-verifying-identity",
@@ -215,7 +262,7 @@ it.each([true, false])("forwards current Desktop browser access (%s)", async (en
         environment: {
           CODEXHOST_DATA_DIR: f.root,
           ...Object.fromEntries(
-            Object.keys(browserAccess).map((key) => [key, "stale-service-value"]),
+            Object.keys(desktopContext).map((key) => [key, "stale-service-value"]),
           ),
         },
         runtimeUrl: import.meta.url,
@@ -264,8 +311,9 @@ it.each([true, false])("forwards current Desktop browser access (%s)", async (en
         CODEXHOST_DESKTOP_APP_TOOLS: JSON.stringify({
           template: { command: "/node", args: ["private-token"] },
         }),
-        ...(enabled ? browserAccess : {}),
+        ...(enabled ? desktopContext : {}),
         BROWSER_USE_ACCESS_UNRELATED: "must-not-cross",
+        CODEX_UNRELATED_CLIENT_SETTING: "must-not-cross",
         NODE_OPTIONS: "must-not-cross",
         UNRELATED_DESKTOP_SECRET: "must-not-cross",
       },
@@ -275,11 +323,12 @@ it.each([true, false])("forwards current Desktop browser access (%s)", async (en
     );
     expect(configured).toHaveLength(1);
     expect(configured[0]?.CODEX_APP_TOOLS_PIPE_PATH).toBe(pipe);
-    for (const [key, value] of Object.entries(browserAccess)) {
+    for (const [key, value] of Object.entries(desktopContext)) {
       if (enabled) expect(configured[0]?.[key]).toBe(value);
       else expect(configured[0]).not.toHaveProperty(key);
     }
     expect(configured[0]).not.toHaveProperty("BROWSER_USE_ACCESS_UNRELATED");
+    expect(configured[0]).not.toHaveProperty("CODEX_UNRELATED_CLIENT_SETTING");
     expect(configured[0]).not.toHaveProperty("NODE_OPTIONS");
     expect(configured[0]).not.toHaveProperty("UNRELATED_DESKTOP_SECRET");
     expect(configured[0]).not.toHaveProperty("CODEXHOST_DESKTOP_APP_TOOLS");
@@ -289,6 +338,75 @@ it.each([true, false])("forwards current Desktop browser access (%s)", async (en
     await official.close();
   }
 });
+
+// Installed Desktops reach the shared Host service; the CodexHost window is opened there.
+it.skipIf(process.platform === "win32")(
+  "opens the CodexHost window from a shared Host Desktop session",
+  async () => {
+    const f = await setup();
+    const runtime = path.join(f.root, "app", "host-runtime.mjs");
+    mkdirSync(path.dirname(runtime), { recursive: true });
+    writeFileSync(
+      path.join(f.root, "app", "codexhost-distribution.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        version: "0.29.2",
+        distribution: "installer",
+        target: "macos-arm64",
+      }),
+    );
+    const launcherArguments = path.join(f.root, "launcher-arguments");
+    const launcher = path.join(f.root, "codexhost");
+    writeFileSync(launcher, `#!/bin/sh\nprintf '%s\\n' "$@" > '${launcherArguments}'\n`, {
+      mode: 0o700,
+    });
+    const official = await prepareLocalCodex({
+      stockCodexPath: path.join(f.root, "codex.exe"),
+      arguments: ["app-server"],
+      environment: { CODEX_HOME: path.join(f.root, "native-home"), CODEXHOST_DATA_DIR: f.root },
+      diagnosticOutput: new PassThrough(),
+      deferStart: true,
+    });
+    cleanup.push(() => official.close());
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const replies = new JsonLineCollector(output);
+    const session = sharedHostDesktop(
+      {
+        environment: {
+          CODEXHOST_DATA_DIR: f.root,
+          CODEXHOST_LAUNCHER_EXECUTABLE: launcher,
+          CODEXHOST_HOST_RUNTIME_PATH: runtime,
+        },
+        runtimeUrl: import.meta.url,
+        stockCodex: path.join(f.root, "codex.exe"),
+        official,
+        owner: f.owner,
+        store: f.store,
+        prices: new ModelPriceCatalog({
+          directory: path.join(f.root, "prices"),
+          diagnose: () => {},
+        }),
+        delegation: () => undefined,
+        register: () => undefined,
+        connected: new Set<AppServerHost>(),
+        running: new Set<Promise<number>>(),
+      },
+      { input, output, diagnosticOutput: new PassThrough() },
+    );
+    const running = session.run();
+    cleanup.push(async () => {
+      session.close();
+      await running;
+    });
+    writeRequest(input, { id: 1, method: DESKTOP_SHELL_OPEN_METHOD, params: {} });
+    await expect(replies.waitFor((message) => message.id === 1, 10_000)).resolves.toMatchObject({
+      id: 1,
+      result: {},
+    });
+    expect(readFileSync(launcherArguments, "utf8")).toBe("app\n");
+  },
+);
 
 it("SSH and local clients create and resume the same external sessions across separate stores", async () => {
   const { root, web, adapter, store } = await setup();
@@ -394,24 +512,107 @@ it.each(["Web", "Desktop"])(
   },
 );
 
-it.each([0, 1])("shutdown reports %i running tasks before stopping", async (count) => {
+it("projects the shared owner's Turn state without forwarding owner subscription IDs", async () => {
+  const { web, adapter, store, gui } = await setup();
+  const { viewer, bridge } = gui();
+  await viewer.ready;
+  const native = vi
+    .spyOn(OfficialRuntimeClient.prototype, "request")
+    .mockImplementation(async (method, params): Promise<JsonObject> => {
+      if (method === "threadSection/list")
+        return {
+          result: {
+            data: [{ id: PINNED_THREAD_SECTION_ID, name: "Pinned", appearance: null }],
+            nextCursor: null,
+          },
+        };
+      if (method === "thread/read") {
+        if (typeof params.threadId !== "string") throw new Error("Missing native Thread ID");
+        return { result: { thread: { id: params.threadId, status: { type: "notLoaded" } } } };
+      }
+      return { result: { data: [], nextCursor: null } };
+    });
+  try {
+    const { thread } = await web.request<{ thread: { id: string } }>("thread/start", {
+      model: encodeHarnessPluginRoute({ harnessId: harnessIdSchema.parse("pi") }),
+      cwd: "/synthetic",
+    });
+    const child = hostThreadIdSchema.parse(thread.id);
+    await store.createDelegation({
+      delegationId: hostThreadIdSchema.parse("delegated"),
+      parentHostThreadId: hostThreadIdSchema.parse("native-parent"),
+      childHostThreadId: child,
+      taskDigest: "a".repeat(64),
+      sourceHarnessId: harnessIdSchema.parse("codex"),
+      targetHarnessId: harnessIdSchema.parse("pi"),
+    });
+    writeRequest(viewer.desktopInput, { id: 99, method: THREAD_TREE_WATCH_METHOD, params: {} });
+    const { subscriptionId, snapshot } = threadTreeWatchResultSchema.parse(
+      (await viewer.collector.waitFor((m) => m.id === 99)).result,
+    );
+    let revision = snapshot.revision;
+    const next = async (status: string) => {
+      const msg = await viewer.collector.waitFor((m) => {
+        if (m.method !== THREAD_TREE_SNAPSHOT_METHOD) return false;
+        const result = threadTreeWatchResultSchema.parse(m.params);
+        return (
+          result.subscriptionId === subscriptionId &&
+          result.snapshot.revision > revision &&
+          result.snapshot.nodes[child]?.status === status
+        );
+      });
+      revision = threadTreeWatchResultSchema.parse(msg.params).snapshot.revision;
+    };
+    await web.request("turn/start", {
+      threadId: child,
+      input: [{ type: "text", text: "A shared Turn" }],
+    });
+    await next("running");
+    const session = adapter.sessions[0];
+    if (!session) throw new Error("Missing shared Session");
+    session.succeedTurn();
+    await next("idle");
+    bridge.close();
+    await next("unknown");
+    expect(
+      viewer.collector.messages
+        .filter((m) => m.method === THREAD_TREE_SNAPSHOT_METHOD)
+        .map((m) => threadTreeWatchResultSchema.parse(m.params).subscriptionId),
+    ).toEqual(expect.arrayContaining([subscriptionId]));
+    expect(
+      new Set(
+        viewer.collector.messages
+          .filter((m) => m.method === THREAD_TREE_SNAPSHOT_METHOD)
+          .map((m) => threadTreeWatchResultSchema.parse(m.params).subscriptionId),
+      ),
+    ).toEqual(new Set([subscriptionId]));
+  } finally {
+    native.mockRestore();
+  }
+});
+
+it.each([0, 2])("shutdown reports %i running tasks before stopping", async (count) => {
   const { root, web, adapter, stop } = await setup();
-  if (count === 1) {
+  for (let index = 0; index < count; index += 1) {
     const { thread } = await web.request<{ thread: { id: string } }>("thread/start", {
       model: encodeHarnessPluginRoute({ harnessId: harnessIdSchema.parse("pi") }),
       cwd: root,
     });
     await web.request("turn/start", {
       threadId: thread.id,
-      input: [{ type: "text", text: "running task" }],
+      input: [{ type: "text", text: `running task ${index + 1}` }],
     });
-    await vi.waitFor(() => expect(adapter.sessions).toHaveLength(1));
+  }
+  if (count > 0) {
+    await vi.waitFor(() => expect(adapter.sessions).toHaveLength(count));
   }
   const stdout = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
   try {
     expect(await runSharedHostService(["--data", root, "--stop"], {}, import.meta.url)).toBe(0);
     expect(stdout).toHaveBeenCalledWith(
-      `Shared Host stopped; interrupted ${count} running task(s)\n`,
+      count > 0
+        ? `Shared Host stopped; interrupted ${count} running task(s)\n`
+        : "Shared Host stopped\n",
     );
     await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
   } finally {
@@ -449,12 +650,13 @@ it("reads projects and pins with no Desktop and never rewrites native metadata",
   });
   mkdirSync(root, { recursive: true });
   const file = path.join(root, ".codex-global-state.json");
-  const text = JSON.stringify({
-    "project-order": ["selected"],
-    "local-projects": {
-      a: { id: "selected", name: "Project", rootPaths: ["/real/project"] },
-      b: { id: "hidden", name: "Hidden", rootPaths: ["/other"] },
-    },
+  const selected = { id: "selected", name: "Project", rootPaths: ["/real/project"] };
+  const first = { id: "first", name: "First", rootPaths: ["/first"] };
+  const hidden = { id: "hidden", name: "Hidden", rootPaths: ["/other"] };
+  const foreign = { id: "foreign", name: "Foreign", rootPaths: ["/foreign"] };
+  const state = {
+    "project-order": ["remote-project", "first", "selected", "first"],
+    "local-projects": { a: selected, b: hidden, c: first, duplicate: hidden, foreign },
     "thread-project-assignments": {
       thread: { projectKind: "local", projectId: "selected" },
       remote: { projectKind: "remote", projectId: "remote" },
@@ -462,15 +664,132 @@ it("reads projects and pins with no Desktop and never rewrites native metadata",
     "projectless-thread-ids": ["unselected"],
     "pinned-thread-ids": ["thread"],
     privateData: "must not be projected",
-  });
+  };
+  const text = JSON.stringify(state);
   writeFileSync(file, text);
   expect(await readNativeWorkspaceSnapshot(environment)).toEqual({
-    projects: [{ id: "selected", name: "Project", rootPaths: ["/real/project"] }],
+    projects: [first, selected],
     assignments: { thread: "selected" },
     projectless: ["unselected"],
     pinned: [],
   });
   expect(readFileSync(file, "utf8")).toBe(text);
+  // Desktop keeps project members of custom sections only in the signed-in owner's atoms.
+  const sections = (entries: unknown) => ({
+    "sidebar-custom-sections-v3": {
+      account: { sections: entries, collapsedSectionIds: [], sectionOrder: [] },
+    },
+  });
+  const sectioned = {
+    ...state,
+    "electron-renderer-content-owner": "owner",
+    "electron-owner-atoms:previous-owner": sections([
+      { id: "old", name: "Old", hostSectionIds: { local: "stale" }, itemKeys: ["codex:project:a"] },
+    ]),
+    "electron-owner-atoms:owner": sections([
+      { hostSectionIds: { local: "official-papers" }, itemKeys: [] },
+      {
+        id: "papers",
+        name: "Papers",
+        hostSectionIds: { local: "official-papers" },
+        itemKeys: [
+          "codex:project:selected",
+          "codex:thread:local:thread",
+          "chatgpt:project:g-p-cloud",
+          "codex:project:first",
+        ],
+      },
+      {
+        id: "remote",
+        name: "Remote",
+        hostSectionIds: { "remote-control:env": "remote-section" },
+        itemKeys: ["codex:project:hidden"],
+      },
+      { hostSectionIds: { local: "malformed" }, itemKeys: null },
+      { hostSectionIds: { local: "unknown-items" }, itemKeys: [null] },
+      { hostSectionIds: { local: "empty" }, itemKeys: [] },
+      {
+        id: "threads",
+        name: "Threads",
+        hostSectionIds: { local: "official-threads" },
+        itemKeys: ["codex:thread:local:thread"],
+      },
+    ]),
+  };
+  writeFileSync(file, JSON.stringify(sectioned));
+  expect((await readNativeWorkspaceSnapshot(environment)).sectionProjects).toEqual({
+    "official-papers": ["selected", "first"],
+    "official-threads": [],
+    empty: [],
+  });
+  writeFileSync(
+    file,
+    JSON.stringify({ ...sectioned, "electron-owner-atoms:owner": sections("reshaped") }),
+  );
+  expect(await readNativeWorkspaceSnapshot(environment)).toEqual({
+    projects: [first, selected],
+    assignments: { thread: "selected" },
+    projectless: ["unselected"],
+    pinned: [],
+  });
+  const migrated = {
+    ...state,
+    "app-server-project-id-by-legacy-project-id-by-host": {
+      [`local:${path.resolve(root)}`]: {
+        hidden: "native-hidden",
+        first: "native-first",
+        selected: "native-selected",
+      },
+      "remote-ssh:other": { foreign: "native-foreign" },
+    },
+  };
+  writeFileSync(file, JSON.stringify(migrated));
+  expect((await readNativeWorkspaceSnapshot(environment)).projects).toEqual([
+    first,
+    selected,
+    hidden,
+  ]);
+  const native = { id: "native-selected", name: "Native renamed", rootPaths: selected.rootPaths };
+  expect(await readNativeWorkspaceSnapshot(environment, [native])).toEqual({
+    projects: [native],
+    nativeProjects: true,
+    assignments: { thread: native.id },
+    projectless: ["unselected"],
+    pinned: [],
+  });
+  expect((await readNativeWorkspaceSnapshot(environment, [])).assignments).toEqual({});
+  expect(readFileSync(file, "utf8")).toBe(JSON.stringify(migrated));
+  const pinnedState = {
+    ...migrated,
+    "pinned-project-ids": ["selected", 123, null, "", "first", "selected", { bad: true }],
+  };
+  writeFileSync(file, JSON.stringify(pinnedState));
+  expect((await readNativeWorkspaceSnapshot(environment)).pinnedProjects).toEqual([
+    "selected",
+    "first",
+  ]);
+  expect((await readNativeWorkspaceSnapshot(environment, [native])).pinnedProjects).toEqual([
+    native.id,
+  ]);
+  expect(readFileSync(file, "utf8")).toBe(JSON.stringify(pinnedState));
+  writeFileSync(file, JSON.stringify({ ...migrated, "pinned-project-ids": [] }));
+  expect((await readNativeWorkspaceSnapshot(environment)).pinnedProjects).toEqual([]);
+  writeFileSync(file, JSON.stringify({ ...migrated, "pinned-project-ids": "not-an-array" }));
+  expect((await readNativeWorkspaceSnapshot(environment)).pinnedProjects).toBeUndefined();
+  writeFileSync(file, JSON.stringify(migrated));
+  for (const key of ["a", "duplicate"] as const) {
+    writeFileSync(
+      file,
+      JSON.stringify({
+        ...migrated,
+        "local-projects": {
+          ...state["local-projects"],
+          [key]: { ...state["local-projects"][key], rootPaths: [123] },
+        },
+      }),
+    );
+    await expect(readNativeWorkspaceSnapshot(environment)).rejects.toThrow(/rootPaths/u);
+  }
   for (const invalid of ["{bad", "[]", "null", '"wrong"', '{"project-order":[123]}']) {
     writeFileSync(file, invalid);
     await expect(readNativeWorkspaceSnapshot(environment)).rejects.toThrow();

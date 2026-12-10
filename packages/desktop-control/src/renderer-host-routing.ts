@@ -16,6 +16,7 @@ import type { RendererConnectionGeneration } from "./renderer-connection-generat
  * exposes only Host requests and notifications, never native manager internals. */
 export interface RendererHostRpcManager {
   getConversation?(threadId: string): Promise<unknown>;
+  discardConversationFromCache?(threadId: string): Promise<unknown>;
   replyWithCommandExecutionApprovalDecision?(
     threadId: string,
     requestId: string | number,
@@ -39,6 +40,8 @@ export interface RendererHostRoutePolicy {
   readonly state: "ready";
   readonly hostId: string;
   readonly scopedCreation: boolean;
+  /** Background creation on this route may start with a different client Thread id. */
+  readonly requiresCreationMode?: true;
   requestTarget(): unknown;
   selectedModel(): string | null;
   select(
@@ -63,6 +66,7 @@ interface RendererNativeHostRoute extends RendererHostRoute {
 
 export interface RendererHostRouting {
   forHost(hostId: string): RendererHostRoute | null;
+  connectionGeneration?(hostId: string): RendererConnectionGeneration | null | undefined;
   /** Observed native Host identities, independent of Composer route ambiguity. */
   knownHostIds?(): readonly string[];
   hostIdForComposer(composer?: RendererHostRoot): string | null;
@@ -127,14 +131,15 @@ export function installRendererHostRouting(
     routes.delete(hostId);
     entry?.route.policy.dispose();
   };
-  const connectionFor = (hostId: string): RendererConnectionGeneration | null | undefined => {
-    if (!hostId.startsWith("remote-control:")) return undefined;
+  const connectionGeneration = (hostId: string) => {
     try {
       return readConnection?.(hostId);
     } catch {
       return null;
     }
   };
+  const connectionFor = (hostId: string) =>
+    hostId.startsWith("remote-control:") ? connectionGeneration(hostId) : undefined;
   const sameConnection = (
     expected: RendererConnectionGeneration | undefined,
     current: RendererConnectionGeneration | null | undefined,
@@ -212,6 +217,7 @@ export function installRendererHostRouting(
     return typeof hostId === "string" && hostId ? hostId : null;
   };
   const routing: RendererHostRouting = {
+    connectionGeneration,
     knownHostIds() {
       if (disposed) return [];
       try {

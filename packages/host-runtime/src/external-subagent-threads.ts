@@ -1,17 +1,27 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import type { HostSubagentState, HostThreadSnapshot } from "@codexhost/harness-adapter";
-import type { StoredThreadRecordV1 } from "@codexhost/mapping-store";
+import type {
+  HostSubagentState,
+  HostThreadSnapshot,
+  HostTurnSnapshot,
+} from "@codexhost/harness-adapter";
+import type {
+  StoredThreadRecordV1,
+  StoredThreadSummaryV1,
+  StoredTurnMappingV1,
+} from "@codexhost/mapping-store";
 import {
   encodeExternalTransportSelection,
   projectHistoricalTurn,
   type JsonObject,
+  type TodoPlan,
 } from "@codexhost/protocol-core";
 import { hostThreadIdSchema, type NativeSessionRef } from "@codexhost/shared-contracts";
 
 import type { ExternalThreadStore } from "./external-thread-repository.js";
 import { presentExternalVoiceTurn } from "./external-voice-presentation.js";
 import { withoutInjectedText } from "./external-thread-side-chat.js";
+import { normalizeTurnTiming } from "./external-thread-repository.js";
 
 function childCreateRequest(
   parent: Pick<StoredThreadRecordV1, "hostThreadId" | "harnessId">,
@@ -40,14 +50,16 @@ function subagentMaterializer(
   const previousRef = previousParent?.nativeSessionRef;
   let legacy:
     | Promise<{
-        byRequest: Map<string, StoredThreadRecordV1>;
-        children: Map<string, StoredThreadRecordV1[]>;
+        byRequest: Map<string, StoredThreadSummaryV1>;
+        children: Map<string, StoredThreadSummaryV1[]>;
       }>
     | undefined;
   const legacyRecords = () =>
-    (legacy ??= store.listThreads().then((records) => {
-      const byRequest = new Map<string, StoredThreadRecordV1>();
-      const children = new Map<string, StoredThreadRecordV1[]>();
+    (legacy ??= (
+      store.listSubagentThreads ? store.listSubagentThreads() : store.listThreadSummaries()
+    ).then((records) => {
+      const byRequest = new Map<string, StoredThreadSummaryV1>();
+      const children = new Map<string, StoredThreadSummaryV1[]>();
       for (const record of records) {
         if (!record.subagent || record.harnessId !== parent.harnessId || !record.nativeSessionRef)
           continue;
@@ -68,7 +80,7 @@ function subagentMaterializer(
       return { byRequest, children };
     }));
   const rebind = async (
-    existing: StoredThreadRecordV1,
+    existing: StoredThreadSummaryV1,
     owner: StoredThreadRecordV1,
     visited = new Set<string>(),
   ): Promise<StoredThreadRecordV1> => {
@@ -118,10 +130,10 @@ function subagentMaterializer(
       existing = await store.getThreadByCreateRequest(previousRequest);
     if (!existing) {
       const { byRequest } = await legacyRecords();
-      existing =
+      const matched =
         byRequest.get(createRequestId) ??
-        (previousRequest ? byRequest.get(previousRequest) : undefined) ??
-        null;
+        (previousRequest ? byRequest.get(previousRequest) : undefined);
+      if (matched) existing = await store.getThread(matched.hostThreadId);
     }
     const configured = async (record: StoredThreadRecordV1) =>
       child.model !== undefined || child.reasoningEffort !== undefined
@@ -217,43 +229,69 @@ export async function materializeExternalSubagent(
   return result?.record ?? null;
 }
 
+export async function projectExternalTurn(
+  record: StoredThreadRecordV1,
+  turnId: StoredTurnMappingV1["hostTurnId"],
+  turn: HostTurnSnapshot,
+  materialize: ReturnType<typeof subagentMaterializer>,
+  historicalPlans?: Map<string, TodoPlan>,
+  storedTiming?: { startedAtMs?: number; completedAtMs?: number },
+): Promise<JsonObject> {
+  const items = await Promise.all(
+    turn.items.map(async (entry) => {
+      if (entry.item.type !== "subagentDelegation") return entry;
+      const subagents = await Promise.all(
+        entry.item.subagents.map(async (child) => {
+          const stored = await materialize(child);
+          return stored ? { ...child, subagentId: stored.record.hostThreadId } : child;
+        }),
+      );
+      return { ...entry, item: { ...entry.item, subagents } };
+    }),
+  );
+  const injected = record.injectedTurnPrefixes?.find(({ hostTurnId }) => hostTurnId === turnId);
+  const resolvedTiming = normalizeTurnTiming(turn) ?? normalizeTurnTiming(storedTiming);
+  return projectHistoricalTurn(
+    {
+      threadId: record.hostThreadId,
+      turnId,
+      cwd: record.cwd,
+      snapshot: {
+        ...turn,
+        ...(resolvedTiming ?? {}),
+        input: withoutInjectedText(turn.input, injected),
+        items,
+      },
+    },
+    historicalPlans,
+  );
+}
+
 export async function projectExternalSnapshot(
   store: ExternalThreadStore,
   record: StoredThreadRecordV1,
   snapshot: HostThreadSnapshot,
   previousParent?: StoredThreadRecordV1,
-): Promise<JsonObject[]> {
+): Promise<{ turns: JsonObject[]; historicalPlans: ReadonlyMap<string, TodoPlan> }> {
   const materialize = subagentMaterializer(store, record, previousParent);
   const turns: JsonObject[] = [];
+  const historicalPlans = new Map<string, TodoPlan>();
   for (const [index, turn] of snapshot.turns.entries()) {
     const mapping = record.turnMappings[index];
     if (!mapping) throw new Error("External Snapshot mapping is incomplete");
-    const items = await Promise.all(
-      turn.items.map(async (entry) => {
-        if (entry.item.type !== "subagentDelegation") return entry;
-        const subagents = await Promise.all(
-          entry.item.subagents.map(async (child) => {
-            const stored = await materialize(child);
-            return stored ? { ...child, subagentId: stored.record.hostThreadId } : child;
-          }),
-        );
-        return { ...entry, item: { ...entry.item, subagents } };
-      }),
+    const projected = await projectExternalTurn(
+      record,
+      mapping.hostTurnId,
+      turn,
+      materialize,
+      historicalPlans,
+      record.turnTimes?.[mapping.hostTurnId],
     );
-    const injected = record.injectedTurnPrefixes?.find(
-      ({ hostTurnId }) => hostTurnId === mapping.hostTurnId,
-    );
-    const projected = projectHistoricalTurn({
-      threadId: record.hostThreadId,
-      turnId: mapping.hostTurnId,
-      cwd: record.cwd,
-      snapshot: { ...turn, input: withoutInjectedText(turn.input, injected), items },
-    });
     turns.push(
       mapping.realtimeInline || mapping.realtimeDelegation
         ? presentExternalVoiceTurn(projected, mapping.realtimeDelegation)
         : projected,
     );
   }
-  return turns;
+  return { turns, historicalPlans };
 }

@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -261,6 +261,59 @@ describe("enrollment CLI identity", () => {
       expect(JSON.parse(outputText(output))).toEqual(result);
     },
   );
+
+  it.each([
+    { args: ["host", "list"], route: "/v1/host/list" },
+    {
+      args: ["delegate", "start", "--role", "reviewer", "--task", "Inspect source"],
+      route: "/v1/delegate/start",
+    },
+    {
+      args: ["thread", "answer", "target-thread", "--interaction", "question-1"],
+      route: "/v1/thread/answer",
+    },
+    {
+      args: ["thread", "unwatch", "target-thread", "--notify", "muse-thread"],
+      route: "/v1/thread/unwatch",
+    },
+  ])("uses the selected enrollment for $route", async ({ args, route }) => {
+    const dataDir = await tempDataDir();
+    await writeEnrollmentStore(
+      enrollmentStorePath({ CODEXHOST_DATA_DIR: dataDir }, "muse"),
+      record(),
+    );
+    const answersFile = path.join(dataDir, "answers.json");
+    await writeFile(answersFile, JSON.stringify({ answers: { platform: ["mac"] } }));
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ accepted: true }));
+    expect(
+      await runDelegationCli({
+        arguments: [
+          ...args,
+          ...(route === "/v1/thread/answer" ? ["--answers-file", answersFile] : []),
+          "--enrolled-client",
+          "muse",
+        ],
+        environment: {
+          CODEXHOST_DATA_DIR: dataDir,
+          [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
+          [DELEGATION_RUNTIME_TOKEN_ENV]: HOST_TOKEN,
+          [DELEGATION_THREAD_ID_ENV]: "host-thread",
+        },
+        output: new PassThrough(),
+        fetchImpl,
+        now: () => NOW,
+      }),
+    ).toBe(0);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe(`http://127.0.0.1:9${route}`);
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer muse-token");
+    if (route === "/v1/delegate/start") {
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        parentThreadId: "muse-thread",
+        callerThreadId: "muse-thread",
+      });
+    }
+  });
 
   it("does not fall back to Host credentials when the selected enrollment store is missing", async () => {
     const dataDir = await tempDataDir();

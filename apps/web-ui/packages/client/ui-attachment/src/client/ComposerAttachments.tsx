@@ -38,6 +38,7 @@ export function ComposerAttachments({
   const [preview, setPreview] = useState<ComposerImageAttachment | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const dragDepth = useRef(0);
+  const dropRoot = useRef<HTMLSpanElement | null>(null);
   const closePreview = useCallback(() => {
     setPreview(null);
   }, []);
@@ -47,7 +48,9 @@ export function ComposerAttachments({
   }, [attachments, preview]);
 
   useEffect(() => {
-    return installDocumentDropEvents(canAcceptDrop, onAddFiles, dragDepth, setDragActive);
+    const card = dropRoot.current?.parentElement;
+    if (card == null) return;
+    return installDocumentDropEvents(canAcceptDrop, onAddFiles, dragDepth, setDragActive, card);
   }, [canAcceptDrop, onAddFiles]);
 
   const railItems = useMemo<ComposerRailItem[]>(
@@ -61,10 +64,14 @@ export function ComposerAttachments({
 
   return (
     <>
+      <span ref={dropRoot} hidden />
       {dragActive && (
         <DropOverlay
           disabled={!canAcceptDrop}
           labels={dropOverlayLabels(t, canAcceptDrop, dropLimits)}
+          container={dropRoot.current?.closest<HTMLElement>(
+            '[data-conversation-variant="embedded"], [data-split-pane="true"]',
+          )}
         />
       )}
       {railItems.length > 0 && (
@@ -101,6 +108,9 @@ export function ComposerAttachments({
                         type="button"
                         className={`${css.overlay} ${css.failed}`}
                         aria-label={t("file.retry", { name })}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                        }}
                         onClick={() => {
                           onRetryFile(attachment.id);
                         }}
@@ -112,6 +122,9 @@ export function ComposerAttachments({
                       type="button"
                       className={css.remove}
                       aria-label={t("image.remove", { name })}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                      }}
                       onClick={() => {
                         onRemoveAttachment(attachment.id);
                       }}
@@ -121,10 +134,13 @@ export function ComposerAttachments({
                   </div>
                 );
               }
+              const fileName = "file" in attachment ? attachment.file.name : attachment.stored.name;
+              const fileBytes =
+                "file" in attachment ? attachment.file.size : attachment.stored.bytes;
               return (
                 <FileCard
-                  name={attachment.file.name || t("file.label")}
-                  bytes={attachment.file.size}
+                  name={fileName || t("file.label")}
+                  bytes={fileBytes}
                   state={
                     upload === undefined || upload.status === "uploading"
                       ? "uploading"
@@ -137,7 +153,7 @@ export function ComposerAttachments({
                   upload.total > 0
                     ? { progress: upload.loaded / upload.total }
                     : {})}
-                  labels={fileCardLabels(t, attachment.file.name)}
+                  labels={fileCardLabels(t, fileName)}
                   onRemove={() => {
                     onRemoveAttachment(attachment.id);
                   }}

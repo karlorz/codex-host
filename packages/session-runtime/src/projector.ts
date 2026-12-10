@@ -19,10 +19,13 @@ export interface HostFileChange {
   path: string;
   kind: "add" | "update" | "delete";
   unifiedDiff: string;
+  /** Exact full-diff line counts and UTF-8 bytes preserved when a snapshot diff was truncated. */
+  truncatedStats?: { added: number; removed: number; bytes: number } | undefined;
 }
 
 export type HostItem =
   | { type: "agentMessage"; itemId: string; text: string; phase?: string }
+  | { type: "imageView"; itemId: string; attachment: unknown }
   | { type: "reasoning"; itemId: string; text: string }
   | { type: "contextCompaction"; itemId: string }
   | {
@@ -98,13 +101,14 @@ export type TurnOutcomeShape =
 
 // ---- Projection ------------------------------------------------------------------------------
 
-type BlockKind = "reasoning" | "text";
+type BlockKind = "reasoning" | "text" | "image";
 
 interface NarrationBlock {
   itemId: string;
   kind: BlockKind;
   index: number;
   text: string;
+  attachment?: unknown;
   ended: boolean;
 }
 
@@ -120,6 +124,10 @@ interface ToolState {
 
 const NARRATION = new Set(["agentMessage", "reasoning"]);
 
+function isNarration(item: HostItem): boolean {
+  return NARRATION.has(item.type) || item.type === "imageView";
+}
+
 /** Cap one tool result's text so a runaway command output cannot bloat the journal. */
 export const MAX_TOOL_TEXT = 100_000;
 
@@ -127,7 +135,11 @@ export function capText(text: string, limit = MAX_TOOL_TEXT): string {
   if (text.length <= limit) return text;
   const head = Math.floor(limit * 0.7);
   const tail = limit - head;
-  return `${text.slice(0, head)}\n\n[… ${String(text.length - limit)} characters truncated …]\n\n${text.slice(-tail)}`;
+  const capped = `${text.slice(0, head)}\n\n[… ${String(text.length - limit)} characters truncated …]\n\n${text.slice(-tail)}`;
+  // Detach from V8 SlicedString/ConsString parent references so multi-MB source text can be GC'd.
+  return capped.isWellFormed()
+    ? Buffer.from(capped, "utf8").toString("utf8")
+    : Buffer.from(capped, "utf16le").toString("utf16le");
 }
 
 /** Convert one unified diff into the before/after texts DSH diff cards draw. */
@@ -135,6 +147,7 @@ export function diffTexts(change: HostFileChange): {
   path: string;
   oldText: string | null;
   newText: string;
+  stats?: { added: number; removed: number; bytes: number };
 } {
   const oldLines: string[] = [];
   const newLines: string[] = [];
@@ -159,6 +172,7 @@ export function diffTexts(change: HostFileChange): {
     path: change.path,
     oldText: change.kind === "add" ? null : oldLines.join("\n"),
     newText: change.kind === "delete" ? "" : newLines.join("\n"),
+    ...(change.truncatedStats ? { stats: change.truncatedStats } : {}),
   };
 }
 
@@ -400,7 +414,10 @@ export class TurnProjector {
   private blocks: NarrationBlock[] = [];
   private blockByItem = new Map<string, NarrationBlock>();
   /** Narration Items seen in this Turn: their kind and the text already projected. */
-  private readonly narration = new Map<string, { kind: BlockKind; text: string; step?: number }>();
+  private readonly narration = new Map<
+    string,
+    { kind: BlockKind; text: string; attachment?: unknown; step?: number }
+  >();
   private readonly tools = new Map<string, ToolState>();
   /** Output that arrived before its tool's `item.started` (Harnesses may race the two). */
   private readonly earlyOutput = new Map<string, string>();
@@ -475,7 +492,10 @@ export class TurnProjector {
 
   private closeStep(): void {
     if (!this.stepOpen) return;
-    if (!this.messageCommitted && this.blocks.some((block) => block.text !== ""))
+    if (
+      !this.messageCommitted &&
+      this.blocks.some((block) => block.text !== "" || block.attachment !== undefined)
+    )
       this.commitMessage([]);
     else this.log.endAttempt(undefined);
     // A steer or new narration can start another Step while this one's tool is
@@ -493,7 +513,7 @@ export class TurnProjector {
   private endBlock(block: NarrationBlock): void {
     if (block.ended) return;
     block.ended = true;
-    if (this.options.live && this.log.activeAttempt !== undefined) {
+    if (this.options.live && block.kind !== "image" && this.log.activeAttempt !== undefined) {
       this.log.chunk({
         type: "block-end",
         index: block.index,
@@ -507,12 +527,13 @@ export class TurnProjector {
   ): WireEvent {
     for (const block of this.blocks) this.endBlock(block);
     const content: unknown[] = this.blocks
-      .filter((block) => block.text !== "")
-      .map((block) =>
-        block.kind === "reasoning"
-          ? { type: "reasoning", text: block.text }
-          : { type: "text", text: block.text },
-      );
+      .filter((block) => block.text !== "" || block.attachment !== undefined)
+      .map((block) => {
+        if (block.kind === "reasoning") return { type: "reasoning", text: block.text };
+        if (block.kind === "image")
+          return { type: "image", attachment: block.attachment, codexhostImageView: true };
+        return { type: "text", text: block.text };
+      });
     for (const call of toolCalls) content.push({ type: "tool-call", ...call });
     if (this.options.live && this.log.activeAttempt !== undefined) {
       this.log.chunk({
@@ -546,6 +567,12 @@ export class TurnProjector {
 
   itemStarted(item: HostItem): void {
     if (this.finished) return;
+    if (item.type === "imageView") {
+      if (!this.narration.has(item.itemId))
+        this.narration.set(item.itemId, { kind: "image", text: "" });
+      this.setImage(item.itemId, item.attachment);
+      return;
+    }
     if (NARRATION.has(item.type)) {
       const kind: BlockKind = item.type === "reasoning" ? "reasoning" : "text";
       if (!this.narration.has(item.itemId)) this.narration.set(item.itemId, { kind, text: "" });
@@ -565,10 +592,15 @@ export class TurnProjector {
    */
   private writableBlock(itemId: string): NarrationBlock {
     const existing = this.blockByItem.get(itemId);
-    if (existing !== undefined && !existing.ended && !this.messageCommitted && !this.stepHasTools)
-      return existing;
     const narration = this.narration.get(itemId);
     const kind = narration?.kind ?? "text";
+    if (
+      existing !== undefined &&
+      !this.messageCommitted &&
+      !this.stepHasTools &&
+      (kind === "image" || !existing.ended)
+    )
+      return existing;
     if (
       !this.stepOpen ||
       this.stepHasTools ||
@@ -590,9 +622,14 @@ export class TurnProjector {
     this.blocks.push(block);
     this.blockByItem.set(itemId, block);
     this.ensureAttempt();
-    if (this.options.live)
+    if (this.options.live && kind !== "image")
       this.log.chunk({ type: "block-start", index: block.index, blockType: kind });
     return block;
+  }
+
+  private setImage(itemId: string, attachment: unknown): void {
+    const block = this.writableBlock(itemId);
+    block.attachment = attachment;
   }
 
   private appendNarration(itemId: string, text: string): void {
@@ -683,7 +720,14 @@ export class TurnProjector {
 
   itemCompleted(item: HostItem, outcome: HostItemOutcome): void {
     if (this.finished) return;
-    if (NARRATION.has(item.type)) {
+    if (isNarration(item)) {
+      if (item.type === "imageView") {
+        if (!this.narration.has(item.itemId)) this.itemStarted(item);
+        this.setImage(item.itemId, item.attachment);
+        const image = this.blockByItem.get(item.itemId);
+        if (image !== undefined) this.endBlock(image);
+        return;
+      }
       // Completed without a start is common in history snapshots.
       if (!this.narration.has(item.itemId)) this.itemStarted({ ...item, text: "" } as HostItem);
       const state = this.narration.get(item.itemId) as { kind: BlockKind; text: string };
@@ -764,8 +808,12 @@ export class TurnProjector {
       this.log.append("step/end", { turn: this.turn, step: tool.step });
   }
 
-  /** Close the Turn, optionally carrying the source's final reply identity. */
-  finish(outcome: TurnOutcomeShape, finalAnswerItemId?: string | null): void {
+  /** Close the Turn, optionally carrying every source-confirmed final reply identity. */
+  finish(
+    outcome: TurnOutcomeShape,
+    finalAnswerItemId?: string | null,
+    finalAssistantItemIds?: readonly string[],
+  ): void {
     if (this.finished) return;
     // Settle tools the Harness never completed so the client does not show them running forever.
     for (const tool of [...this.tools.values()]) {
@@ -792,17 +840,33 @@ export class TurnProjector {
           : outcome.status === "failed"
             ? { kind: "error", error: { message: outcome.error.message, code: outcome.error.code } }
             : { kind: "unknown" };
+    const finalAssistantSteps =
+      finalAssistantItemIds === undefined
+        ? undefined
+        : [
+            ...new Set(
+              finalAssistantItemIds.flatMap((itemId) => {
+                const step = this.narration.get(itemId)?.step;
+                return step === undefined ? [] : [step];
+              }),
+            ),
+          ];
+    const inferredFinalAssistantStep =
+      finalAnswerItemId === undefined
+        ? null
+        : finalAnswerItemId === null
+          ? null
+          : (this.narration.get(finalAnswerItemId)?.step ?? null);
+    const finalAssistantStep = finalAssistantSteps?.length
+      ? finalAssistantSteps.at(-1)
+      : inferredFinalAssistantStep;
     this.log.append("turn/end", {
       turn: this.turn,
       reason,
-      ...(finalAnswerItemId === undefined
+      ...(finalAnswerItemId === undefined && finalAssistantSteps === undefined
         ? {}
-        : {
-            finalAssistantStep:
-              finalAnswerItemId === null
-                ? null
-                : (this.narration.get(finalAnswerItemId)?.step ?? null),
-          }),
+        : { finalAssistantStep }),
+      ...(finalAssistantSteps === undefined ? {} : { finalAssistantSteps }),
     });
   }
 

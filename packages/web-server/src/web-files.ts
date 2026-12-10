@@ -1,7 +1,7 @@
 /** Web-owned opaque file bytes and disposable, Session-scoped upload receipts. */
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { mkdir, open, realpath, lstat, link, rm } from "node:fs/promises";
+import { mkdir, open, realpath, lstat, link, rm, type FileHandle } from "node:fs/promises";
 import { mkdirSync, realpathSync, lstatSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import type { DataDir } from "./store.ts";
@@ -14,10 +14,24 @@ export interface WebFileRef {
   name: string;
   bytes: number;
 }
+export const WEB_FILE_ATTACHMENT_PREFIX = "web-file:";
+/** Upload response. `file` is the receipt; `nativePath` is not part of it. */
+export interface WebUploadResult {
+  readonly receiptId: string;
+  readonly file: WebFileRef;
+  /** Absolute stored path for an ordinary file. Omitted for images. */
+  readonly nativePath?: string;
+}
 export interface SavedFile {
   path: string;
   file: WebFileRef;
   image?: WebImageRef;
+}
+export interface StagedWebAttachment {
+  readonly kind: "image" | "file";
+  readonly receiptId: string;
+  readonly file: WebFileRef;
+  readonly image?: WebImageRef;
 }
 interface Receipt extends SavedFile {
   sessionId: string;
@@ -92,7 +106,7 @@ export class WebFiles {
     chunks: AsyncIterable<Uint8Array>,
     name?: string,
     imageMediaType?: string,
-  ) {
+  ): Promise<WebUploadResult> {
     this.prune();
     if (imageMediaType !== undefined) {
       const parts: Buffer[] = [];
@@ -164,7 +178,9 @@ export class WebFiles {
         file,
         expiresAt: Date.now() + 60 * 60 * 1000,
       });
-      return { receiptId, file };
+      // `file` stays the receipt `reference()` returns. The path is only named
+      // on this response so the uploader can open the existing preview.
+      return { receiptId, file, nativePath: path };
     } finally {
       await fd.close().catch(() => {});
       await rm(pending, { recursive: true, force: true });
@@ -191,6 +207,100 @@ export class WebFiles {
     for (const id of ids)
       if (this.receipts.get(id)?.sessionId === sessionId) this.receipts.delete(id);
   }
+  /**
+   * Re-issue a session-scoped upload receipt for an already-stored Web image or file path.
+   * Canonicalizes the stored path and verifies content integrity before issuing a receipt so
+   * corrupted/tampered files fail closed before destructive queue removal.
+   */
+  async stage(sessionId: string, path: string, name?: string): Promise<StagedWebAttachment> {
+    this.prune();
+    const imageId = this.images.idForPath(path);
+    if (imageId) {
+      const image = this.images.readBytes(imageId);
+      const canonical = join(this.images.directory, image.leaf);
+      const file: WebFileRef = {
+        attachmentId: image.ref.attachmentId,
+        name: name || `image.${image.leaf.split(".").at(-1)}`,
+        bytes: image.ref.bytes,
+      };
+      const receiptId = randomUUID();
+      this.receipts.set(receiptId, {
+        sessionId,
+        path: canonical,
+        file,
+        image: image.ref,
+        hash: image.leaf.slice(0, 64),
+        expiresAt: Date.now() + 60 * 60 * 1000,
+      });
+      return { kind: "image", receiptId, file, image: image.ref };
+    }
+    const file = this.reference(path);
+    if (!file) invalid("FILE_UNAVAILABLE", "The referenced file is unavailable or not Web-owned.");
+    const hash = basename(dirname(resolve(path)));
+    const canonical = join(this.directory, hash, file.name);
+    await this.verify(canonical, hash, file.bytes);
+    const receiptId = randomUUID();
+    this.receipts.set(receiptId, {
+      sessionId,
+      hash,
+      path: canonical,
+      file,
+      expiresAt: Date.now() + 60 * 60 * 1000,
+    });
+    return { kind: "file", receiptId, file };
+  }
+  /** Open an owned `web-file:<sha256>/<encodedName>` object read-only without following symlinks. */
+  async openByAttachmentId(attachmentId: string): Promise<
+    | {
+        readonly handle: FileHandle;
+        readonly name: string;
+        readonly bytes: number;
+      }
+    | undefined
+  > {
+    if (!attachmentId.startsWith(WEB_FILE_ATTACHMENT_PREFIX)) return undefined;
+    const rest = attachmentId.slice(WEB_FILE_ATTACHMENT_PREFIX.length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0 || rest.indexOf("/", slash + 1) !== -1) return undefined;
+    const hash = rest.slice(0, slash);
+    if (!/^[a-f0-9]{64}$/u.test(hash)) return undefined;
+    let name: string;
+    try {
+      name = decodeURIComponent(rest.slice(slash + 1));
+    } catch {
+      return undefined;
+    }
+    if (!name || safeName(name) !== name) return undefined;
+    const folder = join(this.directory, hash);
+    const filePath = join(folder, name);
+    let handle: FileHandle | undefined;
+    let keepOpen = false;
+    try {
+      const [folderStat, folderReal] = await Promise.all([lstat(folder), realpath(folder)]);
+      if (folderStat.isSymbolicLink() || folderReal !== folder) return undefined;
+      const [preStat, fileReal] = await Promise.all([lstat(filePath), realpath(filePath)]);
+      if (preStat.isSymbolicLink() || !preStat.isFile() || fileReal !== filePath) return undefined;
+      handle = await open(
+        filePath,
+        constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+      );
+      const opened = await handle.stat();
+      if (
+        !opened.isFile() ||
+        opened.dev !== preStat.dev ||
+        opened.ino !== preStat.ino ||
+        !Number.isSafeInteger(opened.size)
+      ) {
+        return undefined;
+      }
+      keepOpen = true;
+      return { handle, name, bytes: opened.size };
+    } catch {
+      return undefined;
+    } finally {
+      if (!keepOpen) await handle?.close();
+    }
+  }
   /** Only Web-owned paths receive byte metadata; ordinary native files remain references. */
   reference(path: string): WebFileRef | undefined {
     const folder = dirname(resolve(path));
@@ -207,7 +317,7 @@ export class WebFiles {
       const stat = lstatSync(path);
       if (!stat.isFile() || !Number.isSafeInteger(stat.size)) return undefined;
       return {
-        attachmentId: `web-file:${basename(folder)}/${encodeURIComponent(name)}`,
+        attachmentId: `${WEB_FILE_ATTACHMENT_PREFIX}${basename(folder)}/${encodeURIComponent(name)}`,
         name,
         bytes: stat.size,
       };

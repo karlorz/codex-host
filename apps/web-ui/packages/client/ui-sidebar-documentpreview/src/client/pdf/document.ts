@@ -30,6 +30,9 @@ export type RenderPdfText = (
   cancel(): void;
 };
 
+/** Maximum rasterized pixel count per PDF page (~32 MiB RGBA backing store). */
+export const MAX_PDF_PAGE_RASTER_PIXELS = 8_388_608;
+
 /**
  * Render one page into an exclusively owned canvas. Cancellation cannot write
  * dimensions after a delayed getPage; active render tasks are cancelled and
@@ -40,6 +43,7 @@ export type RenderPdfText = (
  * @param signal - render lifetime.
  * @param pixelRatio - device pixel ratio multiplied by the settled document zoom.
  * @param renderText - optional selectable text layer sharing this page and viewport.
+ * @param onCanvasReady - present the bitmap while the text layer is still being built.
  * @returns the page's CSS dimensions after rendering completes.
  */
 export async function renderPdfPage(
@@ -49,6 +53,7 @@ export async function renderPdfPage(
   signal: AbortSignal,
   pixelRatio: number,
   renderText?: RenderPdfText,
+  onCanvasReady?: (size: PdfPageSize) => void,
 ): Promise<PdfPageSize> {
   signal.throwIfAborted();
   const page: PDFPageProxy = await document.getPage(pageNumber);
@@ -56,7 +61,10 @@ export async function renderPdfPage(
     signal.throwIfAborted();
     const viewport = page.getViewport({ scale: 96 / 72 });
     // Limit raster allocation without changing the document's display dimensions.
-    const ratio = Math.min(pixelRatio, Math.sqrt(16_777_216 / (viewport.width * viewport.height)));
+    const ratio = Math.min(
+      pixelRatio,
+      Math.sqrt(MAX_PDF_PAGE_RASTER_PIXELS / (viewport.width * viewport.height)),
+    );
     canvas.width = Math.max(1, Math.floor(viewport.width * ratio));
     canvas.height = Math.max(1, Math.floor(viewport.height * ratio));
     canvas.style.setProperty("--pdf-page-width", `${viewport.width}px`);
@@ -78,7 +86,13 @@ export async function renderPdfPage(
     try {
       text = renderText?.(page, viewport);
       if (signal.aborted) cancel();
-      await Promise.all([task.promise, text?.promise]);
+      await Promise.all([
+        task.promise.then(() => {
+          signal.throwIfAborted();
+          onCanvasReady?.({ width: viewport.width, height: viewport.height });
+        }),
+        text?.promise,
+      ]);
       signal.throwIfAborted();
       return { width: viewport.width, height: viewport.height };
     } catch (error) {

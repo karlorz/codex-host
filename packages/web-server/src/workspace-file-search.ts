@@ -10,6 +10,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { FileReferenceCandidate } from "@deepseek-ai/dsh-file-reference/types";
 
+export type { FileReferenceCandidate } from "@deepseek-ai/dsh-file-reference/types";
 export { activeAtToken, formatFileMention } from "@deepseek-ai/dsh-file-reference/grammar";
 
 /** Default maximum file and directory candidates rendered for one query. */
@@ -402,4 +403,119 @@ function waitForPromise<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
 
 function errorReason(reason: unknown, fallback: string): Error {
   return reason instanceof Error ? reason : new Error(fallback, { cause: reason });
+}
+
+export interface WorkspaceFileSearchCacheOptions {
+  readonly maxRoots?: number;
+  readonly refreshIntervalMs?: number;
+  readonly idleTtlMs?: number;
+  readonly config?: FileSearchConfig;
+}
+
+const DEFAULT_CACHE_MAX_ROOTS = 8;
+const DEFAULT_CACHE_REFRESH_INTERVAL_MS = 2_000;
+const DEFAULT_CACHE_IDLE_TTL_MS = 10 * 60_000;
+const DEFAULT_CACHE_SWEEP_INTERVAL_MS = 60_000;
+
+/** Bounded LRU cache of per-root `WorkspaceFileSearch` indexes shared across local and Peer queries. */
+export class WorkspaceFileSearchCache {
+  private readonly searches = new Map<
+    string,
+    { search: WorkspaceFileSearch; refreshedAt: number; lastAccessedAt: number; inFlight: number }
+  >();
+  private readonly maxRoots: number;
+  private readonly refreshIntervalMs: number;
+  private readonly idleTtlMs: number;
+  private readonly config: FileSearchConfig;
+  private sweepTimer: NodeJS.Timeout | undefined;
+  private disposed = false;
+
+  constructor(options: WorkspaceFileSearchCacheOptions = {}) {
+    this.maxRoots = options.maxRoots ?? DEFAULT_CACHE_MAX_ROOTS;
+    this.refreshIntervalMs = options.refreshIntervalMs ?? DEFAULT_CACHE_REFRESH_INTERVAL_MS;
+    this.idleTtlMs = options.idleTtlMs ?? DEFAULT_CACHE_IDLE_TTL_MS;
+    this.config = options.config ?? {
+      maxResults: DEFAULT_FILE_SEARCH_MAX_RESULTS,
+      maxEntries: DEFAULT_FILE_SEARCH_MAX_ENTRIES,
+      excludedDirectories: DEFAULT_FILE_SEARCH_EXCLUDED_DIRECTORIES,
+    };
+  }
+
+  private ensureSweepTimer(): void {
+    if (this.sweepTimer || this.disposed || this.idleTtlMs <= 0) return;
+    const intervalMs = Math.min(DEFAULT_CACHE_SWEEP_INTERVAL_MS, Math.max(1_000, this.idleTtlMs));
+    this.sweepTimer = setInterval(() => {
+      this.sweepIdle(Date.now());
+    }, intervalMs);
+    this.sweepTimer.unref();
+  }
+
+  private stopSweepTimer(): void {
+    if (!this.sweepTimer) return;
+    clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
+  }
+
+  private sweepIdle(now: number): void {
+    if (this.idleTtlMs <= 0) return;
+    for (const [root, entry] of this.searches) {
+      if (entry.inFlight === 0 && now - entry.lastAccessedAt >= this.idleTtlMs) {
+        entry.search.dispose();
+        this.searches.delete(root);
+      }
+    }
+    if (this.searches.size === 0) this.stopSweepTimer();
+  }
+
+  private evictOverflow(): void {
+    for (const [candidateRoot, candidate] of this.searches) {
+      if (this.searches.size <= this.maxRoots) break;
+      if (candidate.inFlight > 0) continue;
+      candidate.search.dispose();
+      this.searches.delete(candidateRoot);
+    }
+  }
+
+  async list(root: string, query: string, signal: AbortSignal): Promise<FileReferenceCandidate[]> {
+    signal.throwIfAborted();
+    if (this.disposed) return [];
+    const now = Date.now();
+    this.sweepIdle(now);
+    let entry = this.searches.get(root);
+    if (!entry) {
+      entry = {
+        search: new WorkspaceFileSearch(root, this.config),
+        refreshedAt: now,
+        lastAccessedAt: now,
+        inFlight: 0,
+      };
+    } else if (now - entry.refreshedAt >= this.refreshIntervalMs) {
+      // Keep serving the settled index while the background scan refreshes it.
+      entry.search.invalidate();
+      entry.refreshedAt = now;
+      entry.lastAccessedAt = now;
+    } else {
+      entry.lastAccessedAt = now;
+    }
+    this.searches.delete(root);
+    this.searches.set(root, entry);
+    entry.inFlight += 1;
+    this.evictOverflow();
+    this.ensureSweepTimer();
+    try {
+      return await entry.search.list(query, signal);
+    } finally {
+      entry.inFlight -= 1;
+      entry.lastAccessedAt = Date.now();
+      if (this.searches.size > this.maxRoots) this.evictOverflow();
+    }
+  }
+
+  close(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.stopSweepTimer();
+    for (const { search } of this.searches.values()) search.dispose();
+    this.searches.clear();
+  }
 }

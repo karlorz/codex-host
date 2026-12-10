@@ -1,3 +1,4 @@
+import { mountRendererRailTooltip } from "../renderer-rail-tooltip.js";
 import { createRendererSettingsBrandGlyph } from "./icons.js";
 import {
   DEFAULT_RENDERER_SETTINGS_MESSAGES,
@@ -17,6 +18,7 @@ export interface RendererSettingsTriggerControl {
   root: HTMLElement;
   button: HTMLButtonElement;
   setUpdateAvailable(available: boolean): void;
+  setUpdateReadyVersion?(version: string | null): void;
   setSelected(selected: boolean): void;
   dispose(): void;
 }
@@ -25,6 +27,7 @@ export interface RendererSettingsRailTriggerControl {
   readonly root: HTMLElement | null;
   refresh(): boolean;
   setUpdateAvailable(available: boolean): void;
+  setUpdateReadyVersion?(version: string | null): void;
   setSelected(selected: boolean): void;
   dispose(): void;
 }
@@ -130,14 +133,22 @@ export function mountRendererSettingsTrigger(
   updateBadge.style.background = UPDATE_ACCENT;
   updateBadge.style.display = "none";
   button.append(updateBadge);
+  root.append(button);
+  const tooltip = mountRendererRailTooltip(button, messages.settingsButtonTitle);
 
   let updateAvailable = false;
+  let updateReadyVersion: string | null = null;
   const renderTitle = (): void => {
-    button.title = !available
-      ? messages.settingsUnavailableTitle
-      : updateAvailable
-        ? `${messages.settingsButtonTitle} · ${messages.updateAvailable}`
-        : messages.settingsButtonTitle;
+    const suffix = updateReadyVersion
+      ? messages.updateReadyTooltip.replace("{version}", updateReadyVersion)
+      : messages.updateAvailable;
+    tooltip.setLabel(
+      !available
+        ? messages.settingsUnavailableTitle
+        : updateAvailable
+          ? `${messages.settingsButtonTitle} · ${suffix}`
+          : messages.settingsButtonTitle,
+    );
   };
   renderTitle();
 
@@ -166,7 +177,6 @@ export function mountRendererSettingsTrigger(
   button.addEventListener("pointerenter", onPointerEnter);
   button.addEventListener("pointerleave", onPointerLeave);
   button.addEventListener("click", onClick);
-  root.append(button);
 
   return {
     root,
@@ -174,7 +184,13 @@ export function mountRendererSettingsTrigger(
     setUpdateAvailable(next) {
       updateAvailable = next;
       root.toggleAttribute("data-update-available", next);
+      root.toggleAttribute("data-update-ready", Boolean(next && updateReadyVersion));
       updateBadge.style.display = next ? "block" : "none";
+      renderTitle();
+    },
+    setUpdateReadyVersion(version) {
+      updateReadyVersion = version;
+      root.toggleAttribute("data-update-ready", Boolean(updateAvailable && version));
       renderTitle();
     },
     setSelected(next) {
@@ -184,6 +200,7 @@ export function mountRendererSettingsTrigger(
       renderEmphasis();
     },
     dispose() {
+      tooltip.dispose();
       button.removeEventListener("pointerenter", onPointerEnter);
       button.removeEventListener("pointerleave", onPointerLeave);
       button.removeEventListener("click", onClick);
@@ -201,6 +218,7 @@ export function installRendererSettingsRailTrigger(options: {
   const ownerDocument = options.ownerDocument ?? document;
   let trigger: RendererSettingsTriggerControl | null = null;
   let updateAvailable = false;
+  let updateReadyVersion: string | null = null;
   let selected = false;
   let disposed = false;
 
@@ -223,6 +241,7 @@ export function installRendererSettingsRailTrigger(options: {
         options.messages,
       );
       trigger.setUpdateAvailable(updateAvailable);
+      trigger.setUpdateReadyVersion?.(updateReadyVersion);
       trigger.setSelected(selected);
     }
     if (
@@ -243,6 +262,10 @@ export function installRendererSettingsRailTrigger(options: {
     setUpdateAvailable(available) {
       updateAvailable = available;
       trigger?.setUpdateAvailable(available);
+    },
+    setUpdateReadyVersion(version) {
+      updateReadyVersion = version;
+      trigger?.setUpdateReadyVersion?.(version);
     },
     setSelected(next) {
       selected = next;

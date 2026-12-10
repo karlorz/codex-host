@@ -3,6 +3,7 @@
 ## 基本信息
 
 - Harness ID：`grok`；原生 ACP stdio + `x.ai/*` 扩展，每个 Host Session 使用独立 `--no-leader` 进程。
+- 增量原生验证：Grok unified `2.0.9`（`a43f92cc35ed`），2026-12-04，Windows，临时 GROK_HOME 与项目；模型选择、权限切换与恢复不调用模型。
 - 原生验证：Grok `1.0.67`（`2fe064390d07`），2026-10-23，macOS，本机登录，隔离 GROK_HOME 与项目；权限探针未调用模型。
 - 交付范围：现有预装插件的 ACP 原生提问接入；权限等其余能力保留既有验证记录。
 - 原生提问依据：本机 grokgod 的 grok-build 源码 `ask_user_question/types.rs`、`exit_plan_mode/types.rs`、`session/acp_session_impl/spawn.rs`、`session/acp_session_impl/session_mode.rs`，以及 grokgod 补丁 `0011`、`0025`、`0026`、`0027`、`0028`。
@@ -66,9 +67,9 @@
 - `/grok-goal`: implemented native objective / optional trailing budget / status / pause / resume / clear routing. Local no-goal controls and same-ID reopen passed on 1.0.45 with zero model calls. Independent background continuation, installed completion and restart history are verified. The full installed active-control/budget matrix remains unqualified; B12 remains limited. Host owns no goal scheduler or goal state.
 - Installed Desktop 26.1027.30824 completion and restart-history acceptance passed after Karl's manual restart. Further installation/restart remains user-controlled; running sessions must not be stopped automatically.
 
-- B3：Grok 1.0.67 的权限扩展没有 RPC 回执，`session/info` 和 `configOptions` 不包含权限。Ask/Auto/Always approve 生效确认必须取自原生权限管理器的实际状态，不能由发送结果推断。仅在无活动 Turn 或压缩操作时切换；通知作用于独立进程内的匹配会话。原生受管策略和 Auto 功能开关始终生效。Plan 使用 ACP `session/set_mode`，与 YOLO/auto 独立；`exit_plan_mode` 投影为 Review plan（Stay / Approve and implement / Exit without implementing）。Picker 跟随 `current_mode_update`。面试题 Chat about this / Skip interview 仍不投影。
-- B10：原生超时仍由 grokgod 管理，Host 不合成计时器或自动选择。原生撤回通知没有区分超时原因，Host 仅记录取消。多选复用 Host multiple 与答案数组，通过共享 Renderer 卡片承载（默认对话内，Appearance 可改回 Composer 上方）；原生 Desktop 卡片仍无多选字段。Plan 面试专属按钮不投影。活动重置通过可选 questionActivity 与原生确认同步，需补丁 0028 及原生配置开启。安装版对话内放置与重启后只读记录已验收。
-- 倒计时与 Desktop 活动转发仅在共享提问卡片上提供；纯文本问题组仍走原生 Desktop 卡片，矩阵对这两项标为部分支持。
+- B1、B2：模型设置兼容旧版 `_meta.model.Ok` 与 unified `_meta.modelState.currentModelId` 回执；显式错误与空值仍拒绝。
+- B3：Grok 的权限扩展没有 RPC 回执，`session/info` 和 `configOptions` 不包含权限。旧版读取实际权限开关，unified 读取匹配 Session 的明确模式变更结果；`Unchanged` 无法证明更宽松模式已生效，需要先确认 `ask` 再重新请求目标模式。生效确认必须取自原生权限管理器的实际状态，不能由发送结果推断。仅在无活动 Turn 或压缩操作时切换；通知作用于独立进程内的匹配会话。原生受管策略和 Auto 功能开关始终生效。Plan 使用 ACP `session/set_mode`，与 YOLO/auto 独立；`exit_plan_mode` 投影为 Review plan（Stay / Approve and implement / Exit without implementing）。Picker 跟随 `current_mode_update`。面试题 Chat about this / Skip interview 仍不投影。
+- B10：`_x.ai/ask_user_question` 经 extMethod 接入；Grok 插件负责原生答案格式和生命周期。多选复用 Host multiple 与答案数组，通过共享 Renderer 卡片承载（默认对话内，Appearance 可改回 Composer 上方）；纯单选/文本保留原生 Desktop 提问。Grok 自行决定超时，Host 不合成计时器或自动作答；倒计时与 Desktop 活动转发仅在共享提问卡片上提供，纯文本问题组仍走原生 Desktop 卡片，矩阵对这两项标为部分支持。Plan 面试专属按钮不投影。活动重置通过可选 questionActivity 与原生确认同步，需补丁 0028 及原生配置开启。安装版对话内放置与重启后只读记录已验收。详见 `docs/harnesses/grok/questions.md`。
 - B12、B14、B15、B16：范围见表中备注；自主 Turn 与委派能力保留既有边界。
 
 ## 插件外改动
@@ -85,6 +86,7 @@
 
 | 层次 | 命令或方式 | 结果 |
 |---|---|---|
+| unified 增量 | 2.0.9 Windows；115 项聚焦测试，含 3 项真实 CLI 验证；打包后经真实 Host Loader 加载 | 通过；Auto / Grok 4.7 模型选择、权限重复切换、同 ID Resume、策略拒绝；modelCalls=0；插件入口创建、模型与权限切换、关闭通过。未做真实 Desktop 或完整委派验收 |
 | 原生边界 | 1.0.67 隔离协议探针 | 带 `_` 前缀的通知实际改变权限管理器；无前缀被拒绝；modelCalls=0 |
 | Adapter 与 Transport | Grok 包测试；关闭与并发改动后增量复验 | 通过：首次全包 251 项；随后含 Host / Renderer 的 118 项及 ACP 增量 10 项均通过 |
 | 类型 / 格式 | npm run typecheck；改动 TS 文件 ESLint 与 Prettier 检查；git diff --check | 通过 |

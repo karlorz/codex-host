@@ -7,8 +7,8 @@
  * (313:14108's ToggleButton) shows model name + effort in the caption tone.
  * Model catalogs above four entries show search, which retains focus while
  * ↑/↓ cycle the highlighted result; Enter and Tab accept it. Smaller model
- * catalogs and Thinking panes move focus between rows. Escape and Shift+Tab
- * leave the Model sibling first and otherwise close back to the trigger. The
+ * catalogs and Thinking panes move focus between rows. Shift+Tab reaches
+ * Refresh from the Model list before backing out; Escape backs out directly. The
  * Model pane focuses the current model or, on desktop, its search field.
  * Phones and tablets enter search only through explicit user input. Provider headings
  * paint their background only while pinned
@@ -51,6 +51,7 @@ import {
   IconChevronRightOutlineRegular,
   IconCloseFillRegular,
   IconDataOutlineRegular,
+  IconRefreshOutlineRegular,
   IconWarningOutlineRegular,
   Input,
   rankByName,
@@ -62,7 +63,7 @@ import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
 import type { ModelSelectInjected } from "./slots.ts";
 import css from "./ModelSelect.module.css";
 import { orderModelProviders } from "./provider-order.ts";
-import { isModelRoute } from "./fast-model.ts";
+import { isModelRoute, modelRowSelection } from "./fast-model.ts";
 import { en, type ModelKey } from "./locales.ts";
 
 /** The primary Thinking card stays mounted while its Model sibling is open. */
@@ -107,6 +108,7 @@ export function ModelSelect({
   available,
   directory,
   load,
+  refreshModels,
   select,
   setFavorite,
   t,
@@ -130,6 +132,7 @@ export function ModelSelect({
     [state.modelFavorites],
   );
   const [favoritePending, setFavoritePending] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
   const [modelSide, setModelSide] = useState<"left" | "right" | "replace">("left");
   // The in-menu error strip serves catalog loads (its Retry re-runs the
   // load); a rejected SELECTION announces through the transient toast
@@ -141,6 +144,7 @@ export function ModelSelect({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const modelPanelRef = useRef<HTMLDivElement | null>(null);
   const [menuPos, setMenuPos] = useState<CSSProperties | null>(null);
@@ -325,17 +329,24 @@ export function ModelSelect({
       let x = rect.right - lw;
       const y = Math.max(MARGIN, rect.top - GAP - placedHeight);
       if (lw > 0) x = Math.min(Math.max(x, MARGIN), window.innerWidth - lw - MARGIN);
-      const modelWidth = modelPanelRef.current?.offsetWidth ?? 264;
-      const leftFits = x - GAP - modelWidth >= MARGIN;
-      const rightFits = x + lw + GAP + modelWidth <= window.innerWidth - MARGIN;
-      setModelSide(leftFits ? "left" : rightFits ? "right" : "replace");
-      const panelMaxHeight = Math.max(
-        0,
-        Math.min(availableHeight, window.innerHeight - y - MARGIN),
-      );
+      // Reserve a usable sibling column, then let its content grow within that space.
+      // Side selection is independent of the panel's previously constrained width.
+      const leftSpace = x - GAP - MARGIN;
+      const rightSpace = window.innerWidth - MARGIN - x - lw - GAP;
+      const side =
+        window.innerWidth <= 640 || Math.max(leftSpace, rightSpace) < 264
+          ? "replace"
+          : leftSpace >= rightSpace
+            ? "left"
+            : "right";
+      setModelSide(side);
+      const panelMaxHeight = Math.max(0, y + placedHeight - MARGIN);
       setMenuPos({
         left: x,
         top: y,
+        "--ch-model-panel-max-width": `${String(
+          side === "left" ? leftSpace : side === "right" ? rightSpace : lw,
+        )}px`,
         "--ch-model-menu-max-height": `${String(panelMaxHeight)}px`,
       } as CSSProperties);
     };
@@ -465,13 +476,18 @@ export function ModelSelect({
         choose({ provider: highlighted.provider, model: highlighted.model.id });
       return;
     }
-    // Tab settles like Enter and Shift+Tab leaves like Escape, so the menu's
-    // keys mean what they mean in the composer. Both are consumed: the card
-    // keeps the browser's focus traversal out while it is open.
+    // Tab settles like Enter; Shift+Tab reaches Refresh before backing out.
     if (event.key === "Tab") {
       if (event.shiftKey) {
         event.preventDefault();
-        if (pane === "model" && state.current !== null) back();
+        if (
+          pane === "model" &&
+          refreshButtonRef.current &&
+          (event.target === searchRef.current ||
+            modelRefs.current.some((row) => row === event.target))
+        ) {
+          refreshButtonRef.current.focus();
+        } else if (pane === "model" && state.current !== null) back();
         else close(true);
         return;
       }
@@ -557,15 +573,12 @@ export function ModelSelect({
   };
 
   const choose = (selection: ModelSelection): void => {
-    // Re-picking the current Model (plain or Fast) keeps the selection unchanged.
-    if (
-      state.current?.provider === selection.provider &&
-      currentChoice?.selection.model === selection.model
-    ) {
+    const target = modelRowSelection(state.groups, state.current, selection);
+    if (state.current?.provider === target.provider && state.current.model === target.model) {
       closeAfterSelection();
       return;
     }
-    submit(selection);
+    submit(target);
   };
 
   const chooseEffort = (effort: string | undefined): void => {
@@ -704,6 +717,37 @@ export function ModelSelect({
                     <IconChevronLeftOutlineRegular />
                   </button>
                   <span>{t("menu.model")}</span>
+                  <span className={css.modelCount}>
+                    ({showSearch && query.trim() !== "" ? `${visibleModels.length} / ` : ""}
+                    {choices.length})
+                  </span>
+                  {refreshModels && (
+                    <button
+                      ref={refreshButtonRef}
+                      type="button"
+                      className={css.refreshModels}
+                      aria-label={t("action.refreshModels")}
+                      title={t("action.refreshModels")}
+                      aria-disabled={refreshingModels || busy}
+                      onClick={() => {
+                        if (refreshingModels || busy) return;
+                        lastActionRef.current = "load";
+                        setRefreshingModels(true);
+                        void refreshModels(state.current?.provider)
+                          .catch(() => {
+                            /* surfaced on the store */
+                          })
+                          .finally(() => setRefreshingModels(false));
+                      }}
+                    >
+                      <span
+                        className={clsx(css.refreshIcon, refreshingModels && css.spinning)}
+                        aria-hidden="true"
+                      >
+                        <IconRefreshOutlineRegular size={14} />
+                      </span>
+                    </button>
+                  )}
                 </div>
                 {showSearch && (
                   <div
@@ -752,8 +796,10 @@ export function ModelSelect({
                     )}
                   </div>
                 )}
-                {state.status === "loading" && (
-                  <div className={css.status}>{t("status.loading")}</div>
+                {(refreshingModels || state.status === "loading") && (
+                  <div className={css.status} role="status">
+                    {t("status.loading")}
+                  </div>
                 )}
                 {state.error !== null && lastActionRef.current === "load" && (
                   <div className={css.error}>
@@ -764,7 +810,11 @@ export function ModelSelect({
                   </div>
                 )}
                 {state.failures
-                  .filter((failure) => failure.id === state.current?.provider)
+                  .filter(
+                    (failure) =>
+                      failure.id === state.current?.provider ||
+                      (refreshModels && failure.credentialAccessRequired),
+                  )
                   .map((failure) => (
                     <div className={css.warning} key={failure.id}>
                       <span>
@@ -776,9 +826,25 @@ export function ModelSelect({
                           message: failure.message,
                         })}
                       </span>
-                      <button type="button" className={css.retry} onClick={reload}>
-                        {t("action.reload")}
-                      </button>
+                      {failure.credentialAccessRequired && refreshModels ? (
+                        <button
+                          type="button"
+                          className={css.retry}
+                          disabled={refreshingModels}
+                          onClick={() => {
+                            setRefreshingModels(true);
+                            void refreshModels(failure.id)
+                              .catch(() => undefined)
+                              .finally(() => setRefreshingModels(false));
+                          }}
+                        >
+                          {t("action.refreshModels")}
+                        </button>
+                      ) : (
+                        <button type="button" className={css.retry} onClick={reload}>
+                          {t("action.reload")}
+                        </button>
+                      )}
                     </div>
                   ))}
                 <div

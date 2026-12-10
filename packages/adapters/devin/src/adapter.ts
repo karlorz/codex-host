@@ -43,9 +43,11 @@ import {
   devinThinking,
   devinThinkingOptionId,
   devinModels,
+  normalizeStoredDevinModelRef,
   devinModes,
   devinNativeModel,
 } from "./models.js";
+import { DevinAccountQuota } from "./account-usage.js";
 import { DevinTransport, type DevinSessionInfo, type DevinTransportOptions } from "./transport.js";
 import { listDevinSessionCandidates, resolveDevinSessionCandidate } from "./import.js";
 import { DevinTurnOutput, devinPromptTurnKey, devinSnapshot } from "./projection.js";
@@ -53,10 +55,12 @@ import { DevinInteractions } from "./interactions.js";
 import {
   DevinHistoryError,
   deriveDevinHistory,
+  devinAddedPromptKey,
   devinCheckpoint,
   devinHistorySteps,
   readDevinHistory,
   type DevinHistoryInput,
+  type DevinHistoryStep,
 } from "./history.js";
 
 export interface DevinAdapterOptions {
@@ -86,7 +90,9 @@ export function devinError(error: unknown): HarnessError {
 function rejected(code: HarnessError["code"], message: string): { ok: false; error: HarnessError } {
   return { ok: false, error: { code, message, retryable: false } };
 }
+const openingSessions = new WeakSet<DevinSession>();
 export class DevinAdapter implements HarnessAdapter {
+  readonly normalizeStoredModelRef = normalizeStoredDevinModelRef;
   readonly harnessId = harnessIdSchema.parse("devin");
   readonly sessionImport = {
     listCandidates: () => this.#listImportCandidates(),
@@ -94,13 +100,23 @@ export class DevinAdapter implements HarnessAdapter {
   };
   readonly #sessions = new Set<DevinSession>();
   readonly #probes = new Set<DevinTransport>();
-  readonly #inspections = new Map<
-    string,
-    { pending: boolean; result: Promise<HarnessInspection> }
-  >();
+  readonly #inspections = new Map<string, Promise<HarnessInspection>>();
+  readonly #inspectionTasks = new Set<Promise<HarnessInspection>>();
   #closed = false;
   #closePromise: Promise<void> | undefined;
-  constructor(readonly options: DevinAdapterOptions = {}) {}
+  readonly #accountQuota: DevinAccountQuota;
+  constructor(readonly options: DevinAdapterOptions = {}) {
+    this.#accountQuota = new DevinAccountQuota({ environment: options.environment ?? process.env });
+  }
+  inspectAccount() {
+    return this.#closed ? Promise.resolve(null) : this.#accountQuota.inspect();
+  }
+  credits() {
+    return this.#accountQuota.credits();
+  }
+  refreshCredits() {
+    return this.#accountQuota.refresh();
+  }
   transportOptions(cwd: string, environment?: NodeJS.ProcessEnv): DevinTransportOptions {
     return {
       cwd: path.resolve(cwd),
@@ -118,10 +134,13 @@ export class DevinAdapter implements HarnessAdapter {
     const cwd = path.resolve(input.cwd ?? process.cwd());
     // Status-only observations must not replace the selected Harness's full catalog.
     const key = input.purpose === "availability" ? JSON.stringify([cwd, input.purpose]) : cwd;
-    if (input.purpose === "availability" && input.refresh && !this.#inspections.get(cwd)?.pending)
-      this.#inspections.delete(cwd);
     const cached = this.#inspections.get(key);
-    if (cached && (cached.pending || !input.refresh)) return cached.result;
+    if (input.refresh) {
+      this.#inspections.clear();
+      if (cached && this.#inspectionTasks.has(cached)) this.#inspections.set(key, cached);
+    }
+    const current = this.#inspections.get(key);
+    if (current) return current;
     const result = (async (): Promise<HarnessInspection> => {
       if (input.purpose === "availability") {
         try {
@@ -170,11 +189,9 @@ export class DevinAdapter implements HarnessAdapter {
       }
     })();
     // Keep results, including failures, until explicit refresh or Adapter shutdown.
-    const entry = { pending: true, result };
-    this.#inspections.set(key, entry);
-    void result.finally(() => {
-      entry.pending = false;
-    });
+    this.#inspections.set(key, result);
+    this.#inspectionTasks.add(result);
+    void result.finally(() => this.#inspectionTasks.delete(result));
     return result;
   }
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
@@ -226,6 +243,7 @@ export class DevinAdapter implements HarnessAdapter {
         },
         input.kind === "create",
       );
+      openingSessions.add(openedSession);
       session = openedSession;
       if ("model" in input && input.model) {
         const selected = await session.execute({ type: "model.select", model: input.model });
@@ -261,6 +279,7 @@ export class DevinAdapter implements HarnessAdapter {
       }
       if (this.#closed)
         throw new DevinHistoryError("invalidState", "Devin adapter closed during session startup");
+      openingSessions.delete(openedSession);
       this.#sessions.add(session);
       return { ok: true, value: session };
     } catch (error) {
@@ -380,18 +399,26 @@ export class DevinAdapter implements HarnessAdapter {
   close(): Promise<void> {
     if (this.#closePromise) return this.#closePromise;
     this.#closed = true;
+    this.#accountQuota.close();
     this.#closePromise = (async () => {
       await Promise.allSettled([
         ...[...this.#sessions].map((session) => session.close()),
         ...[...this.#probes].map((transport) => transport.close()),
       ]);
-      await Promise.allSettled(
-        [...this.#inspections.values()].map((inspection) => inspection.result),
-      );
+      await Promise.allSettled(this.#inspectionTasks);
       this.#inspections.clear();
     })();
     return this.#closePromise;
   }
+}
+
+interface DevinActiveTurn {
+  command: TurnStartCommand;
+  cancelled: boolean;
+  phase: "beforePrompt" | "prompting" | "afterPrompt";
+  beforePromptCancelled: Promise<undefined>;
+  settleBeforePrompt(): void;
+  task: Promise<void>;
 }
 
 export class DevinSession implements HarnessSession {
@@ -405,7 +432,7 @@ export class DevinSession implements HarnessSession {
   readonly outputs = this.#channel.outputs;
   readonly #interactions = new DevinInteractions((output) => this.#channel.emit(output));
   readonly #submitted = new Set<string>();
-  #active: { command: TurnStartCommand; cancelled: boolean; task: Promise<void> } | undefined;
+  #active: DevinActiveTurn | undefined;
   #configuring = false;
   #closed = false;
   #fresh: boolean;
@@ -433,7 +460,7 @@ export class DevinSession implements HarnessSession {
           kind: "event",
           event: { type: "session.faulted", error: devinError(error) },
         });
-        void this.close();
+        void this.close().catch(() => {});
       }
     };
   }
@@ -447,7 +474,7 @@ export class DevinSession implements HarnessSession {
     delete this.initialState.effectiveModel;
     delete this.initialState.effectiveThinkingOptionId;
     Object.assign(this.initialState, state);
-    if (isDeepStrictEqual(this.initialState, previous)) return;
+    if (isDeepStrictEqual(this.initialState, previous) || openingSessions.has(this)) return;
     this.#channel.emit({
       kind: "event",
       event: { type: "session.state.changed", state: structuredClone(this.initialState) },
@@ -519,15 +546,23 @@ export class DevinSession implements HarnessSession {
       const active = this.#active;
       active.cancelled = true;
       this.#interactions.cancel();
+      // Only an in-flight native session/prompt accepts session/cancel or needs a force-close timer.
+      if (active.phase !== "prompting") {
+        if (active.phase === "beforePrompt") active.settleBeforePrompt();
+        return { ok: true, value: { cancellationRequested: true } };
+      }
       try {
         await this.transport.cancel();
       } catch {
-        await this.transport.close();
+        await this.transport.close().catch(() => undefined);
       }
-      const timer = setTimeout(() => {
-        if (this.#active === active) void this.transport.close();
-      }, 5_000);
-      void active.task.finally(() => clearTimeout(timer));
+      if (active.phase === "prompting") {
+        const timer = setTimeout(() => {
+          if (this.#active === active && active.phase === "prompting")
+            void this.transport.close().catch(() => {});
+        }, 5_000);
+        void active.task.finally(() => clearTimeout(timer));
+      }
       return { ok: true, value: { cancellationRequested: true } };
     }
     if (
@@ -545,7 +580,18 @@ export class DevinSession implements HarnessSession {
       )
         return rejected("invalidRequest", "Devin requires nonempty text input");
       this.#submitted.add(command.turnId);
-      const active = { command, cancelled: false, task: Promise.resolve() };
+      let settleBeforePrompt = () => {};
+      const beforePromptCancelled = new Promise<undefined>((resolve) => {
+        settleBeforePrompt = () => resolve(undefined);
+      });
+      const active: DevinActiveTurn = {
+        command,
+        cancelled: false,
+        phase: "beforePrompt",
+        beforePromptCancelled,
+        settleBeforePrompt,
+        task: Promise.resolve(),
+      };
       this.#active = active;
       active.task = this.#run(command);
       return { ok: true, value: { turnId: command.turnId } };
@@ -609,30 +655,44 @@ export class DevinSession implements HarnessSession {
     };
     let nativeTurnRef: ReturnType<typeof nativeTurnRefSchema.parse> | undefined;
     try {
-      const result = await this.transport.prompt(
-        command.input.map((part) => part.text).join("\n"),
-        {
-          update: (event) => {
-            if (event.update.sessionUpdate === "current_mode_update") {
-              this.initialState.effectivePermissionModeId = harnessPermissionModeIdSchema.parse(
-                event.update.currentModeId,
-              );
-              if (this.info.modes)
-                this.info.modes.currentModeId = this.initialState.effectivePermissionModeId;
-              this.#channel.emit({
-                kind: "event",
-                event: {
-                  type: "session.state.changed",
-                  state: { ...this.initialState },
-                },
-              });
-            }
-            output.update(event);
-          },
-          permission: (request) => this.#interactions.permission(command.turnId, request),
-          extension: () => this.#interactions.extension(),
-        },
-      );
+      const active = this.#active;
+      // Without native history the prompt is sent without awaiting first.
+      const before =
+        this.transport.nativeHistory && active
+          ? await Promise.race([this.#stepsBeforePrompt(), active.beforePromptCancelled])
+          : undefined;
+      const prompted = !active?.cancelled;
+      let result: Awaited<ReturnType<DevinTransport["prompt"]>> | { stopReason: "cancelled" };
+      if (!prompted) {
+        result = { stopReason: "cancelled" };
+      } else {
+        if (active) active.phase = "prompting";
+        try {
+          result = await this.transport.prompt(command.input.map((part) => part.text).join("\n"), {
+            update: (event) => {
+              if (event.update.sessionUpdate === "current_mode_update") {
+                this.initialState.effectivePermissionModeId = harnessPermissionModeIdSchema.parse(
+                  event.update.currentModeId,
+                );
+                if (this.info.modes)
+                  this.info.modes.currentModeId = this.initialState.effectivePermissionModeId;
+                this.#channel.emit({
+                  kind: "event",
+                  event: {
+                    type: "session.state.changed",
+                    state: { ...this.initialState },
+                  },
+                });
+              }
+              output.update(event);
+            },
+            permission: (request) => this.#interactions.permission(command.turnId, request),
+            extension: () => this.#interactions.extension(),
+          });
+        } finally {
+          if (active) active.phase = "afterPrompt";
+        }
+      }
       outcome =
         this.#active?.cancelled || result.stopReason === "cancelled"
           ? { status: "cancelled" }
@@ -646,7 +706,23 @@ export class DevinSession implements HarnessSession {
                   retryable: false,
                 },
               };
-      const key = devinPromptTurnKey(result);
+      let key = devinPromptTurnKey(result);
+      if (prompted && this.transport.nativeHistory && (key || before)) {
+        try {
+          const response = key
+            ? await this.transport.historyRequest("listSteps")
+            : await this.transport.optionalListSteps();
+          if (response !== undefined) {
+            const steps = devinHistorySteps(response);
+            key ??= before ? devinAddedPromptKey(before, steps) : undefined;
+            const checkpoint = key && devinCheckpoint(this.transport.sessionId, key, steps);
+            if (checkpoint) outcome = { ...outcome, checkpoint };
+          }
+        } catch (error) {
+          // Optional checkpoint or identity-recovery errors do not make a healthy transport unusable.
+          if (this.transport.isClosedOrFaulted) fault = devinError(error);
+        }
+      }
       if (key) {
         nativeTurnRef = nativeTurnRefSchema.parse({
           harnessId: "devin",
@@ -656,19 +732,6 @@ export class DevinSession implements HarnessSession {
         });
         this.#turns += 1;
         this.#fresh = false;
-        if (this.transport.nativeHistory) {
-          try {
-            const checkpoint = devinCheckpoint(
-              this.transport.sessionId,
-              key,
-              devinHistorySteps(await this.transport.historyRequest("listSteps")),
-            );
-            if (checkpoint) outcome = { ...outcome, checkpoint };
-          } catch (error) {
-            // Optional checkpoint errors do not make a healthy transport unusable.
-            if (this.transport.isClosedOrFaulted) fault = devinError(error);
-          }
-        }
       } else if (outcome.status === "succeeded") {
         // Never publish a success terminal with guessed identity.
         outcome = {
@@ -703,11 +766,23 @@ export class DevinSession implements HarnessSession {
       void this.close().catch(() => {});
     }
   }
+  /** Steps before a Turn, so a result without its user message ID can be matched exactly. */
+  async #stepsBeforePrompt(): Promise<DevinHistoryStep[] | undefined> {
+    try {
+      const response = await this.transport.optionalListSteps();
+      return response === undefined ? undefined : devinHistorySteps(response);
+    } catch {
+      return undefined;
+    }
+  }
   async close() {
     if (this.#closed) return;
     this.#closed = true;
     const active = this.#active;
-    if (active) active.cancelled = true;
+    if (active) {
+      active.cancelled = true;
+      active.settleBeforePrompt();
+    }
     this.#interactions.cancel();
     this.transport.onConfigOptions = undefined;
     try {

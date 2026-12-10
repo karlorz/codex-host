@@ -3,6 +3,10 @@ import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   HARNESS_PLUGIN_API_VERSION,
+  catalogModelForRef,
+  harnessModelRefKey,
+  isKnownHarnessDefaultModel,
+  sameHarnessModelRef,
   harnessPluginManifestSchema,
   isHarnessPluginInScope,
   type HarnessPluginScope,
@@ -19,12 +23,15 @@ export type HarnessManifest = Pick<
 export interface ModelGroup {
   id: string;
   name: string;
+  defaultModelId?: string;
+  defaultModelLabel?: string;
   models: Array<{
     id: string;
     name: string;
     description?: string;
     /** Native Fast variant of this Model; selected through the same Model RPC. */
     fastModel?: string;
+    ultrafastModel?: string;
     reasoning?: { efforts: Array<{ id: string; name: string }>; defaultEffort?: string };
   }>;
 }
@@ -39,7 +46,9 @@ export interface HarnessCatalog {
     routableProviders: string[];
     groups: ModelGroup[];
     failures: Array<{ id: string; name: string; message: string }>;
+    notInstalled?: Array<{ id: string; name: string; installUrl?: string }>;
     harnessOrder?: string[];
+    moreHarnesses?: string[];
     rememberedSelections?: Record<
       string,
       { provider: string; model: string; reasoningEffort?: string }
@@ -102,23 +111,41 @@ export function groupOf(
 ): ModelGroup {
   const { catalog } = inspection;
   const options = new Map(catalog.thinkingOptions.map((option) => [option.id, option]));
+  const unobservedOptions =
+    catalog.thinkingOptionsScope === "activeModel" ? [...options.keys()] : [];
+  const refs = catalog.models.map(({ ref }) => ref);
+  const defaultRef = catalog.defaultModel;
+  const knownDefaultModelId =
+    defaultRef && isKnownHarnessDefaultModel(id, defaultRef.id)
+      ? harnessModelRefKey(defaultRef)
+      : undefined;
+  const knownDefaultModelLabel =
+    knownDefaultModelId !== undefined && defaultRef !== undefined
+      ? (catalogModelForRef(catalog, defaultRef)?.label ?? defaultRef.id)
+      : undefined;
   return {
     id,
     name,
+    ...(knownDefaultModelId !== undefined ? { defaultModelId: knownDefaultModelId } : {}),
+    ...(knownDefaultModelLabel !== undefined ? { defaultModelLabel: knownDefaultModelLabel } : {}),
     models: catalog.models.map((model) => {
-      const supported =
-        model.supportedThinkingOptionIds ?? catalog.thinkingOptions.map((option) => option.id);
+      const ultrafastModel =
+        model.ref.serviceTier === undefined
+          ? refs.find((ref) => sameHarnessModelRef(ref, { ...model.ref, serviceTier: "ultrafast" }))
+          : undefined;
+      const supported = model.supportedThinkingOptionIds ?? unobservedOptions;
       const efforts = supported.flatMap((optionId) => {
         const option = options.get(optionId);
         return option === undefined ? [] : [{ id: option.id, name: option.label }];
       });
       return {
-        id: model.ref.id,
+        id: harnessModelRefKey(model.ref),
         name: model.label,
         ...(model.resolvedModelLabel !== undefined && model.resolvedModelLabel !== model.label
           ? { description: model.resolvedModelLabel }
           : {}),
-        ...(model.fastModel ? { fastModel: model.fastModel.id } : {}),
+        ...(model.fastModel ? { fastModel: harnessModelRefKey(model.fastModel) } : {}),
+        ...(ultrafastModel ? { ultrafastModel: harnessModelRefKey(ultrafastModel) } : {}),
         ...(efforts.length > 0
           ? {
               reasoning: {

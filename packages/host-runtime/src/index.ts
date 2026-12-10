@@ -21,6 +21,13 @@ export {
   classifyCreateRequestRoute,
   officialEnvironment,
 } from "./app-server-host.js";
+export {
+  HostProductTelemetry,
+  isProductTelemetryMethod,
+  isTelemetryDisabledByEnvironment,
+  resolveProductTelemetryUrl,
+} from "./product-telemetry.js";
+export type { HostProductTelemetryOptions } from "./product-telemetry.js";
 export type { AppServerHostOptions } from "./app-server-host.js";
 export type { CodexAccountControl } from "./account/codex-account-control.js";
 export { OfficialRuntimeScope } from "./codex-runtime/official-runtime-scope.js";
@@ -39,6 +46,8 @@ export type {
 } from "./remote-app-server.js";
 export { runDelegationCli, DELEGATION_HELP } from "./delegation-cli.js";
 export { DelegationControlRegistry } from "./delegation-control-registry.js";
+export { createRemotePeerDelegationClient } from "./remote-peer-delegation.js";
+export type { RemotePeerDelegationClient } from "./remote-peer-delegation.js";
 export { startDelegationControlServer } from "./delegation-control-server.js";
 export { installDelegationSkills, CODEXHOST_DELEGATION_SKILL } from "./delegation-skill.js";
 export { retireCodexhostDesktopRules } from "./codexhost-desktop-rule.js";
@@ -101,6 +110,11 @@ export type {
   RemoteHostStatus,
 } from "./remote-host-lifecycle.js";
 export { createHostUpdateCoordinator } from "./update-coordinator.js";
+export {
+  DEFAULT_DESKTOP_CATALOG_EXTENSIONS,
+  HostExtensionManager,
+  type DefaultDesktopCatalogExtension,
+} from "./host-extension-manager.js";
 export type {
   CreateHostUpdateCoordinatorOptions,
   HostUpdateCoordinator,

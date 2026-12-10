@@ -1,0 +1,86 @@
+import { z } from "zod";
+
+import { harnessIdSchema, hostThreadIdSchema, hostTurnIdSchema } from "./ids.js";
+
+const nonBlankTextSchema = z.string().refine((value) => value.trim().length > 0, {
+  message: "Value must not be empty or whitespace",
+});
+
+export const THREAD_HANDOFF_METHOD = "codexhost/thread/handoff";
+export const WEB_HANDOFF_PROJECTION = "codexhostHandoff";
+
+export const threadHandoffExpectedGroupMemberSchema = z
+  .object({
+    roomId: nonBlankTextSchema.max(128),
+    memberId: nonBlankTextSchema.max(128),
+  })
+  .strict();
+
+export type ThreadHandoffExpectedGroupMember = z.infer<
+  typeof threadHandoffExpectedGroupMemberSchema
+>;
+
+export const threadHandoffParamsSchema = z
+  .object({
+    sourceThreadId: hostThreadIdSchema,
+    lastTurnId: hostTurnIdSchema.optional(),
+    targetHarnessId: harnessIdSchema,
+    targetModel: nonBlankTextSchema.max(1_024).optional(),
+    targetThinkingOptionId: nonBlankTextSchema
+      .max(128)
+      .regex(/^[A-Za-z0-9._~-]+$/u, "Thinking option ID must use transport-safe characters")
+      .optional(),
+    rebindGroupMembers: z.boolean().optional(),
+    expectedGroupMember: threadHandoffExpectedGroupMemberSchema.optional(),
+  })
+  .strict();
+
+export type ThreadHandoffParams = z.infer<typeof threadHandoffParamsSchema>;
+
+export const threadHandoffReboundGroupSchema = z.object({
+  roomId: nonBlankTextSchema.max(128),
+  roomTitle: nonBlankTextSchema,
+  memberId: nonBlankTextSchema.max(128),
+  displayName: nonBlankTextSchema,
+});
+
+export type ThreadHandoffReboundGroup = z.infer<typeof threadHandoffReboundGroupSchema>;
+
+export const threadHandoffGroupRebindFailureSchema = z.object({
+  roomId: nonBlankTextSchema.max(128).optional(),
+  roomTitle: nonBlankTextSchema.optional(),
+  memberId: nonBlankTextSchema.max(128).optional(),
+  displayName: nonBlankTextSchema.optional(),
+  message: nonBlankTextSchema,
+});
+
+export type ThreadHandoffGroupRebindFailure = z.infer<typeof threadHandoffGroupRebindFailureSchema>;
+
+export const threadHandoffMetadataSchema = z
+  .object({
+    sourceThreadId: hostThreadIdSchema,
+    sourceHarnessId: harnessIdSchema,
+    sourceHarnessLabel: nonBlankTextSchema.max(256).optional(),
+    sourceModel: nonBlankTextSchema.max(1_024).optional(),
+    targetHarnessId: harnessIdSchema,
+    targetHarnessLabel: nonBlankTextSchema.max(256).optional(),
+    targetModel: nonBlankTextSchema.max(1_024).optional(),
+    totalTurns: z.number().int().min(1),
+    boundaryTurnNumber: z.number().int().min(1),
+    includedTurnNumbers: z.array(z.number().int().min(1)),
+    omittedTurns: z.number().int().min(0),
+    preview: z.string().max(32_000),
+    createdAtMs: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export type ThreadHandoffMetadata = z.infer<typeof threadHandoffMetadataSchema>;
+
+export const threadHandoffResultSchema = z.object({
+  threadId: hostThreadIdSchema,
+  handoff: threadHandoffMetadataSchema,
+  reboundGroups: z.array(threadHandoffReboundGroupSchema).optional(),
+  groupRebindFailures: z.array(threadHandoffGroupRebindFailureSchema).optional(),
+});
+
+export type ThreadHandoffResult = z.infer<typeof threadHandoffResultSchema>;

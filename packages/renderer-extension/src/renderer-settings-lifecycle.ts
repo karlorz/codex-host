@@ -6,6 +6,7 @@ import type { LoadedSessionsClient } from "./settings/loaded-sessions-table.js";
 import type { HarnessSchedulesPageOptions } from "./settings/harness-schedules-page.js";
 import type { RendererEnrollmentClient } from "./settings/enrollment-page.js";
 import type { RendererExternalClientsClient } from "./settings/mcp-clients-page.js";
+import { RendererMethodUnavailableError } from "./renderer-request-sender.js";
 import { readCodexLocaleSettings, type CodexLocaleSettings } from "./codex-locale-adapter.js";
 import {
   rendererSettingsMessages,
@@ -13,9 +14,16 @@ import {
   type RendererSettingsLocale,
 } from "./settings/localization.js";
 import {
+  createDesktopExtensionPluginPagesSource,
+  type RendererSettingsPluginPagesSource,
+} from "./settings/desktop-extension-settings-pages.js";
+import type { RendererMobileWebClient } from "./settings/mobile-web-page.js";
+import {
   createDefaultRendererSettingsPages,
   type RendererConnectionDiagnostics,
   type RendererCodexAccountClient,
+  type RendererDelegationClient,
+  type RendererDesktopExtensionsClient,
   type RendererUpdateClient,
 } from "./settings/pages.js";
 import type {
@@ -24,20 +32,34 @@ import type {
 } from "./settings/session-import-page.js";
 import { installRendererSettingsShell, type RendererSettingsShell } from "./settings/shell.js";
 import {
+  openReleaseAnnouncementDialog,
+  type ReleaseAnnouncementDialogHandle,
+} from "./settings/release-announcement-dialog.js";
+import {
   installRendererSettingsRailTrigger,
   type RendererSettingsRailTriggerControl,
 } from "./settings/trigger.js";
 
 const UPDATE_CHECK_TIMEOUT_MS = 5_000;
+const ANNOUNCEMENT_CHECK_TIMEOUT_MS = 20_000;
 const UPDATE_RETRY_DELAYS_MS = [1_000, 3_000, 10_000, 30_000] as const;
+const UPDATE_PERIODIC_REFRESH_MS = 15 * 60_000;
+const PLUGIN_PAGES_SYNC_INTERVAL_MS = 5_000;
+
+type SubscribableDesktopExtensionsClient = RendererDesktopExtensionsClient & {
+  subscribeHostExtensionsChanged?: (listener: () => void) => (() => void) | undefined;
+};
 
 export interface RendererSettingsLifecycleOptions {
   harnessSchedules?: HarnessSchedulesPageOptions;
   getUpdateClient?(): RendererUpdateClient | null;
   getConnectionDiagnostics?(): RendererConnectionDiagnostics | null;
   getAccountClient?(): RendererCodexAccountClient | null;
+  getDelegationClient?(): RendererDelegationClient | null;
   getSessionImportClient?(hostId?: string): RendererSessionImportClient | null;
   getLoadedSessionsClient?(): LoadedSessionsClient | null;
+  getDesktopExtensionsClient?(): RendererDesktopExtensionsClient | null;
+  getMobileWebClient?(): RendererMobileWebClient | null;
   getRemoteConnections?(): RemoteConnectionsControl | null;
   getEnrollmentClient?(): RendererEnrollmentClient | null;
   getExternalClientsClient?(): RendererExternalClientsClient | null;
@@ -47,10 +69,12 @@ export interface RendererSettingsLifecycleOptions {
   usageStatisticsHosts?: RendererUsageStatisticsHostsProvider;
   openImportedThread?: RendererImportedThreadOpener;
   onLocaleChange?(locale: RendererSettingsLocale): void;
+  onOpenChange?(open: boolean): void;
 }
 
 export interface RendererSettingsLifecycleControl {
   readonly locale: RendererSettingsLocale;
+  close(): void;
   refresh(): boolean;
   dispose(): void;
 }
@@ -65,16 +89,147 @@ export function installRendererSettingsLifecycle(
     documentLanguage ? [documentLanguage] : ownerWindow.navigator.languages,
   );
   let shell: RendererSettingsShell | null = null;
+  let pluginPages: RendererSettingsPluginPagesSource | null = null;
   let trigger: RendererSettingsRailTriggerControl | null = null;
   let localeRequest: Promise<void> | null = null;
   let checkedUpdateClient: RendererUpdateClient | null = null;
   let retryUpdateClient: RendererUpdateClient | null = null;
   let updateRetryTimer: number | null = null;
+  let updatePeriodicTimer: number | null = null;
   let updateRetryAttempt = 0;
   let updateCheckGeneration = 0;
   let updateAvailable = false;
+  let updateReadyVersion: string | null = null;
+  let announcementChecked = false;
+  let announcementShown = false;
+  let activeAnnouncementDialog: ReleaseAnnouncementDialogHandle | null = null;
+  let settingsOpen = false;
+  let pluginPagesSyncTimer: number | null = null;
+  let pluginPagesSyncGeneration = 0;
+  let pluginPagesSyncInFlight = false;
+  let pluginPagesSyncPending = false;
+  let pluginPagesSubscribedClient: RendererDesktopExtensionsClient | null = null;
+  let pluginPagesExtensionsUnsubscribe: (() => void) | null = null;
   let openGeneration = 0;
   let disposed = false;
+
+  const clearPluginPagesSync = (): void => {
+    pluginPagesSyncGeneration += 1;
+    pluginPagesSyncInFlight = false;
+    pluginPagesSyncPending = false;
+    pluginPagesExtensionsUnsubscribe?.();
+    pluginPagesExtensionsUnsubscribe = null;
+    pluginPagesSubscribedClient = null;
+    if (pluginPagesSyncTimer === null) return;
+    ownerWindow.clearTimeout(pluginPagesSyncTimer);
+    pluginPagesSyncTimer = null;
+  };
+
+  const ensurePluginPagesSubscription = (
+    targetPluginPages: RendererSettingsPluginPagesSource,
+    generation: number,
+    client: RendererDesktopExtensionsClient | null | undefined,
+  ): void => {
+    const nextClient = client ?? null;
+    if (nextClient === pluginPagesSubscribedClient) return;
+    pluginPagesExtensionsUnsubscribe?.();
+    pluginPagesExtensionsUnsubscribe = null;
+    pluginPagesSubscribedClient = nextClient;
+    const subscribe = (nextClient as SubscribableDesktopExtensionsClient | null)
+      ?.subscribeHostExtensionsChanged;
+    if (typeof subscribe !== "function") return;
+    const unsubscribe = subscribe.call(nextClient, () => {
+      if (
+        disposed ||
+        !settingsOpen ||
+        generation !== pluginPagesSyncGeneration ||
+        pluginPages !== targetPluginPages
+      ) {
+        return;
+      }
+      if (pluginPagesSyncInFlight) {
+        pluginPagesSyncPending = true;
+        return;
+      }
+      if (pluginPagesSyncTimer !== null) {
+        ownerWindow.clearTimeout(pluginPagesSyncTimer);
+        pluginPagesSyncTimer = null;
+      }
+      syncPluginPages(targetPluginPages, generation);
+    });
+    if (typeof unsubscribe === "function") {
+      pluginPagesExtensionsUnsubscribe = unsubscribe;
+    }
+  };
+
+  const scheduleNextPluginPagesSync = (
+    targetPluginPages: RendererSettingsPluginPagesSource,
+    generation: number,
+  ): void => {
+    if (
+      disposed ||
+      !settingsOpen ||
+      generation !== pluginPagesSyncGeneration ||
+      pluginPages !== targetPluginPages ||
+      pluginPagesSyncTimer !== null
+    ) {
+      return;
+    }
+    pluginPagesSyncTimer = ownerWindow.setTimeout(() => {
+      pluginPagesSyncTimer = null;
+      syncPluginPages(targetPluginPages, generation);
+    }, PLUGIN_PAGES_SYNC_INTERVAL_MS);
+  };
+
+  const syncPluginPages = (
+    targetPluginPages: RendererSettingsPluginPagesSource,
+    generation: number,
+  ): void => {
+    if (
+      disposed ||
+      !settingsOpen ||
+      generation !== pluginPagesSyncGeneration ||
+      pluginPagesSyncInFlight ||
+      pluginPages !== targetPluginPages
+    ) {
+      return;
+    }
+    const client = options.getDesktopExtensionsClient?.();
+    ensurePluginPagesSubscription(targetPluginPages, generation, client);
+    if (ownerWindow.document?.visibilityState === "hidden") {
+      scheduleNextPluginPagesSync(targetPluginPages, generation);
+      return;
+    }
+    if (!client?.listHostExtensions) return;
+    pluginPagesSyncInFlight = true;
+    let stopPolling = false;
+    void client
+      .listHostExtensions()
+      .then((result) => {
+        if (disposed || !settingsOpen || generation !== pluginPagesSyncGeneration) return;
+        targetPluginPages.syncInstalledExtensions?.(
+          result.extensions,
+          result.configuration.revision,
+        );
+      })
+      .catch((error: unknown) => {
+        if (error instanceof RendererMethodUnavailableError) {
+          stopPolling = true;
+        }
+      })
+      .finally(() => {
+        if (generation !== pluginPagesSyncGeneration) return;
+        pluginPagesSyncInFlight = false;
+        const rerun = pluginPagesSyncPending;
+        pluginPagesSyncPending = false;
+        if (stopPolling) return;
+        if (rerun) {
+          syncPluginPages(targetPluginPages, generation);
+          return;
+        }
+        scheduleNextPluginPagesSync(targetPluginPages, generation);
+      });
+  };
 
   const mount = (): {
     shell: RendererSettingsShell;
@@ -82,6 +237,12 @@ export function installRendererSettingsLifecycle(
   } => {
     const messages = rendererSettingsMessages(locale);
     const schedules = options.harnessSchedules;
+    const getDesktopExtensionsClient = options.getDesktopExtensionsClient ?? (() => null);
+    const nextPluginPages = createDesktopExtensionPluginPagesSource({
+      messages,
+      getHost: () => ownerWindow.__codexhostDesktopExtensionsV1 ?? null,
+      getClient: getDesktopExtensionsClient,
+    });
     const definitions = createDefaultRendererSettingsPages(
       messages,
       options.getUpdateClient ?? (() => null),
@@ -110,10 +271,21 @@ export function installRendererSettingsLifecycle(
         : undefined,
       options.getEnrollmentClient ?? (() => null),
       options.getExternalClientsClient ?? (() => null),
+      getDesktopExtensionsClient,
+      nextPluginPages,
+      options.getDelegationClient ?? (() => null),
+      options.getMobileWebClient ?? options.getUpdateClient ?? (() => null),
     );
     const nextShell = installRendererSettingsShell(definitions, messages, ownerWindow.document, {
+      pluginPages: nextPluginPages,
       onOpenChange(open) {
+        settingsOpen = open;
         trigger?.setSelected(open);
+        clearPluginPagesSync();
+        if (open) {
+          syncPluginPages(nextPluginPages, pluginPagesSyncGeneration);
+        }
+        options.onOpenChange?.(open);
       },
     });
     const nextTrigger = installRendererSettingsRailTrigger({
@@ -134,7 +306,9 @@ export function installRendererSettingsLifecycle(
       },
     });
     nextTrigger.setUpdateAvailable(updateAvailable);
+    nextTrigger.setUpdateReadyVersion?.(updateReadyVersion);
     shell = nextShell;
+    pluginPages = nextPluginPages;
     trigger = nextTrigger;
     return { shell: nextShell, trigger: nextTrigger };
   };
@@ -146,10 +320,14 @@ export function installRendererSettingsLifecycle(
     const reopen = preserveOpen && shell?.open === true;
     const activePageId = shell?.activePageId;
     locale = nextLocale;
+    settingsOpen = false;
+    clearPluginPagesSync();
     trigger?.dispose();
     shell?.dispose();
+    pluginPages?.dispose?.();
     trigger = null;
     shell = null;
+    pluginPages = null;
     const mounted = mount();
     options.onLocaleChange?.(locale);
 
@@ -188,10 +366,35 @@ export function installRendererSettingsLifecycle(
     updateRetryTimer = null;
   };
 
+  const clearUpdatePeriodicRefresh = (): void => {
+    if (updatePeriodicTimer === null) return;
+    ownerWindow.clearTimeout(updatePeriodicTimer);
+    updatePeriodicTimer = null;
+  };
+
+  const scheduleUpdatePeriodicRefresh = (client: RendererUpdateClient): void => {
+    clearUpdatePeriodicRefresh();
+    if (disposed) return;
+    updatePeriodicTimer = ownerWindow.setTimeout(() => {
+      updatePeriodicTimer = null;
+      if (disposed || options.getUpdateClient?.() !== client) return;
+      if (ownerWindow.document?.visibilityState === "hidden") {
+        scheduleUpdatePeriodicRefresh(client);
+        return;
+      }
+      checkedUpdateClient = null;
+      refreshUpdateIndicator();
+    }, UPDATE_PERIODIC_REFRESH_MS);
+  };
+
   const scheduleUpdateRetry = (client: RendererUpdateClient): void => {
     if (disposed || updateRetryTimer !== null) return;
     const delay = UPDATE_RETRY_DELAYS_MS[updateRetryAttempt];
-    if (delay === undefined) return;
+    if (delay === undefined) {
+      updateRetryAttempt = 0;
+      scheduleUpdatePeriodicRefresh(client);
+      return;
+    }
     checkedUpdateClient = null;
     updateRetryAttempt += 1;
     updateRetryTimer = ownerWindow.setTimeout(() => {
@@ -224,6 +427,7 @@ export function installRendererSettingsLifecycle(
     if (!client || checkedUpdateClient === client) return;
     if (retryUpdateClient !== client) {
       clearUpdateRetry();
+      clearUpdatePeriodicRefresh();
       retryUpdateClient = client;
       updateRetryAttempt = 0;
     } else if (updateRetryTimer !== null) {
@@ -234,11 +438,32 @@ export function installRendererSettingsLifecycle(
     void checkUpdateWithTimeout(client)
       .then((result) => {
         if (disposed || generation !== updateCheckGeneration) return;
-        updateAvailable = result?.updateAvailable ?? false;
+        // A release the npm registry has not synced yet is offered once it can be installed.
+        // Background staging failures still alert the user that a newer version is available.
+        updateAvailable =
+          (result?.updateAvailable ?? false) &&
+          (result?.installationAvailable === true ||
+            result?.error != null ||
+            result?.backgroundPhase === "failed");
+        updateReadyVersion =
+          updateAvailable &&
+          result?.stagedVersion &&
+          result.stagedVersion === result.latestVersion &&
+          result.backgroundPhase === "ready"
+            ? result.stagedVersion
+            : null;
         trigger?.setUpdateAvailable(updateAvailable);
-        if (result === null || result.error === null) {
+        trigger?.setUpdateReadyVersion?.(updateReadyVersion);
+        if (result === null) {
           updateRetryAttempt = 0;
           clearUpdateRetry();
+          clearUpdatePeriodicRefresh();
+          return;
+        }
+        if (result.error === null) {
+          updateRetryAttempt = 0;
+          clearUpdateRetry();
+          scheduleUpdatePeriodicRefresh(client);
           return;
         }
         scheduleUpdateRetry(client);
@@ -251,30 +476,87 @@ export function installRendererSettingsLifecycle(
       });
   };
 
+  const checkReleaseAnnouncement = (): void => {
+    if (disposed || announcementChecked || announcementShown) return;
+    const client = options.getUpdateClient?.() ?? null;
+    if (!client?.getReleaseAnnouncement) return;
+    announcementChecked = true;
+    const getAnnouncement = client.getReleaseAnnouncement.bind(client);
+    const acknowledge = client.acknowledgeReleaseAnnouncement?.bind(client);
+    const readWithTimeout = new Promise<Awaited<ReturnType<typeof getAnnouncement>>>(
+      (resolve, reject) => {
+        const timeout = ownerWindow.setTimeout(
+          () => reject(new Error("Release announcement request timed out")),
+          ANNOUNCEMENT_CHECK_TIMEOUT_MS,
+        );
+        void getAnnouncement({}).then(
+          (result) => {
+            ownerWindow.clearTimeout(timeout);
+            resolve(result);
+          },
+          (error: unknown) => {
+            ownerWindow.clearTimeout(timeout);
+            reject(error);
+          },
+        );
+      },
+    );
+    void Promise.all([readWithTimeout, localeRequest?.catch(() => undefined)])
+      .then(([result]) => {
+        if (disposed || announcementShown || !result?.unread || !result.announcement) return;
+        const { announcement } = result;
+        announcementShown = true;
+        activeAnnouncementDialog = openReleaseAnnouncementDialog({
+          announcement,
+          locale,
+          ownerDocument: ownerWindow.document,
+          onClose() {
+            activeAnnouncementDialog = null;
+            void acknowledge?.({ version: announcement.version }).catch(() => undefined);
+          },
+        });
+      })
+      .catch(() => {
+        // Missing RPC, offline state, or invalid payloads remain silent and unacknowledged.
+      });
+  };
+
   mount();
   void refreshLocale();
   refreshUpdateIndicator();
+  checkReleaseAnnouncement();
 
   return {
     get locale() {
       return locale;
     },
+    close() {
+      shell?.close();
+    },
     refresh() {
       const refreshed = trigger?.refresh() ?? false;
       refreshUpdateIndicator();
+      checkReleaseAnnouncement();
       return refreshed;
     },
     dispose() {
       if (disposed) return;
       disposed = true;
+      settingsOpen = false;
       openGeneration += 1;
       updateCheckGeneration += 1;
       lifecycleController.abort();
+      clearPluginPagesSync();
       clearUpdateRetry();
+      clearUpdatePeriodicRefresh();
+      activeAnnouncementDialog?.dispose();
+      activeAnnouncementDialog = null;
       trigger?.dispose();
       shell?.dispose();
+      pluginPages?.dispose?.();
       trigger = null;
       shell = null;
+      pluginPages = null;
     },
   };
 }

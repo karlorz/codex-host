@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import net, { type Socket } from "node:net";
+import path from "node:path";
+import { promisify } from "node:util";
 
 import {
   HarnessOutputChannel,
@@ -22,6 +24,7 @@ import {
   type HostThreadSnapshot,
   type HostUsage,
   type InspectHarnessInput,
+  type InspectHarnessAccountInput,
   type InteractionRespondAccepted,
   type InteractionRespondCommand,
   type ModelSelectCommand,
@@ -46,6 +49,9 @@ import {
   accountCreditsSnapshotSchema,
   type AccountCreditsSnapshot,
   harnessInspectionSchema,
+  harnessModelRefSchema,
+  type HarnessModelCatalog,
+  type HarnessModelRef,
   harnessSessionCapabilitiesSchema,
   type HarnessCommandCatalog,
 } from "@codexhost/shared-contracts";
@@ -59,6 +65,7 @@ import {
 } from "./paths.js";
 import {
   HARNESS_BROKER_MAX_PENDING_REQUESTS,
+  HARNESS_BROKER_MAX_RESPONSE_BYTES,
   HARNESS_BROKER_RETIRING_ERROR_CODE,
   HARNESS_BROKER_PROTOCOL_VERSION,
   HARNESS_BROKER_REQUEST_TIMEOUT_MS,
@@ -78,6 +85,8 @@ interface SessionMetadata {
   sessionGeneration: number;
   capabilities: HarnessSessionCapabilities;
   readCapabilities: boolean;
+  readBackgroundWork: boolean;
+  readAccountCredits: boolean;
   initialState: HarnessSessionState;
   initialUsage: HostUsage | null;
   commands: boolean;
@@ -135,6 +144,7 @@ function parseHarnessResult<T>(value: unknown): HarnessResult<T> {
       code: parsed.code,
       message: parsed.message,
       retryable: parsed.retryable,
+      ...(parsed.resetsAt ? { resetsAt: parsed.resetsAt } : {}),
       ...(parsed.diagnostic ? { diagnostic: parsed.diagnostic } : {}),
       ...(parsed.stage ? { stage: parsed.stage } : {}),
       ...(parsed.durationMs !== undefined ? { durationMs: parsed.durationMs } : {}),
@@ -156,6 +166,8 @@ function parseSessionMetadata(value: unknown): SessionMetadata {
     sessionGeneration: candidate.sessionGeneration,
     capabilities: harnessSessionCapabilitiesSchema.parse(candidate.capabilities),
     readCapabilities: candidate.readCapabilities === true,
+    readBackgroundWork: candidate.readBackgroundWork === true,
+    readAccountCredits: candidate.readAccountCredits === true,
     initialState: state,
     initialUsage: candidate.initialUsage === null ? null : parseHostUsage(candidate.initialUsage),
     commands: candidate.commands === true,
@@ -247,18 +259,47 @@ function runLaunchctl(arguments_: string[]): Promise<boolean> {
 async function startBrokerLaunchAgent(
   harnessId: HarnessId,
   environment: NodeJS.ProcessEnv,
+  prepareMissing: boolean,
 ): Promise<void> {
   const uid = process.getuid?.();
   if (uid === undefined) return;
   const target = `gui/${uid}/${harnessBrokerLaunchAgentLabel(harnessId)}`;
   if (await runLaunchctl(["kickstart", target])) return;
+  const plist = harnessBrokerLaunchAgentPlistPath(environment, harnessId);
+  const launcher = environment.CODEXHOST_LAUNCHER_EXECUTABLE;
+  const runtime = environment.CODEXHOST_HOST_RUNTIME_PATH;
+  if (
+    prepareMissing &&
+    launcher &&
+    path.isAbsolute(launcher) &&
+    runtime &&
+    path.isAbsolute(runtime)
+  ) {
+    // A local update can introduce a broker without reinstalling the SSH listener.
+    // Prepare only the missing plist, without replacing or stopping another owner's job.
+    try {
+      await lstat(plist);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      await promisify(execFile)(
+        launcher,
+        [
+          "broker",
+          "prepare",
+          "--harness",
+          harnessId,
+          "--node",
+          process.execPath,
+          "--host-runtime",
+          runtime,
+        ],
+        { timeout: 10_000 },
+      );
+    }
+  }
   // Not loaded (e.g. booted out by an older release): register the installed plist
   // again. A missing plist leaves the broker unavailable with an actionable error.
-  await runLaunchctl([
-    "bootstrap",
-    `gui/${uid}`,
-    harnessBrokerLaunchAgentPlistPath(environment, harnessId),
-  ]);
+  await runLaunchctl(["bootstrap", `gui/${uid}`, plist]);
   await runLaunchctl(["kickstart", target]);
 }
 
@@ -285,6 +326,7 @@ class BrokerConnection {
       socket,
       (raw) => this.#frame(raw),
       (error) => this.#fail(error),
+      HARNESS_BROKER_MAX_RESPONSE_BYTES,
     );
     socket.once("close", () => this.#fail(new Error("Aqua Harness broker connection closed")));
     socket.once("error", (error) => this.#fail(error));
@@ -327,6 +369,7 @@ class BrokerConnection {
       sequence: 1,
       kind: "hello",
       token: descriptor.token,
+      maxResponseBytes: HARNESS_BROKER_MAX_RESPONSE_BYTES,
     });
     await hello;
     return connection;
@@ -459,6 +502,8 @@ class BrokerConnection {
 }
 
 class BrokeredHarnessSession implements HarnessSession {
+  readonly readBackgroundWork?: () => Promise<boolean>;
+  readonly readAccountCredits?: () => Promise<AccountCreditsSnapshot | null>;
   readonly harnessId: HarnessId;
   readonly outputs: AsyncIterable<HarnessOutput>;
   readonly #channel = new HarnessOutputChannel<HarnessOutput>();
@@ -483,6 +528,16 @@ class BrokeredHarnessSession implements HarnessSession {
       throw new Error("Broker Session identity belongs to another Harness");
     this.#connection = connection;
     this.#metadata = metadata;
+    if (metadata.readBackgroundWork) {
+      this.readBackgroundWork = async () =>
+        (await this.#request("session.readBackgroundWork", {})) !== false;
+    }
+    if (metadata.readAccountCredits) {
+      this.readAccountCredits = async () =>
+        accountCreditsSnapshotSchema
+          .nullable()
+          .parse(await this.#request("session.readAccountCredits", {}));
+    }
     this.#state = structuredClone(metadata.initialState);
     this.outputs = this.#channel.outputs;
     if (metadata.commands) {
@@ -734,6 +789,26 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
   #credits: AccountCreditsSnapshot | null = null;
   #creditsRefresh: Promise<AccountCreditsSnapshot | null> | null = null;
 
+  async readSnapshot(
+    input: Parameters<NonNullable<HarnessAdapter["readSnapshot"]>>[0],
+  ): Promise<HarnessResult<HostThreadSnapshot>> {
+    try {
+      return parseHarnessResult<HostThreadSnapshot>(
+        await this.#request(
+          "adapter.readSnapshot",
+          {
+            nativeRef: input.nativeRef,
+            cwd: input.cwd,
+            environment: input.environment,
+          },
+          true,
+        ),
+      );
+    } catch (error) {
+      return { ok: false, error: this.#error(error) };
+    }
+  }
+
   readonly subagents = {
     readSnapshot: async (
       input: Parameters<NonNullable<HarnessAdapter["subagents"]>["readSnapshot"]>[0],
@@ -753,6 +828,8 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
       harnessId?: string;
       /** Plugin-owned capability; defaults to true for existing Broker consumers. */
       accountCredits?: boolean;
+      /** Request fresh native quota when the Host refreshes its credit cache. */
+      refreshNativeCredits?: boolean;
       /** Enable only when the plugin implements native Session import in its broker. */
       sessionImport?: boolean;
       forwardDelegationEnvironment?: boolean;
@@ -767,6 +844,8 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
        * macOS LaunchAgent unless an explicit descriptor path selects a custom broker.
        */
       startBroker?: (() => Promise<void>) | false;
+      /** Materialize a newly introduced LaunchAgent on first use after a local update. */
+      prepareMissingLaunchAgent?: boolean;
       startTimeoutMs?: number;
     } = {},
   ) {
@@ -784,7 +863,7 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
     }
     if (input.accountCredits !== false) {
       this.credits = () => this.#credits;
-      this.refreshCredits = () => this.#refreshAccountCredits();
+      this.refreshCredits = () => this.#refreshAccountCredits(input.refreshNativeCredits === true);
     }
     this.#forwardEnvironment = input.forwardDelegationEnvironment === true;
     if (input.commandCatalog) this.commandCatalog = input.commandCatalog;
@@ -798,23 +877,32 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
         ? undefined
         : (input.startBroker ??
           (process.platform === "darwin" && !input.descriptorPath
-            ? () => startBrokerLaunchAgent(this.harnessId, environment)
+            ? () =>
+                startBrokerLaunchAgent(
+                  this.harnessId,
+                  environment,
+                  input.prepareMissingLaunchAgent === true,
+                )
             : undefined));
     this.#startTimeoutMs = input.startTimeoutMs ?? BROKER_START_TIMEOUT_MS;
   }
 
-  #refreshAccountCredits(): Promise<AccountCreditsSnapshot | null> {
+  #refreshAccountCredits(refreshNative: boolean): Promise<AccountCreditsSnapshot | null> {
     if (this.#closed) return Promise.resolve(null);
     if (this.#creditsRefresh) return this.#creditsRefresh;
-    this.#creditsRefresh = this.#readCredits().finally(() => {
+    this.#creditsRefresh = this.#readCredits(refreshNative).finally(() => {
       this.#creditsRefresh = null;
     });
     return this.#creditsRefresh;
   }
 
-  async #readCredits(): Promise<AccountCreditsSnapshot | null> {
+  async #readCredits(refreshNative: boolean): Promise<AccountCreditsSnapshot | null> {
     try {
-      const value = await this.#request("adapter.credits", {}, true);
+      const value = await this.#request(
+        "adapter.credits",
+        refreshNative ? { refresh: true } : {},
+        true,
+      );
       const credits = accountCreditsSnapshotSchema.nullable().parse(value);
       if (!this.#closed) this.#credits = credits;
     } catch {
@@ -823,10 +911,12 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
     return this.#credits;
   }
 
-  async inspectAccount(): Promise<HarnessAccountSnapshot | null> {
+  async inspectAccount(
+    input: InspectHarnessAccountInput = {},
+  ): Promise<HarnessAccountSnapshot | null> {
     if (this.#closed) return null;
     try {
-      const value = await this.#request("adapter.inspectAccount", {}, true);
+      const value = await this.#request("adapter.inspectAccount", { ...input }, true);
       return harnessAccountSnapshotSchema.nullable().parse(value);
     } catch {
       return null;
@@ -843,6 +933,11 @@ export class BrokeredHarnessAdapter implements HarnessAdapter {
         return { status: "notInstalled", error: this.#error(error) };
       return failedInspection(describeBrokerFailure(error, this.harnessId));
     }
+  }
+
+  async normalizeStoredModelRef(ref: HarnessModelRef, catalog: HarnessModelCatalog) {
+    const result = await this.#request("adapter.normalizeStoredModelRef", { ref, catalog }, true);
+    return harnessModelRefSchema.nullable().parse(result) ?? undefined;
   }
 
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {

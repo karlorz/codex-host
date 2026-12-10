@@ -2,6 +2,7 @@
 import type {
   ISessions,
   SessionBinding,
+  SessionListState,
   SessionReference,
   SessionTarget,
 } from "@deepseek-ai/dsh-api-session-controller/client";
@@ -15,18 +16,62 @@ declare module "@deepseek-ai/dsh-api-session-controller/client" {
   }
 }
 
+/** Maximum stopped warm sessions kept retained in the background. */
+export const MAX_STOPPED_WARM_SESSIONS = 4;
+
+/** Maximum estimated effective byte budget across stopped warm sessions (32 MiB). */
+export const MAX_STOPPED_WARM_BYTES = 32 * 1024 * 1024;
+
+/** Maximum non-viewed background running sessions kept retained warm. */
+export const MAX_BACKGROUND_RUNNING_SESSIONS = 2;
+
+/** Maximum estimated effective byte budget across all warm sessions (48 MiB). */
+export const MAX_TOTAL_WARM_BYTES = 48 * 1024 * 1024;
+
+/**
+ * Multiplier applied to raw `Session.estimatedBytes()` to account for downstream
+ * `UiConversation` assembly overhead (contexts, view builders, slices, groups),
+ * calibrated for truncated tool-output payloads while keeping byte caps strict.
+ */
+export const WARM_SESSION_ASSEMBLY_OVERHEAD_FACTOR = 1.8;
+
+/** Time-to-live for a single-slot read-only pointerdown/hover prewarm lease (2s). */
+export const SPECULATIVE_WARM_TTL_MS = 2_000;
+
+export interface SessionKeepaliveOptions {
+  readonly maxStoppedSessions?: number;
+  readonly maxStoppedBytes?: number;
+  readonly maxBackgroundRunningSessions?: number;
+  readonly maxTotalBytes?: number;
+  readonly assemblyOverheadFactor?: number;
+  readonly speculativeWarmTtlMs?: number;
+}
+
 interface HeldSession {
   readonly reference: SessionReference;
   readonly binding: SessionBinding;
 }
 
-/** One background reference per running catalog Session or bounded recent visit/completion. */
+interface SpeculativeSession extends HeldSession {
+  readonly sessionId: SessionId;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+/** Bounded background warm retention for recently visited Sessions. */
 export class SessionKeepalive {
   private readonly held = new Map<SessionId, HeldSession>();
   private readonly recent = new Map<SessionId, SessionTarget>();
   private running = new Set<SessionId>();
   /** Invalid bindings and rejected acquisitions stay suppressed until leaving the targets or a visit. */
   private readonly failed = new Set<SessionId>();
+  private readonly maxStoppedSessions: number;
+  private readonly maxStoppedBytes: number;
+  private readonly maxBackgroundRunningSessions: number;
+  private readonly maxTotalBytes: number;
+  private readonly assemblyOverheadFactor: number;
+  private readonly speculativeWarmTtlMs: number;
+  private speculative: SpeculativeSession | undefined;
+  private lastVisited: SessionId | undefined;
   private active = false;
   private reconciling = false;
   private dirty = false;
@@ -34,7 +79,27 @@ export class SessionKeepalive {
   constructor(
     private readonly sessions: ISessions,
     private readonly workspaces: IWorkspaces,
-  ) {}
+    options: SessionKeepaliveOptions = {},
+  ) {
+    this.maxStoppedSessions = Math.max(0, options.maxStoppedSessions ?? MAX_STOPPED_WARM_SESSIONS);
+    this.maxStoppedBytes = Math.max(0, options.maxStoppedBytes ?? MAX_STOPPED_WARM_BYTES);
+    this.maxBackgroundRunningSessions = Math.max(
+      0,
+      options.maxBackgroundRunningSessions ?? MAX_BACKGROUND_RUNNING_SESSIONS,
+    );
+    this.maxTotalBytes =
+      options.maxTotalBytes === undefined
+        ? Math.max(this.maxStoppedBytes, MAX_TOTAL_WARM_BYTES)
+        : Math.max(0, options.maxTotalBytes);
+    this.assemblyOverheadFactor = Math.max(
+      1,
+      options.assemblyOverheadFactor ?? WARM_SESSION_ASSEMBLY_OVERHEAD_FACTOR,
+    );
+    this.speculativeWarmTtlMs = Math.max(
+      0,
+      options.speculativeWarmTtlMs ?? SPECULATIVE_WARM_TTL_MS,
+    );
+  }
 
   start(): () => void {
     this.active = true;
@@ -45,18 +110,91 @@ export class SessionKeepalive {
       this.active = false;
       stopSessions();
       stopWorkspaces();
+      this.cancelSpeculativeWarm();
       const held = [...this.held.values()];
       this.held.clear();
       this.recent.clear();
       this.running.clear();
       this.failed.clear();
+      this.lastVisited = undefined;
       for (const { reference } of held) reference.release();
     };
+  }
+
+  /**
+   * Acquire a single-slot, short-lived read-only `backgroundWarm` lease on pointerdown/hover
+   * when `target` is not already held warm in Tier 1. Never mutates selection or view state.
+   */
+  speculativeWarm(target: SessionTarget): void {
+    if (!this.active || this.speculativeWarmTtlMs <= 0) return;
+    const id = typeof target === "string" ? target : target.childSessionId;
+    if (this.speculative?.sessionId === id) {
+      clearTimeout(this.speculative.timer);
+      const current = this.speculative;
+      let next: SpeculativeSession;
+      const timer = setTimeout(() => {
+        if (this.speculative === next) this.cancelSpeculativeWarm();
+      }, this.speculativeWarmTtlMs);
+      (timer as { unref?: () => void }).unref?.();
+      next = { ...current, timer };
+      this.speculative = next;
+      return;
+    }
+    this.cancelSpeculativeWarm();
+    const list = this.sessions.list.getSnapshot();
+    const archived = this.workspaces.list.getSnapshot().archivedSessionIds;
+    if (archived.includes(id)) return;
+    const summary = list.byId[id];
+    if (summary?.blank === true) return;
+    if (this.sessions.binding(id)?.session.getSnapshot().removed === true) return;
+    if (this.held.has(id) || this.isProtectedView(id, list)) return;
+    const resolvedTarget =
+      typeof target === "string" ? (this.sessions.subagentAddress(id) ?? target) : target;
+    let reference: SessionReference | undefined;
+    try {
+      reference = this.sessions.retain(resolvedTarget, { source: "backgroundWarm" });
+      const timer = setTimeout(() => {
+        if (this.speculative === entry) this.cancelSpeculativeWarm();
+      }, this.speculativeWarmTtlMs);
+      (timer as { unref?: () => void }).unref?.();
+      const entry: SpeculativeSession = {
+        sessionId: id,
+        reference,
+        binding: reference.binding,
+        timer,
+      };
+      this.speculative = entry;
+      void reference.ready.then(
+        () => {
+          if (!this.active || this.speculative !== entry) return;
+          const rawBytes = Math.max(0, this.sessions.estimatedBytes?.(id) ?? 0);
+          if (rawBytes * this.assemblyOverheadFactor > this.maxTotalBytes) {
+            this.cancelSpeculativeWarm(id);
+          }
+        },
+        () => {
+          if (this.speculative === entry) this.cancelSpeculativeWarm(id);
+        },
+      );
+    } catch {
+      reference?.release();
+    }
+  }
+
+  /** Immediately release any active speculative warm lease (or only when matching `sessionId`). */
+  cancelSpeculativeWarm(sessionId?: SessionId): void {
+    const current = this.speculative;
+    if (current === undefined) return;
+    if (sessionId !== undefined && current.sessionId !== sessionId) return;
+    this.speculative = undefined;
+    clearTimeout(current.timer);
+    current.reference.release();
   }
 
   /** Called only after accepted navigation, before releasing the previous main-view reference. */
   visit(reference: SessionReference, target: SessionTarget): void {
     if (!this.active) return;
+    this.lastVisited = reference.sessionId;
     this.failed.delete(reference.sessionId);
     this.remember(
       reference.sessionId,
@@ -65,11 +203,34 @@ export class SessionKeepalive {
         : target,
     );
     this.reconcile();
+    this.cancelSpeculativeWarm(reference.sessionId);
   }
 
   private remember(id: SessionId, target: SessionTarget): void {
     this.recent.delete(id);
     this.recent.set(id, target);
+  }
+
+  /**
+   * Sessions held by any active view (e.g. `mainView`, `sidebarView`) are never
+   * evicted by warm-session budgets. When a minimal `ISessions` double does not
+   * track reference sources at all, fall back to protecting the latest `visit`.
+   */
+  private isProtectedView(id: SessionId, list: SessionListState): boolean {
+    let hasTrackedSource = false;
+    for (const retainedBy of [
+      this.sessions.retainInfo?.(id)?.getSnapshot().retainedBy,
+      list.byId[id]?.retainedBy,
+    ]) {
+      if (retainedBy === undefined) continue;
+      for (const [source, count] of Object.entries(retainedBy)) {
+        if ((count ?? 0) <= 0) continue;
+        hasTrackedSource = true;
+        if (source !== "backgroundWarm") return true;
+      }
+    }
+    if (hasTrackedSource) return false;
+    return id === this.lastVisited;
   }
 
   private reconcile(): void {
@@ -91,42 +252,95 @@ export class SessionKeepalive {
   private update(): void {
     const list = this.sessions.list.getSnapshot();
     const catalog = new Set(list.ids);
-    const summaryOnly = new Set(list.summaryOnlyIds ?? []);
     const archived = new Set(this.workspaces.list.getSnapshot().archivedSessionIds);
-    const running = new Set<SessionId>();
-    for (const id of list.ids) {
-      const row = list.byId[id];
-      // Child catalogs and metadata-only lookups do not discover new history subscriptions.
-      if (
-        row?.running &&
-        row.origin !== "subagent" &&
-        !archived.has(id) &&
-        (!summaryOnly.has(id) || this.recent.has(id))
-      )
-        running.add(id);
-    }
-    if (list.phase === "pending") {
-      for (const id of this.running) if (!archived.has(id)) running.add(id);
-    } else {
-      for (const id of this.running) {
-        if (!running.has(id) && catalog.has(id) && !archived.has(id)) this.remember(id, id);
-      }
-    }
-    this.running = running;
 
     for (const [id, target] of this.recent) {
       if (
         archived.has(id) ||
         this.sessions.binding(id)?.session.getSnapshot().removed ||
         (list.phase === "ready" && !catalog.has(id) && typeof target === "string")
-      )
+      ) {
         this.recent.delete(id);
+        this.running.delete(id);
+        if (this.lastVisited === id) this.lastVisited = undefined;
+      }
     }
-    // Running Sessions never consume one of the eight stopped warm slots, including the main view.
+
+    // Only recently visited Sessions enter warm retention; sidebar indicators, completion
+    // badges, desktop notifications, and pending interactions do not need full transcripts.
+    const running = new Set<SessionId>();
+    for (const id of this.recent.keys()) {
+      const row = list.byId[id];
+      if (row?.running && row.origin !== "subagent") {
+        running.add(id);
+      } else if (list.phase === "pending" && this.running.has(id)) {
+        running.add(id);
+      }
+    }
+    this.running = running;
+
+    const protectedIds = new Set<SessionId>();
+    const effectiveBytesById = new Map<SessionId, number>();
+    let totalBytes = 0;
+    for (const id of this.recent.keys()) {
+      if (this.isProtectedView(id, list)) protectedIds.add(id);
+      const rawBytes = Math.max(0, this.sessions.estimatedBytes?.(id) ?? 0);
+      const effectiveBytes = rawBytes * this.assemblyOverheadFactor;
+      effectiveBytesById.set(id, effectiveBytes);
+      totalBytes += effectiveBytes;
+    }
+
     const stopped = [...this.recent.keys()].filter((id) => !running.has(id));
-    for (const id of stopped.slice(0, Math.max(0, stopped.length - 8))) this.recent.delete(id);
+    let stoppedCount = stopped.length;
+    let stoppedBytes = 0;
+    for (const id of stopped) stoppedBytes += effectiveBytesById.get(id) ?? 0;
+
+    for (const id of stopped) {
+      if (stoppedCount <= this.maxStoppedSessions && stoppedBytes <= this.maxStoppedBytes) break;
+      if (protectedIds.has(id)) continue;
+      const bytes = effectiveBytesById.get(id) ?? 0;
+      this.recent.delete(id);
+      stoppedCount -= 1;
+      stoppedBytes -= bytes;
+      totalBytes -= bytes;
+    }
+
+    const backgroundRunning = [...this.recent.keys()].filter(
+      (id) => running.has(id) && !protectedIds.has(id),
+    );
+    let backgroundRunningCount = backgroundRunning.length;
+    for (const id of backgroundRunning) {
+      if (backgroundRunningCount <= this.maxBackgroundRunningSessions) break;
+      const bytes = effectiveBytesById.get(id) ?? 0;
+      this.recent.delete(id);
+      running.delete(id);
+      backgroundRunningCount -= 1;
+      totalBytes -= bytes;
+    }
+
+    if (totalBytes > this.maxTotalBytes) {
+      const remainingStopped = [...this.recent.keys()].filter(
+        (id) => !running.has(id) && !protectedIds.has(id),
+      );
+      for (const id of remainingStopped) {
+        if (totalBytes <= this.maxTotalBytes) break;
+        this.recent.delete(id);
+        totalBytes -= effectiveBytesById.get(id) ?? 0;
+      }
+    }
+    if (totalBytes > this.maxTotalBytes) {
+      const remainingBackgroundRunning = [...this.recent.keys()].filter(
+        (id) => running.has(id) && !protectedIds.has(id),
+      );
+      for (const id of remainingBackgroundRunning) {
+        if (totalBytes <= this.maxTotalBytes) break;
+        this.recent.delete(id);
+        running.delete(id);
+        totalBytes -= effectiveBytesById.get(id) ?? 0;
+      }
+    }
+
     const targets = new Map(this.recent);
-    for (const id of running) targets.set(id, id);
     for (const id of this.failed) if (!targets.has(id)) this.failed.delete(id);
 
     for (const [id, held] of this.held) {
@@ -149,7 +363,13 @@ export class SessionKeepalive {
         this.held.set(id, held);
         // Session.open records sync failures in its snapshot. Keep that valid generation
         // for the Controller's reconnect resync; release rejected acquisition waiters only.
-        void reference.ready.catch(() => this.fail(id, held));
+        // Reconcile once initial opening settles so freshly loaded history bytes are accounted for.
+        void reference.ready.then(
+          () => {
+            if (this.active && this.held.get(id) === held) this.reconcile();
+          },
+          () => this.fail(id, held),
+        );
       } catch {
         this.failed.add(id);
         reference?.release();

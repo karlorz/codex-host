@@ -1,19 +1,18 @@
 import {
   harnessIdSchema,
-  hostThreadIdSchema,
   type CodexAccountListResult,
   type CredentialImportsRequest,
   type HarnessAccountInspectResult,
   type HarnessAccountListResult,
   type HarnessAccountSourceListResult,
   type HarnessId,
-  type HarnessSessionListParams,
   type UpdateCheckResult,
   type UpdateStatus,
 } from "@codexhost/shared-contracts";
 import { assert, describe, expect, it, vi } from "vitest";
 
 vi.mock("../../src/settings/icons.js", () => ({
+  createRendererSettingsBrandGlyph: () => ({ classList: { add() {} } }),
   createRendererSettingsIcon: () => ({ classList: { add() {} } }),
   isRendererSettingsIconName: () => true,
 }));
@@ -34,10 +33,6 @@ import { createHarnessAccounts } from "../../src/settings/harness-accounts.js";
 import { createHarnessVersionPanel } from "../../src/settings/harness-version-panel.js";
 import { createConnectionUpdates } from "../../src/settings/connection-updates.js";
 import { rendererSettingsMessages } from "../../src/settings/localization.js";
-import { createRendererModelClient } from "../../src/renderer-model-client.js";
-import { RendererSessionImportUnavailableError } from "../../src/renderer-session-import-client.js";
-const HARNESS_SESSION_LIST_METHOD = "codexhost/harness/session-import/list";
-const HARNESS_SESSION_IMPORT_METHOD = "codexhost/harness/session-import/import";
 import {
   CODEXHOST_GITHUB_REPOSITORY_URL,
   CODEXHOST_NPM_MANUAL_UPDATE_COMMAND,
@@ -54,13 +49,35 @@ import { createAgentGroupPreferenceStore } from "../../src/agent-group-preferenc
 import { createConnectionsSettingsPage } from "../../src/settings/connections-page.js";
 import { createHarnessInstallationPanel } from "../../src/settings/harness-installation-panel.js";
 
+class FakeStyle {
+  readonly values = new Map<string, string>();
+  colorScheme = "";
+  setProperty(name: string, value: string): void {
+    this.values.set(name, value);
+  }
+}
+
 class FakeElement {
   readonly children: unknown[] = [];
   readonly dataset: Record<string, string> = {};
   readonly attributes = new Map<string, string>();
-  readonly style: Record<string, string> = {};
+  readonly style = new FakeStyle();
   readonly #listeners = new Map<string, (event?: unknown) => void>();
   className = "";
+  readonly classList = {
+    add: (...tokens: string[]): void => {
+      const classes = this.className.split(" ").filter(Boolean);
+      for (const token of tokens) if (!classes.includes(token)) classes.push(token);
+      this.className = classes.join(" ");
+    },
+    remove: (...tokens: string[]): void => {
+      this.className = this.className
+        .split(" ")
+        .filter((token) => token && !tokens.includes(token))
+        .join(" ");
+    },
+    contains: (token: string): boolean => token !== "" && this.className.split(" ").includes(token),
+  };
   hidden = false;
   href = "";
   rel = "";
@@ -147,6 +164,10 @@ class FakeElement {
 
   dispatch(name: string, event?: unknown): void {
     this.#listeners.get(name)?.(event);
+  }
+
+  click(): void {
+    if (!this.disabled) this.dispatch("click", new Event("click"));
   }
 
   focus(): void {
@@ -830,6 +851,9 @@ describe("Harness CLI version panel", () => {
     expect(button("update").disabled).toBe(true);
     updated.resolve({ ...state, currentVersion: "1.1.0", updateAvailable: false });
     await vi.waitFor(() => expect(visibleText(panel)).toContain("Update verified"));
+    expect(visibleText(panel)).toContain(
+      "may still use the old version until that process restarts",
+    );
     expect(button("update").disabled).toBe(true);
     abort.abort();
   });
@@ -994,6 +1018,135 @@ describe("Harness installation actions", () => {
 });
 
 describe("Renderer Connections page", () => {
+  it.each([
+    { hostId: "local", directoryUnsupported: true, showsGuidance: true },
+    { hostId: "remote-test", directoryUnsupported: true, showsGuidance: false },
+    { hostId: "local", directoryUnsupported: false, showsGuidance: false },
+  ])(
+    "scopes WSL guidance to missing local Harness RPCs (%j)",
+    ({ hostId, directoryUnsupported, showsGuidance }) => {
+      const directoryError = directoryUnsupported
+        ? "codexhost/harness/plugins/list is unsupported on this Host connection"
+        : "Connection timed out";
+      const local = {
+        hostId: "local",
+        active: hostId === "local",
+        agents: [],
+      };
+      const failedHost = {
+        hostId,
+        active: true,
+        directoryError,
+        directoryUnsupported,
+        agents: [],
+      };
+      const diagnostics: RendererConnectionDiagnostics = {
+        snapshot: () => ({
+          adapter: { state: "ready", reason: "ready", modelUpdates: 1, hook: "request-bridge" },
+          hosts: hostId === "local" ? [failedHost] : [local, failedHost],
+        }),
+        refresh: vi.fn(async () => undefined),
+        subscribe: () => () => undefined,
+      };
+      const store = createAgentGroupPreferenceStore(null);
+      store.setSyncStatus("error");
+      const page = createConnectionsSettingsPage(
+        rendererSettingsMessages("en"),
+        () => diagnostics,
+        store,
+      );
+      const document = new FakeDocument("Win32");
+      const content = document.createElement("main");
+      const scope = new RendererSettingsPageScope();
+      const cleanup = page.mount({
+        content: content as unknown as HTMLElement,
+        signal: scope.signal,
+        runLatest: (op, handlers) => scope.runLatest(op, handlers),
+      });
+      const text = visibleText(content);
+      expect(text).toContain("Renderer adapter");
+      expect(text).toContain(directoryError);
+      if (showsGuidance) {
+        expect(text).toMatch(/if .*Agent environment.*WSL/i);
+        expect(text).toContain("Remote SSH");
+        expect(text).not.toContain("Could not sync Harness order");
+      } else {
+        expect(text).not.toContain("WSL");
+        expect(text).toContain("Could not sync Harness order");
+      }
+      expect(elementWithClass(content, "settings-connection-stderr").textContent).toContain(
+        `retryable: ${!directoryUnsupported}`,
+      );
+      cleanup?.();
+      scope.dispose();
+    },
+  );
+
+  it("keeps the last confirmed Harness order read-only until the local RPCs are available", async () => {
+    let directoryUnsupported = true;
+    let notify: () => void = () => undefined;
+    const diagnostics: RendererConnectionDiagnostics = {
+      snapshot: () => ({
+        adapter: { state: "ready", reason: "ready", modelUpdates: 1, hook: "request-bridge" },
+        hosts: [
+          { hostId: "local", active: false, agents: [], directoryUnsupported },
+          {
+            hostId: "remote-test",
+            active: true,
+            agents: [
+              { agent: "pi", plugin: pluginDescriptor("pi"), availability: "ready", error: null },
+            ],
+          },
+        ],
+      }),
+      refresh: vi.fn(async () => undefined),
+      subscribe: (listener) => {
+        notify = listener;
+        return () => undefined;
+      },
+    };
+    const store = createAgentGroupPreferenceStore(null);
+    store.replace([{ agent: "pi", section: "more" }]);
+    store.setSyncStatus("error");
+    const write = vi.fn();
+    store.setWriter(write);
+    const page = createConnectionsSettingsPage(
+      rendererSettingsMessages("en"),
+      () => diagnostics,
+      store,
+    );
+    const content = new FakeDocument().createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (op, handlers) => scope.runLatest(op, handlers),
+    });
+    const reset = elementWithClass(content, "settings-connection-group-reset");
+    const toggle = elementWithClass(content, "settings-connection-row__group-toggle");
+    expect(reset.disabled).toBe(true);
+    expect(toggle.disabled).toBe(true);
+    expect(
+      descendants(content).find(({ dataset }) => dataset.connectionItem === "pi")?.dataset
+        .connectionGroupSection,
+    ).toBe("more");
+    expect(visibleText(content)).toContain("Harness order is read-only");
+    expect(visibleText(content)).not.toContain("WSL");
+    reset.click();
+    toggle.click();
+    expect(write).not.toHaveBeenCalled();
+
+    directoryUnsupported = false;
+    notify();
+    await vi.waitFor(() => {
+      expect(reset.disabled).toBe(false);
+      expect(toggle.disabled).toBe(false);
+      expect(visibleText(content)).not.toContain("Harness order is read-only");
+    });
+    cleanup?.();
+    scope.dispose();
+  });
+
   it("starts all eligible updates concurrently on the original Host and isolates failures", async () => {
     const first = deferred<{
       currentVersion: string;
@@ -1099,6 +1252,136 @@ describe("Renderer Connections page", () => {
     if (typeof cleanup === "function") cleanup();
     scope.dispose();
   });
+
+  it.each([
+    { choice: "Skip this update" },
+    { choice: "Escape" },
+    { choice: "Update anyway" },
+    { choice: "Update anyway", newTarget: { version: "3.0.0", choice: "Skip this update" } },
+    { choice: "Update anyway", newTarget: { version: "1.5.0", choice: "Update" } },
+  ])(
+    "requires confirmation for the exact target even if it changes during a batch update: %j",
+    async ({ choice, newTarget }) => {
+      const installation = vi.fn(
+        async (_host: string, agent: string, action: string, confirmedVersion?: string) => {
+          const isDeepSeek = agent === "deepseek-harness";
+          const latestVersion =
+            (isDeepSeek && action === "update" && newTarget?.version) || "2.0.0";
+          const confirmationRequired =
+            isDeepSeek && action === "update" && confirmedVersion !== latestVersion;
+          const updateAvailable = action === "check" || confirmationRequired;
+          return {
+            currentVersion: updateAvailable ? "1.0.0" : latestVersion,
+            latestVersion,
+            canUpdate: true,
+            updateAvailable,
+            ...(confirmationRequired ? { confirmationRequired: true as const } : {}),
+            ...(isDeepSeek && updateAvailable && latestVersion !== "1.5.0"
+              ? { latestVerifiedVersion: "1.5.0" }
+              : {}),
+          };
+        },
+      );
+      const diagnostics: RendererConnectionDiagnostics = {
+        snapshot: () => ({
+          adapter: { state: "ready", reason: "ready", modelUpdates: 1, hook: "request-bridge" },
+          hosts: [
+            {
+              hostId: "local",
+              active: true,
+              agents: ["pi", "deepseek-harness"].map((agent) => ({
+                agent,
+                availability: "ready" as const,
+                error: null,
+              })),
+            },
+          ],
+        }),
+        installation,
+        refresh: async () => undefined,
+        subscribe: () => () => undefined,
+      };
+      const content = new FakeDocument().createElement("main");
+      const scope = new RendererSettingsPageScope();
+      try {
+        const page = createDefaultRendererSettingsPages(
+          rendererSettingsMessages("en"),
+          () => null,
+          () => diagnostics,
+        ).find(({ id }) => id === "connections");
+        assert(page);
+        page.mount({
+          content: content as unknown as HTMLElement,
+          signal: scope.signal,
+          runLatest: (op, handlers) => scope.runLatest(op, handlers),
+        });
+        const bulk = () => {
+          const button = descendants(content).find(
+            ({ dataset }) => dataset.connectionAction === "update-all",
+          );
+          assert(button);
+          return button;
+        };
+        const updates = () => installation.mock.calls.filter(([, , action]) => action === "update");
+        await vi.waitFor(() => expect(visibleNotesText(bulk())).toContain("Update all (2)"));
+        const deepSeekRow = descendants(content).find(
+          ({ dataset }) => dataset.connectionItem === "deepseek-harness",
+        );
+        assert(deepSeekRow);
+        deepSeekRow.dispatch("click", { target: null });
+        bulk().dispatch("click");
+        const firstDialog = descendants(content).find(({ tagName }) => tagName === "dialog");
+        assert(firstDialog?.open);
+        expect(visibleNotesText(firstDialog)).toContain("2.0.0");
+        expect(visibleNotesText(firstDialog)).toContain("1.5.0");
+        expect(updates()).toEqual([["local", "pi", "update"]]);
+        if (choice === "Escape") {
+          const preventDefault = vi.fn();
+          const stopPropagation = vi.fn();
+          firstDialog.dispatch("keydown", { key: "Escape", preventDefault, stopPropagation });
+          expect(preventDefault).toHaveBeenCalledOnce();
+          expect(stopPropagation).toHaveBeenCalledOnce();
+        } else {
+          const button = descendants(firstDialog).find(({ textContent }) => textContent === choice);
+          assert(button);
+          button.dispatch("click");
+        }
+
+        const expectedUpdates = [["local", "pi", "update"]];
+        if (choice === "Update anyway")
+          expectedUpdates.push(["local", "deepseek-harness", "update", "2.0.0"]);
+        if (newTarget) {
+          const nextDialog = await vi.waitFor(() => {
+            const dialog = descendants(content).find(({ tagName }) => tagName === "dialog");
+            assert(dialog?.open);
+            expect(dialog).not.toBe(firstDialog);
+            expect(visibleNotesText(dialog)).toContain(newTarget.version);
+            expect(visibleNotesText(bulk())).toContain("Updating 1/2");
+            return dialog;
+          });
+          expect(updates()).toEqual(expectedUpdates);
+          expect(visibleText(content)).toContain("Current version: 1.0.0");
+          expect(visibleText(content)).not.toContain("Could not complete");
+          const nextChoice = descendants(nextDialog).find(
+            ({ textContent }) => textContent === newTarget.choice,
+          );
+          assert(nextChoice);
+          nextChoice.dispatch("click");
+          if (newTarget.choice === "Update")
+            expectedUpdates.push(["local", "deepseek-harness", "update", newTarget.version]);
+        }
+        const skipped = (newTarget?.choice ?? choice) === "Skip this update" || choice === "Escape";
+        await vi.waitFor(() =>
+          expect(visibleText(content)).toContain(
+            skipped ? "Updated 1; failed 0. Skipped 1." : "Updated 2; failed 0.",
+          ),
+        );
+        expect(updates()).toEqual(expectedUpdates);
+      } finally {
+        scope.dispose();
+      }
+    },
+  );
 
   it("reuses a single update in a concurrent batch and stops notifying after the page closes", async () => {
     const document = new FakeDocument();
@@ -1404,6 +1687,7 @@ describe("Renderer Connections page", () => {
     ["kiro-cli", "https://kiro.dev/"],
     ["codebuddy", "https://www.codebuddy.ai/"],
     ["workbuddy", "https://www.workbuddy.ai/"],
+    ["workbuddy-cn", "https://www.workbuddy.cn/"],
     ["cursor-cli", "https://cursor.com/"],
     ["devin", "https://devin.ai/"],
     ["hermes", "https://hermes-agent.nousresearch.com/"],
@@ -1480,7 +1764,7 @@ describe("Renderer Connections page", () => {
         descendants(content).some(({ className }) => className === "settings-harness-installation"),
       ).toBe(true);
       const guides = descendants(panel).filter(({ tagName }) => tagName === "a");
-      const desktopApp = agent === "workbuddy" || agent === "zcode";
+      const desktopApp = agent === "workbuddy" || agent === "workbuddy-cn" || agent === "zcode";
       expect(guides).toHaveLength(desktopApp ? 1 : 0);
       if (desktopApp) {
         expect(guides).toMatchObject([
@@ -1495,6 +1779,9 @@ describe("Renderer Connections page", () => {
       if (agent === "workbuddy") {
         expect(visibleText(panel)).toContain("请下载并安装 WorkBuddy 桌面应用。");
         expect(visibleText(panel)).not.toContain("下载与安装指南");
+      }
+      if (agent === "workbuddy-cn") {
+        expect(visibleText(panel)).toContain("不能用 WorkBuddy AI 或 CodeBuddy CLI 代替");
       }
       if (agent === "zcode") expect(visibleText(panel)).toContain("请安装 ZCode Desktop");
       expect(
@@ -1756,7 +2043,7 @@ describe("Renderer Connections page", () => {
     },
   );
 
-  it.each(["workbuddy", "zcode"] as const)(
+  it.each(["workbuddy", "workbuddy-cn", "zcode"] as const)(
     "edits %s launch settings in the local right-side inspector",
     async (agent) => {
       const messages = rendererSettingsMessages("zh-CN");
@@ -2284,9 +2571,9 @@ describe("Renderer Connections page", () => {
     expect(
       descendants(content).filter((candidate) =>
         candidate.className.split(" ").includes("settings-connection-row__mark--logo"),
-      ),
-    ).toHaveLength(3);
-    expect(visibleText(content)).toContain("CH");
+      ).length,
+    ).toBeGreaterThanOrEqual(4);
+    expect(visibleText(content)).not.toContain("CH");
     expect(visibleText(content)).toContain("公司");
     expect(visibleText(content)).toContain("pi exited with code 1");
     expect(visibleText(content)).toContain("~/.pi/agent/settings.json");
@@ -2322,7 +2609,7 @@ describe("Renderer Connections page", () => {
     refresh.dispatch("click");
     expect(refresh.disabled).toBe(true);
     expect(visibleNotesText(refresh)).toContain("正在诊断...");
-    expect(diagnostics.refresh).toHaveBeenCalledWith();
+    expect(diagnostics.refresh).toHaveBeenCalledWith(undefined, "retry");
     refreshRequest.resolve(undefined);
     await vi.waitFor(() => expect(refresh.disabled).toBe(false));
     expect(visibleNotesText(refresh)).toContain("重新诊断连接");
@@ -2639,6 +2926,7 @@ describe("Renderer Connections page", () => {
     await vi.waitFor(() => expect(visibleText(ompRow)).toContain("正常"));
     expect(visibleText(versionPanel)).toContain("当前版本: 0.85.2");
     expect(visibleText(versionPanel)).toContain("已确认更新成功");
+    expect(visibleText(versionPanel)).toContain("可能要等该进程重启后才能使用新版本");
     expect(visibleText(secondContent)).toContain("已更新 2 项，0 项失败。");
 
     secondCleanup?.();
@@ -2943,38 +3231,118 @@ describe("Renderer Updates page", () => {
     scope.dispose();
   });
 
-  it.each(["succeeded", "failed"] as const)(
-    "shows opaque Host stop output after %s, as text",
-    async (phase) => {
-      const serviceStopOutput =
-        "Host stopped; interrupted 7 running task(s)\n<script>not markup</script>\n";
-      const client = {
-        checkUpdate: vi.fn(async () => updateCheck({ ...updateStatus(phase), serviceStopOutput })),
-        startUpdate: vi.fn(),
-        readUpdateStatus: vi.fn(async () => ({ status: null })),
-      };
-      const page = createDefaultRendererSettingsPages(
-        rendererSettingsMessages("zh-CN"),
-        () => client,
-      ).find(({ id }) => id === "updates");
-      if (!page) throw new Error("Updates page is not registered");
-      const document = new FakeDocument();
-      const content = document.createElement("main");
-      const scope = new RendererSettingsPageScope();
-      const cleanup = page.mount({
-        content: content as unknown as HTMLElement,
-        signal: scope.signal,
-        runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-      });
-      await vi.waitFor(() =>
-        expect(elementWithClass(content, "settings-update-service-stop-output").textContent).toBe(
-          serviceStopOutput,
-        ),
+  it("shows opaque Host stop output after failure, as text", async () => {
+    const serviceStopOutput =
+      "Host stopped; interrupted 7 running task(s)\n<script>not markup</script>\n";
+    const client = {
+      checkUpdate: vi.fn(async () => updateCheck({ ...updateStatus("failed"), serviceStopOutput })),
+      startUpdate: vi.fn(),
+      readUpdateStatus: vi.fn(async () => ({ status: null })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() =>
+      expect(elementWithClass(content, "settings-update-service-stop-output").textContent).toBe(
+        serviceStopOutput,
+      ),
+    );
+    expect(elementWithClass(content, "settings-update-panel").dataset.inline).toBeUndefined();
+    cleanup?.();
+    scope.dispose();
+  });
+
+  it("keeps failed Host stop output visible when release check fails", async () => {
+    const serviceStopOutput = "Shared Host stopped; interrupted 2 running task(s)\n";
+    const client = {
+      checkUpdate: vi.fn(async () => ({
+        ...updateCheck({ ...updateStatus("failed"), serviceStopOutput }),
+        latestVersion: null,
+        updateAvailable: false,
+        installationAvailable: false,
+        error: "GitHub release check failed",
+      })),
+      startUpdate: vi.fn(),
+      readUpdateStatus: vi.fn(async () => ({ status: null })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => {
+      const panel = elementWithClass(content, "settings-update-panel");
+      expect(panel.dataset.updateState).toBe("error");
+      expect(elementWithClass(content, "settings-update-service-stop-output").textContent).toBe(
+        serviceStopOutput,
       );
-      cleanup?.();
-      scope.dispose();
-    },
-  );
+      expect(visibleText(panel)).toContain("GitHub release check failed");
+    });
+    expect(elementWithClass(content, "settings-update-panel").dataset.inline).toBeUndefined();
+    cleanup?.();
+    scope.dispose();
+  });
+
+  it("hides Host stop output after a succeeded update when already up to date", async () => {
+    const serviceStopOutput = "Shared Host stopped; interrupted 0 running task(s)\n";
+    const client = {
+      checkUpdate: vi.fn(async () => ({
+        ...updateCheck({ ...updateStatus("succeeded", "macos-dmg"), serviceStopOutput }),
+        currentVersion: "1.2.3",
+        installation: "macos-dmg" as const,
+        latestVersion: "1.2.3",
+        updateAvailable: false,
+      })),
+      startUpdate: vi.fn(),
+      readUpdateStatus: vi.fn(async () => ({ status: null })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+    await vi.waitFor(() => {
+      const panel = elementWithClass(content, "settings-update-panel");
+      expect(panel.dataset.updateState).toBe("current");
+      expect(visibleText(panel)).toContain("当前已是最新版本。");
+    });
+    expect(
+      descendants(content).find(
+        (element) => element.className === "settings-update-service-stop-output",
+      ),
+    ).toBeUndefined();
+    expect(visibleText(elementWithClass(content, "settings-update-panel"))).not.toContain(
+      "Shared Host stopped",
+    );
+    cleanup?.();
+    scope.dispose();
+  });
 
   it("shows only the Update action before an update starts and ignores stale success state", async () => {
     const client = {
@@ -3157,6 +3525,206 @@ describe("Renderer Updates page", () => {
     },
   );
 
+  it("offers no update until the npm registry has synced the release", async () => {
+    const client = {
+      checkUpdate: vi.fn(async () => ({ ...updateCheck(), installationAvailable: false })),
+      startUpdate: vi.fn(),
+      readUpdateStatus: vi.fn(async () => ({ status: null })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+
+    const panel = elementWithClass(content, "settings-update-panel");
+    await vi.waitFor(() => expect(visibleText(panel)).toContain("npm 源还没有同步"));
+    expect(panel.dataset.inline).toBeUndefined();
+    expect(descendants(panel).some(({ tagName }) => tagName === "button")).toBe(false);
+
+    cleanup?.();
+    scope.dispose();
+  });
+
+  it("renders Restart to update when staged ready and prompts confirmation when tasks are running", async () => {
+    const client = {
+      checkUpdate: vi.fn(async () => ({
+        ...updateCheck(),
+        stagedVersion: "1.2.3",
+        backgroundPhase: "ready" as const,
+        backgroundDownload: null,
+        backgroundError: null,
+        runningTaskCount: 2,
+      })),
+      startUpdate: vi.fn(async () => ({ status: updateStatus("prepared") })),
+      readUpdateStatus: vi.fn(async () => ({ status: updateStatus("prepared") })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+
+    const panel = elementWithClass(content, "settings-update-panel");
+    await vi.waitFor(() => expect(panel.dataset.updateState).toBe("ready"));
+    expect(visibleNotesText(panel)).toContain("重启以更新");
+    expect(visibleText(panel)).toContain("v1.2.3 已在后台下载并校验完成");
+
+    const restartButton = descendants(panel).find(({ tagName }) => tagName === "button");
+    if (!restartButton) throw new Error("Missing Restart to update button");
+    restartButton.dispatch("click");
+
+    let dialog: FakeElement | undefined;
+    await vi.waitFor(() => {
+      dialog = descendants(content).find(({ tagName }) => tagName === "dialog");
+      expect(dialog).toBeDefined();
+    });
+    if (!dialog) throw new Error("Missing running tasks confirmation dialog");
+    expect(visibleText(dialog)).toContain("2 个会话正在运行");
+    expect(client.startUpdate).not.toHaveBeenCalled();
+
+    // Cancelling keeps the update from starting.
+    const cancelButton = descendants(dialog).find(
+      ({ tagName, textContent }) => tagName === "button" && textContent === "取消",
+    );
+    if (!cancelButton) throw new Error("Missing Cancel button");
+    cancelButton.dispatch("click");
+    await Promise.resolve();
+    expect(client.startUpdate).not.toHaveBeenCalled();
+
+    // Refreshing runningTaskCount on click picks up a newly started task before confirming.
+    client.checkUpdate.mockResolvedValueOnce({
+      ...updateCheck(),
+      stagedVersion: "1.2.3",
+      backgroundPhase: "ready" as const,
+      backgroundDownload: null,
+      backgroundError: null,
+      runningTaskCount: 4,
+    });
+    restartButton.dispatch("click");
+    let secondDialog: FakeElement | undefined;
+    await vi.waitFor(() => {
+      secondDialog = descendants(content).find(({ tagName }) => tagName === "dialog");
+      expect(secondDialog).toBeDefined();
+    });
+    if (!secondDialog) throw new Error("Missing second confirmation dialog");
+    expect(visibleText(secondDialog)).toContain("4 个会话正在运行");
+    const confirmButton = descendants(secondDialog).find(
+      ({ tagName, textContent }) => tagName === "button" && textContent === "确认重启并更新",
+    );
+    if (!confirmButton) throw new Error("Missing Confirm button");
+    confirmButton.dispatch("click");
+    await vi.waitFor(() => expect(client.startUpdate).toHaveBeenCalledOnce());
+
+    cleanup?.();
+    scope.dispose();
+  });
+
+  it("surfaces silent background download failure with Retry and highlighted manual fallback", async () => {
+    const client = {
+      checkUpdate: vi.fn(async () => ({
+        ...updateCheck(),
+        stagedVersion: null,
+        backgroundPhase: "failed" as const,
+        backgroundDownload: null,
+        backgroundError: "network reset during silent download",
+        runningTaskCount: 0,
+      })),
+      startUpdate: vi.fn(async () => ({ status: updateStatus("downloading") })),
+      readUpdateStatus: vi.fn(async () => ({ status: updateStatus("downloading") })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+
+    const panel = elementWithClass(content, "settings-update-panel");
+    await vi.waitFor(() => expect(panel.dataset.updateState).toBe("failed"));
+    expect(visibleText(panel)).toContain("已发现新版本 v1.2.3，后台自动下载失败");
+    expect(visibleText(panel)).toContain("network reset during silent download");
+    // Manual fallback controls are shown at full weight (not .is-quiet).
+    expect(elementWithClass(content, "settings-update-controls").className).toBe(
+      "settings-update-controls",
+    );
+    expect(visibleText(content)).toContain("npm install -g @karlorz/codexhost-cli@latest");
+
+    const retryButton = descendants(panel).find(
+      ({ tagName, children }) => tagName === "button" && children.includes("重试"),
+    );
+    if (!retryButton) throw new Error("Missing Retry button on background failure");
+    retryButton.dispatch("click");
+    await vi.waitFor(() => expect(client.startUpdate).toHaveBeenCalledOnce());
+
+    cleanup?.();
+    scope.dispose();
+  });
+
+  it("displays interactive npmDownload progress while an npm update is downloading", async () => {
+    const client = {
+      checkUpdate: vi.fn(async () =>
+        updateCheck({
+          ...updateStatus("downloading", "npm"),
+          npmDownload: { completed: 1, total: 2 },
+        }),
+      ),
+      startUpdate: vi.fn(),
+      readUpdateStatus: vi.fn(async () => ({
+        status: {
+          ...updateStatus("downloading", "npm"),
+          npmDownload: { completed: 1, total: 2 },
+        },
+      })),
+    };
+    const page = createDefaultRendererSettingsPages(
+      rendererSettingsMessages("zh-CN"),
+      () => client,
+    ).find(({ id }) => id === "updates");
+    if (!page) throw new Error("Updates page is not registered");
+
+    const document = new FakeDocument();
+    const content = document.createElement("main");
+    const scope = new RendererSettingsPageScope();
+    const cleanup = page.mount({
+      content: content as unknown as HTMLElement,
+      signal: scope.signal,
+      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
+    });
+
+    const panel = elementWithClass(content, "settings-update-panel");
+    await vi.waitFor(() => expect(panel.dataset.updateState).toBe("downloading"));
+    expect(visibleText(panel)).toContain("正在下载 npm 安装包（1/2 · 50%）");
+
+    cleanup?.();
+    scope.dispose();
+  });
+
   it("renders the open-source project introduction on the About page", () => {
     const page = createDefaultRendererSettingsPages(rendererSettingsMessages("zh-CN")).find(
       ({ id }) => id === "about",
@@ -3177,15 +3745,14 @@ describe("Renderer Updates page", () => {
       "我们认为 Codex Desktop 提供了目前最好的桌面开发交互体验",
     );
     expect(visibleText(content)).toContain("Claude Code 和 Pi Agent");
-    expect(visibleText(content)).toContain("codexhost 是一个开源项目");
+    expect(visibleText(content)).toContain("GitHub 开源仓库");
     expect(visibleText(content)).toContain("请给我们一个 Star");
-    const repository = descendants(content).find(
+    const linkCard = elementWithClass(content, "settings-about-links-card");
+    const repository = descendants(linkCard).find(
       ({ tagName, href }) => tagName === "a" && href === "https://github.com/karlorz/codex-host",
     );
     expect(repository).toMatchObject({ target: "_blank", rel: "noopener noreferrer" });
-    expect(visibleNotesText(repository as FakeElement)).toContain(
-      "https://github.com/karlorz/codex-host",
-    );
+    expect(visibleNotesText(repository as FakeElement)).toContain("karlorz/codex-host");
 
     cleanup?.();
     scope.dispose();
@@ -3306,7 +3873,7 @@ describe("Renderer Updates page", () => {
       runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
     });
 
-    expect(visibleText(content)).toContain("codexhost 控制台独立于 Codex Desktop 运行");
+    expect(visibleText(content)).toContain("独立运行的本机诊断与更新控制台");
     const button = descendants(content).find(
       (element) => element.tagName === "button" && element.textContent === "打开控制台",
     );
@@ -3368,19 +3935,20 @@ describe("Renderer Updates page", () => {
         tagName: "h2",
       });
     });
+    const pageEl = elementWithClass(content, "settings-update-page");
+    const heroCard = elementWithClass(content, "settings-update-card");
     const panel = elementWithClass(content, "settings-update-panel");
     const controls = elementWithClass(content, "settings-update-controls");
+    const notesSection = elementWithClass(content, "settings-update-notes-section");
     const notes = elementWithClass(content, "settings-update-notes");
     const updateButton = descendants(panel).find(({ tagName }) => tagName === "button");
     if (!updateButton) throw new Error("Update command is not rendered");
-    // Status and the update action come first; the manual fallback stays visible
-    // right below it, and release notes render last.
-    expect(content.children.indexOf(panel)).toBeLessThan(content.children.indexOf(controls));
+    // Version status card comes first; manual fallback and the GitHub Star banner
+    // stay below it, and release notes render last.
+    expect(pageEl.children.indexOf(heroCard)).toBeLessThan(pageEl.children.indexOf(controls));
     const starBanner = elementWithClass(content, "settings-update-star");
-    expect(content.children.indexOf(controls)).toBeLessThan(content.children.indexOf(starBanner));
-    expect(content.children.indexOf(starBanner)).toBeLessThan(
-      content.children.indexOf(elementWithClass(content, "settings-update-notes-section")),
-    );
+    expect(pageEl.children.indexOf(controls)).toBeLessThan(pageEl.children.indexOf(starBanner));
+    expect(pageEl.children.indexOf(starBanner)).toBeLessThan(pageEl.children.indexOf(notesSection));
     expect(visibleText(starBanner)).toContain("如果 CodexHost 帮到了你，请在 GitHub 点个 Star");
     const starLink = descendants(starBanner).find(({ tagName }) => tagName === "a");
     expect(starLink).toMatchObject({
@@ -3398,1237 +3966,5 @@ describe("Renderer Updates page", () => {
 
     cleanup?.();
     scope.dispose();
-  });
-});
-
-describe("Renderer Session Import page", () => {
-  it("selects an explicit Host when tabs are ambiguous and invalidates disconnected Host switches", async () => {
-    const rows = [
-      {
-        nativeSessionId: "remote-session",
-        title: "Remote session",
-        cwd: "/remote",
-        updatedAt: 1,
-        running: false,
-      },
-    ];
-    const slow = deferred<{ candidates: typeof rows; total: number }>();
-    const imported = deferred<{ threadId: ReturnType<typeof hostThreadIdSchema.parse> }>();
-    const remote = {
-      hostId: "remote-1",
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [{ harnessId: harnessIdSchema.parse("pi"), name: "Pi" }],
-      })),
-      listHarnessSessions: vi
-        .fn(async () => ({ candidates: rows, total: 1 }))
-        .mockImplementationOnce(() => slow.promise),
-      importHarnessSession: vi.fn(() => imported.promise),
-    };
-    const getClient = vi.fn((hostId?: string) => (hostId === "remote-1" ? remote : null));
-    const diagnostics = {
-      snapshot: () => ({
-        adapter: {},
-        hosts: ["local", "remote-1"].map((hostId) => ({
-          hostId,
-          active: false,
-          agents: [{ agent: "pi", availability: "ready", error: null }],
-        })),
-      }),
-      refresh: vi.fn(async () => undefined),
-    };
-    const open = vi.fn(async () => undefined);
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => diagnostics as never,
-      () => null,
-      getClient,
-      open,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Import page missing");
-    const content = new FakeDocument().createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    const action = (name: string) => {
-      const control = descendants(content).find(
-        ({ dataset }) => dataset.sessionImportAction === name,
-      );
-      if (!control) throw new Error(`Missing ${name}`);
-      return control;
-    };
-    const visibleRows = () =>
-      descendants(content).filter(({ dataset }) => dataset.sessionImportId !== undefined);
-    const hostButton = (hostId: string) => {
-      const button = descendants(content).find(
-        ({ dataset }) => dataset.sessionImportHost === hostId,
-      );
-      if (!button) throw new Error(`Missing Host ${hostId}`);
-      return button;
-    };
-    expect(visibleText(content)).toContain("Select the Host to import sessions from");
-    expect(remote.listSessionImportSources).not.toHaveBeenCalled();
-    hostButton("remote-1").dispatch("click");
-    await vi.waitFor(() => expect(remote.listHarnessSessions).toHaveBeenCalledOnce());
-    hostButton("local").dispatch("click");
-    slow.resolve({ candidates: rows, total: 1 });
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Session import is unavailable"));
-    expect(visibleRows()).toHaveLength(0);
-    expect(
-      descendants(content).filter(({ dataset }) => dataset.sessionImportHarnessOption),
-    ).toHaveLength(0);
-    hostButton("remote-1").dispatch("click");
-    await vi.waitFor(() => expect(visibleRows()).toHaveLength(1));
-    expect(hostButton("remote-1").getAttribute("aria-pressed")).toBe("true");
-    action("import").dispatch("click");
-    expect(hostButton("remote-1").disabled).toBe(true);
-    expect(hostButton("local").disabled).toBe(true);
-    getClient.mockClear();
-    hostButton("local").dispatch("click");
-    expect(getClient).not.toHaveBeenCalled();
-    imported.resolve({ threadId: hostThreadIdSchema.parse("imported-remote") });
-    await vi.waitFor(() =>
-      expect(open).toHaveBeenCalledWith("imported-remote", expect.any(AbortSignal), "remote-1"),
-    );
-    action("refresh").dispatch("click");
-    expect(getClient).toHaveBeenLastCalledWith("remote-1");
-    await vi.waitFor(() =>
-      expect(hostButton("remote-1").getAttribute("aria-pressed")).toBe("true"),
-    );
-    scope.dispose();
-  });
-
-  it("configures page size, searches all metadata, rejects stale searches and locks controls during import", async () => {
-    const rows = Array.from({ length: 45 }, (_, index) => ({
-      nativeSessionId: `session-${index}`,
-      title: `Session ${index}`,
-      cwd: "C:\\work",
-      updatedAt: 1_000,
-      running: null,
-    }));
-    const slow = deferred<{ candidates: typeof rows; total: number }>();
-    const imported = deferred<{ threadId: ReturnType<typeof hostThreadIdSchema.parse> }>();
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [{ harnessId: harnessIdSchema.parse("pi"), name: "Pi" }],
-      })),
-      listHarnessSessions: vi.fn(
-        async ({ query = "", offset = 0, limit = 20 }: HarnessSessionListParams) => {
-          if (query === "slow") return slow.promise;
-          const matched = rows.filter((row) =>
-            row.title.toLowerCase().includes(query.toLowerCase()),
-          );
-          return { candidates: matched.slice(offset, offset + limit), total: matched.length };
-        },
-      ),
-      importHarnessSession: vi.fn(() => imported.promise),
-    };
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-      async () => undefined,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Import page missing");
-    const content = new FakeDocument().createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    const action = (name: string): FakeElement => {
-      const element = descendants(content).find(
-        ({ dataset }) => dataset.sessionImportAction === name,
-      );
-      if (!element) throw new Error(`Missing control ${name}`);
-      return element;
-    };
-    const visibleRows = () =>
-      descendants(content).filter(({ dataset }) => dataset.sessionImportId !== undefined);
-    const search = (query: string): void => {
-      action("search-input").value = query;
-      descendants(content)
-        .find(({ tagName }) => tagName === "form")
-        ?.dispatch("submit", { preventDefault: vi.fn() });
-    };
-    await vi.waitFor(() => expect(visibleRows()).toHaveLength(20));
-    expect(visibleText(content)).not.toContain("Activity unknown");
-    expect(action("previous").disabled).toBe(true);
-    expect(action("page-summary").textContent).toBe("Page 1 of 3 · 45 sessions");
-    action("next").dispatch("click");
-    await vi.waitFor(() => expect(visibleRows()[0]?.dataset.sessionImportId).toBe("session-20"));
-    action("next").dispatch("click");
-    await vi.waitFor(() => expect(visibleRows()).toHaveLength(5));
-    expect(action("next").disabled).toBe(true);
-    action("previous").dispatch("click");
-    await vi.waitFor(() =>
-      expect(action("page-summary").textContent).toBe("Page 2 of 3 · 45 sessions"),
-    );
-    action("page-size").value = "50";
-    action("page-size").dispatch("change");
-    await vi.waitFor(() => expect(visibleRows()).toHaveLength(45));
-    expect(client.listHarnessSessions).toHaveBeenLastCalledWith({
-      harnessId: "pi",
-      query: "",
-      offset: 0,
-      limit: 50,
-    });
-    search("slow");
-    await vi.waitFor(() =>
-      expect(client.listHarnessSessions).toHaveBeenLastCalledWith({
-        harnessId: "pi",
-        query: "slow",
-        offset: 0,
-        limit: 50,
-      }),
-    );
-    search("SESSION 32");
-    await vi.waitFor(() => expect(visibleRows()).toHaveLength(1));
-    expect(visibleRows()[0]?.dataset.sessionImportId).toBe("session-32");
-    slow.resolve({ candidates: rows, total: 45 });
-    await slow.promise;
-    await Promise.resolve();
-    expect(visibleRows()).toHaveLength(1);
-    expect(action("page-summary").textContent).toBe("Page 1 of 1 · 1 sessions");
-    search("absent");
-    await vi.waitFor(() => expect(visibleText(content)).toContain("No sessions match"));
-    expect(action("previous").disabled).toBe(true);
-    expect(action("next").disabled).toBe(true);
-    search("Session 32");
-    await vi.waitFor(() => expect(visibleRows()).toHaveLength(1));
-    action("import").dispatch("click");
-    expect(action("search-input").disabled).toBe(true);
-    expect(action("page-size").disabled).toBe(true);
-    search("absent"); // Synthetic submission must not invalidate a pending import.
-    imported.resolve({ threadId: hostThreadIdSchema.parse("imported") });
-    await vi.waitFor(() => expect(action("search-input").disabled).toBe(false));
-    expect(client.listHarnessSessions).toHaveBeenLastCalledWith({
-      harnessId: "pi",
-      query: "Session 32",
-      offset: 0,
-      limit: 50,
-    });
-    scope.dispose();
-  });
-
-  it("returns to a valid page when refresh removes the current last page", async () => {
-    const rows = Array.from({ length: 41 }, (_, index) => ({
-      nativeSessionId: `row-${index}`,
-      title: null,
-      cwd: "C:\\work",
-      updatedAt: 1,
-      running: null,
-    }));
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [{ harnessId: harnessIdSchema.parse("pi"), name: "Pi" }],
-      })),
-      listHarnessSessions: vi.fn(async ({ offset = 0, limit = 20 }: HarnessSessionListParams) => ({
-        candidates: rows.slice(offset, offset + limit),
-        total: rows.length,
-      })),
-      importHarnessSession: vi.fn(),
-    };
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Import page missing");
-    const content = new FakeDocument().createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    const control = (name: string) =>
-      descendants(content).find(({ dataset }) => dataset.sessionImportAction === name);
-    await vi.waitFor(() => expect(control("page-summary")?.textContent).toContain("Page 1 of 3"));
-    control("next")?.dispatch("click");
-    await vi.waitFor(() => expect(control("page-summary")?.textContent).toContain("Page 2 of 3"));
-    control("next")?.dispatch("click");
-    await vi.waitFor(() => expect(control("page-summary")?.textContent).toContain("Page 3 of 3"));
-    rows.splice(1);
-    control("refresh")?.dispatch("click");
-    await vi.waitFor(() =>
-      expect(control("page-summary")?.textContent).toBe("Page 1 of 1 · 1 sessions"),
-    );
-    expect(client.listHarnessSessions).toHaveBeenLastCalledWith({
-      harnessId: "pi",
-      query: "",
-      offset: 0,
-      limit: 20,
-    });
-    expect(
-      descendants(content).filter(({ dataset }) => dataset.sessionImportId !== undefined),
-    ).toHaveLength(1);
-    scope.dispose();
-  });
-
-  it("reports a successful Web import without navigation or a retry-open action", async () => {
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [{ harnessId: harnessIdSchema.parse("pi"), name: "Pi" }],
-      })),
-      listHarnessSessions: vi.fn(async () => ({
-        total: 1,
-        candidates: [
-          {
-            nativeSessionId: "web-session",
-            title: "Web import",
-            cwd: "/work",
-            running: false,
-            updatedAt: 1000,
-          },
-        ],
-      })),
-      importHarnessSession: vi.fn(async () => ({
-        threadId: hostThreadIdSchema.parse("web-imported"),
-      })),
-    };
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-      null,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session import page missing");
-    const content = new FakeDocument().createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Web import"));
-    const button = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportAction === "import",
-    );
-    button?.dispatch("click");
-    await vi.waitFor(() =>
-      expect(visibleText(content)).toContain("Session imported. View it in Codex."),
-    );
-    expect(client.importHarnessSession).toHaveBeenCalledWith({
-      harnessId: "pi",
-      nativeSessionId: "web-session",
-    });
-    expect(
-      descendants(content).some(({ dataset }) => dataset.sessionImportAction === "retry-open"),
-    ).toBe(false);
-    scope.dispose();
-  });
-
-  it.each([
-    { initialHostId: "local", localAvailable: true },
-    { initialHostId: "durable", localAvailable: true },
-    { initialHostId: "durable", localAvailable: false },
-  ])(
-    "excludes the reserved durable import Host with $initialHostId active and local available=$localAvailable",
-    async ({ initialHostId, localAvailable }) => {
-      const remoteHostId = "remote-ssh-discovered:durable";
-      const makeClient = (hostId: string) => ({
-        hostId,
-        listSessionImportSources: vi.fn(async () => ({
-          harnesses: [{ harnessId: harnessIdSchema.parse("pi"), name: "Pi" }],
-        })),
-        listHarnessSessions: vi.fn(async () => ({ candidates: [], total: 0 })),
-        importHarnessSession: vi.fn(),
-      });
-      const local = makeClient("local");
-      const durable = makeClient("durable");
-      const remote = makeClient(remoteHostId);
-      const diagnostics: RendererConnectionDiagnostics = {
-        snapshot: () => ({
-          adapter: { state: "ready", reason: "ready", modelUpdates: 0, hook: "request-bridge" },
-          hosts: ["local", "durable", remoteHostId].map((hostId) => ({
-            hostId,
-            active: hostId === initialHostId,
-            agents: [{ agent: "pi", availability: "ready", error: null }],
-          })),
-        }),
-        subscribe: () => () => undefined,
-        refresh: async () => undefined,
-      };
-      const getClient = vi.fn((hostId = initialHostId) => {
-        if (hostId === "local") return localAvailable ? local : null;
-        return hostId === "durable" ? durable : remote;
-      });
-      const page = createDefaultRendererSettingsPages(
-        rendererSettingsMessages("en"),
-        () => null,
-        () => diagnostics,
-        () => null,
-        getClient,
-      ).find(({ id }) => id === "session-import");
-      if (!page) throw new Error("Session import page missing");
-      const content = new FakeDocument().createElement("main");
-      const scope = new RendererSettingsPageScope();
-      page.mount({
-        content: content as unknown as HTMLElement,
-        signal: scope.signal,
-        runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-      });
-      const hosts = () =>
-        descendants(content).filter(({ dataset }) => dataset.sessionImportHost !== undefined);
-      expect(hosts().map(({ dataset }) => dataset.sessionImportHost)).toEqual([
-        "local",
-        remoteHostId,
-      ]);
-      expect(hosts()[0]?.attributes.get("aria-pressed")).toBe("true");
-      if (localAvailable) {
-        await vi.waitFor(() => expect(local.listHarnessSessions).toHaveBeenCalledOnce());
-      } else {
-        await vi.waitFor(() =>
-          expect(visibleText(content)).toContain("Session import is unavailable"),
-        );
-        expect(local.listSessionImportSources).not.toHaveBeenCalled();
-      }
-      descendants(content)
-        .find(({ dataset }) => dataset.sessionImportAction === "refresh")
-        ?.dispatch("click");
-      expect(hosts().map(({ dataset }) => dataset.sessionImportHost)).not.toContain("durable");
-      hosts()[1]?.dispatch("click");
-      await vi.waitFor(() => expect(remote.listHarnessSessions).toHaveBeenCalledOnce());
-      expect(hosts()[1]?.attributes.get("aria-pressed")).toBe("true");
-      expect(durable.listSessionImportSources).not.toHaveBeenCalled();
-      scope.dispose();
-    },
-  );
-
-  it.each(["local", "remote-1"])(
-    "filters installed Harnesses using only %s diagnostics",
-    async (hostId) => {
-      const client = {
-        hostId,
-        listSessionImportSources: vi.fn(async () => ({
-          harnesses: ["pi", "kimi-code", "grok", "omp", "third-party"].map((id) => ({
-            harnessId: harnessIdSchema.parse(id),
-            name: id,
-          })),
-        })),
-        listHarnessSessions: vi.fn(async () => ({ total: 0, candidates: [] })),
-        importHarnessSession: vi.fn(),
-      };
-      const agent = (name: string, availability: string) => ({
-        agent: name,
-        availability,
-        error: null,
-      });
-      const diagnostics = {
-        snapshot: vi.fn(() => ({
-          adapter: {},
-          hosts: [
-            {
-              hostId: "local",
-              active: false,
-              agents: [
-                agent("pi", "notInstalled"),
-                agent("kimi-code", "notInstalled"),
-                agent("grok", "ready"),
-                agent("omp", "error"),
-                agent("third-party", "unavailable"),
-              ],
-            },
-            // The non-selected Host must not affect this page's sources.
-            {
-              hostId: "remote-1",
-              active: true,
-              agents: [
-                agent("pi", "ready"),
-                agent("kimi-code", "ready"),
-                agent("grok", "notInstalled"),
-                agent("omp", "error"),
-                agent("third-party", "unavailable"),
-              ],
-            },
-          ],
-        })),
-        refresh: vi.fn(),
-        subscribe: vi.fn(),
-      };
-      const page = createDefaultRendererSettingsPages(
-        rendererSettingsMessages("en"),
-        () => null,
-        () => diagnostics as never,
-        () => null,
-        () => client,
-        vi.fn(async () => undefined),
-      ).find(({ id }) => id === "session-import");
-      if (!page) throw new Error("Session import page missing");
-      const content = new FakeDocument().createElement("main");
-      const scope = new RendererSettingsPageScope();
-      page.mount({
-        content: content as unknown as HTMLElement,
-        signal: scope.signal,
-        runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-      });
-      // The first Harness that is not missing is selected, not the hidden one.
-      await vi.waitFor(() =>
-        expect(client.listHarnessSessions).toHaveBeenCalledWith(
-          expect.objectContaining({ harnessId: hostId === "local" ? "grok" : "pi" }),
-        ),
-      );
-      expect(
-        descendants(content)
-          .filter(({ dataset }) => dataset.sessionImportHarnessOption !== undefined)
-          .map(({ textContent }) => textContent),
-      ).toEqual(
-        hostId === "local"
-          ? ["grok", "omp", "third-party"]
-          : ["pi", "kimi-code", "omp", "third-party"],
-      );
-      expect(diagnostics.refresh).not.toHaveBeenCalled();
-      scope.dispose();
-    },
-  );
-
-  it("shows a scroll hint only while the Harness options overflow and scrolls them with the wheel", async () => {
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: ["pi", "omp", "grok"].map((id) => ({
-          harnessId: harnessIdSchema.parse(id),
-          name: id,
-        })),
-      })),
-      listHarnessSessions: vi.fn(async () => ({ total: 0, candidates: [] })),
-      importHarnessSession: vi.fn(),
-    };
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-      vi.fn(async () => undefined),
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session import page missing");
-    const content = new FakeDocument().createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() => expect(client.listHarnessSessions).toHaveBeenCalledTimes(1));
-    const selector = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportHarness === "selector",
-    );
-    const indicator = descendants(content).find(
-      ({ className }) => className === "settings-session-import-harness__indicator",
-    );
-    const thumb = indicator?.children[0] as FakeElement | undefined;
-    if (!selector || !indicator || !thumb) throw new Error("Harness selector missing");
-    // Everything fits: no hint, and the wheel is left to the page.
-    expect(indicator.dataset.overflowing).toBe("false");
-    const wheel = (deltaY: number, deltaX = 0) => {
-      const event = { deltaX, deltaY, ctrlKey: false, preventDefault: vi.fn() };
-      selector.dispatch("wheel", event);
-      return event.preventDefault.mock.calls.length > 0;
-    };
-    expect(wheel(100)).toBe(false);
-
-    selector.scrollWidth = 1_200;
-    selector.clientWidth = 600;
-    selector.dispatch("scroll");
-    expect(indicator.dataset.overflowing).toBe("true");
-    expect(thumb.style).toMatchObject({ width: "50%", left: "0%" });
-
-    expect(wheel(300)).toBe(true);
-    selector.dispatch("scroll");
-    expect(selector.scrollLeft).toBe(300);
-    expect(thumb.style.left).toBe("25%");
-    // Horizontal gestures already scroll natively and must not be handled twice.
-    expect(wheel(100, 40)).toBe(false);
-    expect(wheel(900)).toBe(true);
-    expect(selector.scrollLeft).toBe(600);
-    // At either end the page keeps scrolling.
-    expect(wheel(100)).toBe(false);
-
-    // The hint is draggable with a mouse: 600px of line stand for 1200px of options.
-    const capture = vi.fn();
-    Object.assign(indicator, {
-      getBoundingClientRect: () => ({ left: 100, width: 600 }),
-      setPointerCapture: capture,
-    });
-    const pointer = (clientX: number, target: FakeElement, overrides = {}) => ({
-      button: 0,
-      pointerId: 7,
-      clientX,
-      target,
-      preventDefault: vi.fn(),
-      ...overrides,
-    });
-    // Pressing the bare line first centres the visible part on the pointer...
-    indicator.dispatch("pointerdown", pointer(250, indicator));
-    expect(selector.scrollLeft).toBe(0);
-    expect(capture).toHaveBeenCalledWith(7);
-    expect(indicator.dataset.dragging).toBe("true");
-    // ...and moving then follows the pointer one to one along the line, within the ends.
-    indicator.dispatch("pointermove", pointer(400, indicator));
-    expect(selector.scrollLeft).toBe(300);
-    expect(thumb.style.left).toBe("25%");
-    indicator.dispatch("pointermove", pointer(400, indicator, { pointerId: 8 }));
-    indicator.dispatch("pointermove", pointer(5_000, indicator));
-    expect(selector.scrollLeft).toBe(600);
-    indicator.dispatch("pointerup", pointer(5_000, indicator));
-    expect(indicator.dataset.dragging).toBeUndefined();
-    indicator.dispatch("pointermove", pointer(100, indicator));
-    expect(selector.scrollLeft).toBe(600);
-    // Pressing the thumb itself keeps the position; other buttons do nothing.
-    indicator.dispatch("pointerdown", pointer(650, thumb, { button: 2 }));
-    expect(indicator.dataset.dragging).toBeUndefined();
-    indicator.dispatch("pointerdown", pointer(650, thumb));
-    expect(selector.scrollLeft).toBe(600);
-    indicator.dispatch("pointermove", pointer(600, thumb));
-    expect(selector.scrollLeft).toBe(500);
-    indicator.dispatch("pointercancel", pointer(600, thumb));
-    indicator.dispatch("pointerdown", pointer(700, thumb));
-    indicator.dispatch("pointermove", pointer(5_000, thumb));
-    indicator.dispatch("pointerup", pointer(5_000, thumb));
-    expect(selector.scrollLeft).toBe(600);
-
-    // Choosing another Harness rebuilds the options without jumping back to the start.
-    descendants(content)
-      .find(({ dataset }) => dataset.sessionImportHarnessOption === "grok")
-      ?.dispatch("click");
-    expect(selector.scrollLeft).toBe(600);
-    expect(thumb.style.left).toBe("50%");
-    scope.dispose();
-  });
-
-  it("discovers Harness options, ignores stale Harness results, and imports Pi with an activity warning", async () => {
-    const oldList = deferred<{ candidates: []; total: number }>();
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-          { harnessId: harnessIdSchema.parse("pi"), name: "Pi" },
-        ],
-      })),
-      listHarnessSessions: vi.fn(async ({ harnessId }: { harnessId: string }) =>
-        harnessId === "deepseek-harness"
-          ? oldList.promise
-          : {
-              total: 1,
-              candidates: [
-                {
-                  nativeSessionId: "pi-session",
-                  title: "Pi original",
-                  cwd: "C:\\work",
-                  running: null,
-                  updatedAt: 1_000,
-                },
-              ],
-            },
-      ),
-      importHarnessSession: vi.fn(async () => ({
-        threadId: hostThreadIdSchema.parse("pi-imported"),
-      })),
-    };
-    const open = vi.fn(async () => undefined);
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-      open,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session import page missing");
-    const content = new FakeDocument().createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() =>
-      expect(client.listHarnessSessions).toHaveBeenCalledWith({
-        harnessId: "deepseek-harness",
-        query: "",
-        offset: 0,
-        limit: 20,
-      }),
-    );
-    const options = descendants(content).filter(
-      ({ dataset }) => dataset.sessionImportHarnessOption !== undefined,
-    );
-    expect(options.map(({ textContent }) => textContent)).toEqual(["DeepSeek Harness", "Pi"]);
-    options[1]?.dispatch("click");
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Pi original"));
-    oldList.resolve({ candidates: [], total: 0 });
-    await oldList.promise;
-    await Promise.resolve();
-    expect(visibleText(content)).toContain("Pi original");
-    expect(visibleText(content)).not.toContain("Activity unknown");
-    expect(visibleText(content)).toContain("close the session in its native client");
-    const button = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportAction === "import",
-    );
-    expect(button?.disabled).toBe(false);
-    button?.dispatch("click");
-    await vi.waitFor(() =>
-      expect(client.importHarnessSession).toHaveBeenCalledWith({
-        harnessId: "pi",
-        nativeSessionId: "pi-session",
-      }),
-    );
-    await vi.waitFor(() =>
-      expect(open).toHaveBeenCalledWith("pi-imported", expect.any(AbortSignal), undefined),
-    );
-    scope.dispose();
-  });
-
-  it("renders loading and empty states, ignores an older list, and recovers through Refresh", async () => {
-    const candidate = {
-      nativeSessionId: "recovered-session",
-      title: "Recovered session",
-      updatedAt: 1_700_000_000_000,
-      cwd: "C:\\work",
-      running: false,
-    };
-    const first = deferred<{ candidates: (typeof candidate)[]; total: number }>();
-    const second = deferred<{ candidates: (typeof candidate)[]; total: number }>();
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-        ],
-      })),
-      listHarnessSessions: vi
-        .fn()
-        .mockImplementationOnce(() => first.promise)
-        .mockImplementationOnce(() => second.promise)
-        .mockRejectedValueOnce(new Error("private list detail"))
-        .mockResolvedValueOnce({ candidates: [candidate], total: 1 }),
-      importHarnessSession: vi.fn(),
-    };
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session Import page is not registered");
-    const document = new FakeDocument();
-    const content = document.createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    const refresh = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportAction === "refresh",
-    );
-    if (!refresh) throw new Error("Session Import Refresh is not rendered");
-
-    expect(refresh.disabled).toBe(true);
-    expect(visibleNotesText(refresh)).toContain("Loading sessions from the selected Host");
-    expect(visibleText(content)).toContain("Loading sessions from the selected Host");
-
-    await vi.waitFor(() => expect(client.listHarnessSessions).toHaveBeenCalledOnce());
-    // A synthetic second activation proves runLatest still rejects stale results even if
-    // browser-level disabled handling is bypassed.
-    refresh.dispatch("click");
-    second.resolve({ candidates: [], total: 0 });
-    await vi.waitFor(() =>
-      expect(visibleText(content)).toContain("No sessions are available to import"),
-    );
-    expect(refresh.disabled).toBe(false);
-
-    first.resolve({
-      total: 1,
-      candidates: [{ ...candidate, nativeSessionId: "stale-session", title: "Ignored stale" }],
-    });
-    await first.promise;
-    await Promise.resolve();
-    expect(visibleText(content)).toContain("No sessions are available to import");
-    expect(visibleText(content)).not.toContain("Ignored stale");
-
-    refresh.dispatch("click");
-    await vi.waitFor(() => expect(visibleText(content)).toContain("could not be loaded"));
-    expect(visibleText(content)).not.toContain("private list detail");
-
-    refresh.dispatch("click");
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Recovered session"));
-    expect(client.listHarnessSessions).toHaveBeenCalledTimes(4);
-    scope.dispose();
-  });
-
-  it("lists Host-scoped sessions and opens the imported Thread on the same Host", async () => {
-    const client = {
-      hostId: "remote-1",
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-        ],
-      })),
-      listHarnessSessions: vi.fn(async () => ({
-        total: 2,
-        candidates: [
-          {
-            nativeSessionId: "idle-session-identifier-that-is-long",
-            title: "既有会话",
-            updatedAt: 1_700_000_000_000,
-            cwd: "C:\\work\\idle",
-            running: false,
-          },
-          {
-            nativeSessionId: "running-session",
-            title: null,
-            updatedAt: 1_700_000_001_000,
-            cwd: "C:\\work\\running",
-            running: true,
-          },
-        ],
-      })),
-      importHarnessSession: vi.fn(async () => ({
-        threadId: hostThreadIdSchema.parse("imported-thread"),
-      })),
-    };
-    const otherClient = { ...client, hostId: "remote-2", importHarnessSession: vi.fn() };
-    let selectedClient = client;
-    const openImportedThread = vi.fn(async () => undefined);
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("zh-CN"),
-      () => null,
-      () => null,
-      () => null,
-      () => selectedClient,
-      openImportedThread,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session Import page is not registered");
-    const document = new FakeDocument();
-    const content = document.createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-
-    await vi.waitFor(() =>
-      expect(client.listHarnessSessions).toHaveBeenCalledWith({
-        harnessId: "deepseek-harness",
-        query: "",
-        offset: 0,
-        limit: 20,
-      }),
-    );
-    await vi.waitFor(() => expect(visibleText(content)).toContain("既有会话"));
-    expect(visibleText(content)).toContain("未命名会话");
-    expect(visibleText(content)).toContain("运行中");
-    const visualIdentity = descendants(content).find(
-      ({ attributes, textContent }) =>
-        attributes.get("aria-hidden") === "true" && textContent.startsWith("会话 ID:"),
-    );
-    expect(visualIdentity?.textContent).not.toContain("idle-session-identifier-that-is-long");
-    expect(visualIdentity?.title).toBe("idle-session-identifier-that-is-long");
-    expect(descendants(content).find(({ tagName }) => tagName === "h2")?.textContent).toBe(
-      "会话导入",
-    );
-    expect(visibleText(content)).toContain(
-      "可选 Harness 来自当前 Host。运行状态未知时，请先在原生客户端关闭该会话再导入，避免同时写入。",
-    );
-    const harnessSelector = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportHarness === "selector",
-    );
-    if (!harnessSelector) throw new Error("Session Import Harness selector is not rendered");
-    const harnessOptions = descendants(harnessSelector).filter(
-      ({ dataset }) => dataset.sessionImportHarnessOption !== undefined,
-    );
-    expect(harnessOptions.map(({ textContent }) => textContent)).toEqual(["DeepSeek Harness"]);
-    expect(
-      harnessOptions.filter(({ disabled }) => !disabled).map(({ textContent }) => textContent),
-    ).toEqual(["DeepSeek Harness"]);
-    expect(
-      harnessOptions.find(({ attributes }) => attributes.get("aria-pressed") === "true")
-        ?.textContent,
-    ).toBe("DeepSeek Harness");
-    for (const option of harnessOptions) option.dispatch("click");
-    expect(client.listHarnessSessions).toHaveBeenCalledOnce();
-    expect(client.importHarnessSession).not.toHaveBeenCalled();
-    expect(
-      descendants(content).find(
-        ({ className, textContent }) =>
-          className === "settings-visually-hidden" &&
-          textContent.includes("idle-session-identifier-that-is-long"),
-      )?.textContent,
-    ).toContain("idle-session-identifier-that-is-long");
-    expect(
-      descendants(content).find(
-        ({ className, textContent }) =>
-          className === "settings-visually-hidden" && textContent.startsWith("运行中:"),
-      )?.textContent,
-    ).toBe("运行中: 请先在原生客户端关闭该会话，再刷新并导入。");
-
-    const actions = descendants(content).filter(
-      ({ dataset }) => dataset.sessionImportAction === "import",
-    );
-    expect(actions).toHaveLength(2);
-    expect(actions[0]?.disabled).toBe(false);
-    expect(actions[1]?.disabled).toBe(true);
-    actions[1]?.dispatch("click");
-    expect(client.importHarnessSession).not.toHaveBeenCalled();
-    selectedClient = otherClient;
-    actions[0]?.dispatch("click");
-    expect(descendants(content)).toContain(actions[0]);
-    expect(actions[0]?.getAttribute("aria-disabled")).toBe("true");
-    expect(actions[0]?.getAttribute("aria-busy")).toBe("true");
-    actions[0]?.dispatch("click");
-    await vi.waitFor(() => expect(client.importHarnessSession).toHaveBeenCalledOnce());
-    expect(client.importHarnessSession).toHaveBeenCalledWith({
-      harnessId: "deepseek-harness",
-      nativeSessionId: "idle-session-identifier-that-is-long",
-    });
-    expect(otherClient.importHarnessSession).not.toHaveBeenCalled();
-    await vi.waitFor(() =>
-      expect(openImportedThread).toHaveBeenCalledWith(
-        "imported-thread",
-        expect.any(AbortSignal),
-        "remote-1",
-      ),
-    );
-    scope.dispose();
-  });
-
-  it("shows a localized focused error when import fails before commit", async () => {
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-        ],
-      })),
-      listHarnessSessions: vi.fn(async () => ({
-        total: 1,
-        candidates: [
-          {
-            nativeSessionId: "idle-session",
-            title: "Import candidate",
-            updatedAt: 1_700_000_000_000,
-            cwd: "C:\\work",
-            running: false,
-          },
-        ],
-      })),
-      importHarnessSession: vi.fn(async () => Promise.reject(new Error("private import detail"))),
-    };
-    const openImportedThread = vi.fn();
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-      openImportedThread,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session Import page is not registered");
-    const document = new FakeDocument();
-    const content = document.createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Import candidate"));
-
-    descendants(content)
-      .find(({ dataset }) => dataset.sessionImportAction === "import")
-      ?.dispatch("click");
-
-    await vi.waitFor(() => expect(visibleText(content)).toContain("could not be imported"));
-    expect(elementWithClass(content, "settings-session-import-status").focused).toBe(true);
-    expect(visibleText(content)).not.toContain("private import detail");
-    expect(openImportedThread).not.toHaveBeenCalled();
-    expect(
-      descendants(content).find(({ dataset }) => dataset.sessionImportAction === "refresh")
-        ?.disabled,
-    ).toBe(false);
-    scope.dispose();
-  });
-
-  it("coalesces import across page remount and lets only the current scope navigate", async () => {
-    const imported = deferred<unknown>();
-    const candidate = {
-      nativeSessionId: "remounted-session",
-      title: "Remounted session",
-      updatedAt: 1_700_000_000_000,
-      cwd: "C:\\work",
-      running: false,
-    };
-    const sendRequest = vi.fn((method: string): Promise<unknown> => {
-      if (method === HARNESS_SESSION_LIST_METHOD) {
-        return Promise.resolve({ candidates: [candidate], total: 1 });
-      }
-      if (method === HARNESS_SESSION_IMPORT_METHOD) return imported.promise;
-      return Promise.reject(new Error(`Unexpected method: ${method}`));
-    });
-    const modelClient = createRendererModelClient([{ sendRequest }]);
-    if (!modelClient?.listHarnessSessions || !modelClient.importHarnessSession) {
-      throw new Error("DSH Modern Session client was not created");
-    }
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-        ],
-      })),
-      listHarnessSessions: modelClient.listHarnessSessions,
-      importHarnessSession: modelClient.importHarnessSession,
-    };
-    const navigated: string[] = [];
-    const openImportedThread = vi.fn(async (threadId: string, signal: AbortSignal) => {
-      if (signal.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
-      navigated.push(threadId);
-    });
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-      openImportedThread,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session Import page is not registered");
-
-    const firstDocument = new FakeDocument();
-    const firstContent = firstDocument.createElement("main");
-    const firstScope = new RendererSettingsPageScope();
-    page.mount({
-      content: firstContent as unknown as HTMLElement,
-      signal: firstScope.signal,
-      runLatest: (operation, handlers) => firstScope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() => expect(visibleText(firstContent)).toContain("Remounted session"));
-    descendants(firstContent)
-      .find(({ dataset }) => dataset.sessionImportAction === "import")
-      ?.dispatch("click");
-    await vi.waitFor(() =>
-      expect(
-        sendRequest.mock.calls.filter(([method]) => method === HARNESS_SESSION_IMPORT_METHOD),
-      ).toHaveLength(1),
-    );
-    const staleContent = visibleText(firstContent);
-    firstScope.dispose();
-
-    const currentDocument = new FakeDocument();
-    const currentContent = currentDocument.createElement("main");
-    const currentScope = new RendererSettingsPageScope();
-    page.mount({
-      content: currentContent as unknown as HTMLElement,
-      signal: currentScope.signal,
-      runLatest: (operation, handlers) => currentScope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() => expect(visibleText(currentContent)).toContain("Remounted session"));
-    descendants(currentContent)
-      .find(({ dataset }) => dataset.sessionImportAction === "import")
-      ?.dispatch("click");
-    expect(
-      sendRequest.mock.calls.filter(([method]) => method === HARNESS_SESSION_IMPORT_METHOD),
-    ).toHaveLength(1);
-
-    imported.resolve({ threadId: "imported-thread" });
-    await vi.waitFor(() => expect(navigated).toEqual(["imported-thread"]));
-    expect(visibleText(firstContent)).toBe(staleContent);
-    currentScope.dispose();
-  });
-
-  it("localizes unavailable and ordinary list failures without exposing their detail", async () => {
-    const messages = rendererSettingsMessages("zh-CN");
-    const document = new FakeDocument();
-    for (const [error, expected] of [
-      [new RendererSessionImportUnavailableError(), messages.sessionImportUnavailable],
-      [new Error("private native failure detail"), messages.sessionImportLoadFailed],
-    ] as const) {
-      const client = {
-        listSessionImportSources: vi.fn(async () => ({
-          harnesses: [
-            { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-          ],
-        })),
-        listHarnessSessions: vi.fn(async () => Promise.reject(error)),
-        importHarnessSession: vi.fn(),
-      };
-      const page = createDefaultRendererSettingsPages(
-        messages,
-        () => null,
-        () => null,
-        () => null,
-        () => client,
-      ).find(({ id }) => id === "session-import");
-      if (!page) throw new Error("Session Import page is not registered");
-      const content = document.createElement("main");
-      const scope = new RendererSettingsPageScope();
-      page.mount({
-        content: content as unknown as HTMLElement,
-        signal: scope.signal,
-        runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-      });
-
-      await vi.waitFor(() => expect(visibleText(content)).toContain(expected));
-      expect(visibleText(content)).not.toContain(error.message);
-      scope.dispose();
-    }
-  });
-
-  it("keeps project recovery and the original Host after committed import navigation fails", async () => {
-    const client = {
-      hostId: "remote-original",
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-        ],
-      })),
-      listHarnessSessions: vi.fn(async () => ({
-        total: 1,
-        candidates: [
-          {
-            nativeSessionId: "idle-session",
-            title: null,
-            updatedAt: 1_700_000_000_000,
-            cwd: "C:\\work",
-            running: false,
-          },
-        ],
-      })),
-      importHarnessSession: vi.fn(async () => ({
-        threadId: hostThreadIdSchema.parse("imported-thread"),
-      })),
-    };
-    let selectedClient = client;
-    const openImportedThread = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("private navigation detail"))
-      .mockResolvedValueOnce(undefined);
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => selectedClient,
-      openImportedThread,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session Import page is not registered");
-    const document = new FakeDocument();
-    const content = document.createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Untitled session"));
-
-    descendants(content)
-      .find(({ dataset }) => dataset.sessionImportAction === "import")
-      ?.dispatch("click");
-
-    await vi.waitFor(() => expect(visibleText(content)).toContain("Session imported"));
-    const recovery = elementWithClass(content, "settings-session-import-recovery");
-    expect(recovery.focused).toBe(true);
-    expect(visibleText(content)).toContain("C:\\work");
-    expect(visibleText(content)).toContain("added as a project");
-    expect(visibleText(content)).not.toContain("private navigation detail");
-
-    const copyPath = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportAction === "copy-project-path",
-    );
-    if (!copyPath) throw new Error("Copy project path action is not rendered");
-    copyPath.dispatch("click");
-    await vi.waitFor(() => expect(document.clipboardWriteText).toHaveBeenCalledWith("C:\\work"));
-    expect(visibleNotesText(copyPath)).toContain("Copied");
-
-    const retry = descendants(content).find(
-      ({ dataset }) => dataset.sessionImportAction === "retry-open",
-    );
-    if (!retry) throw new Error("Retry open action is not rendered");
-    selectedClient = { ...client, hostId: "remote-other" };
-    retry.dispatch("click");
-    expect(retry.disabled).toBe(true);
-    expect(retry.getAttribute("aria-busy")).toBe("true");
-    expect(
-      descendants(content).find(({ dataset }) => dataset.sessionImportAction === "refresh")
-        ?.disabled,
-    ).toBe(true);
-    await vi.waitFor(() => expect(openImportedThread).toHaveBeenCalledTimes(2));
-    expect(openImportedThread).toHaveBeenLastCalledWith(
-      "imported-thread",
-      expect.any(AbortSignal),
-      "remote-original",
-    );
-    expect(client.importHarnessSession).toHaveBeenCalledOnce();
-    scope.dispose();
-  });
-
-  it("shows an honest unavailable state without a local import client", () => {
-    const page = createDefaultRendererSettingsPages(rendererSettingsMessages("en")).find(
-      ({ id }) => id === "session-import",
-    );
-    if (!page) throw new Error("Session Import page is not registered");
-    const document = new FakeDocument();
-    const content = document.createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-
-    expect(visibleText(content)).toContain("Session import is unavailable for this Harness");
-    expect(
-      descendants(content).filter(({ dataset }) => dataset.sessionImportAction === "import"),
-    ).toHaveLength(0);
-    scope.dispose();
-  });
-
-  it("ignores a Session list that resolves after the settings page is disposed", async () => {
-    const listed = deferred<{ candidates: never[]; total: number }>();
-    const client = {
-      listSessionImportSources: vi.fn(async () => ({
-        harnesses: [
-          { harnessId: harnessIdSchema.parse("deepseek-harness"), name: "DeepSeek Harness" },
-        ],
-      })),
-      listHarnessSessions: vi.fn(() => listed.promise),
-      importHarnessSession: vi.fn(),
-    };
-    const page = createDefaultRendererSettingsPages(
-      rendererSettingsMessages("en"),
-      () => null,
-      () => null,
-      () => null,
-      () => client,
-    ).find(({ id }) => id === "session-import");
-    if (!page) throw new Error("Session Import page is not registered");
-    const document = new FakeDocument();
-    const content = document.createElement("main");
-    const scope = new RendererSettingsPageScope();
-    page.mount({
-      content: content as unknown as HTMLElement,
-      signal: scope.signal,
-      runLatest: (operation, handlers) => scope.runLatest(operation, handlers),
-    });
-    const before = visibleText(content);
-
-    scope.dispose();
-    listed.resolve({ candidates: [], total: 0 });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(visibleText(content)).toBe(before);
   });
 });

@@ -22,6 +22,17 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
+.heading[data-project-drop-active] {
+  outline: 2px solid var(--dsw-alias-state-business-primary);
+  outline-offset: -2px;
+}
+
+.heading.dropTarget {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent);
+  box-shadow: inset 0 0 0 1px var(--dsw-alias-state-business-primary);
+  color: var(--dsw-alias-label-primary);
+}
+
 .heading[data-row-key]:focus-visible,
 .action:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
@@ -29,6 +40,7 @@
 }
 
 .title {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -41,6 +53,13 @@
 
 .collapsed {
   transform: rotate(-90deg);
+}
+
+.trailing {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: auto;
+  min-width: 0;
 }
 
 .action {
@@ -57,11 +76,16 @@
   cursor: pointer;
 }
 
-.action:hover {
-  background: var(--dsw-alias-interactive-bg-hover);
+.actionAfterTrailing {
+  margin-inline-start: 0;
 }
 
-@media (pointer: coarse) {
+.action:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: none), (pointer: coarse) {
   .heading {
     min-height: 44px;
   }
@@ -69,5 +93,18 @@
   .action {
     width: 44px;
     height: 44px;
+    min-width: 44px;
+    min-height: 44px;
   }
+}
+
+:global([data-phone-drawer]) .heading {
+  min-height: 44px;
+}
+
+:global([data-phone-drawer]) .action {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
 }

@@ -1,5 +1,5 @@
 /**
- * The file tree's body: the session's workspace root, listed one level at a time.
+ * The file tree's body: a workspace directory, listed one level at a time.
  *
  * Everything the tree keeps lives in its store, keyed by tab; everything it asks
  * for goes through its injected face. The component itself only decides what to
@@ -35,6 +35,7 @@ import type { WorkspaceDirectoryEntry } from "@deepseek-ai/dsh-api-workspace-fil
 import { childPath } from "./face.ts";
 import type { FilesInjected } from "./face.ts";
 import type {} from "./locales.ts";
+import { filesRoot } from "./root.ts";
 import type { FilesTabState, createFilesStore } from "./store.ts";
 import css from "./FilesBody.module.css";
 
@@ -80,8 +81,17 @@ export function failureLine(t: TranslateNS<"sidebarFiles">, failure: RemoteFailu
       return t("error.notDirectory");
     // Carrier and unclassified host failures reach the reader as themselves:
     // this tree knows nothing useful to add to a transport-level message.
-    default:
+    default: {
+      const code: string = failure.code;
+      if (code === "remote/workspace-files-unsupported") {
+        const reason = (failure.details as { readonly reason?: unknown } | undefined)?.reason;
+        return t(
+          reason === "upgrade-required" ? "error.remoteUpgradeRequired" : "error.remoteUnsupported",
+        );
+      }
+      if (code === "remote/offline") return t("error.remoteOffline");
       return t("error.unavailable", { message: failure.message });
+    }
   }
 }
 
@@ -199,7 +209,7 @@ function Level({ path, tree }: { path: string; tree: TreeContext }): ReactNode {
   );
 }
 
-/** The file tree's body: the workspace root and whatever the reader has opened under it. */
+/** The file tree's body: its root and whatever the reader has opened under it. */
 export function FilesBody({
   useTabInfo,
   sessionId,
@@ -224,8 +234,29 @@ export function FilesBody({
     [tab.actions, tab.id, refresh],
   );
   const { signal, actions: tabActions } = tab;
-  const cwd = useSessions((sessions) => sessions.byId[sessionId]?.cwd);
-  const state = useStore((store) => store.byTab[tab.id]);
+  const cwd = useSessions((sessions) => sessions.byId[sessionId]?.cwd || undefined);
+  const remoteHost = useSessions(
+    (sessions) =>
+      (
+        sessions.byId[sessionId]?.projectionValues as
+          | {
+              readonly remoteHost?: {
+                readonly hostId: string;
+                readonly displayName?: string;
+                readonly state: string;
+                readonly workspaceFiles?: boolean;
+              } | null;
+            }
+          | undefined
+      )?.remoteHost,
+  );
+  const remoteFilesReady =
+    remoteHost != null && remoteHost.state === "connected" && remoteHost.workspaceFiles === true;
+  const params = tab.navigation.params;
+  const directory = params !== undefined && "directory" in params ? params.directory : undefined;
+  const root = filesRoot(cwd, directory, remoteFilesReady);
+  const stored = useStore((store) => store.byTab[tab.id]);
+  const state = stored?.root === root ? stored : undefined;
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrollTopRef = useRef(0);
   // Come back where the reader was: loaded levels outlive the body in the
@@ -251,26 +282,39 @@ export function FilesBody({
   useEffect(() => {
     // A bucket gone because the record aborted must not be re-seeded by a
     // component that has not unmounted yet.
-    if (state !== undefined || cwd === undefined || signal.aborted) return;
-    start(tab.id, cwd, signal);
-  }, [state, cwd, tab.id, signal, start]);
+    if (state !== undefined || root === undefined || signal.aborted) return;
+    start(tab.id, root, signal);
+  }, [state, root, tab.id, signal, start]);
 
-  if (cwd === undefined) {
+  if (root === undefined) {
+    const emptyLine =
+      remoteHost == null
+        ? t("noWorkspace")
+        : remoteHost.state !== "connected"
+          ? t("error.remoteOffline")
+          : remoteHost.workspaceFiles === false
+            ? t(
+                remoteHost.hostId.startsWith("remote-peer:")
+                  ? "error.remoteUpgradeRequired"
+                  : "error.remoteUnsupported",
+              )
+            : t("noWorkspace");
     return (
       <div className={css.status} data-files-state="no-workspace">
-        <p className={css.statusLine}>{t("noWorkspace")}</p>
+        <p className={css.statusLine}>{emptyLine}</p>
       </div>
     );
   }
   if (state === undefined) return null;
+  const headerPath =
+    state.root === "." && remoteHost?.displayName ? remoteHost.displayName : state.root;
   const tree: TreeContext = {
     state,
     onToggle: (parent, path) => {
       toggle(tab.id, parent, path, state.expanded, signal);
     },
-    // Every row is under the tree's root, so its address is session-relative.
     onOpen: (path) => {
-      tabActions.openResource(fileAddressFor(sessionId, state.root, path));
+      tabActions.openResource(fileAddressFor(sessionId, cwd, path));
     },
     t,
   };
@@ -280,7 +324,7 @@ export function FilesBody({
   return (
     <div className={css.root} data-files-state="tree" data-files-root={state.root}>
       <div className={css.header}>
-        <PathLabel path={state.root} className={css.path} data-files-path />
+        <PathLabel path={headerPath} className={css.path} data-files-path />
         <span hidden>
           <button
             type="button"
@@ -313,9 +357,10 @@ export function FilesBody({
             <IconRefreshOutlineRegular />
           </button>
         </Tooltip>
-        {renderSlot("sidebar.right.tab.files.actions", {
-          absolutePath: state.root,
-        })}
+        {remoteHost == null &&
+          renderSlot("sidebar.right.tab.files.actions", {
+            absolutePath: state.root,
+          })}
       </div>
       <div
         ref={bodyRef}

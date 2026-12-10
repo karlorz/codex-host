@@ -18,10 +18,16 @@ function outputText(stream: PassThrough): string {
   return stream.read()?.toString() ?? "";
 }
 
-async function sentBody(arguments_: string[]): Promise<Record<string, unknown>> {
-  const fetchImpl = vi.fn(
-    async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
-  ) as unknown as typeof fetch;
+/** A minimal ready inspection, so Harness commands can complete their own output formatting. */
+const ready = { harnessId: "pi", inspection: { status: "ready", catalog: { models: [] } } };
+
+async function sentBody(
+  arguments_: string[],
+  response: unknown = {},
+): Promise<Record<string, unknown>> {
+  const fetchImpl = vi.fn<typeof fetch>(
+    async () => new Response(JSON.stringify(response), { status: 200 }),
+  );
   const diagnosticOutput = new PassThrough();
   const exitCode = await runDelegationCli({
     arguments: arguments_,
@@ -31,10 +37,7 @@ async function sentBody(arguments_: string[]): Promise<Record<string, unknown>> 
     fetchImpl,
   });
   if (exitCode !== 0) throw new Error(outputText(diagnosticOutput));
-  return JSON.parse(String(vi.mocked(fetchImpl).mock.calls[0]?.[1]?.body)) as Record<
-    string,
-    unknown
-  >;
+  return JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as Record<string, unknown>;
 }
 
 async function rejection(arguments_: string[]): Promise<{ code: string; message: string }> {
@@ -128,6 +131,38 @@ describe("delegation CLI option values", () => {
   });
 
   it.each([
+    [
+      ["harness", "account", "list", "--refresh", "antigravity"],
+      { harnessId: "antigravity", refresh: true },
+    ],
+    [
+      ["harness", "account", "list", "--refresh", "false", "antigravity"],
+      { harnessId: "antigravity", refresh: false },
+    ],
+    [["harness", "account", "list", "--refresh=true", "pi"], { harnessId: "pi", refresh: true }],
+    [["harness", "account", "list", "pi"], { harnessId: "pi" }],
+    [["harness", "recycle", "--refresh-account", "pi"], { harnessId: "pi", refreshAccount: true }],
+    [["harness", "recycle", "--refresh-account=false"], { refreshAccount: false }],
+    [["harness", "recycle"], {}],
+  ])("sends %j as the Runtime body %j", async (arguments_, expected) => {
+    await expect(sentBody(arguments_)).resolves.toEqual(expected);
+  });
+
+  it.each([
+    [["host", "info", "--refresh", "true"], { refresh: true }, {}],
+    [["project", "list", "--refresh", "false", "--limit", "5"], { refresh: false, limit: 5 }, {}],
+    [
+      ["harness", "inspect", "pi", "--refresh", "false"],
+      { harnessId: "pi", refresh: false },
+      ready,
+    ],
+    // A bare --refresh is a switch, so the Harness identifier that follows it stays positional.
+    [["harness", "inspect", "--refresh", "pi"], { harnessId: "pi", refresh: true }, ready],
+  ])("keeps --refresh values working for %j", async (arguments_, expected, response) => {
+    await expect(sentBody(arguments_, response)).resolves.toMatchObject(expected);
+  });
+
+  it.each([
     [["delegate", "start", "--harness", "pi", "--task"], "--task requires a value"],
     [["thread", "send", "abc", "--message"], "--message requires a value"],
     [["delegate", "start", "--harness", "--task", "work"], "--harness requires a value"],
@@ -138,6 +173,33 @@ describe("delegation CLI option values", () => {
       "--message may only be provided once",
     ],
   ])("rejects %j", async (arguments_, message) => {
+    await expect(rejection(arguments_)).resolves.toEqual({ code: "INVALID_ARGUMENT", message });
+  });
+
+  it.each([
+    [["harness", "account", "list", "--refresh=maybe", "pi"], "--refresh must be true or false"],
+    [["harness", "recycle", "--refresh-account=maybe"], "--refresh-account must be true or false"],
+    [
+      ["harness", "account", "list", "pi", "extra"],
+      "harness account list accepts at most one Harness identifier",
+    ],
+    [
+      ["harness", "recycle", "pi", "extra"],
+      "harness recycle accepts at most one Harness identifier",
+    ],
+    // An empty target comes from an unset shell variable: it is rejected, never read as "every
+    // Harness" the way a missing target is.
+    [["harness", "recycle", ""], "harness recycle requires a non-empty Harness identifier"],
+    [
+      ["harness", "account", "list", ""],
+      "harness account list requires a non-empty Harness identifier",
+    ],
+    [
+      ["harness", "account", "inspect", "pi"],
+      "Unknown harness account command; use harness account list",
+    ],
+    [["harness", "recycle", "--refresh", "pi"], "Unknown option '--refresh'"],
+  ])("rejects the invalid maintenance request %j", async (arguments_, message) => {
     await expect(rejection(arguments_)).resolves.toEqual({ code: "INVALID_ARGUMENT", message });
   });
 
@@ -153,9 +215,6 @@ describe("delegation CLI option values", () => {
     await expect(
       sentBody(["delegate", "start", "--harness", "pi", "--task", "work", "--cwd", "./sub"]),
     ).resolves.toMatchObject({ cwd: path.resolve(process.cwd(), "sub") });
-    await expect(sentBody(["harness", "inspect", "pi", "--cwd", "."])).resolves.toMatchObject({
-      cwd: process.cwd(),
-    });
     await expect(sentBody(["thread", "list", "--cwd", "../other"])).resolves.toMatchObject({
       cwd: path.resolve(process.cwd(), "../other"),
     });

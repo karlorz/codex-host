@@ -24,23 +24,49 @@ import type {} from "@deepseek-ai/dsh-client-ui-session/client";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import { IconDataOutlineRegular } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { ModelDirectoryState } from "./directory.ts";
+import { resolveHandoffPoint } from "./handoff.ts";
 import { ModelDirectoryResolver } from "./service.ts";
-import type { ModelSelectInjected } from "./slots.ts";
+import type { HarnessHandoffControl, ModelSelectInjected } from "./slots.ts";
 import { ModelControls } from "./ModelControls.tsx";
 import { en, zh, type ModelKey } from "./locales.ts";
 import { orderModelProviders } from "./provider-order.ts";
-import { isModelRoute } from "./fast-model.ts";
+import { isModelRoute, modelRowSelection } from "./fast-model.ts";
+import type { ThreadRoleSnapshot } from "@codexhost/shared-contracts";
 
 export { ModelDirectory } from "./directory.ts";
 export type { ModelDirectoryState } from "./directory.ts";
 export { ModelDirectoryResolver } from "./service.ts";
 export type { ModelSelectInjected } from "./slots.ts";
 export type { ModelKey } from "./locales.ts";
+export { AgentRoleStore, RoleRequestError, roleModelSelection } from "./roles.ts";
+export type { AgentRole, AgentRoleState, SaveAgentRoleInput } from "./roles.ts";
+
+declare module "@deepseek-ai/dsh-session-projection/types" {
+  interface SessionProjectionMap {
+    /** Role a blank draft is bound to; its first message creates a Role Thread. */
+    draftRoleSlug: string | null;
+    /** Frozen Role identity of a Role-created or `@role`-delegated Thread. */
+    roleSnapshot: ThreadRoleSnapshot | null;
+  }
+}
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface LocaleNamespaceMap {
     /** The model selection surfaces' copy (/model popup + composer seat). */
     model: ModelKey;
+  }
+}
+
+declare module "@deepseek-ai/dsh-session-projection/types" {
+  interface SessionProjectionMap {
+    remoteHost: {
+      hostId: string;
+      displayName: string;
+      state: string;
+      filePreview?: boolean;
+      workspaceFiles?: boolean;
+      officePreview?: boolean;
+    } | null;
   }
 }
 
@@ -90,20 +116,53 @@ function selectionOf(state: ModelDirectoryState, id: string): ModelSelection | u
   for (const group of state.groups) {
     for (const model of group.models) {
       if (rowId(group.id, model.id) !== id) continue;
-      const { current } = state;
-      const sameRoute = current?.provider === group.id && isModelRoute(model, current.model);
-      const reasoningEffort = sameRoute
-        ? (current.reasoningEffort ?? model.reasoning?.defaultEffort)
-        : model.reasoning?.defaultEffort;
-      return {
+      const reasoningEffort = model.reasoning?.defaultEffort;
+      return modelRowSelection(state.groups, state.current, {
         provider: group.id,
-        // Re-picking the current Model keeps its Fast variant.
-        model: sameRoute ? current.model : model.id,
+        model: model.id,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-      };
+      });
     }
   }
   return undefined;
+}
+
+interface ChatHandoffLauncherHandle {
+  open(
+    sessionId: string,
+    options?: { readonly targetHarnessId?: string; readonly atSeq?: number },
+  ): void;
+}
+
+function resolveHandoffLauncher(scope: ClientContext): ChatHandoffLauncherHandle | undefined {
+  const lookup = scope as { get(name: string): unknown };
+  if (lookup.get("chatHandoff") === undefined) return undefined;
+  const launcher = lookup.get("chatHandoffLauncher");
+  return typeof (launcher as Partial<ChatHandoffLauncherHandle> | undefined)?.open === "function"
+    ? (launcher as ChatHandoffLauncherHandle)
+    : undefined;
+}
+
+interface SettingsNavigationHandle {
+  openSection(id: string): void;
+}
+
+function resolveSettingsNavigation(scope: ClientContext): SettingsNavigationHandle | undefined {
+  const lookup = scope as { get(name: string): unknown };
+  const nav = lookup.get("settingsNavigation");
+  return typeof (nav as Partial<SettingsNavigationHandle> | undefined)?.openSection === "function"
+    ? (nav as SettingsNavigationHandle)
+    : undefined;
+}
+
+function focusWebConnectionsAgent(agentId: string): void {
+  if (typeof window === "undefined") return;
+  const win = window as unknown as {
+    __codexhostPendingConnectionsFocus?: string;
+    __codexhostWebSettingsV1?: { focusConnectionsAgent?: (key: string) => void };
+  };
+  win.__codexhostPendingConnectionsFocus = agentId;
+  win.__codexhostWebSettingsV1?.focusConnectionsAgent?.(agentId);
 }
 
 /** Dictionary namespace owned by this plugin. */
@@ -190,8 +249,64 @@ export function apply(ctx: ClientContext): void {
           inject: (sessionId): ModelSelectInjected => {
             const directory = models.directoryFor(sessionId);
             const available = sessions.subagentAddress(sessionId) === undefined;
+            const isRemote = String(sessionId).startsWith("web-remote:");
+            const binding = sessions.binding(sessionId);
+            const iconHost = {
+              isRemoteSession: isRemote,
+              subscribe: (listener: () => void) => sessions.list.subscribe(listener),
+              getHostId: () =>
+                sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.remoteHost?.hostId,
+              getHostOnline: () =>
+                sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.remoteHost?.state !==
+                "disconnected",
+            };
+            const handoff: HarnessHandoffControl = {
+              subscribe: (listener) => {
+                if (binding === undefined || isRemote || !available) return () => {};
+                const stopSession = binding.session.subscribe(listener);
+                const stopEvents = binding.eventSource.subscribe(listener);
+                return () => {
+                  stopSession();
+                  stopEvents();
+                };
+              },
+              getStatus: () => {
+                if (isRemote || !available || resolveHandoffLauncher(scope) === undefined) {
+                  return "unsupported";
+                }
+                return resolveHandoffPoint(
+                  binding?.session.getSnapshot(),
+                  binding?.eventSource.getSnapshot(),
+                ).status;
+              },
+              open: (targetHarnessId) => {
+                if (isRemote || !available) return;
+                const launcher = resolveHandoffLauncher(scope);
+                if (launcher === undefined) return;
+                const point = resolveHandoffPoint(
+                  binding?.session.getSnapshot(),
+                  binding?.eventSource.getSnapshot(),
+                );
+                if (point.status !== "ready") return;
+                launcher.open(sessionId, {
+                  ...(targetHarnessId === undefined ? {} : { targetHarnessId }),
+                  ...(point.atSeq === undefined ? {} : { atSeq: point.atSeq }),
+                });
+              },
+            };
+            const openConnections = isRemote
+              ? undefined
+              : (focusAgentId?: string) => {
+                  const nav = resolveSettingsNavigation(scope);
+                  if (nav === undefined) return;
+                  if (focusAgentId !== undefined) focusWebConnectionsAgent(focusAgentId);
+                  nav.openSection("codexhost-connections");
+                };
             return {
               available,
+              iconHost,
+              handoff,
+              ...(openConnections === undefined ? {} : { openConnections }),
               directory: directory.store,
               load: () => {
                 if (available)
@@ -199,8 +314,33 @@ export function apply(ctx: ClientContext): void {
                     /* surfaced on the store */
                   });
               },
-              select: (selection: ModelSelection) =>
-                available ? directory.select(selection) : Promise.resolve(undefined),
+              ...(available && !isRemote
+                ? { refreshModels: (harnessId) => models.refreshModels(harnessId) }
+                : {}),
+              select: (selection: ModelSelection, roleSlug?: string | null) =>
+                available ? directory.select(selection, roleSlug) : Promise.resolve(undefined),
+              roleSnapshot: {
+                subscribe: iconHost.subscribe,
+                getRoleSnapshot: () =>
+                  sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.roleSnapshot ??
+                  null,
+              },
+              ...(available && !isRemote
+                ? {
+                    roles: {
+                      store: models.roles.store,
+                      load: () => {
+                        void models.roles.load().catch(() => {
+                          /* surfaced on the store */
+                        });
+                      },
+                      subscribe: (listener: () => void) => sessions.list.subscribe(listener),
+                      getDraftRoleSlug: () =>
+                        sessions.list.getSnapshot().byId[sessionId]?.projectionValues
+                          ?.draftRoleSlug ?? null,
+                    },
+                  }
+                : {}),
               setFavorite: (provider, modelId, enabled) =>
                 models.setFavorite(provider, modelId, enabled),
             };

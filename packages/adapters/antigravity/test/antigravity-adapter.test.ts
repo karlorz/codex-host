@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import * as fs from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync, StatementSync } from "node:sqlite";
 import type { InitializeResponse } from "@agentclientprotocol/sdk";
 import type { HarnessOutput, HarnessSession } from "@codexhost/harness-adapter";
 import {
@@ -18,10 +21,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AntigravityAdapter,
   AntigravitySession,
+  DETACHED_TOOL_CALL_IDLE_TTL_MS,
   normalizeAntigravityError,
 } from "../src/antigravity-adapter.js";
 import {
   AntigravityTransportError,
+  type AntigravityAcpAvailableModel,
   type AntigravityAcpConfigOption,
   type AntigravityAcpEvent,
   type AntigravityAcpTransportLike,
@@ -30,16 +35,37 @@ import {
   type AntigravityOpenAcpSessionInput,
   type AntigravityPromptInputPart,
   type AntigravityPromptResult,
+  type AntigravitySessionInteractionHandler,
   type AntigravitySessionEventHandler,
 } from "../src/acp-types.js";
 import * as nativeFork from "../src/fork.js";
+import { readNativeDbFingerprint } from "../src/native-db-fingerprint.js";
+import { readNativeHistory } from "../src/native-replay.js";
+import * as nativeBoundaries from "../src/native-turn-boundaries.js";
+import * as promptWindowsStore from "../src/prompt-windows.js";
+const { promptWindowsDirectory, promptWindowsPath, readPromptWindows } = promptWindowsStore;
 import { AntigravitySessionUsageTracker } from "../src/acp-usage.js";
+import { AntigravityWakeObserver, WAKE_COMMIT_POLL_DELAYS_MS } from "../src/wake-observer.js";
 import {
   answerStep,
+  checkpointStep,
   createNativeHistoryDatabase,
+  planModeSwitch,
+  runField,
+  systemStep,
+  textField,
   userStep,
-} from "./support/native-history-fixture.js";
-import { writeNativeTimingDatabase } from "./support/native-timing-fixture.js";
+} from "../../../../tests/fixtures/antigravity/native-history-fixture.js";
+import {
+  bytes,
+  nanoseconds,
+  writeNativeTimingDatabase,
+} from "../../../../tests/fixtures/antigravity/native-timing-fixture.js";
+
+vi.mock("node:fs", async (original) => {
+  const actual = await original<typeof fs>();
+  return { ...actual, createReadStream: vi.fn(actual.createReadStream) };
+});
 
 const mode = harnessPermissionModeIdSchema.parse;
 const model = (id: string) => harnessModelRefSchema.parse({ id });
@@ -89,11 +115,14 @@ class FakeTransport implements AntigravityAcpTransportLike {
     return this.options.skipPermissions === true;
   }
   eventHandler: AntigravitySessionEventHandler | null = null;
+  interactionHandler: AntigravitySessionInteractionHandler | null = null;
   queuedSessionEvents: AntigravityAcpEvent[] = [];
   handler?: AntigravityActivePromptHandler;
   parts?: readonly AntigravityPromptInputPart[];
   result = deferred<AntigravityPromptResult>();
+  steerResults: Array<ReturnType<typeof deferred<AntigravityPromptResult>>> = [];
   config = config();
+  availableModels: AntigravityAcpAvailableModel[] = [];
   constructor(readonly options: AntigravityAcpTransportOptions) {}
   initialize = vi.fn(async (): Promise<InitializeResponse> => ({
     protocolVersion: 1,
@@ -103,12 +132,23 @@ class FakeTransport implements AntigravityAcpTransportLike {
     this.eventHandler = handler;
     if (handler) for (const event of this.queuedSessionEvents.splice(0)) handler(event);
   }
+  setSessionInteractionHandler(handler: AntigravitySessionInteractionHandler | null) {
+    this.interactionHandler = handler;
+  }
   openSession = vi.fn(async (input: AntigravityOpenAcpSessionInput) => {
     this.sessionId = input.sessionId ?? randomUUID();
     return {
       opened: {
         sessionId: this.sessionId,
         configOptions: this.config,
+        ...(this.availableModels.length
+          ? {
+              models: {
+                currentModelId: this.availableModels[0]!.modelId,
+                availableModels: this.availableModels,
+              },
+            }
+          : {}),
         modes: { currentModeId: "default", availableModes: [] },
       },
     };
@@ -129,6 +169,12 @@ class FakeTransport implements AntigravityAcpTransportLike {
       return this.result.promise;
     },
   );
+  steer = vi.fn((parts: readonly AntigravityPromptInputPart[]) => {
+    this.parts = parts;
+    const next = deferred<AntigravityPromptResult>();
+    this.steerResults.push(next);
+    return next.promise;
+  });
   cancel = vi.fn(async () => {});
   closeSession = vi.fn(async () => {
     this.sessionId = null;
@@ -140,12 +186,16 @@ class FakeTransport implements AntigravityAcpTransportLike {
 }
 const adapters: AntigravityAdapter[] = [];
 const directories: string[] = [];
-function fixture(options: ConstructorParameters<typeof AntigravityAdapter>[0] = {}) {
+function fixture(
+  options: ConstructorParameters<typeof AntigravityAdapter>[0] = {},
+  configureTransport?: (transport: FakeTransport, index: number) => void,
+) {
   const transports: FakeTransport[] = [];
   const adapter = new AntigravityAdapter({
     ...options,
     createTransport: (input) => {
       const transport = new FakeTransport(input);
+      configureTransport?.(transport, transports.length);
       transports.push(transport);
       return transport;
     },
@@ -178,12 +228,97 @@ async function start(session: HarnessSession, transports: FakeTransport[], id = 
   await vi.waitFor(() => expect(transports.at(-1)?.handler).toBeDefined());
   return required(transports.at(-1));
 }
-async function completed(outputs: HarnessOutput[], id = "t1") {
-  await vi.waitFor(() =>
-    expect(
-      events(outputs).filter((event) => event.type === "turn.completed" && event.turnId === id),
-    ).toHaveLength(1),
+async function completed(outputs: HarnessOutput[], id = "t1", timeout?: number) {
+  await vi.waitFor(
+    () =>
+      expect(
+        events(outputs).filter((event) => event.type === "turn.completed" && event.turnId === id),
+      ).toHaveLength(1),
+    timeout === undefined ? undefined : { timeout },
   );
+}
+it("keeps an unconfirmed startup shutdown visible across later attempts", async () => {
+  const closing = deferred<void>();
+  const finishClose = deferred<void>();
+  const { adapter } = fixture({}, (transport, index) => {
+    transport.openSession.mockRejectedValue(new Error("create failed"));
+    if (index === 0)
+      transport.close.mockImplementation(async () => {
+        closing.resolve();
+        await finishClose.promise;
+        throw new Error("shutdown unconfirmed");
+      });
+  });
+  const { session, outputs } = await sessionOf(
+    await adapter.open({ kind: "create", cwd: process.cwd() }),
+  );
+  const send = (id: string) =>
+    session.execute({
+      type: "turn.start",
+      turnId: turnId(id),
+      input: [{ type: "text", text: "hello" }],
+    });
+  await send("first");
+  await closing.promise;
+  expect(session.failedStartupReleased).toBe(false);
+  finishClose.resolve();
+  await completed(outputs, "first");
+  await send("retry");
+  await completed(outputs, "retry");
+  expect(session.failedStartupReleased).toBe(false);
+});
+
+/** CortexStepMetadata field 1 is the step's native creation time. */
+function stampStep(db: DatabaseSync, idx: number, atMs: number) {
+  db.prepare("UPDATE steps SET metadata = ? WHERE idx = ?").run(
+    bytes(1, nanoseconds(BigInt(atMs) * 1_000_000n)),
+    idx,
+  );
+}
+/** A committed planner response that requests a tool, so it is not a final reply. */
+function nativeToolCall(
+  db: DatabaseSync,
+  idx: number,
+  text: string,
+  toolCallId: string,
+  name: string,
+  args: object,
+  run = "",
+) {
+  const call = Buffer.concat([
+    textField(1, toolCallId),
+    textField(2, name),
+    textField(3, JSON.stringify(args)),
+  ]);
+  db.prepare("INSERT INTO steps VALUES (?, 15, 3, ?)").run(
+    idx,
+    Buffer.concat([runField(run), bytes(20, Buffer.concat([textField(1, text), bytes(7, call)]))]),
+  );
+  db.prepare("INSERT INTO steps VALUES (?, 132, 3, ?)").run(
+    idx + 1,
+    Buffer.concat([
+      bytes(5, bytes(4, textField(1, toolCallId))),
+      bytes(140, bytes(2, textField(1, "ok"))),
+    ]),
+  );
+}
+function expectOneTerminalPerItem(outputs: HarnessOutput[]) {
+  const started = events(outputs)
+    .filter(
+      (event) =>
+        event.type === "item.started" &&
+        (event.item.type === "agentMessage" || event.item.type === "reasoning"),
+    )
+    .map((event) => (event.type === "item.started" ? event.item.itemId : ""));
+  const completed = events(outputs)
+    .filter(
+      (event) =>
+        event.type === "item.completed" &&
+        (event.snapshot.item.type === "agentMessage" || event.snapshot.item.type === "reasoning"),
+    )
+    .map((event) => (event.type === "item.completed" ? event.snapshot.item.itemId : ""));
+  expect([...completed].sort()).toEqual([...started].sort());
+  expect(new Set(completed).size).toBe(completed.length);
 }
 afterEach(async () => {
   await Promise.all(adapters.splice(0).map((adapter) => adapter.close()));
@@ -266,6 +401,489 @@ describe("Antigravity ACP Session", () => {
     });
     expect(session.initialState.effectiveModel).toEqual(model("gpt-oss-120b-medium"));
     expect(session.initialState.availableThinkingOptions).toEqual([]);
+    expect(session.modelCatalog()).toMatchObject({
+      defaultModel: model("gpt-oss-120b-medium"),
+      thinkingOptions: [],
+      thinkingOptionsScope: "activeModel",
+    });
+  });
+  it("exposes live ACP modelCatalog() on AntigravitySession across open, model.select, and config.update", async () => {
+    const { adapter, transports } = fixture();
+    const { session } = await sessionOf(await adapter.open({ kind: "create", cwd: process.cwd() }));
+    expect(session.modelCatalog()).toBeUndefined();
+    const transport = await start(session, transports);
+    expect(session.modelCatalog()).toMatchObject({
+      defaultModel: model("gemini"),
+      thinkingOptionsScope: "activeModel",
+    });
+    expect(
+      session.modelCatalog()?.models.find(({ ref }) => ref.id === "gemini")
+        ?.supportedThinkingOptionIds,
+    ).toEqual(["low", "high"]);
+
+    // model.select updates #catalog synchronously via #setConfig
+    transport.setConfigOption.mockImplementationOnce(async (_id, value) => [
+      {
+        id: "model",
+        category: "model",
+        name: "Model",
+        currentValue: value,
+        options: [
+          { value: "gemini", name: "Gemini" },
+          { value: "claude", name: "Claude" },
+        ],
+      },
+    ]);
+    await session.execute({ type: "model.select", model: model("claude") });
+    expect(session.modelCatalog()).toMatchObject({
+      defaultModel: model("claude"),
+      thinkingOptions: [],
+      thinkingOptionsScope: "activeModel",
+    });
+
+    // config.update also refreshes #catalog
+    transport.config = [
+      {
+        id: "model",
+        category: "model",
+        name: "Model",
+        currentValue: "gemini",
+        options: [
+          { value: "gemini", name: "Gemini" },
+          { value: "claude", name: "Claude" },
+        ],
+      },
+      {
+        id: "thought_level",
+        name: "Thought Level",
+        currentValue: "low",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+        ],
+      },
+    ];
+    transport.eventHandler?.({ type: "config.update", configOptions: transport.config });
+    expect(session.modelCatalog()).toMatchObject({
+      defaultModel: model("gemini"),
+      thinkingOptionsScope: "activeModel",
+    });
+    expect(
+      session.modelCatalog()?.models.find(({ ref }) => ref.id === "gemini")
+        ?.supportedThinkingOptionIds,
+    ).toEqual(["low", "high"]);
+  });
+  it("reconciles colon-delimited and grouped ACP model options via availableModels", async () => {
+    const groupedConfig = (): AntigravityAcpConfigOption[] => [
+      {
+        id: "model",
+        category: "model",
+        name: "Model",
+        currentValue: "1-3/gemini-4-hydrogen",
+        options: [
+          { value: "1-3/gemini-4-hydrogen", name: "Gemini 4 Hydrogen · 150agy" },
+          { value: "gemini-4-neon-·-150agy", name: "Gemini 4 Neon · 150agy" },
+          { value: "gemini-4-neon-·-routing-group", name: "Gemini 4 Neon · routing group" },
+          { value: "1-3/gpt-oss:medium", name: "GPT-OSS · 150agy (Medium)" },
+        ],
+      },
+      {
+        id: "thought_level",
+        name: "Thinking",
+        currentValue: "low",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "XHigh" },
+        ],
+      },
+    ];
+    const availableModels: AntigravityAcpAvailableModel[] = [
+      { modelId: "1-3/gemini-4-hydrogen", name: "Gemini 4 Hydrogen · 150agy" },
+      { modelId: "1-3/gemini-4-neon:low", name: "Gemini 4 Neon · 150agy (Low)" },
+      { modelId: "1-3/gemini-4-neon:high", name: "Gemini 4 Neon · 150agy (High)" },
+      { modelId: "1-3/gemini-4-neon:xhigh", name: "Gemini 4 Neon · 150agy (XHigh)" },
+      { modelId: "auto/gemini-4-neon:medium", name: "Gemini 4 Neon · routing group (Medium)" },
+      { modelId: "auto/gemini-4-neon:high", name: "Gemini 4 Neon · routing group (High)" },
+    ];
+    const { adapter, transports } = fixture();
+    adapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = groupedConfig();
+      transport.availableModels = availableModels;
+      transports.push(transport);
+      return transport;
+    };
+
+    const { session } = await sessionOf(
+      await adapter.open({
+        kind: "create",
+        cwd: process.cwd(),
+        model: model("1-3/gemini-4-neon:high"),
+      }),
+    );
+    const transport = await start(session, transports);
+    expect(transport.setConfigOption.mock.calls).toEqual([
+      ["model", "gemini-4-neon-·-150agy"],
+      ["thought_level", "high"],
+    ]);
+    expect(session.initialState).toMatchObject({
+      effectiveModel: model("1-3/gemini-4-neon"),
+      effectiveThinkingOptionId: "high",
+    });
+
+    transport.setConfigOption.mockClear();
+    expect(
+      await session.execute({
+        type: "model.select",
+        model: model("auto/gemini-4-neon:medium"),
+      }),
+    ).toEqual({ ok: true, value: { completed: true } });
+    expect(transport.setConfigOption.mock.calls).toEqual([
+      ["model", "gemini-4-neon-·-routing-group"],
+      ["thought_level", "medium"],
+    ]);
+
+    transport.setConfigOption.mockClear();
+    expect(
+      await session.execute({
+        type: "model.select",
+        model: model("1-3/gemini-4-neon"),
+      }),
+    ).toEqual({ ok: true, value: { completed: true } });
+    expect(transport.setConfigOption.mock.calls).toEqual([["model", "gemini-4-neon-·-150agy"]]);
+
+    transport.setConfigOption.mockClear();
+    expect(
+      await session.execute({
+        type: "model.select",
+        model: model("1-3/gpt-oss"),
+      }),
+    ).toEqual({ ok: true, value: { completed: true } });
+    expect(transport.setConfigOption.mock.calls).toEqual([["model", "1-3/gpt-oss:medium"]]);
+
+    expect(
+      await session.execute({
+        type: "model.select",
+        model: model("1-3/unknown-model:high"),
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "unsupported",
+        message: "Antigravity does not offer model=1-3/unknown-model:high",
+      },
+    });
+  });
+  it("refuses ambiguous grouped ACP model names instead of guessing", async () => {
+    const { adapter, transports } = fixture();
+    adapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "gemini-4-neon-a",
+          options: [
+            { value: "gemini-4-neon-a", name: "Gemini 4 Neon" },
+            { value: "gemini-4-neon-b", name: "Gemini 4 Neon" },
+          ],
+        },
+      ];
+      transport.availableModels = [
+        { modelId: "1-3/gemini-4-neon:high", name: "Gemini 4 Neon (High)" },
+      ];
+      transports.push(transport);
+      return transport;
+    };
+    const { session } = await sessionOf(await adapter.open({ kind: "create", cwd: process.cwd() }));
+    await start(session, transports);
+    expect(
+      await session.execute({
+        type: "model.select",
+        model: model("1-3/gemini-4-neon:high"),
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "unsupported",
+        message: "Antigravity does not offer model=1-3/gemini-4-neon:high",
+      },
+    });
+  });
+  it("respects explicit thinking overrides, rejects cross-route display-name collisions, and rejects retired effort variants", async () => {
+    const { adapter: overrideAdapter, transports: overrideTransports } = fixture();
+    overrideAdapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "foo:high",
+          options: [
+            { value: "foo:high", name: "Foo (High)" },
+            { value: "foo:low", name: "Foo (Low)" },
+          ],
+        },
+      ];
+      transport.availableModels = [
+        { modelId: "foo-high", name: "Foo (High)" },
+        { modelId: "foo-low", name: "Foo (Low)" },
+      ];
+      overrideTransports.push(transport);
+      return transport;
+    };
+    const { session: overrideSession } = await sessionOf(
+      await overrideAdapter.open({
+        kind: "create",
+        cwd: process.cwd(),
+        model: model("foo-high"),
+        thinkingOptionId: thinking("low"),
+      }),
+    );
+    const overrideTransport = await start(overrideSession, overrideTransports);
+    expect(overrideTransport.setConfigOption.mock.calls).toEqual([["model", "foo:low"]]);
+    expect(overrideSession.initialState.effectiveModel).toEqual(model("foo:low"));
+
+    const { adapter: collisionAdapter, transports: collisionTransports } = fixture();
+    collisionAdapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "gemini-4-neon",
+          options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+        },
+        {
+          id: "thought_level",
+          name: "Thinking",
+          currentValue: "low",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+          ],
+        },
+      ];
+      transport.availableModels = [
+        { modelId: "1-3/gemini-4-neon:low", name: "Gemini 4 Neon (Low)" },
+        { modelId: "2-1/gemini-4-neon:low", name: "Gemini 4 Neon (Low)" },
+      ];
+      collisionTransports.push(transport);
+      return transport;
+    };
+    const { session: collisionSession } = await sessionOf(
+      await collisionAdapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    await start(collisionSession, collisionTransports);
+    expect(
+      await collisionSession.execute({
+        type: "model.select",
+        model: model("1-3/gemini-4-neon:low"),
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "unsupported",
+        message: "Antigravity does not offer model=1-3/gemini-4-neon:low",
+      },
+    });
+
+    const { adapter: retiredAdapter, transports: retiredTransports } = fixture();
+    retiredAdapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "foo-·-150agy",
+          options: [{ value: "foo-·-150agy", name: "Foo · 150agy" }],
+        },
+        {
+          id: "thought_level",
+          name: "Thinking",
+          currentValue: "low",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+          ],
+        },
+      ];
+      transport.availableModels = [
+        { modelId: "1-3/foo:low", name: "Foo · 150agy (Low)" },
+        { modelId: "1-3/foo:medium", name: "Foo · 150agy (Medium)" },
+      ];
+      retiredTransports.push(transport);
+      return transport;
+    };
+    const { session: retiredSession } = await sessionOf(
+      await retiredAdapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    await start(retiredSession, retiredTransports);
+    expect(
+      await retiredSession.execute({
+        type: "model.select",
+        model: model("1-3/foo:high"),
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "unsupported",
+        message: "Antigravity does not offer model=1-3/foo:high",
+      },
+    });
+    expect(
+      await retiredSession.execute({
+        type: "model.select",
+        model: model("1-3/foo"),
+      }),
+    ).toEqual({ ok: true, value: { completed: true } });
+
+    // Cold resume with a base Model ID and a stale/retired `thinkingOptionId` under non-empty
+    // `availableModels` must still select the grouped model and degrade via `#resolveThinkingChoice`.
+    const { session: coldResumeBaseSession } = await sessionOf(
+      await retiredAdapter.open({
+        kind: "resume",
+        nativeRef: ref(),
+        cwd: process.cwd(),
+        model: model("1-3/foo"),
+        thinkingOptionId: thinking("xhigh"),
+      }),
+    );
+    const coldResumeTransport = await start(coldResumeBaseSession, retiredTransports);
+    expect(coldResumeTransport.setConfigOption.mock.calls).toEqual([["model", "foo-·-150agy"]]);
+    expect(coldResumeBaseSession.initialState.effectiveModel).toEqual(model("1-3/foo"));
+    expect(coldResumeBaseSession.initialState.effectiveThinkingOptionId).toEqual(thinking("low"));
+
+    // Standalone single-variant models (e.g. `native-high` / `gpt-oss-120b-medium`) present in
+    // `availableModels` must still open cleanly when paired with a stale or different `thinkingOptionId`.
+    const { adapter: singleVariantAdapter, transports: singleVariantTransports } = fixture();
+    singleVariantAdapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "native-high",
+          options: [
+            { value: "native-high", name: "Native High" },
+            { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+          ],
+        },
+      ];
+      transport.availableModels = [
+        { modelId: "native-high", name: "Native High" },
+        { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+      ];
+      singleVariantTransports.push(transport);
+      return transport;
+    };
+    const { session: nativeHighSession } = await sessionOf(
+      await singleVariantAdapter.open({
+        kind: "resume",
+        nativeRef: ref(),
+        cwd: process.cwd(),
+        model: model("native-high"),
+        thinkingOptionId: thinking("low"),
+      }),
+    );
+    const nativeHighTransport = await start(nativeHighSession, singleVariantTransports);
+    expect(nativeHighTransport.setConfigOption.mock.calls).toEqual([["model", "native-high"]]);
+    expect(nativeHighSession.initialState.effectiveModel).toEqual(model("native-high"));
+
+    const { session: singleVariantSession } = await sessionOf(
+      await singleVariantAdapter.open({
+        kind: "resume",
+        nativeRef: ref(),
+        cwd: process.cwd(),
+        model: model("gpt-oss-120b-medium"),
+        thinkingOptionId: thinking("xhigh"),
+      }),
+    );
+    const singleVariantTransport = await start(singleVariantSession, singleVariantTransports);
+    expect(singleVariantTransport.setConfigOption.mock.calls).toEqual([
+      ["model", "gpt-oss-120b-medium"],
+    ]);
+    expect(singleVariantSession.initialState.effectiveModel).toEqual(model("gpt-oss-120b-medium"));
+
+    // When an effort-suffixed model switch confirms a model whose post-switch `thought_level`
+    // options do not include the requested implied effort, report `unsupported` instead of
+    // silently succeeding with an unapplied thinking level.
+    const { adapter: narrowedPostSwitchAdapter, transports: narrowedPostSwitchTransports } =
+      fixture();
+    narrowedPostSwitchAdapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "other-slug",
+          options: [
+            { value: "other-slug", name: "Other" },
+            { value: "foo-·-150agy", name: "Foo · 150agy" },
+          ],
+        },
+        {
+          id: "thought_level",
+          name: "Thinking",
+          currentValue: "low",
+          options: [
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+          ],
+        },
+      ];
+      transport.availableModels = [
+        { modelId: "1-3/foo:low", name: "Foo · 150agy (Low)" },
+        { modelId: "1-3/foo:high", name: "Foo · 150agy (High)" },
+      ];
+      transport.setConfigOption.mockImplementation(async (configId, value) => {
+        if (configId === "model" && value === "foo-·-150agy") {
+          transport.config = [
+            {
+              ...transport.config[0]!,
+              currentValue: value,
+            },
+            {
+              id: "thought_level",
+              name: "Thinking",
+              currentValue: "low",
+              options: [{ value: "low", name: "Low" }],
+            },
+          ];
+          return transport.config;
+        }
+        transport.config = transport.config.map((option) =>
+          option.id === configId ? { ...option, currentValue: value } : option,
+        );
+        return transport.config;
+      });
+      narrowedPostSwitchTransports.push(transport);
+      return transport;
+    };
+    const { session: narrowedPostSwitchSession } = await sessionOf(
+      await narrowedPostSwitchAdapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    await start(narrowedPostSwitchSession, narrowedPostSwitchTransports);
+    expect(
+      await narrowedPostSwitchSession.execute({
+        type: "model.select",
+        model: model("1-3/foo:high"),
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "unsupported",
+        message: "Antigravity does not offer thinking=high",
+      },
+    });
   });
   it.each(["create", "resume"] as const)(
     "cancels during %s initialization without faulting or cancelling an unopened native Session",
@@ -387,6 +1005,96 @@ describe("Antigravity ACP Session", () => {
       });
     },
   );
+  it("projects context window onto per-model native max_context_tokens across resume and model switches", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-context-native-window-"));
+    directories.push(home);
+    const nativeRef = ref();
+    const sessionId = nativeRef.nativeSessionId;
+    const log = path.join(
+      home,
+      ".gemini/antigravity-cli/brain",
+      sessionId,
+      ".system_generated/logs/transcript.jsonl",
+    );
+    await mkdir(path.dirname(log), { recursive: true });
+    await writeFile(
+      log,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        step_index: 1,
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 100,
+        cache_read_tokens: 50,
+        output_tokens: 20,
+      })}\n`,
+    );
+    await writeNativeTimingDatabase(home, [{ step: 1, maxContextTokens: 512_000 }], sessionId);
+    const { adapter } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    adapter.options.createTransport = (options) => {
+      const transport = new FakeTransport(options);
+      transport.config = [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          currentValue: "gemini-4-neon",
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+          ],
+        },
+        {
+          id: "thought_level",
+          name: "Thinking",
+          currentValue: "xhigh",
+          options: [{ value: "xhigh", name: "XHigh" }],
+        },
+      ];
+      transport.queuedSessionEvents.push({
+        type: "usage.context",
+        used: 362_000,
+        size: 1_048_576,
+      });
+      return transport;
+    };
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "resume", nativeRef, cwd: home }),
+    );
+    if (!(session instanceof AntigravitySession)) throw new Error("Expected AntigravitySession");
+    await session.initialize();
+    await session.refreshUsage();
+    const latestUsage = () =>
+      events(outputs)
+        .filter((event) => event.type === "session.usage.changed")
+        .at(-1)?.usage;
+    expect(latestUsage()).toMatchObject({
+      contextUsedTokens: 362_000,
+      contextWindowTokens: 512_000,
+      contextUsagePercent: (362_000 / 512_000) * 100,
+    });
+
+    // Switching to an unseen model falls back to ACP's reported size instead of leaking 512K.
+    expect(
+      await session.execute({ type: "model.select", model: model("claude-sonnet-5-5") }),
+    ).toEqual({ ok: true, value: { completed: true } });
+    expect(latestUsage()).toMatchObject({
+      contextUsedTokens: 362_000,
+      contextWindowTokens: 1_048_576,
+      contextUsagePercent: (362_000 / 1_048_576) * 100,
+    });
+
+    // Switching back restores Gemini 4 Neon's verified native 512K limit immediately.
+    expect(await session.execute({ type: "model.select", model: model("gemini-4-neon") })).toEqual({
+      ok: true,
+      value: { completed: true },
+    });
+    expect(latestUsage()).toMatchObject({
+      contextUsedTokens: 362_000,
+      contextWindowTokens: 512_000,
+      contextUsagePercent: (362_000 / 512_000) * 100,
+    });
+  });
   it("marks missing derived history incomplete instead of publishing an empty zero-cost ledger", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "agy-derived-usage-"));
     directories.push(home);
@@ -527,91 +1235,280 @@ describe("Antigravity ACP Session", () => {
     await forked;
     await start(session, transports);
   });
-  it("publishes native request timing once and completes metering with output that includes reasoning", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "agy-native-metering-"));
+  it("forks a committed prefix without holding up the running or next source Turn", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-live-fork-"));
     directories.push(home);
-    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
-    const { session, outputs } = await sessionOf(await adapter.open({ kind: "create", cwd: home }));
-    const transport = await start(session, transports);
-    const sessionId = required(transport.sessionId);
-    const created = Date.now();
-    await writeNativeTimingDatabase(
-      home,
-      [
+    const resume = deferred<undefined>();
+    const { adapter, transports } = fixture(
+      { environment: { HOME: home, USERPROFILE: home } },
+      (transport, index) => {
+        if (index === 1) {
+          const open = required(transport.openSession.getMockImplementation());
+          transport.openSession.mockImplementation(async (input) => {
+            await resume.promise;
+            return open(input);
+          });
+        }
+      },
+    );
+    const nativeRef = ref();
+    const db = await createNativeHistoryDatabase(home, nativeRef.nativeSessionId);
+    db.exec(`PRAGMA journal_mode = WAL;
+      CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);`);
+    db.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run(
+      randomUUID(),
+      nativeRef.nativeSessionId,
+    );
+    try {
+      const source = await sessionOf(await adapter.open({ kind: "resume", cwd: home, nativeRef }));
+      const transport = await start(source.session, transports);
+      userStep(db, 0, "early input");
+      answerStep(db, 1, "early answer");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(source.outputs);
+      const terminal = events(source.outputs).find((event) => event.type === "turn.completed");
+      assert(terminal?.outcome.checkpoint);
+      const request = {
+        kind: "fork" as const,
+        cwd: home,
+        sourceRef: nativeRef,
+        checkpoint: terminal.outcome.checkpoint,
+      };
+      transport.result = deferred();
+      await start(source.session, transports, "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      const busy = { ok: false, error: { code: "sessionBusy", retryable: true } };
+      expect(await adapter.open(request)).toMatchObject({
+        ...busy,
+        error: { ...busy.error, message: expect.stringContaining("no committed user input") },
+      });
+      // A committed wake between these prompts is outside the earlier user checkpoint.
+      systemStep(db, 2, "wake-between-prompts");
+      answerStep(db, 3, "timer expired", "wake-between-prompts");
+      userStep(db, 4, "source-only input");
+      expect(
+        await adapter.open({
+          ...request,
+          checkpoint: { ...request.checkpoint, checkpointId: "turn-1" },
+        }),
+      ).toMatchObject(busy);
+      expect(
+        await adapter.open({ kind: "rollbackLastTurn", cwd: home, sourceRef: nativeRef }),
+      ).toMatchObject(busy);
+
+      const forked = adapter.open(request);
+      await vi.waitFor(() => expect(transports).toHaveLength(2), { timeout: 10_000 });
+      expect(transport.cancel).not.toHaveBeenCalled();
+      answerStep(db, 5, "source-only answer");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(source.outputs, "t2");
+      transport.result = deferred();
+      await start(source.session, [transport], "t3");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(3));
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(source.outputs, "t3");
+      resume.resolve(undefined);
+
+      const branch = await sessionOf(await forked);
+      const derivedId = required(branch.session.initialState.nativeRef).nativeSessionId;
+      expect(derivedId).not.toBe(nativeRef.nativeSessionId);
+      const inputs = async (session: HarnessSession) => {
+        const snapshot = await session.readSnapshot();
+        assert(snapshot.ok);
+        return snapshot.value.turns.map((turn) => turn.input);
+      };
+      expect(await inputs(branch.session)).toEqual([[{ type: "text", text: "early input" }]]);
+      const branchTransport = await start(branch.session, transports, "branch");
+      const derivedDb = new DatabaseSync(nativeFork.nativeConversationDbPath(derivedId, home));
+      try {
+        userStep(derivedDb, 2, "branch-only input");
+        answerStep(derivedDb, 3, "branch-only answer");
+      } finally {
+        derivedDb.close();
+      }
+      branchTransport.result.resolve({ stopReason: "end_turn" });
+      await completed(branch.outputs, "branch");
+      expect(await inputs(branch.session)).toEqual([
+        [{ type: "text", text: "early input" }],
+        [{ type: "text", text: "branch-only input" }],
+      ]);
+      expect(await inputs(source.session)).toEqual([
+        [{ type: "text", text: "early input" }],
+        [],
+        [{ type: "text", text: "source-only input" }],
+      ]);
+    } finally {
+      resume.resolve(undefined);
+      db.close();
+    }
+  });
+  it.each(["retry", "trailing"])(
+    "collects a late transcript via %s and attributes cross-Turn timing",
+    async (mode) => {
+      const home = await mkdtemp(path.join(os.tmpdir(), "agy-native-metering-"));
+      directories.push(home);
+      const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+      const { session, outputs } = await sessionOf(
+        await adapter.open({ kind: "create", cwd: home }),
+      );
+      const transport = await start(session, transports);
+      const sessionId = required(transport.sessionId);
+      const created = Date.now();
+      const metadata = [
         {
           step: 1,
           input: 13035,
           cached: 0,
           output: 146,
+          thought: 107,
           created,
           started: created + 1,
           completed: created + 3,
         },
-      ],
-      sessionId,
-    );
-    const log = path.join(
-      home,
-      ".gemini/antigravity-cli/brain",
-      sessionId,
-      ".system_generated/logs/transcript.jsonl",
-    );
-    await mkdir(path.dirname(log), { recursive: true });
-    await writeFile(
-      log,
-      JSON.stringify({
-        type: "PLANNER_RESPONSE",
-        status: "DONE",
-        step_index: 1,
-        model: "gemini-4-carbon-medium",
-        input_tokens: 13035,
-        cache_read_tokens: 0,
-        output_tokens: 146,
-      }) + "\n",
-    );
-    await vi.waitFor(() => expect(Date.now()).toBeGreaterThanOrEqual(created + 3));
-    required(transport.handler).onEvent({ type: "usage.context", used: 13181, size: 1048576 });
-    await vi.waitFor(() =>
-      expect(events(outputs).filter((event) => event.type === "usage.request")).toHaveLength(1),
-    );
-    await vi.waitFor(() =>
+      ];
+      const database = new DatabaseSync(await writeNativeTimingDatabase(home, metadata, sessionId));
+      try {
+        database.exec("DELETE FROM gen_metadata");
+      } finally {
+        database.close();
+      }
+      const log = path.join(
+        home,
+        ".gemini/antigravity-cli/brain",
+        sessionId,
+        ".system_generated/logs/transcript.jsonl",
+      );
+      await mkdir(path.dirname(log), { recursive: true });
+      const notice = () =>
+        required(transport.handler).onEvent({ type: "usage.context", used: 13181, size: 1048576 });
+      const commitTranscript = () =>
+        writeFile(
+          log,
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            step_index: 1,
+            model: "gemini-4-carbon-medium",
+            input_tokens: 13035,
+            cache_read_tokens: 0,
+            output_tokens: 146,
+          }) + "\n",
+        );
+      const expectRequest = () =>
+        expect(events(outputs).filter((event) => event.type === "usage.request")).toMatchObject([
+          { request: { outputTokens: 146, cacheWriteInputTokens: 0, reasoningOutputTokens: 107 } },
+        ]);
+      if (mode === "retry") {
+        const historyCount = () =>
+          events(outputs).filter((event) => event.type === "usage.history").length;
+        const before = historyCount();
+        notice();
+        await vi.waitFor(() => expect(historyCount()).toBeGreaterThan(before));
+        expect(events(outputs).filter((event) => event.type === "usage.request")).toEqual([]);
+        await commitTranscript();
+        await vi.waitFor(expectRequest);
+      } else {
+        // Hold the first filesystem read at EOF so the next scan is the only one that sees the commit.
+        await writeFile(log, "");
+        const eof = deferred<undefined>();
+        const release = deferred<undefined>();
+        const { createReadStream, read, open, close } = await vi.importActual<typeof fs>("node:fs");
+        vi.mocked(fs.createReadStream).mockImplementationOnce((file, options) =>
+          createReadStream(file, {
+            ...(typeof options === "string" ? { encoding: options } : options),
+            fs: {
+              open,
+              close,
+              read: (fd, buffer, offset, length, position, callback) => {
+                read(fd, buffer, offset, length, position, (error, bytesRead, data) => {
+                  eof.resolve(undefined);
+                  void release.promise.then(() => callback(error, bytesRead, data));
+                });
+              },
+            },
+          }),
+        );
+        const work = session.refreshUsage?.();
+        await eof.promise;
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+          await commitTranscript();
+          notice();
+          notice();
+          release.resolve(undefined);
+          await work;
+          await setImmediate();
+          expectRequest();
+        } finally {
+          release.resolve(undefined);
+          await vi.runAllTimersAsync();
+          vi.useRealTimers();
+        }
+      }
+      expect(events(outputs).filter((event) => event.type === "usage.request.timing")).toEqual([]);
+      await vi.waitFor(() =>
+        expect(
+          events(outputs)
+            .filter((event) => event.type === "usage.history")
+            .at(-1),
+        ).toEqual({ type: "usage.history", complete: true }),
+      );
+      expect(events(outputs).some((event) => event.type === "turn.completed")).toBe(false);
+      transport.result.resolve({
+        stopReason: "end_turn",
+        usage: {
+          inputTokens: 13035,
+          cachedReadTokens: 0,
+          cachedWriteTokens: 0,
+          outputTokens: 146,
+          thoughtTokens: 107,
+          totalTokens: 13181,
+        },
+      });
+      await completed(outputs);
+      expect(events(outputs).filter((event) => event.type === "usage.request.timing")).toEqual([]);
+      delete transport.handler;
+      transport.result = deferred<AntigravityPromptResult>();
+      await start(session, transports, "t2");
+      await writeNativeTimingDatabase(home, metadata, sessionId);
+      notice();
+      await vi.waitFor(() =>
+        expect(events(outputs).filter((event) => event.type === "usage.request.timing")).toEqual([
+          {
+            type: "usage.request.timing",
+            turnId: "t1",
+            timing: {
+              requestId: "step:1",
+              requestStartedAtMs: created,
+              timeToFirstOutputMs: 1,
+              output: { outputTokens: 39, startedAtMs: created + 1, completedAtMs: created + 3 },
+            },
+          },
+        ]),
+      );
+      expect(events(outputs).filter((event) => event.type === "usage.request")).toHaveLength(1);
       expect(
         events(outputs)
           .filter((event) => event.type === "usage.history")
           .at(-1),
-      ).toEqual({ type: "usage.history", complete: true }),
-    );
-    expect(events(outputs).some((event) => event.type === "turn.completed")).toBe(false);
-    transport.result.resolve({
-      stopReason: "end_turn",
-      usage: {
-        inputTokens: 13035,
-        cachedReadTokens: 0,
-        cachedWriteTokens: 0,
-        outputTokens: 146,
-        thoughtTokens: 107,
-        totalTokens: 13181,
-      },
-    });
-    await completed(outputs);
-    expect(events(outputs).filter((event) => event.type === "usage.request")).toMatchObject([
-      {
-        request: { outputTokens: 146, startedAtMs: created + 1, completedAtMs: created + 3 },
-      },
-    ]);
-    expect(
-      events(outputs)
-        .filter((event) => event.type === "usage.history")
-        .at(-1),
-    ).toEqual({ type: "usage.history", complete: true });
-  });
+      ).toEqual({ type: "usage.history", complete: true });
+    },
+  );
 
   it("streams ordered text/reasoning, usage and stable Turn identity", async () => {
-    const { adapter, transports } = fixture();
-    const { session, outputs } = await sessionOf(
-      await adapter.open({ kind: "create", cwd: process.cwd() }),
-    );
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-stream-turn-"));
+    directories.push(home);
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(await adapter.open({ kind: "create", cwd: home }));
     const transport = await start(session, transports);
+    const db = await createNativeHistoryDatabase(home, required(transport.sessionId));
+    try {
+      userStep(db, 0, "hello", "prompt");
+      answerStep(db, 1, "hello", "prompt");
+    } finally {
+      db.close();
+    }
     const handler = required(transport.handler);
     handler.onEvent({ type: "agent.thought", text: "reason" });
     handler.onEvent({ type: "agent.text", text: "hel" });
@@ -690,6 +1587,7 @@ describe("Antigravity ACP Session", () => {
     await completed(outputs);
     transport.result = deferred();
     await start(session, transports, "t2");
+    await vi.waitFor(() => expect(transport.handler).not.toBe(oldHandler));
     oldHandler.onEvent({ type: "agent.text", text: "late" });
     required(transport.handler).onEvent({ type: "agent.text", text: "new" });
     transport.result.resolve({ stopReason: "end_turn" });
@@ -699,6 +1597,208 @@ describe("Antigravity ACP Session", () => {
         .filter((event) => event.type === "item.completed")
         .map((event) => event.snapshot.item),
     ).toMatchObject([{ text: "new" }]);
+  });
+  it("routes a detached tool update after cancelling its successor Turn", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "background-tool",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 1" },
+      status: "in_progress",
+    });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    transport.result = deferred();
+    const nextTransport = await start(session, transports, "t2");
+    await session.execute({ type: "turn.cancel", turnId: turnId("t2") });
+    nextTransport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "background-tool",
+      status: "completed",
+      rawOutput: "done",
+    });
+    await vi.waitFor(() => expect(session.hasBackgroundWork?.()).toBe(false));
+    nextTransport.result.resolve({ stopReason: "cancelled" });
+    await completed(outputs, "t2");
+    expect(events(outputs)).toContainEqual(
+      expect.objectContaining({
+        type: "item.completed",
+        turnId: "t1",
+        snapshot: expect.objectContaining({ outcome: { status: "succeeded" } }),
+      }),
+    );
+  });
+  it("does not split an active agentMessage or reasoning on same-Turn in-place tool.update", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "bg-cmd",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 1" },
+      status: "pending",
+    });
+    transport.handler?.onEvent({ type: "agent.thought", text: "Checking " });
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "bg-cmd",
+      status: "in_progress",
+      rawOutput: "step 1\n",
+    });
+    transport.handler?.onEvent({ type: "agent.thought", text: "table." });
+    transport.handler?.onEvent({
+      type: "agent.text",
+      text: "| Col A | Col B |\n| --- | --- |\n",
+    });
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "bg-cmd",
+      status: "completed",
+      rawOutput: "step 1\ndone\n",
+    });
+    // A duplicate terminal update must not split the active reply either.
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "bg-cmd",
+      status: "completed",
+      rawOutput: "step 1\ndone\n",
+    });
+    transport.handler?.onEvent({ type: "agent.text", text: "| 1 | 2 |\n" });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+
+    const completedItems = events(outputs)
+      .filter((event) => event.type === "item.completed")
+      .map((event) => event.snapshot);
+    expect(
+      completedItems.filter(({ item }) => item.type === "agentMessage").map(({ item }) => item),
+    ).toMatchObject([
+      { type: "agentMessage", text: "| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n" },
+    ]);
+    expect(
+      completedItems.filter(({ item }) => item.type === "reasoning").map(({ item }) => item),
+    ).toMatchObject([{ type: "reasoning", text: "Checking table." }]);
+    expect(completedItems.filter(({ item }) => item.type === "commandExecution")).toMatchObject([
+      {
+        item: { type: "commandExecution", exitCode: 0, output: "step 1\ndone\n" },
+        outcome: { status: "succeeded" },
+      },
+    ]);
+  });
+  it("still splits active agentMessage on a new tool.call, unknown tool.update, or first derived fileChange", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "edit-1",
+      name: "edit_file",
+      status: "in_progress",
+    });
+    transport.handler?.onEvent({ type: "agent.text", text: "Before diff." });
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "edit-1",
+      status: "in_progress",
+      content: [{ type: "diff", path: "a.ts", oldText: "a\n", newText: "b\n" }],
+    });
+    transport.handler?.onEvent({ type: "agent.text", text: "After diff" });
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "edit-1",
+      status: "completed",
+      content: [{ type: "diff", path: "a.ts", oldText: "a\n", newText: "c\n" }],
+    });
+    transport.handler?.onEvent({ type: "agent.text", text: " intact." });
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "unknown-tool",
+      name: "view_file",
+      status: "completed",
+      rawOutput: "ok",
+    });
+    transport.handler?.onEvent({ type: "agent.text", text: "After unknown." });
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "fresh-call",
+      name: "view_file",
+      status: "completed",
+    });
+    transport.handler?.onEvent({ type: "agent.text", text: "After new call." });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+
+    const agentMessages = events(outputs)
+      .filter(
+        (event): event is Extract<typeof event, { type: "item.completed" }> =>
+          event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+      )
+      .map((event) => (event.snapshot.item as { text: string }).text);
+    expect(agentMessages).toEqual([
+      "Before diff.",
+      "After diff intact.",
+      "After unknown.",
+      "After new call.",
+    ]);
+  });
+  it("does not complete a cancelled current Turn from a session-level tool update", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "cancelled-tool",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 1" },
+      status: "in_progress",
+    });
+    await session.execute({ type: "turn.cancel", turnId: turnId("t1") });
+    transport.eventHandler?.({
+      type: "tool.update",
+      toolCallId: "cancelled-tool",
+      status: "completed",
+      rawOutput: "late success",
+    });
+    await vi.waitFor(() =>
+      expect(
+        events(outputs).some(
+          (event) =>
+            event.type === "item.completed" &&
+            event.turnId === "t1" &&
+            event.snapshot.item.type === "commandExecution" &&
+            event.snapshot.outcome.status === "succeeded",
+        ),
+      ).toBe(false),
+    );
+    transport.result.resolve({ stopReason: "cancelled" });
+    await completed(outputs);
+    await vi.waitFor(() =>
+      expect(
+        events(outputs).some(
+          (event) =>
+            event.type === "item.completed" &&
+            event.turnId === "t1" &&
+            event.snapshot.outcome.status === "cancelled",
+        ),
+      ).toBe(true),
+    );
   });
   it("waits for config confirmation before publishing the effective selection", async () => {
     const { adapter, transports } = fixture();
@@ -740,6 +1840,633 @@ describe("Antigravity ACP Session", () => {
     expect(session.initialState.effectiveModel).toEqual(model("claude"));
     expect(events(outputs).some((event) => event.type === "session.state.changed")).toBe(true);
   });
+  it("switches away from a retired resume Model when opening a cold Session", async () => {
+    const { adapter, transports } = fixture();
+    const nativeRef = ref();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef,
+        model: model("gemini-4-carbon"),
+        thinkingOptionId: thinking("xhigh"),
+        permissionModeId: mode("dangerously-skip-permissions"),
+      }),
+    );
+    expect(transports).toHaveLength(0);
+    expect(
+      await session.execute({ type: "model.select", model: model("still-retired") }),
+    ).toMatchObject({
+      ok: false,
+      error: { code: "unsupported", message: expect.stringContaining("still-retired") },
+    });
+    expect(transports).toHaveLength(1);
+    expect(transports[0]?.close).toHaveBeenCalledTimes(1);
+
+    expect(await session.execute({ type: "model.select", model: model("claude") })).toEqual({
+      ok: true,
+      value: { completed: true },
+    });
+    expect(transports).toHaveLength(2);
+    expect(transports[1]?.skipPermissions).toBe(true);
+    expect(transports[1]?.setConfigOption.mock.calls).toEqual([["model", "claude"]]);
+    expect(session.initialState).toMatchObject({
+      effectiveModel: model("claude"),
+      effectiveThinkingOptionId: "low",
+      effectivePermissionModeId: "dangerously-skip-permissions",
+    });
+    expect(events(outputs).filter((event) => event.type === "session.state.changed")).toEqual([
+      expect.objectContaining({
+        type: "session.state.changed",
+        state: expect.objectContaining({
+          effectiveModel: model("claude"),
+          effectiveThinkingOptionId: "low",
+          effectivePermissionModeId: "dangerously-skip-permissions",
+        }),
+      }),
+    ]);
+  });
+  it.each([
+    {
+      label: "omitted model configOption",
+      kind: "create" as const,
+      configOptions: [] as AntigravityAcpConfigOption[],
+      availableModels: [] as AntigravityAcpAvailableModel[],
+    },
+    {
+      label: "empty model options and availableModels",
+      kind: "create" as const,
+      configOptions: [
+        { id: "model", category: "model", name: "Model", currentValue: "", options: [] },
+      ] satisfies AntigravityAcpConfigOption[],
+      availableModels: [] as AntigravityAcpAvailableModel[],
+    },
+    {
+      label: "empty model options with non-empty availableModels",
+      kind: "create" as const,
+      configOptions: [
+        { id: "model", category: "model", name: "Model", currentValue: "", options: [] },
+      ] satisfies AntigravityAcpConfigOption[],
+      availableModels: [
+        { modelId: "claude", name: "Claude" },
+      ] satisfies AntigravityAcpAvailableModel[],
+    },
+    {
+      label: "resume (session/load) with omitted model configOption",
+      kind: "resume" as const,
+      configOptions: [] as AntigravityAcpConfigOption[],
+      availableModels: [] as AntigravityAcpAvailableModel[],
+    },
+  ])(
+    "retries cold open once when the first attempt has $label, then selects the target Model",
+    async ({ kind, configOptions, availableModels }) => {
+      const { adapter, transports } = fixture(
+        { emptyModelCatalogRetryDelayMs: 0 },
+        (transport, index) => {
+          if (index === 0) {
+            transport.config = configOptions;
+            transport.availableModels = availableModels;
+          }
+        },
+      );
+      const nativeRef = kind === "resume" ? ref() : undefined;
+      const { session, outputs } = await sessionOf(
+        await adapter.open(
+          nativeRef
+            ? {
+                kind: "resume",
+                cwd: process.cwd(),
+                nativeRef,
+                model: model("claude"),
+              }
+            : {
+                kind: "create",
+                cwd: process.cwd(),
+                model: model("claude"),
+              },
+        ),
+      );
+      const transport = await start(session, transports);
+      expect(transports).toHaveLength(2);
+      expect(transports[0]?.close).toHaveBeenCalledTimes(1);
+      expect(transports[0]?.setConfigOption).not.toHaveBeenCalled();
+      if (nativeRef) {
+        expect(transports[0]?.openSession).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "resume", sessionId: nativeRef.nativeSessionId }),
+        );
+        expect(transports[1]?.openSession).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "resume", sessionId: nativeRef.nativeSessionId }),
+        );
+      }
+      expect(transport).toBe(transports[1]);
+      expect(transport.setConfigOption).toHaveBeenCalledWith("model", "claude");
+      expect(session.initialState.effectiveModel).toEqual(model("claude"));
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+    },
+  );
+  it.each([
+    {
+      label: "omitted model configOptions",
+      configOptions: [] as AntigravityAcpConfigOption[],
+      availableModels: [] as AntigravityAcpAvailableModel[],
+    },
+    {
+      label: "empty model options with non-empty availableModels",
+      configOptions: [
+        { id: "model", category: "model", name: "Model", currentValue: "", options: [] },
+      ] satisfies AntigravityAcpConfigOption[],
+      availableModels: [
+        { modelId: "claude", name: "Claude" },
+      ] satisfies AntigravityAcpAvailableModel[],
+    },
+  ])(
+    "reports retryable unavailable without corrupting session state when two cold starts return $label",
+    async ({ configOptions, availableModels }) => {
+      const { adapter, transports } = fixture(
+        { emptyModelCatalogRetryDelayMs: 0 },
+        (transport, index) => {
+          if (index < 2) {
+            transport.config = configOptions;
+            transport.availableModels = availableModels;
+          }
+        },
+      );
+      const { session, outputs } = await sessionOf(
+        await adapter.open({
+          kind: "create",
+          cwd: process.cwd(),
+          model: model("claude"),
+        }),
+      );
+      expect(
+        await session.execute({
+          type: "turn.start",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "hello" }],
+        }),
+      ).toEqual({ ok: true, value: { turnId: "t1" } });
+      await completed(outputs, "t1");
+      expect(transports).toHaveLength(2);
+      expect(transports[0]?.close).toHaveBeenCalledTimes(1);
+      expect(transports[1]?.close).toHaveBeenCalledTimes(1);
+      const completedEvent = events(outputs).find(
+        (event) => event.type === "turn.completed" && event.turnId === "t1",
+      );
+      expect(completedEvent).toMatchObject({
+        type: "turn.completed",
+        turnId: "t1",
+        outcome: {
+          status: "failed",
+          error: {
+            code: "unavailable",
+            retryable: true,
+          },
+        },
+      });
+      if (completedEvent?.type === "turn.completed" && completedEvent.outcome.status === "failed") {
+        expect(completedEvent.outcome.error.message).not.toContain("does not offer model=");
+      }
+      expect(session.initialState.nativeRef).toBeUndefined();
+      expect(session.initialState.effectiveModel).toBeUndefined();
+      expect((session as AntigravitySession).failedStartupReleased).toBe(true);
+
+      // Subsequent send cold-starts cleanly without leaking the broken attempts.
+      const recovered = await start(session, transports, "t2");
+      expect(transports).toHaveLength(3);
+      expect(recovered.setConfigOption).toHaveBeenCalledWith("model", "claude");
+      recovered.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+    },
+  );
+  it("retries and reports unavailable for default sessions without a requested Model when model configOption has empty options", async () => {
+    const emptyModelOption: AntigravityAcpConfigOption[] = [
+      { id: "model", category: "model", name: "Model", currentValue: "", options: [] },
+    ];
+    const { adapter: recoverAdapter, transports: recoverTransports } = fixture(
+      { emptyModelCatalogRetryDelayMs: 0 },
+      (transport, index) => {
+        if (index === 0) {
+          transport.config = emptyModelOption;
+          transport.availableModels = [];
+        }
+      },
+    );
+    const { session: recoveredSession, outputs: recoveredOutputs } = await sessionOf(
+      await recoverAdapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const recoveredTransport = await start(recoveredSession, recoverTransports);
+    expect(recoverTransports).toHaveLength(2);
+    expect(recoverTransports[0]?.close).toHaveBeenCalledTimes(1);
+    expect(recoveredSession.initialState.effectiveModel).toEqual(model("gemini"));
+    recoveredTransport.result.resolve({ stopReason: "end_turn" });
+    await completed(recoveredOutputs);
+
+    const { adapter: failAdapter, transports: failTransports } = fixture(
+      { emptyModelCatalogRetryDelayMs: 0 },
+      (transport, index) => {
+        if (index < 2) {
+          transport.config = emptyModelOption;
+          transport.availableModels = [];
+        }
+      },
+    );
+    const { session: failedSession, outputs: failedOutputs } = await sessionOf(
+      await failAdapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    await failedSession.execute({
+      type: "turn.start",
+      turnId: turnId("t1"),
+      input: [{ type: "text", text: "hello" }],
+    });
+    await completed(failedOutputs, "t1");
+    expect(failTransports).toHaveLength(2);
+    expect(failTransports[0]?.close).toHaveBeenCalledTimes(1);
+    expect(failTransports[1]?.close).toHaveBeenCalledTimes(1);
+    expect(
+      events(failedOutputs).find(
+        (event) => event.type === "turn.completed" && event.turnId === "t1",
+      ),
+    ).toMatchObject({
+      type: "turn.completed",
+      turnId: "t1",
+      outcome: {
+        status: "failed",
+        error: { code: "unavailable", retryable: true },
+      },
+    });
+    expect(failedSession.initialState.nativeRef).toBeUndefined();
+  });
+  it("keeps throwing unsupported without retrying when a non-empty model catalog excludes the target Model", async () => {
+    const { adapter, transports } = fixture({ emptyModelCatalogRetryDelayMs: 0 });
+    const { session } = await sessionOf(
+      await adapter.open({
+        kind: "create",
+        cwd: process.cwd(),
+        model: model("unknown-model"),
+      }),
+    );
+    expect(
+      await session.execute({
+        type: "model.select",
+        model: model("unknown-model"),
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: "unsupported",
+        retryable: false,
+        message: "Antigravity does not offer model=unknown-model",
+      },
+    });
+    expect(transports).toHaveLength(1);
+    expect(transports[0]?.close).toHaveBeenCalledTimes(1);
+  });
+  it.each([
+    {
+      label: "omitted model configOption",
+      initialAvailableModels: [] as AntigravityAcpAvailableModel[],
+      runtimeConfig: [] as AntigravityAcpConfigOption[],
+    },
+    {
+      label: "empty model options with non-empty availableModels",
+      initialAvailableModels: [
+        { modelId: "claude", name: "Claude" },
+      ] satisfies AntigravityAcpAvailableModel[],
+      runtimeConfig: [
+        { id: "model", category: "model", name: "Model", currentValue: "gemini", options: [] },
+      ] satisfies AntigravityAcpConfigOption[],
+    },
+  ])(
+    "reports retryable unavailable instead of unsupported when runtime model.select sees $label",
+    async ({ initialAvailableModels, runtimeConfig }) => {
+      const { adapter, transports } = fixture({}, (transport) => {
+        transport.availableModels = initialAvailableModels;
+        if (runtimeConfig.length === 0) {
+          transport.config = [];
+        }
+      });
+      const { session } = await sessionOf(
+        await adapter.open({
+          kind: "create",
+          cwd: process.cwd(),
+        }),
+      );
+      const live = await start(session, transports);
+      if (runtimeConfig.length > 0) {
+        live.eventHandler?.({ type: "config.update", configOptions: runtimeConfig });
+      }
+      const result = await session.execute({
+        type: "model.select",
+        model: model("claude"),
+      });
+      expect(result).toMatchObject({
+        ok: false,
+        error: {
+          code: "unavailable",
+          retryable: true,
+        },
+      });
+      if (!result.ok) {
+        expect(result.error.message).not.toContain("does not offer model=");
+      }
+      live.result.resolve({ stopReason: "end_turn" });
+      await session.close();
+    },
+  );
+  it("aborts cold-start retry backoff immediately on session.close() via turn.start without spawning a second transport or emitting failure", async () => {
+    const firstClosed = deferred<void>();
+    const { adapter, transports } = fixture(
+      { emptyModelCatalogRetryDelayMs: 5_000 },
+      (transport, index) => {
+        transport.config = [];
+        transport.availableModels = [];
+        if (index === 0) {
+          transport.close.mockImplementationOnce(async () => {
+            transport.isClosed = true;
+            transport.result.resolve({ stopReason: "cancelled" });
+            firstClosed.resolve();
+          });
+        }
+      },
+    );
+    const { session, outputs } = await sessionOf(
+      await adapter.open({
+        kind: "create",
+        cwd: process.cwd(),
+        model: model("claude"),
+      }),
+    );
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      expect(
+        await session.execute({
+          type: "turn.start",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "hello" }],
+        }),
+      ).toEqual({ ok: true, value: { turnId: "t1" } });
+      await firstClosed.promise;
+      let openingSettled = false;
+      const opening = (session as AntigravitySession).initialize().then(() => {
+        openingSettled = true;
+      });
+      await setImmediate();
+      expect(openingSettled).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+      await session.close();
+      await setImmediate();
+      expect(openingSettled).toBe(true);
+      await opening;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(transports).toHaveLength(1);
+      const completedEvents = events(outputs).filter((event) => event.type === "turn.completed");
+      expect(completedEvents).toHaveLength(1);
+      expect(completedEvents[0]).toMatchObject({
+        type: "turn.completed",
+        turnId: "t1",
+        outcome: { status: "cancelled" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("does not publish or submit a prompt on the old Model when selection overlaps a successful cold open", async () => {
+    const opening = deferred<undefined>();
+    const confirmed = deferred<AntigravityAcpConfigOption[]>();
+    const { adapter, transports } = fixture({}, (transport) => {
+      transport.initialize.mockImplementationOnce(async () => {
+        await opening.promise;
+        return { protocolVersion: 1, agentCapabilities: {} };
+      });
+      transport.queuedSessionEvents.push({ type: "config.update", configOptions: config() });
+    });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef: ref() }),
+    );
+    expect(
+      await session.execute({
+        type: "turn.start",
+        turnId: turnId("t1"),
+        input: [{ type: "text", text: "hello" }],
+      }),
+    ).toMatchObject({ ok: true });
+    const transport = required(transports[0]);
+    transport.setConfigOption.mockImplementationOnce(async () => {
+      transport.eventHandler?.({ type: "config.update", configOptions: config() });
+      return confirmed.promise;
+    });
+    const selected = session.execute({ type: "model.select", model: model("claude") });
+    const states = () => events(outputs).filter((event) => event.type === "session.state.changed");
+    opening.resolve(undefined);
+    await vi.waitFor(() => expect(transport.setConfigOption).toHaveBeenCalled());
+    expect(states()).toEqual([]);
+    expect(transport.prompt).not.toHaveBeenCalled();
+    confirmed.resolve(
+      config().map((entry) =>
+        entry.id === "model" ? { ...entry, currentValue: "claude" } : entry,
+      ),
+    );
+    expect(await selected).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalled());
+    expect(states()).toMatchObject([{ state: { effectiveModel: model("claude") } }]);
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+  });
+  it("recovers cold Model selection when an in-flight cold open fails on a retired Model", async () => {
+    const gate = deferred<{
+      opened: {
+        sessionId: string;
+        configOptions: AntigravityAcpConfigOption[];
+        modes: { currentModeId: string; availableModes: [] };
+      };
+    }>();
+    const { adapter, transports } = fixture();
+    const originalCreate = required(adapter.options.createTransport);
+    adapter.options.createTransport = (options) => {
+      const transport = originalCreate(options) as FakeTransport;
+      if (transports.length === 1) {
+        transport.openSession.mockImplementationOnce(() => gate.promise);
+      }
+      return transport;
+    };
+    const nativeRef = ref();
+    const { session } = await sessionOf(
+      await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef,
+        model: model("gemini-4-carbon"),
+        thinkingOptionId: thinking("high"),
+      }),
+    );
+    if (!(session instanceof AntigravitySession)) throw new Error("Expected AntigravitySession");
+    const initPromise = session.initialize().catch((error: unknown) => error);
+    await vi.waitFor(() => expect(transports[0]?.openSession).toHaveBeenCalledTimes(1));
+
+    const selectPromise = session.execute({ type: "model.select", model: model("claude") });
+    gate.resolve({
+      opened: {
+        sessionId: nativeRef.nativeSessionId,
+        configOptions: config(),
+        modes: { currentModeId: "default", availableModes: [] },
+      },
+    });
+
+    expect(await initPromise).toBeInstanceOf(AntigravityTransportError);
+    expect(await selectPromise).toEqual({ ok: true, value: { completed: true } });
+    expect(transports).toHaveLength(2);
+    expect(session.initialState.effectiveModel).toEqual(model("claude"));
+  });
+  it("ignores an unsupported saved Thinking option when resuming a cold Session", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: ref(),
+        model: model("claude"),
+        thinkingOptionId: thinking("xhigh"),
+      }),
+    );
+    expect(
+      await session.execute({
+        type: "permissionMode.select",
+        permissionModeId: mode("plan"),
+      }),
+    ).toEqual({ ok: true, value: { completed: true } });
+    expect(transports[0]?.setConfigOption.mock.calls).toEqual([["model", "claude"]]);
+    expect(transports[0]?.setMode).toHaveBeenCalledWith("plan");
+    expect(session.initialState).toMatchObject({
+      effectiveModel: model("claude"),
+      effectiveThinkingOptionId: "low",
+      effectivePermissionModeId: "plan",
+    });
+    expect(events(outputs).filter((event) => event.type === "session.state.changed")).toEqual([
+      expect.objectContaining({
+        type: "session.state.changed",
+        state: expect.objectContaining({
+          effectiveModel: model("claude"),
+          effectiveThinkingOptionId: "low",
+          effectivePermissionModeId: "plan",
+        }),
+      }),
+    ]);
+  });
+  it("publishes final thinking state in a single change on effort-suffixed Model selection", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    await start(session, transports);
+    const before = events(outputs).filter((event) => event.type === "session.state.changed").length;
+    expect(await session.execute({ type: "model.select", model: model("gemini-high") })).toEqual({
+      ok: true,
+      value: { completed: true },
+    });
+    const stateEvents = events(outputs).filter((event) => event.type === "session.state.changed");
+    expect(stateEvents).toHaveLength(before + 1);
+    expect(stateEvents.at(-1)).toMatchObject({
+      type: "session.state.changed",
+      state: expect.objectContaining({
+        effectiveModel: model("gemini"),
+        effectiveThinkingOptionId: "high",
+      }),
+    });
+  });
+  it("selects a valid Thinking option on a cold Session with stale unsupported Thinking and serializes concurrent selections", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: ref(),
+        model: model("claude"),
+        thinkingOptionId: thinking("xhigh"),
+      }),
+    );
+    const [first, second] = await Promise.all([
+      session.execute({ type: "model.select", model: model("gemini") }),
+      session.execute({ type: "thinking.select", thinkingOptionId: thinking("high") }),
+    ]);
+    expect(first).toEqual({ ok: true, value: { completed: true } });
+    expect(second).toEqual({ ok: true, value: { completed: true } });
+    expect(transports).toHaveLength(1);
+    expect(session.initialState).toMatchObject({
+      effectiveModel: model("gemini"),
+      effectiveThinkingOptionId: "high",
+    });
+    expect(events(outputs).filter((event) => event.type === "session.state.changed")).toHaveLength(
+      2,
+    );
+  });
+  it("publishes the opened connected state when a cold Thinking selection rejects", async () => {
+    const { adapter } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: ref(),
+        model: model("claude"),
+        thinkingOptionId: thinking("xhigh"),
+      }),
+    );
+    expect(
+      await session.execute({ type: "thinking.select", thinkingOptionId: thinking("xhigh") }),
+    ).toMatchObject({ ok: false, error: { code: "unsupported" } });
+    expect(session.initialState).toMatchObject({
+      effectiveModel: model("claude"),
+      effectiveThinkingOptionId: "low",
+    });
+    expect(events(outputs).filter((event) => event.type === "session.state.changed")).toHaveLength(
+      1,
+    );
+  });
+  it("defaults a fresh Session to Skip permissions without locking the mode", async () => {
+    const { adapter, transports } = fixture();
+    const { session } = await sessionOf(await adapter.open({ kind: "create", cwd: process.cwd() }));
+    if (!(session instanceof AntigravitySession)) throw new Error("Expected AntigravitySession");
+    await session.initialize();
+    expect(transports[0]?.skipPermissions).toBe(true);
+    expect(session.initialState).toMatchObject({
+      effectivePermissionModeId: "dangerously-skip-permissions",
+      nativeRef: { locator: { executionPolicy: "default" } },
+    });
+    const nativeSessionId = session.initialState.nativeRef?.nativeSessionId;
+
+    expect(
+      await session.execute({ type: "permissionMode.select", permissionModeId: mode("default") }),
+    ).toEqual({ ok: true, value: { completed: true } });
+    expect(transports.at(-1)?.skipPermissions).toBe(false);
+    expect(session.initialState).toMatchObject({
+      effectivePermissionModeId: "default",
+      nativeRef: { nativeSessionId, locator: { permissionModeId: "default" } },
+    });
+  });
+  it("creates a Session without skipping approvals for an explicit safe selection", async () => {
+    const { adapter, transports } = fixture();
+    const { session } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd(), permissionModeId: mode("default") }),
+    );
+    if (!(session instanceof AntigravitySession)) throw new Error("Expected AntigravitySession");
+    await session.initialize();
+    expect(transports[0]?.skipPermissions).toBe(false);
+    expect(session.initialState.effectivePermissionModeId).toBe("default");
+  });
+  it.each([undefined, { permissionModeId: "default" }])(
+    "resumes without skipping approvals for a legacy or low-permission locator (%j)",
+    async (locator) => {
+      const { adapter, transports } = fixture();
+      const nativeRef = ref(undefined, locator);
+      const { session } = await sessionOf(
+        await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef }),
+      );
+      if (!(session instanceof AntigravitySession)) throw new Error("Expected AntigravitySession");
+      await session.initialize();
+      expect(transports[0]?.skipPermissions).toBe(false);
+      expect(session.initialState.effectivePermissionModeId).toBe("default");
+    },
+  );
   it("restarts only across Skip permissions, keeps identity, and rejects a busy restart", async () => {
     const { adapter, transports } = fixture();
     const nativeRef = ref();
@@ -776,6 +2503,55 @@ describe("Antigravity ACP Session", () => {
       }),
     ).toMatchObject({ ok: false, error: { code: "sessionBusy" } });
     expect(transports).toHaveLength(3);
+  });
+  it("rejects a Skip permissions restart while background tools retain the old transport", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({
+        kind: "create",
+        cwd: process.cwd(),
+        permissionModeId: mode("default"),
+      }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "background-tool",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 1" },
+      status: "in_progress",
+    });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    expect(
+      await session.execute({
+        type: "permissionMode.select",
+        permissionModeId: mode("dangerously-skip-permissions"),
+      }),
+    ).toMatchObject({ ok: false, error: { code: "sessionBusy" } });
+    expect(transports).toHaveLength(1);
+    expect(transport.close).not.toHaveBeenCalled();
+
+    transport.eventHandler?.({
+      type: "tool.update",
+      toolCallId: "background-tool",
+      status: "completed",
+      rawOutput: "done",
+    });
+    await vi.waitFor(() => expect(session.hasBackgroundWork?.()).toBe(false));
+    expect(
+      (
+        await session.execute({
+          type: "permissionMode.select",
+          permissionModeId: mode("dangerously-skip-permissions"),
+        })
+      ).ok,
+    ).toBe(true);
+    expect(transport.close).toHaveBeenCalledTimes(1);
+    expect(transports).toHaveLength(2);
   });
   it("restores the original connection after a failed Skip permissions restart", async () => {
     const transports: FakeTransport[] = [];
@@ -850,7 +2626,7 @@ describe("Antigravity ACP Session", () => {
       }),
     ).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
   });
-  it("propagates merged Session environment and only variable names in delegation instructions", async () => {
+  it("propagates merged Session environment without appending a custom-agent system prompt", async () => {
     const { adapter, transports } = fixture({
       environment: {
         CODEXHOST_CLI_PATH: "private-cli",
@@ -859,22 +2635,30 @@ describe("Antigravity ACP Session", () => {
         CODEXHOST_THREAD_ID: "base",
       },
     });
+    const nativeRef = ref();
     const { session } = await sessionOf(
       await adapter.open({
         kind: "resume",
         cwd: process.cwd(),
-        nativeRef: ref(),
+        nativeRef,
         environment: { CODEXHOST_THREAD_ID: "thread-override" },
       }),
     );
     if (!(session instanceof AntigravitySession)) throw new Error("Expected AntigravitySession");
     await session.initialize();
     const transport = required(transports[0]);
-    expect(transport.options.environment?.CODEXHOST_THREAD_ID).toBe("thread-override");
-    const prompt = required(transport.openSession.mock.calls[0]?.[0].systemPromptAppend);
-    for (const value of ["private-cli", "private-endpoint", "secret-token", "thread-override"])
-      expect(prompt).not.toContain(value);
-    expect(prompt).toContain("CODEXHOST_RUNTIME_TOKEN");
+    expect(transport.options.environment).toMatchObject({
+      CODEXHOST_CLI_PATH: "private-cli",
+      CODEXHOST_RUNTIME_ENDPOINT: "private-endpoint",
+      CODEXHOST_RUNTIME_TOKEN: "secret-token",
+      CODEXHOST_THREAD_ID: "thread-override",
+    });
+    const openInput = required(transport.openSession.mock.calls[0]?.[0]);
+    expect(openInput).toEqual({
+      kind: "resume",
+      sessionId: nativeRef.nativeSessionId,
+      cwd: process.cwd(),
+    });
   });
   it("reads cold SQLite history, then resumes with the saved configuration for writing", async () => {
     const home = await mkdtemp(path.join(os.tmpdir(), "agy-history-resume-"));
@@ -1156,9 +2940,423 @@ describe("ACP interaction round trips", () => {
       }),
     ).toMatchObject({ ok: false });
   });
+
+  it("cancels only the pending interaction of a failed tool", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    for (const toolCallId of ["failing-tool", "other-tool"]) {
+      transport.handler?.onEvent({
+        type: "tool.call",
+        toolCallId,
+        name: "ask_question",
+        args: { questions: [{ question: "Continue?" }] },
+        status: "in_progress",
+      });
+    }
+    const questionSchema = {
+      type: "object",
+      required: ["answer"],
+      properties: {
+        answer: { type: "string", oneOf: [{ const: "yes", title: "Yes" }] },
+      },
+    } as const;
+    const failingReply = required(transport.handler).onElicitation({
+      mode: "form",
+      sessionId: required(transport.sessionId),
+      toolCallId: "failing-tool",
+      message: "Failing?",
+      requestedSchema: questionSchema,
+    });
+    const otherReply = required(transport.handler).onElicitation({
+      mode: "form",
+      sessionId: required(transport.sessionId),
+      toolCallId: "other-tool",
+      message: "Other?",
+      requestedSchema: questionSchema,
+    });
+    await vi.waitFor(() =>
+      expect(outputs.filter((output) => output.kind === "interaction")).toHaveLength(2),
+    );
+    const interactions = outputs
+      .filter((output) => output.kind === "interaction")
+      .flatMap((output) =>
+        output.kind === "interaction" ? [output.interaction.interactionId] : [],
+      );
+    const failingInteraction = required(interactions[0]);
+    const otherInteraction = required(interactions[1]);
+
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "failing-tool",
+      status: "failed",
+      rawOutput: "failed",
+    });
+    await vi.waitFor(() =>
+      expect(events(outputs).some((event) => event.type === "item.completed")).toBe(true),
+    );
+    const closedIndex = events(outputs).findIndex(
+      (event) => event.type === "interaction.closed" && event.interactionId === failingInteraction,
+    );
+    const completedIndex = events(outputs).findIndex((event) => event.type === "item.completed");
+    expect(closedIndex).toBeGreaterThanOrEqual(0);
+    expect(closedIndex).toBeLessThan(completedIndex);
+    expect(
+      await session.execute({
+        type: "interaction.respond",
+        interactionId: failingInteraction,
+        response: { type: "question", answers: { answer: ["yes"] } },
+      }),
+    ).toMatchObject({ ok: false });
+    await expect(failingReply).resolves.toEqual({ action: "cancel" });
+    expect(events(outputs)).toContainEqual({
+      type: "interaction.closed",
+      interactionId: failingInteraction,
+      turnId: "t1",
+      reason: "cancelled",
+    });
+
+    expect(
+      await session.execute({
+        type: "interaction.respond",
+        interactionId: otherInteraction,
+        response: { type: "question", answers: { answer: ["yes"] } },
+      }),
+    ).toMatchObject({ ok: true });
+    await expect(otherReply).resolves.toEqual({ action: "accept", content: { answer: "yes" } });
+  });
+
+  it("cancels a pending interaction when its tool completes", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "completed-tool",
+      name: "ask_question",
+      status: "in_progress",
+    });
+    const reply = required(transport.handler).onElicitation({
+      mode: "form",
+      sessionId: required(transport.sessionId),
+      toolCallId: "completed-tool",
+      message: "Complete?",
+      requestedSchema: { type: "object", properties: {} },
+    });
+    await vi.waitFor(() =>
+      expect(outputs.some((output) => output.kind === "interaction")).toBe(true),
+    );
+    transport.handler?.onEvent({
+      type: "tool.update",
+      toolCallId: "completed-tool",
+      status: "completed",
+    });
+    await expect(reply).resolves.toEqual({ action: "cancel" });
+    expect(events(outputs)).toContainEqual(
+      expect.objectContaining({ type: "interaction.closed", reason: "cancelled" }),
+    );
+  });
+
+  it("cancels a permission callback that arrives after its Turn completes", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "background-tool",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 10" },
+      status: "in_progress",
+    });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    expect(events(outputs)).toContainEqual(
+      expect.objectContaining({ type: "item.detached", turnId: "t1" }),
+    );
+
+    const reply = transport.interactionHandler?.onPermission({
+      sessionId: required(transport.sessionId),
+      toolCall: { toolCallId: "background-tool", name: "run_command", kind: "execute" },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+    await expect(reply).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    expect(outputs.some((output) => output.kind === "interaction")).toBe(false);
+  });
+
+  it("projects a detached command update and releases its known tool owner", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "background-command",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 1" },
+      status: "in_progress",
+    });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    transport.eventHandler?.({
+      type: "tool.update",
+      toolCallId: "background-command",
+      status: "completed",
+      rawOutput: "done",
+    });
+    await vi.waitFor(() =>
+      expect(events(outputs)).toContainEqual(
+        expect.objectContaining({
+          type: "item.completed",
+          turnId: "t1",
+          snapshot: expect.objectContaining({
+            item: expect.objectContaining({ type: "commandExecution" }),
+          }),
+        }),
+      ),
+    );
+    expect(session.hasBackgroundWork?.()).toBe(false);
+  });
+
+  it("expires silent detached tool calls after 60 minutes while refreshing TTL on incremental updates", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "stalled-command",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "tail -f app.log" },
+      status: "in_progress",
+    });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    // 40 minutes of silence (< 60 min TTL) still blocks idle release.
+    now += 40 * 60_000;
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    // Incremental tool update refreshes lastUpdatedAtMs so another 40 minutes (80 min total) stays active.
+    transport.eventHandler?.({
+      type: "tool.update",
+      toolCallId: "stalled-command",
+      status: "in_progress",
+      rawOutput: "still streaming\n",
+    });
+    now += 40 * 60_000;
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    // 60 full minutes without any update expires background-work protection so idle close can settle it.
+    now += DETACHED_TOOL_CALL_IDLE_TTL_MS - 40 * 60_000;
+    expect(session.hasBackgroundWork?.()).toBe(false);
+
+    await session.close();
+    expect(events(outputs)).toContainEqual(
+      expect.objectContaining({
+        type: "item.completed",
+        turnId: "t1",
+        snapshot: expect.objectContaining({
+          item: expect.objectContaining({ type: "commandExecution" }),
+          outcome: { status: "cancelled", reason: "Session closed" },
+        }),
+      }),
+    );
+  });
+
+  it("refreshes detached tool TTL when the user responds to an interaction past the idle TTL", async () => {
+    let now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports, "t1");
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "detached-question",
+      name: "ask_question",
+      args: { questions: [{ question: "Proceed?" }] },
+      status: "in_progress",
+    });
+    const questionReply = required(transport.handler).onElicitation({
+      mode: "form",
+      sessionId: required(transport.sessionId),
+      toolCallId: "detached-question",
+      message: "Proceed?",
+      requestedSchema: {
+        type: "object",
+        required: ["answer"],
+        properties: {
+          answer: { type: "string", oneOf: [{ const: "yes", title: "Yes" }] },
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(outputs.filter((output) => output.kind === "interaction")).toHaveLength(1),
+    );
+    const interactionId = required(
+      outputs.find((output) => output.kind === "interaction")?.interaction.interactionId,
+    );
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs, "t1");
+
+    // User waits longer than the 60-minute idle TTL before answering.
+    now += DETACHED_TOOL_CALL_IDLE_TTL_MS + 30 * 60_000;
+    expect(session.isActive).toBe(true);
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    // Responding refreshes lastUpdatedAtMs so the resumed tool stays protected immediately.
+    expect(
+      await session.execute({
+        type: "interaction.respond",
+        interactionId,
+        response: { type: "question", answers: { answer: ["yes"] } },
+      }),
+    ).toEqual({ ok: true, value: { accepted: true } });
+    await expect(questionReply).resolves.toEqual({
+      action: "accept",
+      content: { answer: "yes" },
+    });
+    expect(session.isActive).toBe(true);
+    expect(session.hasBackgroundWork?.()).toBe(true);
+
+    // Still protected for < 60 min after responding, then expires after a full 60 min of silence.
+    now += 40 * 60_000;
+    expect(session.hasBackgroundWork?.()).toBe(true);
+    now += DETACHED_TOOL_CALL_IDLE_TTL_MS - 40 * 60_000;
+    expect(session.hasBackgroundWork?.()).toBe(false);
+
+    await session.close();
+  });
+
+  it("keeps a prior Turn's detached question open and answerable when steering a later Turn", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports, "t1");
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "detached-question",
+      name: "ask_question",
+      args: { questions: [{ question: "Proceed?" }] },
+      status: "in_progress",
+    });
+    const questionReply = required(transport.handler).onElicitation({
+      mode: "form",
+      sessionId: required(transport.sessionId),
+      toolCallId: "detached-question",
+      message: "Proceed?",
+      requestedSchema: {
+        type: "object",
+        required: ["answer"],
+        properties: {
+          answer: { type: "string", oneOf: [{ const: "yes", title: "Yes" }] },
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(outputs.filter((output) => output.kind === "interaction")).toHaveLength(1),
+    );
+    const questionInteractionId = required(
+      outputs.find((output) => output.kind === "interaction")?.interaction.interactionId,
+    );
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs, "t1");
+    expect(events(outputs)).toContainEqual(
+      expect.objectContaining({ type: "item.detached", turnId: "t1" }),
+    );
+    expect(events(outputs)).not.toContainEqual(
+      expect.objectContaining({ type: "interaction.closed", interactionId: questionInteractionId }),
+    );
+
+    transport.result = deferred();
+    await start(session, transports, "t2");
+    await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+    const t2Permission = required(transport.handler).onPermission({
+      sessionId: required(transport.sessionId),
+      toolCall: { toolCallId: "t2-perm", title: "Run command" },
+      options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    });
+    await vi.waitFor(() =>
+      expect(outputs.filter((output) => output.kind === "interaction")).toHaveLength(2),
+    );
+
+    expect(
+      await session.execute({
+        type: "turn.steer",
+        turnId: turnId("t2"),
+        input: [{ type: "text", text: "steer turn 2" }],
+      }),
+    ).toEqual({ ok: true, value: { accepted: true } });
+    await expect(t2Permission).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+    expect(events(outputs)).not.toContainEqual(
+      expect.objectContaining({ type: "interaction.closed", interactionId: questionInteractionId }),
+    );
+
+    expect(
+      await session.execute({
+        type: "interaction.respond",
+        interactionId: questionInteractionId,
+        response: { type: "question", answers: { answer: ["yes"] } },
+      }),
+    ).toEqual({ ok: true, value: { accepted: true } });
+    await expect(questionReply).resolves.toEqual({
+      action: "accept",
+      content: { answer: "yes" },
+    });
+
+    transport.result.resolve({ stopReason: "end_turn" });
+    required(transport.steerResults[0]).resolve({ stopReason: "end_turn" });
+    await completed(outputs, "t2");
+  });
 });
 
 describe("inspection and errors", () => {
+  it.skipIf(process.platform === "win32").each([
+    ["authentication failure", "Authentication required"],
+    ["CLI without the usage subcommand", "Unknown subcommand: usage"],
+  ])("does not start interactive login when quota is unavailable: %s", async (_, diagnostic) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-quota-auth-"));
+    directories.push(home);
+    const command = path.join(home, "agy");
+    const browserOpened = path.join(home, "browser-opened");
+    await writeFile(
+      command,
+      [
+        "#!/bin/sh",
+        `if [ "$1" = '--print=/usage' ]; then touch '${browserOpened}'; fi`,
+        `printf '%s\\n' '${diagnostic}' >&2`,
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+    const { adapter, transports } = fixture({ command });
+    try {
+      expect(await adapter.inspectAccount()).toBeNull();
+      expect(fs.existsSync(browserOpened)).toBe(false);
+      expect(transports).toHaveLength(0);
+    } finally {
+      await adapter.close();
+    }
+  });
   it.skipIf(process.platform === "win32")(
     "reads and refreshes native quota without a user Session or leaking fetchedAt",
     async () => {
@@ -1170,28 +3368,268 @@ describe("inspection and errors", () => {
         command: {
           name: "usage",
           data: {
-            groups: [{ name: "Plan", buckets: [{ window: "5h", remaining_fraction: 0.75 }] }],
+            groups: [
+              { name: "Gemini Models", buckets: [{ window: "5h", remaining_fraction: 0.75 }] },
+              {
+                name: "Claude and GPT Models",
+                buckets: [{ window: "5h", remaining_fraction: 1 }],
+              },
+            ],
           },
         },
       };
-      await writeFile(
-        command,
-        `#!/bin/sh\necho 'diagnostic'\nprintf '%s\\n' '${JSON.stringify(quota)}'\n`,
-      );
-      await chmod(command, 0o755);
-      const { adapter, transports } = fixture({ command });
-      expect(adapter.credits()).toBeNull();
-      expect(await adapter.refreshCredits()).toMatchObject({
-        usedPercent: 25,
-        periodType: "five_hour",
+      const callsFile = path.join(home, "quota-calls");
+      const writeQuota = async (script: string) => {
+        await writeFile(command, script);
+        await chmod(command, 0o755);
+      };
+      const quotaScript = (remaining = 0.75) =>
+        `#!/bin/sh\n[ "$1" = 'usage' ] || exit 2\nprintf 'call\\n' >> '${callsFile}'\necho 'diagnostic'\nprintf '%s\\n' '${JSON.stringify(
+          {
+            ...quota,
+            command: {
+              ...quota.command,
+              data: {
+                groups: [
+                  {
+                    name: "Gemini Models",
+                    buckets: [{ window: "5h", remaining_fraction: remaining }],
+                  },
+                  {
+                    name: "Claude and GPT Models",
+                    buckets: [{ window: "5h", remaining_fraction: 1 }],
+                  },
+                ],
+              },
+            },
+          },
+        )}'\n`;
+      const callCount = async () =>
+        (await readFile(callsFile, "utf8")).trim().split("\n").filter(Boolean).length;
+      await writeQuota(quotaScript(0.75));
+      let now = 100_000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const { adapter, transports } = fixture({ command }, (transport) => {
+        transport.config[0]?.options.push({
+          value: "claude-opus-4-6",
+          name: "Claude Opus 4.6",
+        });
       });
-      const account = await adapter.inspectAccount();
-      expect(account?.credits).toMatchObject({ usedPercent: 25 });
-      expect(account?.credits).not.toHaveProperty("fetchedAt");
-      expect(transports).toHaveLength(0);
-      await writeFile(command, "#!/bin/sh\nexit 1\n");
-      expect(await adapter.refreshCredits()).toBeNull();
-      expect(adapter.credits()).toBeNull();
+      try {
+        expect(adapter.credits()).toBeNull();
+        // Cold-start normal inspectAccount fetches once.
+        const account = await adapter.inspectAccount();
+        expect(account?.credits).toMatchObject({ usedPercent: 25, periodType: "five_hour" });
+        expect(account?.credits).not.toHaveProperty("fetchedAt");
+        expect(await callCount()).toBe(1);
+        const { session, outputs } = await sessionOf(
+          await adapter.open({ kind: "create", cwd: home, model: model("claude-opus-4-6") }),
+        );
+        await writeQuota(quotaScript(0.5));
+        // Within the 5-minute cooldown, passive reads and normal inspectAccount reuse cache.
+        now = 399_999;
+        expect(await session.readAccountCredits?.()).toMatchObject({
+          scope: { id: "Claude and GPT Models" },
+          usedPercent: 0,
+          productUsage: [{ scope: { id: "Gemini Models" }, usagePercent: 25 }],
+        });
+        expect(await adapter.refreshCredits()).toMatchObject({
+          usedPercent: 25,
+          periodType: "five_hour",
+        });
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 25 } });
+        expect(await callCount()).toBe(1);
+        expect(transports).toHaveLength(0);
+
+        // Once past the 5-minute cooldown, idle passive inspectAccount refreshes again.
+        now = 400_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 50 } });
+        expect(await callCount()).toBe(2);
+
+        // During an active Turn, passive reads and normal inspectAccount keep returning cached
+        // quota even past cooldown, while explicit refresh still forces a CLI read.
+        const transport = await start(session, transports);
+        await writeQuota(quotaScript(0.6));
+        now = 1_000_000;
+        expect(await session.readAccountCredits?.()).toMatchObject({
+          scope: { id: "Claude and GPT Models" },
+          usedPercent: 0,
+          productUsage: [{ scope: { id: "Gemini Models" }, usagePercent: 50 }],
+        });
+        expect(await adapter.refreshCredits()).toMatchObject({
+          usedPercent: 50,
+          periodType: "five_hour",
+        });
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 50 } });
+        expect(await callCount()).toBe(2);
+        expect(await adapter.inspectAccount({ refresh: true })).toMatchObject({
+          credits: { usedPercent: 40 },
+        });
+        expect(await callCount()).toBe(3);
+
+        // Once the Turn finishes and the 5-minute cooldown expires, passive readAccountCredits refreshes again.
+        transport.result.resolve({ stopReason: "end_turn" });
+        await completed(outputs);
+        now = 1_300_000;
+        expect(await session.readAccountCredits?.()).toMatchObject({
+          scope: { id: "Claude and GPT Models" },
+          usedPercent: 0,
+        });
+        await vi.waitFor(async () => expect(await callCount()).toBe(4));
+      } finally {
+        clock.mockRestore();
+        await adapter.close();
+      }
+    },
+  );
+  it.skipIf(process.platform === "win32")(
+    "preserves cached quota on passive failure, clears it on explicit refresh failure, and applies backoff",
+    async () => {
+      const home = await mkdtemp(path.join(os.tmpdir(), "agy-quota-backoff-"));
+      directories.push(home);
+      const command = path.join(home, "agy");
+      const callsFile = path.join(home, "quota-calls");
+      const writeQuota = async (script: string) => {
+        await writeFile(command, script);
+        await chmod(command, 0o755);
+      };
+      const quotaScript = (remaining: number) =>
+        `#!/bin/sh\nprintf 'call\\n' >> '${callsFile}'\nprintf '%s\\n' '${JSON.stringify({
+          event: "command_result",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [{ window: "5h", remaining_fraction: remaining }],
+                },
+              ],
+            },
+          },
+        })}'\n`;
+      const failingScript = (stderr = "") =>
+        `#!/bin/sh\nprintf 'fail\\n' >> '${callsFile}'\n${stderr ? `printf '%s\\n' '${stderr}' >&2\n` : ""}exit 1\n`;
+      const callCount = async () =>
+        (await readFile(callsFile, "utf8")).trim().split("\n").filter(Boolean).length;
+
+      await writeQuota(quotaScript(0.75));
+      let now = 100_000;
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const { adapter } = fixture({ command });
+      try {
+        // Seed initial quota.
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 25 } });
+        expect(await callCount()).toBe(1);
+
+        // Passive failure #1 (generic): preserves previous snapshot and backs off to 10m (600_000ms).
+        await writeQuota(failingScript());
+        now = 400_000;
+        expect(await adapter.inspectAccount()).toMatchObject({
+          credits: { usedPercent: 25 },
+        });
+        expect(adapter.credits()).toMatchObject({ usedPercent: 25 });
+        expect(await callCount()).toBe(2);
+
+        // +5m is suppressed by 10m backoff; +10m triggers passive failure #2 (backoff -> 20m).
+        now = 400_000 + 300_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 25 } });
+        expect(await callCount()).toBe(2);
+        now = 400_000 + 600_000;
+        expect(await adapter.refreshCredits()).toMatchObject({ usedPercent: 25 });
+        expect(await callCount()).toBe(3);
+
+        // +10m is suppressed by 20m backoff; +20m triggers passive failure #3 (backoff -> 40m).
+        now += 600_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 25 } });
+        expect(await callCount()).toBe(3);
+        now += 600_000;
+        expect(await adapter.refreshCredits()).toMatchObject({ usedPercent: 25 });
+        expect(await callCount()).toBe(4);
+
+        // +40m triggers passive failure #4 (backoff capped at 60m = 3_600_000ms).
+        now += 2_400_000;
+        expect(await adapter.refreshCredits()).toMatchObject({ usedPercent: 25 });
+        expect(await callCount()).toBe(5);
+
+        // +59m is still suppressed by the 60m cap; +60m recovers and resets backoff to 5m.
+        await writeQuota(quotaScript(0.6));
+        now += 3_540_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 25 } });
+        expect(await callCount()).toBe(5);
+        now += 60_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 40 } });
+        expect(await callCount()).toBe(6);
+
+        // After recovery, cooldown is back to 5m (300_000ms).
+        now += 299_999;
+        expect(await adapter.refreshCredits()).toMatchObject({ usedPercent: 40 });
+        expect(await callCount()).toBe(6);
+        now += 1;
+        expect(await adapter.refreshCredits()).toMatchObject({ usedPercent: 40 });
+        expect(await callCount()).toBe(7);
+
+        // Passive failure with severe stderr (429 / RESOURCE_EXHAUSTED) preserves cache and jumps to 20m backoff.
+        await writeQuota(failingScript("HTTP 429 RESOURCE_EXHAUSTED"));
+        now += 300_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 40 } });
+        expect(adapter.credits()).toMatchObject({ usedPercent: 40 });
+        expect(await callCount()).toBe(8);
+        now += 600_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 40 } });
+        expect(await callCount()).toBe(8);
+        now += 600_000;
+        expect(await adapter.inspectAccount()).toMatchObject({ credits: { usedPercent: 40 } });
+        expect(await callCount()).toBe(9);
+
+        // Recover via explicit refresh, then verify explicit refresh failure clears cached quota and still backs off.
+        await writeQuota(quotaScript(0.6));
+        expect(await adapter.inspectAccount({ refresh: true })).toMatchObject({
+          credits: { usedPercent: 40 },
+        });
+        expect(await callCount()).toBe(10);
+
+        await writeQuota(failingScript("HTTP 403 PERMISSION_DENIED"));
+        now += 10_000;
+        expect(await adapter.inspectAccount({ refresh: true })).toBeNull();
+        expect(adapter.credits()).toBeNull();
+        expect(await callCount()).toBe(11);
+        // Passive polling respects the 20m severe-stderr backoff accumulated by the explicit failure.
+        now += 600_000;
+        expect(await adapter.inspectAccount()).toBeNull();
+        expect(await callCount()).toBe(11);
+
+        // Concurrent explicit refresh joining an in-flight passive failure must not receive stale quota.
+        await writeQuota(quotaScript(0.6));
+        expect(await adapter.inspectAccount({ refresh: true })).toMatchObject({
+          credits: { usedPercent: 40 },
+        });
+        expect(await callCount()).toBe(12);
+        const gateFile = path.join(home, "release-fail");
+        await writeQuota(
+          `#!/bin/sh\nprintf 'gated-fail\\n' >> '${callsFile}'\nwhile [ ! -f '${gateFile}' ]; do sleep 0.01; done\nexit 1\n`,
+        );
+        now += 300_000;
+        const passiveFlight = adapter.refreshCredits();
+        await vi.waitFor(async () => expect(await callCount()).toBe(13));
+        const explicitFlight = adapter.inspectAccount({ refresh: true });
+        await writeFile(gateFile, "go");
+        expect(await explicitFlight).toBeNull();
+        expect(await passiveFlight).toBeNull();
+        expect(adapter.credits()).toBeNull();
+        expect(await callCount()).toBe(13);
+
+        // close() clears any cached snapshot.
+        await writeQuota(quotaScript(0.75));
+        expect(await adapter.inspectAccount({ refresh: true })).toMatchObject({
+          credits: { usedPercent: 25 },
+        });
+        await adapter.close();
+        expect(adapter.credits()).toBeNull();
+      } finally {
+        clock.mockRestore();
+        await adapter.close();
+      }
     },
   );
   it("normalizes native faults and redacts diagnostics", () => {
@@ -1241,6 +3679,34 @@ describe("inspection and errors", () => {
     },
   );
   it.skipIf(process.platform === "win32")(
+    "refreshing project availability invalidates the default model catalog without mixing directories",
+    async () => {
+      const project = await mkdtemp(path.join(os.tmpdir(), "agy-catalog-"));
+      directories.push(project);
+      const command = path.join(project, "agy");
+      const writeModels = (model: string) =>
+        writeFile(
+          command,
+          `#!/bin/sh\nif [ "$1" = '--version' ]; then echo 'agy 1.5.8'; else printf '${model}\\t%s\\n' "$PWD"; fi\n`,
+          { mode: 0o755 },
+        );
+      const { adapter } = fixture({ command });
+      await writeModels("old-model");
+      expect(await adapter.inspect()).toMatchObject({
+        catalog: { models: [{ ref: { id: "old-model" } }] },
+      });
+      await adapter.inspect({ cwd: project });
+      await writeModels("new-model");
+      await adapter.inspect({ cwd: project, purpose: "availability", refresh: true });
+      expect(await adapter.inspect()).toMatchObject({
+        catalog: { models: [{ ref: { id: "new-model" }, label: await realpath(process.cwd()) }] },
+      });
+      expect(await adapter.inspect({ cwd: project })).toMatchObject({
+        catalog: { models: [{ ref: { id: "new-model" }, label: await realpath(project) }] },
+      });
+    },
+  );
+  it.skipIf(process.platform === "win32")(
     "resolves inspectAccount on the usage command_result line before CLI teardown",
     async () => {
       const home = await mkdtemp(path.join(os.tmpdir(), "agy-quota-"));
@@ -1267,4 +3733,2478 @@ describe("inspection and errors", () => {
       await adapter.close();
     },
   );
+});
+
+describe("Antigravity foreground native commits", () => {
+  async function setup() {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-turn-commit-"));
+    directories.push(home);
+    const nativeRef = ref();
+    const db = await createNativeHistoryDatabase(home, nativeRef.nativeSessionId);
+    db.exec(`PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+      ALTER TABLE steps ADD COLUMN metadata BLOB;
+      CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);`);
+    db.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run(
+      randomUUID(),
+      nativeRef.nativeSessionId,
+    );
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "resume", nativeRef, cwd: home }),
+    );
+    const transport = await start(session, transports);
+    return { adapter, home, nativeRef, session, outputs, transport, db };
+  }
+
+  function nextRead() {
+    const get = StatementSync.prototype.get;
+    const firstRead = deferred<number>();
+    const spy = vi.spyOn(StatementSync.prototype, "get").mockImplementation(function (
+      this: StatementSync,
+      ...params: Parameters<StatementSync["get"]>
+    ) {
+      const row = get.apply(this, params);
+      if (this.sourceSQL.includes("count(*) AS n FROM steps WHERE step_type = 14")) {
+        spy.mockRestore();
+        firstRead.resolve(Number(row?.n));
+      }
+      return row;
+    });
+    return firstRead.promise;
+  }
+
+  const terminal = (outputs: HarnessOutput[], id = "t1") => {
+    const event = events(outputs).find(
+      (event) => event.type === "turn.completed" && event.turnId === id,
+    );
+    assert(event?.type === "turn.completed");
+    return event;
+  };
+
+  it("publishes a durable Turn when the WAL commits at 200ms", async () => {
+    const { session, outputs, transport, db } = await setup();
+    const firstRead = nextRead();
+    try {
+      db.exec("BEGIN IMMEDIATE");
+      userStep(db, 0, "hello", "prompt");
+      answerStep(db, 1, "hello there", "prompt");
+      required(transport.handler).onEvent({ type: "agent.text", text: "hello there" });
+      transport.result.resolve({ stopReason: "end_turn" });
+      expect(await firstRead).toBe(0);
+      await new Promise<void>((resolve) => setTimeout(resolve, 200));
+      db.exec("COMMIT");
+      await completed(outputs);
+      expect(terminal(outputs)).toMatchObject({
+        nativeTurnRef: { nativeTurnKey: "turn-0" },
+        outcome: { status: "succeeded", checkpoint: { checkpointId: "turn-0" } },
+      });
+      expect(await session.readSnapshot()).toMatchObject({
+        ok: true,
+        value: { turns: [{ nativeTurnRef: { nativeTurnKey: "turn-0" } }] },
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["no write", "unreadable"])(
+    "does not fabricate an identity for success with %s",
+    async (mode) => {
+      const { outputs, transport, db } = await setup();
+      try {
+        if (mode === "unreadable") db.exec("ALTER TABLE steps RENAME TO unavailable_steps");
+        required(transport.handler).onEvent({
+          type: "agent.text",
+          text: "output is not a boundary",
+        });
+        transport.result.resolve({ stopReason: "end_turn" });
+        await completed(outputs);
+        expect(terminal(outputs)).toEqual({
+          type: "turn.completed",
+          turnId: "t1",
+          ephemeral: true,
+          outcome: { status: "succeeded" },
+        });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each(["cancel", "close", "fault"])(
+    "settles only once on %s during the commit wait",
+    async (action) => {
+      const { session, outputs, transport, db } = await setup();
+      const firstRead = nextRead();
+      try {
+        required(transport.handler).onResponse?.();
+        transport.result.resolve({ stopReason: "end_turn" });
+        expect(await firstRead).toBe(0);
+        if (action === "cancel") {
+          expect(await session.execute({ type: "turn.cancel", turnId: turnId("t1") })).toEqual({
+            ok: true,
+            value: { cancellationRequested: true },
+          });
+          expect(transport.cancel).not.toHaveBeenCalled();
+        } else if (action === "close") await session.close();
+        else
+          transport.options.onFault?.(new AntigravityTransportError("processExited", "ACP exited"));
+        userStep(db, 0, "hello", "prompt");
+        await completed(outputs);
+        expect(terminal(outputs)).toMatchObject({
+          outcome: { status: action === "fault" ? "failed" : "cancelled" },
+        });
+        expect(terminal(outputs)).not.toHaveProperty("nativeTurnRef");
+        expect(terminal(outputs)).not.toHaveProperty("ephemeral");
+        if (action !== "fault") expect(transport.cancel).not.toHaveBeenCalled();
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("settles a cancellation during usage collection without dropping the committed identity", async () => {
+    const { session, outputs, transport, db } = await setup();
+    const gate =
+      deferred<
+        Awaited<ReturnType<AntigravitySessionUsageTracker["collectNewTranscriptRequests"]>>
+      >();
+    const collect = vi
+      .spyOn(AntigravitySessionUsageTracker.prototype, "collectNewTranscriptRequests")
+      .mockReturnValueOnce(gate.promise);
+    try {
+      userStep(db, 0, "hello", "prompt");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(collect).toHaveBeenCalled());
+      expect(await session.execute({ type: "turn.cancel", turnId: turnId("t1") })).toMatchObject({
+        ok: true,
+      });
+      gate.resolve({ requests: [], timings: [], complete: true, usage: null });
+      await completed(outputs);
+      expect(terminal(outputs)).toMatchObject({
+        nativeTurnRef: { nativeTurnKey: "turn-0" },
+        outcome: { status: "cancelled", checkpoint: { checkpointId: "turn-0" } },
+      });
+      expect(transport.cancel).not.toHaveBeenCalled();
+    } finally {
+      gate.resolve({ requests: [], timings: [], complete: true, usage: null });
+      db.close();
+    }
+  });
+
+  it.each(["refusal", "cancelled"])(
+    "preserves the native identity of a committed %s",
+    async (stopReason) => {
+      const { session, outputs, transport, db } = await setup();
+      try {
+        userStep(db, 0, "hello", "prompt");
+        if (stopReason === "cancelled")
+          await session.execute({ type: "turn.cancel", turnId: turnId("t1") });
+        transport.result.resolve({ stopReason });
+        await completed(outputs);
+        expect(terminal(outputs)).toMatchObject({
+          nativeTurnRef: { nativeTurnKey: "turn-0" },
+          outcome: { status: stopReason === "refusal" ? "failed" : "cancelled" },
+        });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "does not claim the prior Turn's late commit (successor commits: %s)",
+    async (commits) => {
+      const { session, outputs, transport, db } = await setup();
+      const firstCreatedAt = Date.now();
+      try {
+        transport.result.resolve({ stopReason: "end_turn" });
+        await completed(outputs);
+        expect(terminal(outputs)).toMatchObject({ ephemeral: true });
+        transport.result = deferred();
+        await start(session, [transport], "t2");
+        await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+        // Native creation must be strictly after submission at millisecond precision.
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        // Both prompts have the same input; text equality alone cannot prove ownership.
+        userStep(db, 0, "hello", "first");
+        stampStep(db, 0, firstCreatedAt);
+        answerStep(db, 1, "first answer", "first");
+        const secondCreatedAt = Date.now();
+        const firstRead = nextRead();
+        transport.result.resolve({ stopReason: "end_turn" });
+        expect(await firstRead).toBe(1);
+        if (commits) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 50));
+          userStep(db, 2, "hello", "second");
+          stampStep(db, 2, secondCreatedAt);
+          answerStep(db, 3, "second answer", "second");
+        }
+        await completed(outputs, "t2");
+        if (commits) {
+          expect(terminal(outputs, "t2")).toMatchObject({
+            nativeTurnRef: { nativeTurnKey: "turn-1" },
+          });
+        } else {
+          expect(terminal(outputs, "t2")).not.toHaveProperty("nativeTurnRef");
+        }
+        const snapshot = await session.readSnapshot();
+        assert(snapshot.ok);
+        expect(snapshot.value.turns[0]).toMatchObject({
+          nativeTurnRef: { nativeTurnKey: "turn-0" },
+          items: [{ item: { text: "first answer" } }],
+        });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("does not claim a prior Turn's second late input when count advances by one", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      const firstInputAt = Date.now();
+      userStep(db, 0, "first-a", "first");
+      stampStep(db, 0, firstInputAt);
+      const secondLateInputAt = Date.now();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+      expect(terminal(outputs, "t1")).toMatchObject({
+        nativeTurnRef: { nativeTurnKey: "turn-0" },
+      });
+
+      transport.result = deferred();
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      // Turn A's second native input commits late during Turn B while Turn B has not written yet.
+      userStep(db, 1, "first-b", "first");
+      stampStep(db, 1, secondLateInputAt);
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(terminal(outputs, "t2")).not.toHaveProperty("nativeTurnRef");
+      expect(terminal(outputs, "t2").outcome).not.toHaveProperty("checkpoint");
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["quick Stop", "tool-only output"])(
+    "recovers live identity and Fork after %s without a committed input",
+    async (previous) => {
+      const { adapter, home, nativeRef, session, outputs, transport, db } = await setup();
+      try {
+        if (previous === "quick Stop") {
+          await session.execute({ type: "turn.cancel", turnId: turnId("t1") });
+          transport.result.resolve({ stopReason: "cancelled" });
+        } else {
+          required(transport.handler).onEvent({
+            type: "tool.call",
+            toolCallId: "call",
+            name: "Tool",
+          });
+          required(transport.handler).onEvent({
+            type: "tool.update",
+            toolCallId: "call",
+            status: "completed",
+          });
+          transport.result.resolve({ stopReason: "end_turn" });
+        }
+        await completed(outputs);
+        expect(terminal(outputs)).not.toHaveProperty("nativeTurnRef");
+        transport.result = deferred();
+        await start(session, [transport], "t2");
+        await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+        await new Promise<void>((resolve) => setTimeout(resolve, 10));
+        userStep(db, 0, "hello", "second");
+        stampStep(db, 0, Date.now());
+        // Commit a generic tool without a planner reply.
+        const tool = bytes(4, Buffer.concat([textField(1, "next"), textField(2, "Tool")]));
+        db.prepare(
+          "INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 132, 3, ?)",
+        ).run(Buffer.concat([bytes(5, tool), bytes(140, bytes(2, textField(1, "result")))]));
+        required(transport.handler).onEvent({
+          type: "tool.call",
+          toolCallId: "next",
+          name: "Tool",
+        });
+        required(transport.handler).onEvent({
+          type: "tool.update",
+          toolCallId: "next",
+          status: "completed",
+        });
+        transport.result.resolve({ stopReason: "end_turn" });
+        await completed(outputs, "t2");
+        const end = terminal(outputs, "t2");
+        expect(end).toMatchObject({ nativeTurnRef: { nativeTurnKey: "turn-0" } });
+        expect(await session.readSnapshot()).toMatchObject({
+          ok: true,
+          value: {
+            turns: [{ nativeTurnRef: { nativeTurnKey: "turn-0" }, items: [expect.anything()] }],
+          },
+        });
+        transport.result = deferred();
+        await start(session, [transport], "t3");
+        await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(3));
+        userStep(db, 2, "hello", "third");
+        expect(
+          await adapter.open({
+            kind: "fork",
+            cwd: home,
+            sourceRef: nativeRef,
+            checkpoint: required(end.outcome.checkpoint),
+          }),
+        ).toMatchObject({ ok: true });
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("uses the last native input for a merged Turn and publishes a committed wake after it", async () => {
+    const { session, outputs, transport, db } = await setup();
+    const firstRead = nextRead();
+    try {
+      const createdAtMs = Date.now();
+      required(transport.handler).onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      expect(await firstRead).toBe(0);
+      db.exec("BEGIN IMMEDIATE");
+      userStep(db, 0, "hel", "prompt");
+      userStep(db, 1, "lo", "prompt");
+      stampStep(db, 1, createdAtMs);
+      answerStep(db, 2, "hello there", "prompt");
+      systemStep(db, 3, "wake");
+      answerStep(db, 4, "wake answer", "wake");
+      transport.eventHandler?.({ type: "agent.text", text: "wake answer" });
+      db.exec("COMMIT");
+      await completed(outputs);
+      expect(terminal(outputs)).toMatchObject({
+        nativeTurnRef: { nativeTurnKey: "turn-1" },
+        outcome: { checkpoint: { checkpointId: "turn-1" } },
+      });
+      await vi.waitFor(() => {
+        expect(
+          events(outputs).filter(
+            ({ type }) => type === "turn.completed" || type === "turn.autonomous.completed",
+          ),
+        ).toMatchObject([
+          { type: "turn.completed", turnId: "t1" },
+          {
+            type: "turn.autonomous.completed",
+            snapshot: { nativeTurnRef: { nativeTurnKey: "wake-3" }, input: [] },
+          },
+        ]);
+      });
+      const snapshot = await session.readSnapshot();
+      assert(snapshot.ok);
+      expect(
+        snapshot.value.turns.map(({ nativeTurnRef, input }) => [
+          nativeTurnRef.nativeTurnKey,
+          input,
+        ]),
+      ).toEqual([
+        ["turn-1", [{ type: "text", text: "hello" }]],
+        ["wake-3", []],
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Antigravity idle wake Turns", () => {
+  const wakes = (outputs: HarnessOutput[]) =>
+    events(outputs).filter((event) => event.type === "turn.autonomous.completed");
+  /** Lets the wall clock advance between native creation times and Adapter clock readings. */
+  const moment = () => new Promise((resolve) => setTimeout(resolve, 10));
+
+  async function setup() {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-wake-"));
+    directories.push(home);
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(await adapter.open({ kind: "create", cwd: home }));
+    const transport = await start(session, transports);
+    const db = await createNativeHistoryDatabase(home, required(transport.sessionId));
+    userStep(db, 0, "hello", "prompt");
+    answerStep(db, 1, "hello there", "prompt");
+    return { home, adapter, transports, session, outputs, transport, db };
+  }
+
+  it("splits a completed planner reply before its late system wake commit", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const handler = required(transport.handler);
+      const nativeRef = required(session.initialState.nativeRef);
+      const inPromptAtMs = Date.now();
+      handler.onEvent({ type: "agent.text", text: "hello there" });
+      // The wake planner response is committed before its SYSTEM step.
+      answerStep(db, 3, "WAKE_REPLY", "late-wake");
+      stampStep(db, 3, inPromptAtMs);
+      handler.onEvent({ type: "agent.text", text: "WAKE_REPLY" });
+      systemStep(db, 2, "late-wake", "task_notification");
+      stampStep(db, 2, inPromptAtMs);
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      const live = await session.readSnapshot();
+      assert(live.ok);
+      expect(live.value.turns[0]?.items).toMatchObject([
+        { item: { text: "hello there", phase: "final_answer" } },
+        { item: { text: "WAKE_REPLY", phase: "final_answer" } },
+      ]);
+      await session.close();
+      const reopened = await adapter.open({ kind: "resume", cwd: home, nativeRef });
+      assert(reopened.ok);
+      const cold = await reopened.value.readSnapshot();
+      assert(cold.ok);
+      expect(cold.value.turns).toEqual(live.value.turns);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("steps past a closed whitespace planner reply instead of merging later replies", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.prepare("DELETE FROM steps WHERE idx = 1").run();
+      const handler = required(transport.handler);
+      // A whitespace-only planner response before a tool. The live path still opens an
+      // agentMessage Item for it, and the tool boundary completes that Item.
+      nativeToolCall(db, 2, " ", "tool-1", "run_command", { command: "ls" }, "prompt");
+      handler.onEvent({ type: "agent.text", text: " " });
+      handler.onEvent({
+        type: "tool.call",
+        toolCallId: "tool-1",
+        name: "run_command",
+        kind: "execute",
+        args: { command: "ls" },
+        status: "pending",
+      });
+      handler.onEvent({
+        type: "tool.update",
+        toolCallId: "tool-1",
+        status: "completed",
+        rawOutput: "ok",
+      });
+      // Neither reply is separated by a tool, steer, or reasoning boundary, so only the
+      // boundary cursors can keep FIRST and SECOND apart.
+      answerStep(db, 4, "FIRST", "prompt");
+      handler.onEvent({ type: "agent.text", text: "FIRST" });
+      answerStep(db, 6, "SECOND", "prompt");
+      handler.onEvent({ type: "agent.text", text: "SECOND" });
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      const replies = events(outputs)
+        .filter(
+          (event) => event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+        )
+        .map((event) => (event.type === "item.completed" ? event.snapshot.item.text : ""));
+      expect(replies).toEqual([" ", "FIRST", "SECOND"]);
+      expectOneTerminalPerItem(outputs);
+
+      const live = await session.readSnapshot();
+      assert(live.ok);
+      const liveReplies = live.value.turns.flatMap(({ items }) =>
+        items.flatMap(({ item }) =>
+          item.type === "agentMessage"
+            ? [{ text: item.text, ...(item.phase ? { phase: item.phase } : {}) }]
+            : [],
+        ),
+      );
+      expect(liveReplies).toEqual([
+        { text: " " },
+        { text: "FIRST", phase: "final_answer" },
+        { text: "SECOND", phase: "final_answer" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not promote a transition sentence before a native tool call", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.prepare("DELETE FROM steps WHERE idx = 1").run();
+      nativeToolCall(db, 2, "Checking code.", "tool-1", "run_command", { command: "ls" }, "prompt");
+      answerStep(db, 4, "FINAL_REPLY", "prompt");
+      const handler = required(transport.handler);
+      handler.onEvent({ type: "agent.text", text: "Checking code." });
+      handler.onEvent({
+        type: "tool.call",
+        toolCallId: "tool-1",
+        name: "run_command",
+        kind: "execute",
+        args: { command: "ls" },
+        status: "pending",
+      });
+      handler.onEvent({
+        type: "tool.update",
+        toolCallId: "tool-1",
+        status: "completed",
+        rawOutput: "ok",
+      });
+      handler.onEvent({ type: "agent.text", text: "FINAL_REPLY" });
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      const completedItems = events(outputs)
+        .filter(
+          (event) => event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+        )
+        .map((event) => (event.type === "item.completed" ? event.snapshot.item : undefined));
+      expect(completedItems).toMatchObject([
+        { text: "Checking code." },
+        { text: "FINAL_REPLY", phase: "final_answer" },
+      ]);
+      expect(completedItems[0]).not.toHaveProperty("phase");
+      expectOneTerminalPerItem(outputs);
+      expect(events(outputs).filter((event) => event.type === "turn.completed")).toHaveLength(1);
+
+      const liveSnapshot = await session.readSnapshot();
+      assert(liveSnapshot.ok);
+      const liveReplies = liveSnapshot.value.turns.flatMap(({ items }) =>
+        items.flatMap(({ item }) =>
+          item.type === "agentMessage"
+            ? [{ text: item.text, ...(item.phase ? { phase: item.phase } : {}) }]
+            : [],
+        ),
+      );
+      expect(liveReplies).toEqual([
+        { text: "Checking code." },
+        { text: "FINAL_REPLY", phase: "final_answer" },
+      ]);
+      const nativeRef = required(session.initialState.nativeRef);
+      await session.close();
+      const reopened = await adapter.open({ kind: "resume", cwd: home, nativeRef });
+      assert(reopened.ok);
+      const coldSnapshot = await reopened.value.readSnapshot();
+      assert(coldSnapshot.ok);
+      const coldReplies = coldSnapshot.value.turns.flatMap(({ items }) =>
+        items.flatMap(({ item }) =>
+          item.type === "agentMessage"
+            ? [{ text: item.text, ...(item.phase ? { phase: item.phase } : {}) }]
+            : [],
+        ),
+      );
+      expect(coldReplies).toEqual(liveReplies);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("completes a reply once across reasoning and steer", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.prepare("DELETE FROM steps WHERE idx = 1").run();
+      const handler = required(transport.handler);
+      handler.onEvent({ type: "agent.text", text: "FIRST" });
+      handler.onEvent({ type: "agent.thought", text: "thinking" });
+      answerStep(db, 2, "FIRST", "prompt");
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "steer" }],
+        }),
+      ).toEqual({ ok: true, value: { accepted: true } });
+      handler.onEvent({ type: "agent.text", text: "SECOND" });
+      answerStep(db, 3, "SECOND", "prompt");
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      required(transport.steerResults[0]).resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      const completedItems = events(outputs)
+        .filter(
+          (event) => event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+        )
+        .map((event) => (event.type === "item.completed" ? event.snapshot.item : undefined));
+      expect(completedItems).toMatchObject([
+        { text: "FIRST", phase: "final_answer" },
+        { text: "SECOND", phase: "final_answer" },
+      ]);
+      expectOneTerminalPerItem(outputs);
+      expect(events(outputs).filter((event) => event.type === "turn.completed")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("completes a reply once when native confirmation arrives after reasoning", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.prepare("DELETE FROM steps WHERE idx = 1").run();
+      const handler = required(transport.handler);
+      handler.onEvent({ type: "agent.text", text: "FIRST" });
+      handler.onEvent({ type: "agent.thought", text: "thinking" });
+      answerStep(db, 2, "FIRST", "prompt");
+      handler.onEvent({ type: "agent.text", text: "SECOND" });
+      answerStep(db, 3, "SECOND", "prompt");
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      const completedItems = events(outputs)
+        .filter(
+          (event) => event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+        )
+        .map((event) => (event.type === "item.completed" ? event.snapshot.item : undefined));
+      expect(completedItems).toMatchObject([
+        { text: "FIRST", phase: "final_answer" },
+        { text: "SECOND", phase: "final_answer" },
+      ]);
+      expectOneTerminalPerItem(outputs);
+      expect(events(outputs).filter((event) => event.type === "turn.completed")).toHaveLength(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps pre-submit idle output as separate final replies on the preceding native Turn", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      const usageGate =
+        deferred<
+          Awaited<ReturnType<AntigravitySessionUsageTracker["collectNewTranscriptRequests"]>>
+        >();
+      const collect = vi
+        .spyOn(AntigravitySessionUsageTracker.prototype, "collectNewTranscriptRequests")
+        .mockReturnValueOnce(usageGate.promise);
+      const refresh = session.refreshUsage?.();
+      await vi.waitFor(() => expect(collect).toHaveBeenCalledOnce());
+      transport.result = deferred();
+      await start(session, [transport], "t2");
+      // Same run ID as the first prompt, not a new autonomous wake.
+      systemStep(db, 2, "prompt");
+      answerStep(db, 3, "late reply", "prompt");
+      transport.eventHandler?.({ type: "agent.text", text: "late reply" });
+      usageGate.resolve({ requests: [], timings: [], complete: true, usage: null });
+      await refresh;
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(wakes(outputs)).toEqual([]);
+      expect(events(outputs).some(({ type }) => type === "item.background.started")).toBe(false);
+      const snapshot = await session.readSnapshot();
+      expect(snapshot).toMatchObject({
+        ok: true,
+        value: {
+          turns: [
+            {
+              input: [{ text: "hello" }],
+              items: [
+                { item: { text: "hello there", phase: "final_answer" } },
+                { item: { text: "late reply", phase: "final_answer" } },
+              ],
+            },
+          ],
+        },
+      });
+      const nativeRef = required(session.initialState.nativeRef);
+      await session.close();
+      const reopened = await adapter.open({ kind: "resume", cwd: home, nativeRef });
+      assert(reopened.ok);
+      const cold = await reopened.value.readSnapshot();
+      assert(snapshot.ok && cold.ok);
+      expect(cold.value.turns).toEqual(snapshot.value.turns);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not assign orphan idle output to a cancelled pre-submit successor or its predecessor", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      const usageGate =
+        deferred<
+          Awaited<ReturnType<AntigravitySessionUsageTracker["collectNewTranscriptRequests"]>>
+        >();
+      const collect = vi
+        .spyOn(AntigravitySessionUsageTracker.prototype, "collectNewTranscriptRequests")
+        .mockReturnValueOnce(usageGate.promise);
+      const refresh = session.refreshUsage?.();
+      await vi.waitFor(() => expect(collect).toHaveBeenCalledOnce());
+      await start(session, [transport], "cancel-before-submit");
+      expect(
+        await session.execute({ type: "turn.cancel", turnId: turnId("cancel-before-submit") }),
+      ).toEqual({ ok: true, value: { cancellationRequested: true } });
+      usageGate.resolve({ requests: [], timings: [], complete: true, usage: null });
+      await refresh;
+      await completed(outputs, "cancel-before-submit");
+      transport.eventHandler?.({ type: "agent.text", text: "orphan" });
+      await setImmediate();
+      expect(wakes(outputs)).toEqual([]);
+      expect(events(outputs).some(({ type }) => type === "item.background.started")).toBe(false);
+    } finally {
+      await session.close();
+      db.close();
+    }
+  });
+
+  it("publishes committed idle output once, with the same identity and items as cold history", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      systemStep(db, 2, "wake");
+      systemStep(db, 3, "wake");
+      transport.eventHandler?.({ type: "agent.thought", text: "wake in progress" });
+      expect(wakes(outputs)).toEqual([]);
+      answerStep(db, 4, "wake answer", "wake");
+      // No ACP stop response is sent for a wake, and no new user prompt is needed.
+      await vi.waitFor(() => expect(wakes(outputs)).toHaveLength(1));
+      expect(wakes(outputs)[0]?.snapshot).toMatchObject({
+        input: [],
+        nativeTurnRef: { nativeTurnKey: "wake-2" },
+        items: [{ item: { type: "agentMessage", text: "wake answer" } }],
+      });
+      expect(events(outputs).some(({ type }) => type === "item.background.started")).toBe(false);
+      transport.eventHandler?.({ type: "agent.text", text: "wake answer" });
+      transport.result = deferred();
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      userStep(db, 5, "next", "next");
+      answerStep(db, 6, "next answer", "next");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(events(outputs)).toContainEqual(
+        expect.objectContaining({
+          type: "turn.completed",
+          turnId: "t2",
+          nativeTurnRef: expect.objectContaining({ nativeTurnKey: "turn-1" }),
+        }),
+      );
+      const nativeRef = required(session.initialState.nativeRef);
+      await session.close();
+      const reopened = await adapter.open({ kind: "resume", cwd: home, nativeRef });
+      assert(reopened.ok);
+      const snapshot = await reopened.value.readSnapshot();
+      assert(snapshot.ok);
+      expect(snapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+        "turn-0",
+        "wake-2",
+        "turn-1",
+      ]);
+      expect(snapshot.value.turns[0]?.items.map(({ item }) => item)).toMatchObject([
+        { text: "hello there" },
+      ]);
+      expect(wakes(outputs).map((event) => event.snapshot)).toEqual([snapshot.value.turns[1]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not republish a wake that streamed inside the active prompt", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      transport.result = deferred();
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      const handler = required(transport.handler);
+      // agy keeps the prompt open across a scheduled wake, whose output streams into t2.
+      handler.onEvent({ type: "agent.text", text: "first report" });
+      const firstAtMs = Date.now();
+      systemStep(db, 2, "first-wake");
+      answerStep(db, 3, "first report", "first-wake");
+      stampStep(db, 2, firstAtMs);
+      const lateAtMs = Date.now();
+      handler.onResponse?.();
+      // A wake that starts only after the wire response is idle output, not part of t2.
+      const idleAtMs = Date.now() + 1;
+      await moment();
+      userStep(db, 4, "next", "next");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(
+        events(outputs).filter((event) => event.type === "item.completed" && event.turnId === "t2"),
+      ).toMatchObject([{ snapshot: { item: { type: "agentMessage", text: "first report" } } }]);
+      expect(wakes(outputs)).toEqual([]);
+      // The second wake also started before the response; its commit lands after t2 completed.
+      systemStep(db, 5, "late-wake");
+      answerStep(db, 6, "late report", "late-wake");
+      stampStep(db, 5, lateAtMs);
+      systemStep(db, 7, "idle-wake");
+      answerStep(db, 8, "idle report", "idle-wake");
+      stampStep(db, 7, idleAtMs);
+      transport.eventHandler?.({ type: "agent.text", text: "idle report" });
+      await vi.waitFor(() => expect(wakes(outputs)).toHaveLength(1));
+      expect(wakes(outputs).map(({ snapshot }) => snapshot.nativeTurnRef.nativeTurnKey)).toEqual([
+        "wake-7",
+      ]);
+    } finally {
+      await session.close();
+      db.close();
+    }
+  });
+
+  it("publishes only the idle wake when commits land while a later prompt is in flight", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      // The idle wake starts after that response; its notification begins the commit poll.
+      await moment();
+      const idleAtMs = Date.now();
+      transport.eventHandler?.({ type: "agent.text", text: "idle report" });
+      transport.result = deferred();
+      await moment();
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      const inPromptAtMs = Date.now();
+      // Both wakes reach SQLite while t2's prompt still awaits its response.
+      systemStep(db, 2, "idle-wake");
+      stampStep(db, 2, idleAtMs);
+      answerStep(db, 3, "idle report", "idle-wake");
+      userStep(db, 4, "next", "next");
+      systemStep(db, 5, "in-prompt");
+      stampStep(db, 5, inPromptAtMs);
+      answerStep(db, 6, "in-prompt report", "in-prompt");
+      required(transport.handler).onEvent({ type: "agent.text", text: "in-prompt report" });
+      await vi.waitFor(() => expect(wakes(outputs)).toHaveLength(1));
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(wakes(outputs).map(({ snapshot }) => snapshot.nativeTurnRef.nativeTurnKey)).toEqual([
+        "wake-2",
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("publishes an idle wake that started between prompts even when committed after the later prompt responds", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      // An idle wake starts between t1's response and t2's submission, then commits only after t2 responds.
+      await moment();
+      const idleAtMs = Date.now();
+      await moment();
+      transport.result = deferred();
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      const inPromptAtMs = Date.now();
+      required(transport.handler).onEvent({ type: "agent.text", text: "in-prompt report" });
+      required(transport.handler).onResponse?.();
+      await moment();
+      userStep(db, 2, "next", "next");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(wakes(outputs)).toEqual([]);
+      // Both wakes reach SQLite after t2 has already responded and completed.
+      systemStep(db, 3, "idle-wake");
+      stampStep(db, 3, idleAtMs);
+      answerStep(db, 4, "idle report", "idle-wake");
+      systemStep(db, 5, "in-prompt");
+      stampStep(db, 5, inPromptAtMs);
+      answerStep(db, 6, "in-prompt report", "in-prompt");
+      transport.eventHandler?.({ type: "agent.text", text: "idle report" });
+      await vi.waitFor(() => expect(wakes(outputs)).toHaveLength(1));
+      expect(wakes(outputs).map(({ snapshot }) => snapshot.nativeTurnRef.nativeTurnKey)).toEqual([
+        "wake-3",
+      ]);
+      const snapshot = await session.readSnapshot();
+      assert(snapshot.ok);
+      expect(
+        snapshot.value.turns.map(({ nativeTurnRef, items }) => ({
+          key: nativeTurnRef.nativeTurnKey,
+          texts: items.map(({ item }) => (item.type === "agentMessage" ? item.text : item.type)),
+        })),
+      ).toEqual([
+        { key: "turn-0", texts: ["hello there"] },
+        { key: "turn-1", texts: ["in-prompt report"] },
+        { key: "wake-3", texts: ["idle report"] },
+      ]);
+    } finally {
+      await session.close();
+      db.close();
+    }
+  });
+
+  it("keeps polling after a notification whose wake has not reached SQLite", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      systemStep(db, 2, "first-wake");
+      answerStep(db, 3, "first answer", "first-wake");
+      // At the first poll only A exists; B's sole notification precedes even its system step.
+      transport.eventHandler?.({ type: "agent.text", text: "second answer" });
+      await vi.waitFor(() => expect(wakes(outputs)).toHaveLength(1));
+      expect(wakes(outputs)[0]?.snapshot.nativeTurnRef.nativeTurnKey).toBe("wake-2");
+      systemStep(db, 4, "second-wake");
+      answerStep(db, 5, "second answer", "second-wake");
+      await vi.waitFor(() =>
+        expect(wakes(outputs).map(({ snapshot }) => snapshot.nativeTurnRef.nativeTurnKey)).toEqual([
+          "wake-2",
+          "wake-4",
+        ]),
+      );
+    } finally {
+      await session.close();
+      db.close();
+    }
+  });
+
+  it("accepts a new prompt while an idle tool wake is not ready to publish", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      systemStep(db, 2, "wake");
+      transport.eventHandler?.({ type: "tool.call", toolCallId: "shell", name: "run_command" });
+      transport.result = deferred();
+      expect(
+        await session.execute({
+          type: "turn.start",
+          turnId: turnId("t2"),
+          input: [{ type: "text", text: "next" }],
+        }),
+      ).toMatchObject({ ok: true });
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      expect(wakes(outputs)).toEqual([]);
+      userStep(db, 4, "next", "next");
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t2");
+      expect(wakes(outputs)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("publishes only the independent wake after the wire response, not a Plan continuation", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      const handler = required(transport.handler);
+      planModeSwitch(db, 2, "prompt", "execute");
+      answerStep(db, 5, "Execution reply", "execute");
+      handler.onEvent({ type: "tool.call", toolCallId: "plan-2", name: "exit_plan_mode" });
+      handler.onEvent({ type: "tool.update", toolCallId: "plan-2", status: "completed" });
+      handler.onEvent({ type: "agent.text", text: "Execution reply" });
+      handler.onResponse?.();
+      systemStep(db, 6, "wake", "task_notification");
+      answerStep(db, 7, "Wake reply", "wake");
+      transport.eventHandler?.({ type: "agent.text", text: "Wake reply" });
+      expect(wakes(outputs)).toEqual([]);
+      transport.result.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() =>
+        expect(wakes(outputs).map(({ snapshot }) => snapshot.nativeTurnRef.nativeTurnKey)).toEqual([
+          "wake-6",
+        ]),
+      );
+      const all = events(outputs);
+      expect(
+        all.filter(({ type }) => type === "turn.completed" || type === "turn.autonomous.completed"),
+      ).toMatchObject([
+        { type: "turn.completed", turnId: "t1", nativeTurnRef: { nativeTurnKey: "turn-0" } },
+        {
+          type: "turn.autonomous.completed",
+          snapshot: { nativeTurnRef: { nativeTurnKey: "wake-6" } },
+        },
+      ]);
+      expect(all).toContainEqual(
+        expect.objectContaining({
+          type: "item.completed",
+          turnId: "t1",
+          snapshot: expect.objectContaining({
+            item: expect.objectContaining({ text: "Execution reply" }),
+          }),
+        }),
+      );
+      const snapshot = await session.readSnapshot();
+      assert(snapshot.ok);
+      expect(snapshot.value.turns.map(({ nativeTurnRef }) => nativeTurnRef.nativeTurnKey)).toEqual([
+        "turn-0",
+        "wake-6",
+      ]);
+      expect(wakes(outputs)[0]?.snapshot).toEqual(snapshot.value.turns[1]);
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("emits committed passive compaction checkpoints during a live turn and deduplicates at turn end", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      // Unrelated wake checkpoint committed before or with another run_id must not leak
+      systemStep(db, 2, "wake-other");
+      checkpointStep(db, 3, { status: 3, run: "wake-other" });
+      // Foreground turn starts with user input and commits a passive checkpoint mid-turn
+      userStep(db, 4, "hello", "fg-run");
+      checkpointStep(db, 5, { status: 3, run: "fg-run", summary: "Compacted" });
+      transport.eventHandler?.({ type: "usage.context", used: 12_000, size: 200_000 });
+      await vi.waitFor(() =>
+        expect(
+          events(outputs).filter(
+            (event) =>
+              event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+          ),
+        ).toHaveLength(1),
+      );
+      // Only the foreground Plan continuation's checkpoint belongs to this ACP prompt.
+      planModeSwitch(db, 6, "fg-run", "execute");
+      checkpointStep(db, 9, { status: 7, run: "execute", error: "Compaction failed" });
+      systemStep(db, 10, "wake", "agent_message");
+      planModeSwitch(db, 11, "wake", "wake-execute");
+      checkpointStep(db, 14, { status: 3, run: "wake-execute" });
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+      const all = events(outputs);
+      const started = all.filter(
+        (event) => event.type === "item.started" && event.item.type === "contextCompaction",
+      );
+      const done = all.filter(
+        (event) =>
+          event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+      );
+      expect(started).toHaveLength(2);
+      expect(done).toMatchObject([
+        {
+          type: "item.completed",
+          turnId: "t1",
+          snapshot: {
+            item: { type: "contextCompaction", itemId: "checkpoint-5" },
+            outcome: { status: "succeeded" },
+          },
+        },
+        {
+          type: "item.completed",
+          turnId: "t1",
+          snapshot: {
+            item: { type: "contextCompaction", itemId: "checkpoint-9" },
+            outcome: {
+              status: "failed",
+              error: { code: "nativeFailure", message: "Compaction failed", retryable: false },
+            },
+          },
+        },
+      ]);
+      const turnDoneIndex = all.findIndex(
+        (event) => event.type === "turn.completed" && event.turnId === "t1",
+      );
+      const lastCompactionIndex = all.findLastIndex(
+        (event) =>
+          event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+      );
+      expect(lastCompactionIndex).toBeLessThan(turnDoneIndex);
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("steers an active prompt via concurrent session/prompt without cancelling background work", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      expect(session.capabilities.steer).toBe(true);
+      const handler = required(transport.handler);
+      handler.onEvent({ type: "agent.text", text: "waiting on timer" });
+      // A pending approval from the superseded prompt closes cleanly when steer is accepted.
+      const stalePermission = handler.onPermission({
+        sessionId: required(transport.sessionId),
+        toolCall: { toolCallId: "perm-1", title: "Run command" },
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+      });
+      await vi.waitFor(() =>
+        expect(outputs.some((output) => output.kind === "interaction")).toBe(true),
+      );
+      const steered = await session.execute({
+        type: "turn.steer",
+        turnId: turnId("t1"),
+        input: [{ type: "text", text: "follow-up B" }],
+      });
+      expect(steered).toEqual({ ok: true, value: { accepted: true } });
+      expect(await stalePermission).toEqual({ outcome: { outcome: "cancelled" } });
+      expect(events(outputs)).toContainEqual(
+        expect.objectContaining({ type: "interaction.closed", reason: "cancelled" }),
+      );
+      expect(transport.cancel).not.toHaveBeenCalled();
+      expect(transport.steer).toHaveBeenCalledWith([{ type: "text", text: "follow-up B" }]);
+      // The superseded initial prompt settles immediately; the Host Turn must remain open.
+      transport.result.resolve({
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, cachedWriteTokens: 2, totalTokens: 15 },
+      });
+      await setImmediate();
+      expect(session.capabilities.steer).toBe(true);
+      expect(events(outputs).some((event) => event.type === "turn.completed")).toBe(false);
+      handler.onEvent({ type: "agent.text", text: "reply B" });
+      userStep(db, 2, "follow-up B", "run-b");
+      handler.onResponse?.();
+      expect(session.capabilities.steer).toBe(false);
+      // Late steer after the wire response is refused so Host can start a fresh Turn.
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "too late" }],
+        }),
+      ).toMatchObject({ ok: false, error: { code: "invalidState" } });
+      // Omitting cachedWriteTokens on the second prompt keeps merged cacheWriteInputTokens unknown.
+      required(transport.steerResults[0]).resolve({
+        stopReason: "end_turn",
+        usage: { inputTokens: 20, outputTokens: 7, totalTokens: 27 },
+      });
+      await completed(outputs, "t1");
+      expect(session.capabilities.steer).toBe(false);
+      const done = events(outputs).find(
+        (event) => event.type === "turn.completed" && event.turnId === "t1",
+      );
+      expect(done).toMatchObject({
+        type: "turn.completed",
+        turnId: "t1",
+        outcome: { status: "succeeded" },
+        nativeTurnRef: { nativeTurnKey: "turn-1" },
+      });
+      const finalUsage = events(outputs).findLast(
+        (event) => event.type === "session.usage.changed" && event.observedForTurnId === "t1",
+      );
+      expect(finalUsage).toMatchObject({
+        usage: { inputTokens: 30, outputTokens: 12, totalTokens: 42 },
+      });
+      expect(
+        finalUsage && finalUsage.type === "session.usage.changed" && finalUsage.usage
+          ? finalUsage.usage.cacheWriteInputTokens
+          : "missing",
+      ).toBeUndefined();
+      expect(
+        events(outputs).filter(
+          (event) => event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+        ),
+      ).toMatchObject([
+        { snapshot: { item: { text: "waiting on timer" } } },
+        { snapshot: { item: { text: "reply B" } } },
+      ]);
+      // Idle session refuses turn.steer.
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "idle" }],
+        }),
+      ).toMatchObject({ ok: false, error: { code: "invalidState" } });
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("waits for a delayed steered WAL commit and keeps prior foreground compaction checkpoints", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      stampStep(db, 0, Date.now());
+      await moment();
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "delayed steer" }],
+        }),
+      ).toEqual({ ok: true, value: { accepted: true } });
+      const steerCreatedAtMs = Date.now();
+      transport.result.resolve({ stopReason: "end_turn" });
+      required(transport.handler).onResponse?.();
+      required(transport.steerResults[0]).resolve({ stopReason: "end_turn" });
+      // Commit steer's USER_INPUT after observeNativeTurnCount's initial 0ms read,
+      // along with a late compaction checkpoint belonging to the initial prompt's run.
+      setTimeout(() => {
+        userStep(db, 2, "delayed steer", "run-b");
+        stampStep(db, 2, steerCreatedAtMs);
+        checkpointStep(db, 3, { status: 3, run: "prompt", summary: "Late initial compaction" });
+      }, 40);
+      await completed(outputs, "t1");
+      expect(
+        events(outputs).find((event) => event.type === "turn.completed" && event.turnId === "t1"),
+      ).toMatchObject({
+        nativeTurnRef: { nativeTurnKey: "turn-1" },
+        outcome: { status: "succeeded", checkpoint: { checkpointId: "turn-1" } },
+      });
+      expect(
+        events(outputs).filter(
+          (event) =>
+            event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+        ),
+      ).toMatchObject([
+        {
+          snapshot: {
+            item: { type: "contextCompaction", itemId: "checkpoint-3" },
+            outcome: { status: "succeeded" },
+          },
+        },
+      ]);
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("exposes dynamic steer capability across cancel and fails when a steered prompt rejects", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      expect(session.capabilities.steer).toBe(true);
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "will fail" }],
+        }),
+      ).toEqual({ ok: true, value: { accepted: true } });
+      transport.result.resolve({ stopReason: "end_turn" });
+      required(transport.steerResults[0]).reject(
+        new AntigravityTransportError("unavailable", "steer prompt failed"),
+      );
+      await completed(outputs, "t1");
+      expect(session.capabilities.steer).toBe(false);
+      expect(
+        events(outputs).find((event) => event.type === "turn.completed" && event.turnId === "t1"),
+      ).toMatchObject({
+        outcome: { status: "failed", error: { message: "steer prompt failed" } },
+      });
+
+      // Second turn: cancel flips capabilities.steer to false immediately and preserves prompt #0's checkpoint.
+      transport.result = deferred();
+      transport.steerResults = [];
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      expect(session.capabilities.steer).toBe(true);
+      userStep(db, 2, "second prompt", "run-2");
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t2"),
+          input: [{ type: "text", text: "cancelled steer" }],
+        }),
+      ).toEqual({ ok: true, value: { accepted: true } });
+      expect(await session.execute({ type: "turn.cancel", turnId: turnId("t2") })).toEqual({
+        ok: true,
+        value: { cancellationRequested: true },
+      });
+      expect(session.capabilities.steer).toBe(false);
+      transport.result.resolve({ stopReason: "end_turn" });
+      required(transport.steerResults[0]).resolve({ stopReason: "cancelled" });
+      await completed(outputs, "t2");
+      expect(
+        events(outputs).find((event) => event.type === "turn.completed" && event.turnId === "t2"),
+      ).toMatchObject({
+        outcome: { status: "cancelled" },
+      });
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("emits compaction checkpoints committed inside an in-prompt wake run", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const beforePromptMs = Date.now() - 5_000;
+      systemStep(db, 2, "earlier-wake");
+      stampStep(db, 2, beforePromptMs);
+      checkpointStep(db, 3, { status: 3, run: "earlier-wake" });
+      userStep(db, 4, "hello", "fg-run");
+      const inPromptAtMs = Date.now();
+      systemStep(db, 5, "in-prompt-wake", "task_notification");
+      stampStep(db, 5, inPromptAtMs);
+      checkpointStep(db, 6, { status: 3, run: "in-prompt-wake", summary: "Wake compacted" });
+      transport.eventHandler?.({ type: "usage.context", used: 15_000, size: 200_000 });
+      await vi.waitFor(() =>
+        expect(
+          events(outputs).filter(
+            (event) =>
+              event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+          ),
+        ).toHaveLength(1),
+      );
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+      const done = events(outputs).filter(
+        (event) =>
+          event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+      );
+      expect(done).toMatchObject([
+        {
+          type: "item.completed",
+          turnId: "t1",
+          snapshot: {
+            item: { type: "contextCompaction", itemId: "checkpoint-6" },
+            outcome: { status: "succeeded" },
+          },
+        },
+      ]);
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("keeps in-prompt wakes merged across refresh, cold reopen, Fork, Rollback, and live compaction", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec(`
+        ALTER TABLE steps ADD COLUMN metadata BLOB;
+        CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+        CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      `);
+      const handler = required(transport.handler);
+      const nativeRef = required(session.initialState.nativeRef);
+      db.prepare("INSERT INTO trajectory_meta VALUES (?, ?)").run(
+        "trajectory-1",
+        nativeRef.nativeSessionId,
+      );
+      const inPromptWakeAtMs = Date.now();
+      stampStep(db, 0, inPromptWakeAtMs);
+      systemStep(db, 2, "in-prompt-wake", "task_notification");
+      stampStep(db, 2, inPromptWakeAtMs);
+      checkpointStep(db, 3, { status: 3, run: "in-prompt-wake", summary: "Compacted" });
+      answerStep(db, 4, "WAKE_RESULT: AGY_WAKE_DONE", "in-prompt-wake");
+      stampStep(db, 4, inPromptWakeAtMs);
+      handler.onEvent({ type: "agent.text", text: "hello there" });
+      handler.onEvent({ type: "usage.context", used: 12_000, size: 200_000 });
+      await vi.waitFor(() =>
+        expect(
+          events(outputs).filter(
+            (event) =>
+              event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+          ),
+        ).toHaveLength(1),
+      );
+      handler.onEvent({ type: "agent.text", text: "\n\nWAKE_RESULT: AGY_WAKE_DONE" });
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      const liveSnapshot = await session.readSnapshot();
+      assert(liveSnapshot.ok);
+      expect(liveSnapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+        "turn-0",
+      ]);
+      expect(liveSnapshot.value.turns[0]?.items).toMatchObject([
+        { item: { type: "agentMessage", text: "hello there" } },
+        { item: { type: "contextCompaction", itemId: "checkpoint-3" } },
+        { item: { type: "agentMessage", text: "WAKE_RESULT: AGY_WAKE_DONE" } },
+      ]);
+
+      // Simulate a Host restart with a fresh Adapter instance reading only persisted state.
+      await session.close();
+      const restarted = fixture({ environment: { HOME: home, USERPROFILE: home } }).adapter;
+      try {
+        const reopened = await restarted.open({ kind: "resume", cwd: home, nativeRef });
+        assert(reopened.ok);
+        const coldSnapshot = await reopened.value.readSnapshot();
+        assert(coldSnapshot.ok);
+        expect(coldSnapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+          "turn-0",
+        ]);
+        expect(coldSnapshot.value.turns[0]?.items).toMatchObject([
+          { item: { type: "agentMessage", text: "hello there" } },
+          { item: { type: "contextCompaction", itemId: "checkpoint-3" } },
+          { item: { type: "agentMessage", text: "WAKE_RESULT: AGY_WAKE_DONE" } },
+        ]);
+
+        const forked = await restarted.open({
+          kind: "fork",
+          cwd: home,
+          sourceRef: nativeRef,
+          checkpoint: required(coldSnapshot.value.turns[0]?.checkpoint),
+        });
+        assert(forked.ok);
+        const forkedSnapshot = await forked.value.readSnapshot();
+        assert(forkedSnapshot.ok);
+        expect(forkedSnapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+          "turn-0",
+        ]);
+        expect(forkedSnapshot.value.turns[0]?.items).toMatchObject([
+          { item: { type: "agentMessage", text: "hello there" } },
+          { item: { type: "contextCompaction", itemId: "checkpoint-3" } },
+          { item: { type: "agentMessage", text: "WAKE_RESULT: AGY_WAKE_DONE" } },
+        ]);
+
+        const rolledBack = await restarted.open({
+          kind: "rollbackLastTurn",
+          cwd: home,
+          sourceRef: nativeRef,
+        });
+        assert(rolledBack.ok);
+        const rolledBackSnapshot = await rolledBack.value.readSnapshot();
+        assert(rolledBackSnapshot.ok);
+        expect(rolledBackSnapshot.value.turns).toEqual([]);
+      } finally {
+        await restarted.close();
+      }
+      await adapter.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("skips redundant SQLite reads when unchanged, backs off wake polling, and catches same-ms in-page writes", async () => {
+    expect(WAKE_COMMIT_POLL_DELAYS_MS).toEqual([150, 250, 400, 600, 1000]);
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-wake-fp-"));
+    directories.push(home);
+    const sessionId = "wake-fp-session";
+    const db = await createNativeHistoryDatabase(home, sessionId);
+    const dbPath = nativeBoundaries.nativeConversationDbPath(sessionId, home);
+    try {
+      userStep(db, 0, "hello", "fg");
+      answerStep(db, 1, "done", "fg");
+
+      // Same-millisecond in-page write in DELETE mode keeps file size identical but changes the
+      // SQLite file change counter at bytes 24..27.
+      const beforeSize = fs.statSync(dbPath).size;
+      const beforeFp = await readNativeDbFingerprint(dbPath);
+      systemStep(db, 2, "wake-1");
+      answerStep(db, 3, "first wake", "wake-1");
+      const afterSize = fs.statSync(dbPath).size;
+      const afterFp = await readNativeDbFingerprint(dbPath);
+      expect(afterSize).toBe(beforeSize);
+      expect(beforeFp).not.toBeNull();
+      expect(afterFp).not.toBe(beforeFp);
+
+      // WAL mode commits also mutate the fingerprint even across consecutive writes.
+      db.exec("PRAGMA journal_mode = WAL");
+      const walFp1 = await readNativeDbFingerprint(dbPath);
+      systemStep(db, 4, "wake-2");
+      answerStep(db, 5, "second wake", "wake-2");
+      const walFp2 = await readNativeDbFingerprint(dbPath);
+      expect(walFp2).not.toBe(walFp1);
+
+      // WakeObserver skips readHistory on unchanged polls and uses the configured backoff sequence.
+      const published: string[] = [];
+      const readHistory = vi.fn(readNativeHistory);
+      const recordedDelays: number[] = [];
+      const realSetTimeout = globalThis.setTimeout;
+      const timerSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (typeof delay === "number") recordedDelays.push(delay);
+        return realSetTimeout(fn, delay, ...args);
+      }) as typeof setTimeout);
+      const observer = new AntigravityWakeObserver({
+        nativeSessionId: sessionId,
+        cwd: home,
+        home,
+        cursor: 5,
+        outputLimit: undefined,
+        canPublish: () => true,
+        streamedIntoPrompt: () => false,
+        publish: (snapshot) => published.push(snapshot.nativeTurnRef.nativeTurnKey),
+        readHistory,
+        pollDelaysMs: [15, 25, 40],
+      });
+      try {
+        observer.observe();
+        await vi.waitFor(() => expect(recordedDelays.length).toBeGreaterThanOrEqual(3));
+        // Only the initial read opened SQLite; all subsequent unchanged polls were skipped.
+        expect(readHistory).toHaveBeenCalledTimes(1);
+        expect(recordedDelays.slice(0, 3)).toEqual([15, 25, 40]);
+
+        // A new observe() resets the backoff delay back to the first step.
+        observer.observe();
+        await vi.waitFor(() => expect(recordedDelays.slice(3)).toContain(15));
+        expect(readHistory).toHaveBeenCalledTimes(1);
+
+        // Writing a new wake triggers a single SQLite read and publishes wake-6.
+        systemStep(db, 6, "wake-3");
+        answerStep(db, 7, "third wake", "wake-3");
+        await vi.waitFor(() => expect(published).toEqual(["wake-6"]));
+        expect(readHistory).toHaveBeenCalledTimes(2);
+      } finally {
+        observer.close();
+        timerSpy.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("coalesces burst usage.context events without re-reading unchanged transcript or emitting duplicate usage", async () => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      const readStreamMock = vi.mocked(fs.createReadStream);
+      userStep(db, 2, "hello", "fg-burst");
+      // First usage.context runs initial usage & compaction check.
+      transport.eventHandler?.({ type: "usage.context", used: 10_000, size: 200_000 });
+      await session.refreshUsage();
+      readStreamMock.mockClear();
+      const usageCountAfterFirst = events(outputs).filter(
+        (event) => event.type === "session.usage.changed",
+      ).length;
+
+      // Repeated refreshUsage calls with unchanged transcript/DB skip re-reading and duplicate emits.
+      await session.refreshUsage();
+      await session.refreshUsage();
+      expect(readStreamMock).not.toHaveBeenCalled();
+      expect(
+        events(outputs).filter((event) => event.type === "session.usage.changed"),
+      ).toHaveLength(usageCountAfterFirst);
+
+      // Same-ms in-page compaction write is still picked up on the next usage.context / turn end.
+      checkpointStep(db, 3, { status: 3, run: "fg-burst", summary: "Compacted" });
+      transport.eventHandler?.({ type: "usage.context", used: 8_000, size: 200_000 });
+      await vi.waitFor(() =>
+        expect(
+          events(outputs).filter(
+            (event) =>
+              event.type === "item.completed" && event.snapshot.item.type === "contextCompaction",
+          ),
+        ).toHaveLength(1),
+      );
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["close", "fault"])("does not publish an incomplete wake after %s", async (end) => {
+    const { session, outputs, transport, db } = await setup();
+    try {
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      systemStep(db, 2, "wake");
+      transport.eventHandler?.({ type: "agent.thought", text: "partial" });
+      if (end === "close") await session.close();
+      else
+        transport.options.onFault?.(new AntigravityTransportError("processExited", "ACP exited"));
+      answerStep(db, 3, "too late", "wake");
+      await setImmediate();
+      expect(wakes(outputs)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rechecks cancellation before finishing native turn accounting", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    const countGate = deferred<number>();
+    const readCount = vi
+      .spyOn(nativeBoundaries, "observeNativeTurnCount")
+      .mockReturnValue(countGate.promise);
+    transport.handler?.onEvent({
+      type: "tool.call",
+      toolCallId: "unfinished-tool",
+      name: "run_command",
+      kind: "execute",
+      args: { command: "sleep 1" },
+      status: "in_progress",
+    });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await vi.waitFor(() => expect(readCount).toHaveBeenCalledOnce());
+
+    expect(await session.execute({ type: "turn.cancel", turnId: turnId("t1") })).toEqual({
+      ok: true,
+      value: { cancellationRequested: true },
+    });
+    countGate.resolve(1);
+    await completed(outputs);
+    expect(events(outputs)).not.toContainEqual(
+      expect.objectContaining({ type: "item.detached", turnId: "t1" }),
+    );
+    expect(events(outputs)).toContainEqual(
+      expect.objectContaining({
+        type: "item.completed",
+        turnId: "t1",
+        snapshot: {
+          item: expect.objectContaining({ type: "commandExecution" }),
+          outcome: expect.objectContaining({ status: "cancelled" }),
+        },
+      }),
+    );
+    expect(events(outputs).find((event) => event.type === "turn.completed")).toMatchObject({
+      outcome: { status: "cancelled", checkpoint: { checkpointId: "turn-0" } },
+      nativeTurnRef: { nativeTurnKey: "turn-0" },
+    });
+  });
+
+  it("reads native SQLite history cold via adapter.readSnapshot without creating a transport", async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-cold-read-"));
+    directories.push(home);
+    const nativeRef = ref();
+    const db = await createNativeHistoryDatabase(home, nativeRef.nativeSessionId);
+    try {
+      userStep(db, 0, "cold agy prompt", "run-1");
+      answerStep(db, 1, "cold agy answer", "run-1");
+    } finally {
+      db.close();
+    }
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const result = await adapter.readSnapshot({
+      nativeRef,
+      cwd: home,
+      environment: { HOME: undefined, USERPROFILE: undefined },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      value: {
+        turns: [{ nativeTurnRef: { nativeTurnKey: "turn-0" } }],
+      },
+    });
+    expect(JSON.stringify(result)).toContain("cold agy answer");
+    expect(transports).toHaveLength(0);
+  });
+
+  it.each(["next-prompt", "close"] as const)(
+    "retries failed prompt-window persistence on %s and keeps in-prompt wakes merged after cold reopen",
+    async (trigger) => {
+      const { home, adapter, session, outputs, transport, db } = await setup();
+      try {
+        db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+        const env = { HOME: home, USERPROFILE: home };
+        const blockingPath = promptWindowsDirectory(env);
+        await mkdir(path.dirname(blockingPath), { recursive: true });
+        await writeFile(blockingPath, "block-save");
+
+        const handler = required(transport.handler);
+        const nativeRef = required(session.initialState.nativeRef);
+        const inPromptAtMs = Date.now();
+        stampStep(db, 0, inPromptAtMs);
+        systemStep(db, 2, "in-prompt-wake", "task_notification");
+        stampStep(db, 2, inPromptAtMs);
+        answerStep(db, 3, "WAKE_RESULT", "in-prompt-wake");
+        stampStep(db, 3, inPromptAtMs);
+        handler.onResponse?.();
+        transport.result.resolve({ stopReason: "end_turn" });
+        await completed(outputs);
+
+        // Initial persistence failed; nothing is on disk yet.
+        expect(await readPromptWindows(nativeRef.nativeSessionId, env)).toEqual([]);
+
+        await rm(blockingPath);
+        if (trigger === "next-prompt") {
+          transport.result = deferred();
+          await start(session, [transport], "t2");
+          await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+          userStep(db, 4, "follow up", "p2");
+          answerStep(db, 5, "done", "p2");
+          transport.handler?.onResponse?.();
+          transport.result.resolve({ stopReason: "end_turn" });
+          await completed(outputs, "t2");
+        }
+        await session.close();
+
+        expect(await readPromptWindows(nativeRef.nativeSessionId, env)).toHaveLength(
+          trigger === "next-prompt" ? 2 : 1,
+        );
+
+        const restarted = fixture({ environment: env }).adapter;
+        const reopened = await restarted.open({ kind: "resume", cwd: home, nativeRef });
+        assert(reopened.ok);
+        const coldSnapshot = await reopened.value.readSnapshot();
+        assert(coldSnapshot.ok);
+        expect(coldSnapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual(
+          trigger === "next-prompt" ? ["turn-0", "turn-1"] : ["turn-0"],
+        );
+        expect(coldSnapshot.value.turns[0]?.items).toMatchObject([
+          { item: { type: "agentMessage", text: "hello there", phase: "final_answer" } },
+          { item: { type: "agentMessage", text: "WAKE_RESULT", phase: "final_answer" } },
+        ]);
+        await adapter.close();
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("evaluates active prompt windows after opening the SQLite snapshot in readSnapshot", async () => {
+    let now = 1_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      stampStep(db, 0, 1_000);
+      stampStep(db, 1, 1_050);
+      const handler = required(transport.handler);
+
+      const actualExec = DatabaseSync.prototype.exec;
+      let injected = false;
+      vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string,
+      ) {
+        if (!injected && sql === "BEGIN") {
+          injected = true;
+          now = 2_000;
+          handler.onResponse?.();
+          transport.result.resolve({ stopReason: "end_turn" });
+          now = 3_000;
+          systemStep(db, 2, "idle-wake", "task_notification");
+          stampStep(db, 2, 3_000);
+          answerStep(db, 3, "IDLE_WAKE_DONE", "idle-wake");
+          stampStep(db, 3, 3_100);
+        }
+        return actualExec.call(this, sql);
+      });
+
+      const snapshot = await session.readSnapshot();
+      assert(snapshot.ok);
+      expect(snapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+        "turn-0",
+        "wake-2",
+      ]);
+      expect(snapshot.value.turns[1]?.items).toMatchObject([
+        { item: { type: "agentMessage", text: "IDLE_WAKE_DONE" } },
+      ]);
+      await completed(outputs);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("evaluates active prompt windows after opening SQLite in AntigravityWakeObserver", async () => {
+    let now = 1_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      stampStep(db, 0, 1_000);
+      stampStep(db, 1, 1_050);
+      const handler = required(transport.handler);
+
+      // End Turn 1 and start wake observation while idle so its poll timer overlaps Turn 2.
+      now = 2_000;
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+      transport.eventHandler?.({ type: "agent.text", text: "wake ping" });
+
+      // Start Turn 2; while Turn 2 is submitted, an active wake-observer poll runs and Turn 2
+      // responds right before the observer opens its SQLite snapshot.
+      let turn2Submitted = false;
+      const actualExec = DatabaseSync.prototype.exec;
+      let injected = false;
+      vi.spyOn(DatabaseSync.prototype, "exec").mockImplementation(function (
+        this: DatabaseSync,
+        sql: string,
+      ) {
+        if (turn2Submitted && !injected && sql === "BEGIN") {
+          injected = true;
+          now = 4_000;
+          required(transport.handler).onResponse?.();
+          transport.result.resolve({ stopReason: "end_turn" });
+          now = 5_000;
+          systemStep(db, 4, "post-turn2-idle", "task_notification");
+          stampStep(db, 4, 5_000);
+          answerStep(db, 5, "POST_TURN2_WAKE", "post-turn2-idle");
+          stampStep(db, 5, 5_100);
+        }
+        return actualExec.call(this, sql);
+      });
+
+      now = 3_000;
+      transport.result = deferred();
+      await start(session, [transport], "t2");
+      await vi.waitFor(() => expect(transport.prompt).toHaveBeenCalledTimes(2));
+      userStep(db, 2, "second", "p2");
+      stampStep(db, 2, 3_000);
+      answerStep(db, 3, "second reply", "p2");
+      stampStep(db, 3, 3_050);
+      turn2Submitted = true;
+
+      await completed(outputs, "t2", 5_000);
+      await vi.waitFor(() => expect(wakes(outputs)).toHaveLength(1), { timeout: 5_000 });
+      expect(wakes(outputs)[0]?.snapshot.nativeTurnRef.nativeTurnKey).toBe("wake-4");
+      expect(wakes(outputs)[0]?.snapshot.items).toMatchObject([
+        { item: { type: "agentMessage", text: "POST_TURN2_WAKE" } },
+      ]);
+      await session.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("persists a prompt-chain window spanning turn.steer so an in-prompt wake after steer stays merged on cold reopen", async () => {
+    let now = 1_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const handler = required(transport.handler);
+      const nativeRef = required(session.initialState.nativeRef);
+      stampStep(db, 0, 1_000);
+      stampStep(db, 1, 1_050);
+      handler.onEvent({ type: "agent.text", text: "hello there" });
+
+      now = 2_000;
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "steered follow-up" }],
+        }),
+      ).toEqual({ ok: true, value: { accepted: true } });
+      // Initial prompt settles early; the prompt chain stays open while the steered prompt runs.
+      now = 2_100;
+      transport.result.resolve({ stopReason: "end_turn" });
+      await setImmediate();
+
+      userStep(db, 2, "steered follow-up", "run-b");
+      stampStep(db, 2, 2_050);
+      answerStep(db, 3, "steered reply", "run-b");
+      stampStep(db, 3, 2_200);
+      handler.onEvent({ type: "agent.text", text: "steered reply" });
+      // In-prompt wake begins after the initial prompt returned, while the steered prompt is still open.
+      systemStep(db, 4, "in-prompt-after-steer", "task_notification");
+      stampStep(db, 4, 2_500);
+      answerStep(db, 5, "TIMER_DONE_AFTER_STEER", "in-prompt-after-steer");
+      stampStep(db, 5, 2_600);
+      handler.onEvent({ type: "agent.text", text: "TIMER_DONE_AFTER_STEER" });
+
+      now = 3_000;
+      handler.onResponse?.();
+      required(transport.steerResults[0]).resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+      const liveFinalReplies = events(outputs)
+        .filter(
+          (event) => event.type === "item.completed" && event.snapshot.item.type === "agentMessage",
+        )
+        .map((event) =>
+          event.type === "item.completed"
+            ? {
+                turnId: event.turnId,
+                text: event.snapshot.item.text,
+                phase: event.snapshot.item.phase,
+              }
+            : undefined,
+        );
+      expect(liveFinalReplies).toEqual([
+        { turnId: "t1", text: "hello there", phase: "final_answer" },
+        { turnId: "t1", text: "steered reply", phase: "final_answer" },
+        { turnId: "t1", text: "TIMER_DONE_AFTER_STEER", phase: "final_answer" },
+      ]);
+      expect(
+        events(outputs).filter((event) => event.type === "turn.completed" && event.turnId === "t1"),
+      ).toHaveLength(1);
+      const liveSnapshot = await session.readSnapshot();
+      assert(liveSnapshot.ok);
+      expect(
+        liveSnapshot.value.turns.map(({ nativeTurnRef, items }) => ({
+          key: nativeTurnRef.nativeTurnKey,
+          texts: items.map(({ item }) => (item.type === "agentMessage" ? item.text : item.type)),
+        })),
+      ).toEqual([
+        { key: "turn-0", texts: ["hello there"] },
+        { key: "turn-1", texts: ["steered reply", "TIMER_DONE_AFTER_STEER"] },
+      ]);
+      const liveReplies = liveSnapshot.value.turns.flatMap(({ items }) =>
+        items.flatMap(({ item }) =>
+          item.type === "agentMessage"
+            ? [{ text: item.text, ...(item.phase ? { phase: item.phase } : {}) }]
+            : [],
+        ),
+      );
+      expect(liveReplies).toEqual([
+        { text: "hello there", phase: "final_answer" },
+        { text: "steered reply", phase: "final_answer" },
+        { text: "TIMER_DONE_AFTER_STEER", phase: "final_answer" },
+      ]);
+      await session.close();
+
+      const env = { HOME: home, USERPROFILE: home };
+      expect(await readPromptWindows(nativeRef.nativeSessionId, env)).toEqual([
+        { submittedAtMs: 1_000, returnedAtMs: 3_000 },
+      ]);
+
+      const restarted = fixture({ environment: env }).adapter;
+      try {
+        const reopened = await restarted.open({ kind: "resume", cwd: home, nativeRef });
+        assert(reopened.ok);
+        const coldSnapshot = await reopened.value.readSnapshot();
+        assert(coldSnapshot.ok);
+        expect(
+          coldSnapshot.value.turns.map(({ nativeTurnRef, items }) => ({
+            key: nativeTurnRef.nativeTurnKey,
+            texts: items.map(({ item }) => (item.type === "agentMessage" ? item.text : item.type)),
+          })),
+        ).toEqual([
+          { key: "turn-0", texts: ["hello there"] },
+          { key: "turn-1", texts: ["steered reply", "TIMER_DONE_AFTER_STEER"] },
+        ]);
+        const coldReplies = coldSnapshot.value.turns.flatMap(({ items }) =>
+          items.flatMap(({ item }) =>
+            item.type === "agentMessage"
+              ? [{ text: item.text, ...(item.phase ? { phase: item.phase } : {}) }]
+              : [],
+          ),
+        );
+        expect(coldReplies).toEqual(liveReplies);
+      } finally {
+        await restarted.close();
+      }
+      await adapter.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("confirms steered Turn identity after the native writer recycles WAL -shm mid-Turn", async () => {
+    const { spawn } = await import("node:child_process");
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    const dbPath = nativeBoundaries.nativeConversationDbPath(required(transport.sessionId), home);
+    let dbClosed = false;
+    let writer: ReturnType<typeof spawn> | undefined;
+    let writerClose: Promise<void> | undefined;
+    try {
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      stampStep(db, 0, Date.now() - 500);
+      stampStep(db, 1, Date.now() - 400);
+      const handler = required(transport.handler);
+      // Trigger AntigravityReplyBoundaries.read() before the native writer closes its idle WAL.
+      handler.onEvent({ type: "agent.text", text: "hello there" });
+
+      // Simulate agy's idle SQLite close recycling -wal and -shm before steer arrives.
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      db.close();
+      dbClosed = true;
+      for (const suffix of ["-wal", "-shm"]) {
+        try {
+          fs.unlinkSync(`${dbPath}${suffix}`);
+        } catch {
+          // Ignore if SQLite already removed the sidecar on close.
+        }
+      }
+
+      await moment();
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "steered after idle recycle" }],
+        }),
+      ).toEqual({ ok: true, value: { accepted: true } });
+      const steerCreatedAtMs = Date.now();
+      const userPayload = Buffer.concat([
+        runField("run-after-recycle"),
+        bytes(19, bytes(3, textField(1, "steered after idle recycle"))),
+      ]);
+      const answerPayload = Buffer.concat([
+        runField("run-after-recycle"),
+        bytes(20, textField(1, "steered reply")),
+      ]);
+      const steerMetadata = bytes(1, nanoseconds(BigInt(steerCreatedAtMs) * 1_000_000n));
+
+      // Write the steered steps from a separate process so a fresh -wal/-shm inode stays live.
+      writer = spawn(
+        process.execPath,
+        [
+          "-e",
+          `
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(process.argv[1]);
+            const ins = db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, metadata) VALUES (?, ?, 3, ?, ?)");
+            ins.run(2, 14, Buffer.from(process.argv[2], "base64"), Buffer.from(process.argv[4], "base64"));
+            ins.run(3, 15, Buffer.from(process.argv[3], "base64"), Buffer.from(process.argv[4], "base64"));
+            process.stdout.write("READY\\n");
+            process.stdin.resume();
+            process.stdin.once("end", () => db.close());
+          `,
+          dbPath,
+          userPayload.toString("base64"),
+          answerPayload.toString("base64"),
+          steerMetadata.toString("base64"),
+        ],
+        { stdio: ["pipe", "pipe", "inherit"] },
+      );
+      writerClose = new Promise<void>((resolve) => {
+        writer?.once("close", () => resolve());
+        writer?.once("error", () => resolve());
+      });
+      await new Promise<void>((resolve, reject) => {
+        writer?.once("error", reject);
+        writer?.once("exit", (code) =>
+          reject(new Error(`WAL writer exited before READY (code ${code})`)),
+        );
+        writer?.stdout?.on("data", (chunk: Buffer) => {
+          if (chunk.toString().includes("READY")) resolve();
+        });
+      });
+
+      handler.onEvent({ type: "agent.text", text: "steered reply" });
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      required(transport.steerResults[0]).resolve({ stopReason: "end_turn" });
+      await completed(outputs, "t1");
+
+      const done = events(outputs).find(
+        (event) => event.type === "turn.completed" && event.turnId === "t1",
+      );
+      expect(done).toMatchObject({
+        nativeTurnRef: { nativeTurnKey: "turn-1" },
+        outcome: { status: "succeeded", checkpoint: { checkpointId: "turn-1" } },
+      });
+      expect(done).not.toHaveProperty("ephemeral");
+      await session.close();
+      await adapter.close();
+    } finally {
+      if (writer) {
+        writer.stdin?.end();
+        const killTimer = setTimeout(() => writer?.kill(), 2_000);
+        killTimer.unref();
+        try {
+          await writerClose;
+        } finally {
+          clearTimeout(killTimer);
+        }
+      }
+      if (!dbClosed) db.close();
+    }
+  });
+
+  it("flushes unsaved prompt windows on transport fault during post-response turn settlement", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const env = { HOME: home, USERPROFILE: home };
+      const blockingPath = promptWindowsDirectory(env);
+      await mkdir(path.dirname(blockingPath), { recursive: true });
+      await writeFile(blockingPath, "block-save");
+
+      const nativeRef = required(session.initialState.nativeRef);
+      const countGate = deferred<number>();
+      const observeSpy = vi
+        .spyOn(nativeBoundaries, "observeNativeTurnCount")
+        .mockReturnValue(countGate.promise);
+
+      required(transport.handler).onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await vi.waitFor(() => expect(observeSpy).toHaveBeenCalledOnce());
+      // Initial save failed while turn accounting is still pending (promptPhase === "returned").
+      expect(await readPromptWindows(nativeRef.nativeSessionId, env)).toEqual([]);
+
+      await rm(blockingPath);
+      transport.options.onFault?.(new AntigravityTransportError("processExited", "ACP exited"));
+      await vi.waitFor(() =>
+        expect(events(outputs).some((event) => event.type === "session.faulted")).toBe(true),
+      );
+
+      // Fault path must flush the unsaved window without waiting for an explicit close().
+      await vi.waitFor(async () =>
+        expect(await readPromptWindows(nativeRef.nativeSessionId, env)).toHaveLength(1),
+      );
+      countGate.resolve(1);
+      await adapter.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("surfaces final close persistence failure without forgetting unsaved windows, then persists on retry", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const env = { HOME: home, USERPROFILE: home };
+      const blockingPath = promptWindowsDirectory(env);
+      await mkdir(path.dirname(blockingPath), { recursive: true });
+      await writeFile(blockingPath, "block-save");
+
+      const handler = required(transport.handler);
+      const nativeRef = required(session.initialState.nativeRef);
+      const inPromptAtMs = Date.now();
+      stampStep(db, 0, inPromptAtMs);
+      systemStep(db, 2, "in-prompt-wake", "task_notification");
+      stampStep(db, 2, inPromptAtMs);
+      answerStep(db, 3, "WAKE_RESULT", "in-prompt-wake");
+      stampStep(db, 3, inPromptAtMs);
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+
+      // Keep storage blocked across close(): close must reject instead of silently dropping windows.
+      await expect(session.close()).rejects.toThrow();
+
+      // Once storage recovers, retrying close() persists the window and keeps cold reopen merged.
+      await rm(blockingPath);
+      await session.close();
+      expect(await readPromptWindows(nativeRef.nativeSessionId, env)).toHaveLength(1);
+
+      const restarted = fixture({ environment: env }).adapter;
+      try {
+        const reopened = await restarted.open({ kind: "resume", cwd: home, nativeRef });
+        assert(reopened.ok);
+        const coldSnapshot = await reopened.value.readSnapshot();
+        assert(coldSnapshot.ok);
+        expect(coldSnapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+          "turn-0",
+        ]);
+        expect(coldSnapshot.value.turns[0]?.items).toMatchObject([
+          { item: { type: "agentMessage", text: "hello there", phase: "final_answer" } },
+          { item: { type: "agentMessage", text: "WAKE_RESULT", phase: "final_answer" } },
+        ]);
+      } finally {
+        await restarted.close();
+      }
+      await adapter.close();
+    } finally {
+      db.close();
+    }
+  });
+
+  it("degrades gracefully on resume and readSnapshot when persisted prompt windows file is unreadable", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const env = { HOME: home, USERPROFILE: home };
+      const handler = required(transport.handler);
+      const nativeRef = required(session.initialState.nativeRef);
+      const inPromptAtMs = Date.now();
+      stampStep(db, 0, inPromptAtMs);
+      systemStep(db, 2, "in-prompt-wake", "task_notification");
+      stampStep(db, 2, inPromptAtMs);
+      answerStep(db, 3, "WAKE_RESULT", "in-prompt-wake");
+      stampStep(db, 3, inPromptAtMs);
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      await session.close();
+      await adapter.close();
+
+      // Replace the persisted prompt-windows file with a directory so readFile fails with EISDIR.
+      const windowsFile = promptWindowsPath(nativeRef.nativeSessionId, env);
+      await rm(windowsFile, { recursive: true, force: true });
+      await mkdir(windowsFile, { recursive: true });
+
+      const restarted = fixture({ environment: env });
+      try {
+        const reopened = await restarted.adapter.open({ kind: "resume", cwd: home, nativeRef });
+        assert(reopened.ok);
+        const coldSnapshot = await reopened.value.readSnapshot();
+        assert(coldSnapshot.ok);
+        expect(coldSnapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+          "turn-0",
+          "wake-2",
+        ]);
+
+        // Materializing the live transport (#open) must also degrade instead of failing session init.
+        const nextTurn = hostTurnIdSchema.parse("11111111-1111-4111-8111-111111111199");
+        const started = await reopened.value.execute({
+          type: "turn.start",
+          turnId: nextTurn,
+          input: [{ type: "text", text: "follow-up" }],
+        });
+        expect(started.ok).toBe(true);
+        await vi.waitFor(() => expect(restarted.transports[0]?.prompt).toHaveBeenCalled());
+        // Restore the path so the final prompt-window save during close can succeed.
+        await rm(windowsFile, { recursive: true, force: true });
+        restarted.transports[0]?.result.resolve({ stopReason: "end_turn" });
+        await reopened.value.close();
+      } finally {
+        await restarted.adapter.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uses persisted prompt windows in AntigravityAdapter.readSnapshot() and degrades when unreadable", async () => {
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      const env = { HOME: home, USERPROFILE: home };
+      const handler = required(transport.handler);
+      const nativeRef = required(session.initialState.nativeRef);
+      const inPromptAtMs = Date.now();
+      stampStep(db, 0, inPromptAtMs);
+      systemStep(db, 2, "in-prompt-wake", "task_notification");
+      stampStep(db, 2, inPromptAtMs);
+      answerStep(db, 3, "WAKE_RESULT", "in-prompt-wake");
+      stampStep(db, 3, inPromptAtMs);
+      handler.onResponse?.();
+      transport.result.resolve({ stopReason: "end_turn" });
+      await completed(outputs);
+      await session.close();
+      await adapter.close();
+
+      const coldAdapter = fixture({ environment: env }).adapter;
+      try {
+        const merged = await coldAdapter.readSnapshot({ cwd: home, nativeRef });
+        assert(merged.ok);
+        expect(merged.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+          "turn-0",
+        ]);
+        expect(merged.value.turns[0]?.items).toMatchObject([
+          { item: { type: "agentMessage", text: "hello there", phase: "final_answer" } },
+          { item: { type: "agentMessage", text: "WAKE_RESULT", phase: "final_answer" } },
+        ]);
+
+        const windowsFile = promptWindowsPath(nativeRef.nativeSessionId, env);
+        await rm(windowsFile, { recursive: true, force: true });
+        await mkdir(windowsFile, { recursive: true });
+
+        const degraded = await coldAdapter.readSnapshot({ cwd: home, nativeRef });
+        assert(degraded.ok);
+        expect(degraded.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+          "turn-0",
+          "wake-2",
+        ]);
+      } finally {
+        await coldAdapter.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("closes the active prompt window and disables steering before awaiting persistence on prompt error", async () => {
+    let now = 1_000;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
+    const { home, adapter, session, outputs, transport, db } = await setup();
+    try {
+      db.exec("ALTER TABLE steps ADD COLUMN metadata BLOB");
+      stampStep(db, 0, 1_000);
+      stampStep(db, 1, 1_050);
+      const nativeRef = required(session.initialState.nativeRef);
+      const saveGate = deferred<undefined>();
+      const actualSave = promptWindowsStore.savePromptWindows;
+      const saveSpy = vi
+        .spyOn(promptWindowsStore, "savePromptWindows")
+        .mockImplementation(async (...args) => {
+          await saveGate.promise;
+          return actualSave(...args);
+        });
+
+      now = 2_000;
+      transport.result.reject(new AntigravityTransportError("unavailable", "temporary failure"));
+      await vi.waitFor(() => expect(saveSpy).toHaveBeenCalledOnce());
+
+      expect((session as AntigravitySession).currentPromptWindows()).toEqual([
+        { submittedAtMs: 1_000, returnedAtMs: 2_000 },
+      ]);
+      expect(
+        await session.execute({
+          type: "turn.steer",
+          turnId: turnId("t1"),
+          input: [{ type: "text", text: "steer after failure" }],
+        }),
+      ).toMatchObject({ ok: false, error: { code: "invalidState" } });
+
+      now = 3_000;
+      systemStep(db, 2, "post-error-idle", "task_notification");
+      stampStep(db, 2, 3_000);
+      answerStep(db, 3, "IDLE_AFTER_ERROR", "post-error-idle");
+      stampStep(db, 3, 3_100);
+      const snapshot = await session.readSnapshot();
+      assert(snapshot.ok);
+      expect(snapshot.value.turns.map((turn) => turn.nativeTurnRef.nativeTurnKey)).toEqual([
+        "turn-0",
+        "wake-2",
+      ]);
+
+      saveGate.resolve(undefined);
+      await completed(outputs, "t1");
+      expect(
+        await readPromptWindows(nativeRef.nativeSessionId, { HOME: home, USERPROFILE: home }),
+      ).toEqual([{ submittedAtMs: 1_000, returnedAtMs: 2_000 }]);
+      await session.close();
+      await adapter.close();
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("native session titles", () => {
+  async function storeSummary(
+    home: string,
+    conversationId: string,
+    fields: { title: string; preview?: string },
+  ): Promise<void> {
+    const root = path.join(home, ".gemini", "antigravity-cli");
+    await mkdir(root, { recursive: true });
+    const db = new DatabaseSync(path.join(root, "conversation_summaries.db"));
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER,
+        last_modified_time TEXT, workspace_uris TEXT, status TEXT,
+        parent_conversation_id TEXT, killed INTEGER
+      )`);
+      db.prepare(
+        `INSERT OR REPLACE INTO conversation_summaries VALUES (
+          ?, ?, ?, 0, '2026-11-26 00:00:00.000000+00:00', '[]',
+          'CASCADE_RUN_STATUS_IDLE', '', 0)`,
+      ).run(conversationId, fields.title, fields.preview ?? "");
+    } finally {
+      db.close();
+    }
+  }
+  async function homeFixture(): Promise<string> {
+    const home = await mkdtemp(path.join(os.tmpdir(), "agy-native-title-"));
+    directories.push(home);
+    return home;
+  }
+
+  it("publishes realtime session_info_update titles", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.eventHandler?.({ type: "session.info", title: "  Fix\n  sidebar title  " });
+    await setImmediate();
+    expect(events(outputs)).toContainEqual({
+      type: "session.title.changed",
+      title: "Fix sidebar title",
+    });
+  });
+  it("ignores empty and duplicate titles but forwards updates", async () => {
+    const { adapter, transports } = fixture();
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    for (const title of ["", "   ", "Same", "Same", "Updated"])
+      transport.eventHandler?.({ type: "session.info", title });
+    transport.eventHandler?.({ type: "session.info" });
+    await setImmediate();
+    expect(events(outputs).filter((event) => event.type === "session.title.changed")).toEqual([
+      { type: "session.title.changed", title: "Same" },
+      { type: "session.title.changed", title: "Updated" },
+    ]);
+  });
+  it("delivers an openSession-buffered session.info only after session.state.changed", async () => {
+    const { adapter, transports } = fixture({}, (transport) => {
+      transport.queuedSessionEvents.push({ type: "session.info", title: "Early title" });
+    });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    await start(session, transports);
+    const emitted = events(outputs);
+    const stateIndex = emitted.findIndex(
+      (event) => event.type === "session.state.changed" && event.state.nativeRef !== undefined,
+    );
+    const titleIndex = emitted.findIndex((event) => event.type === "session.title.changed");
+    expect(stateIndex).toBeGreaterThanOrEqual(0);
+    expect(titleIndex).toBeGreaterThan(stateIndex);
+    expect(emitted.at(titleIndex)).toMatchObject({ title: "Early title" });
+  });
+  it("restores a stored title on lazy resume without starting a transport", async () => {
+    const home = await homeFixture();
+    const id = randomUUID();
+    await storeSummary(home, id, { title: "Stored resume title" });
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef: ref(id) }),
+    );
+    await vi.waitFor(() =>
+      expect(events(outputs)).toContainEqual({
+        type: "session.title.changed",
+        title: "Stored resume title",
+      }),
+    );
+    expect(transports).toHaveLength(0);
+    await session.close();
+  });
+  it("falls back to the stored title after a turn without a realtime title", async () => {
+    const home = await homeFixture();
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    await storeSummary(home, required(transport.sessionId), { title: "Late DB title" });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    await vi.waitFor(() =>
+      expect(events(outputs)).toContainEqual({
+        type: "session.title.changed",
+        title: "Late DB title",
+      }),
+    );
+  });
+  it("keeps a realtime title over the stored one after the turn", async () => {
+    const home = await homeFixture();
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "create", cwd: process.cwd() }),
+    );
+    const transport = await start(session, transports);
+    transport.eventHandler?.({ type: "session.info", title: "Live Title" });
+    await storeSummary(home, required(transport.sessionId), { title: "Old DB Title" });
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    await setImmediate();
+    expect(events(outputs).filter((event) => event.type === "session.title.changed")).toEqual([
+      { type: "session.title.changed", title: "Live Title" },
+    ]);
+  });
+  it("never reports the preview column as a title", async () => {
+    const home = await homeFixture();
+    const id = randomUUID();
+    await storeSummary(home, id, { title: "", preview: "First user prompt text" });
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef: ref(id) }),
+    );
+    await setImmediate();
+    const transport = await start(session, transports);
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(outputs);
+    await setImmediate();
+    expect(events(outputs).filter((event) => event.type === "session.title.changed")).toEqual([]);
+  });
+  it("degrades silently when the summaries database is missing or unreadable", async () => {
+    const home = await homeFixture();
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const missing = await sessionOf(
+      await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef: ref(randomUUID()) }),
+    );
+    await setImmediate();
+    const root = path.join(home, ".gemini", "antigravity-cli");
+    await mkdir(root, { recursive: true });
+    await writeFile(path.join(root, "conversation_summaries.db"), "not a sqlite database");
+    const corrupt = await sessionOf(
+      await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef: ref(randomUUID()) }),
+    );
+    await setImmediate();
+    const transport = await start(corrupt.session, transports);
+    transport.result.resolve({ stopReason: "end_turn" });
+    await completed(corrupt.outputs);
+    await setImmediate();
+    const titles = [...missing.outputs, ...corrupt.outputs]
+      .map((output) => (output.kind === "event" ? output.event : null))
+      .filter((event) => event?.type === "session.title.changed");
+    expect(titles).toEqual([]);
+    await missing.session.close();
+    await corrupt.session.close();
+  });
+  it("tolerates closing a lazy resume while its stored title read is in flight", async () => {
+    const home = await homeFixture();
+    const id = randomUUID();
+    await storeSummary(home, id, { title: "Racing title" });
+    const { adapter, transports } = fixture({ environment: { HOME: home, USERPROFILE: home } });
+    const { session, outputs } = await sessionOf(
+      await adapter.open({ kind: "resume", cwd: process.cwd(), nativeRef: ref(id) }),
+    );
+    await session.close();
+    await setImmediate();
+    expect(transports).toHaveLength(0);
+    expect(
+      events(outputs).filter((event) => event.type === "session.title.changed").length,
+    ).toBeLessThanOrEqual(1);
+  });
 });

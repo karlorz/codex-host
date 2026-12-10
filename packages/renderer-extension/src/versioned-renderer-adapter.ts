@@ -20,6 +20,7 @@ import {
   harnessThinkingOptionIdSchema,
   hostThreadIdSchema,
   type ExternalThreadForkParams,
+  type ThreadHandoffParams,
   type HarnessModelRef,
   type HarnessPermissionModeId,
   type HarnessThinkingOptionId,
@@ -38,9 +39,12 @@ import {
 
 import type { RendererAgent } from "./agent-selection-state.js";
 import { installRendererForkControl } from "./renderer-fork-control.js";
+import { installRendererHandoffControl } from "./renderer-handoff-control.js";
 import {
+  createHarnessAccountsSubscriptionRelay,
   createThreadUsageSubscriptionRelay,
   type RendererModelClient,
+  type NativeInferenceTarget,
 } from "./renderer-model-client.js";
 
 export const PI_TRANSPORT_MODEL_ID = "codexhost/pi-native";
@@ -144,6 +148,7 @@ export interface RendererDraftPrewarmPolicy {
   state: "ready";
   hostId: string;
   readonly requestTarget?: () => unknown;
+  readonly requiresCreationMode?: true;
   select(
     model: string | null,
     draftId?: string,
@@ -171,93 +176,6 @@ declare global {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function piTransportModelId(
-  model?: HarnessModelRef,
-  thinkingOptionId?: HarnessThinkingOptionId,
-): string {
-  if (!model) {
-    if (thinkingOptionId) throw new Error("Pi transport Thinking requires a Model Ref");
-    return PI_TRANSPORT_MODEL_ID;
-  }
-  const parsedModel = harnessModelRefSchema.parse(model);
-  const parsedThinking = thinkingOptionId
-    ? harnessThinkingOptionIdSchema.parse(thinkingOptionId)
-    : undefined;
-  return `${PI_TRANSPORT_MODEL_PREFIX}${parsedModel.id}${parsedThinking ? `@${parsedThinking}` : ""}`;
-}
-
-export function ompTransportModelId(
-  model?: HarnessModelRef,
-  thinkingOptionId?: HarnessThinkingOptionId,
-  permissionModeId?: HarnessPermissionModeId,
-): string {
-  if (!model) {
-    if (permissionModeId || thinkingOptionId) {
-      throw new Error("OMP transport configuration requires a Model Ref");
-    }
-    return OMP_TRANSPORT_MODEL_ID;
-  }
-  const parsedModel = harnessModelRefSchema.parse(model);
-  const parsedPermissionMode = permissionModeId
-    ? harnessPermissionModeIdSchema.parse(permissionModeId)
-    : undefined;
-  const parsedThinking = thinkingOptionId
-    ? harnessThinkingOptionIdSchema.parse(thinkingOptionId)
-    : undefined;
-  if (parsedPermissionMode) {
-    return `${OMP_TRANSPORT_MODEL_PREFIX}${parsedModel.id}@${parsedPermissionMode}@${parsedThinking ?? ""}`;
-  }
-  return `${OMP_TRANSPORT_MODEL_PREFIX}${parsedModel.id}${parsedThinking ? `@${parsedThinking}` : ""}`;
-}
-
-export function antigravityTransportModelId(
-  model?: HarnessModelRef,
-  permissionModeId?: HarnessPermissionModeId,
-  thinkingOptionId?: HarnessThinkingOptionId,
-): string {
-  if (!model) {
-    if (permissionModeId || thinkingOptionId) {
-      throw new Error("Antigravity transport configuration requires a Model Ref");
-    }
-    return ANTIGRAVITY_TRANSPORT_MODEL_ID;
-  }
-  const parsedModel = harnessModelRefSchema.parse(model);
-  const parsedPermission = permissionModeId
-    ? harnessPermissionModeIdSchema.parse(permissionModeId)
-    : undefined;
-  const parsedThinking = thinkingOptionId
-    ? harnessThinkingOptionIdSchema.parse(thinkingOptionId)
-    : undefined;
-  if (parsedThinking) {
-    return `${ANTIGRAVITY_TRANSPORT_MODEL_PREFIX}${parsedModel.id}@${parsedPermission ?? ""}@${parsedThinking}`;
-  }
-  return `${ANTIGRAVITY_TRANSPORT_MODEL_PREFIX}${parsedModel.id}${parsedPermission ? `@${parsedPermission}` : ""}`;
-}
-
-export function openCodeTransportModelId(
-  model?: HarnessModelRef,
-  permissionModeId?: HarnessPermissionModeId,
-  thinkingOptionId?: HarnessThinkingOptionId,
-): string {
-  if (!model) {
-    if (permissionModeId || thinkingOptionId) {
-      throw new Error("OpenCode transport configuration requires a Model Ref");
-    }
-    return OPENCODE_TRANSPORT_MODEL_ID;
-  }
-  const parsedModel = harnessModelRefSchema.parse(model);
-  const parsedPermissionMode = permissionModeId
-    ? harnessPermissionModeIdSchema.parse(permissionModeId)
-    : undefined;
-  const parsedThinking = thinkingOptionId
-    ? harnessThinkingOptionIdSchema.parse(thinkingOptionId)
-    : undefined;
-  if (parsedThinking) {
-    return `${OPENCODE_TRANSPORT_MODEL_PREFIX}${parsedModel.id}@${parsedPermissionMode ?? ""}@${parsedThinking}`;
-  }
-  return `${OPENCODE_TRANSPORT_MODEL_PREFIX}${parsedModel.id}${parsedPermissionMode ? `@${parsedPermissionMode}` : ""}`;
 }
 
 export function decodeOpenCodeTransportModelId(value: unknown): {
@@ -291,54 +209,6 @@ export function decodeOpenCodeTransportModelId(value: unknown): {
 
 export function isOpenCodeTransportModelId(value: unknown): value is string {
   return decodeOpenCodeTransportModelId(value) !== null;
-}
-
-export function claudeTransportModelId(
-  model?: HarnessModelRef,
-  permissionModeId?: HarnessPermissionModeId,
-  thinkingOptionId?: HarnessThinkingOptionId,
-): string {
-  if (!model) {
-    if (permissionModeId || thinkingOptionId) {
-      throw new Error("Claude Code transport configuration requires a Model Ref");
-    }
-    return CLAUDE_CODE_TRANSPORT_MODEL_ID;
-  }
-  const parsedModel = harnessModelRefSchema.parse(model);
-  const parsedPermissionMode = permissionModeId
-    ? harnessPermissionModeIdSchema.parse(permissionModeId)
-    : undefined;
-  const parsedThinkingOption = thinkingOptionId
-    ? harnessThinkingOptionIdSchema.parse(thinkingOptionId)
-    : undefined;
-  if (parsedThinkingOption) {
-    return `${CLAUDE_CODE_TRANSPORT_MODEL_PREFIX}${parsedModel.id}@${parsedPermissionMode ?? ""}@${parsedThinkingOption}`;
-  }
-  return `${CLAUDE_CODE_TRANSPORT_MODEL_PREFIX}${parsedModel.id}${parsedPermissionMode ? `@${parsedPermissionMode}` : ""}`;
-}
-
-export function grokTransportModelId(
-  model?: HarnessModelRef,
-  permissionModeId?: HarnessPermissionModeId,
-  thinkingOptionId?: HarnessThinkingOptionId,
-): string {
-  if (!model) {
-    if (permissionModeId || thinkingOptionId) {
-      throw new Error("Grok transport configuration requires a Model Ref");
-    }
-    return GROK_TRANSPORT_MODEL_ID;
-  }
-  const parsedModel = harnessModelRefSchema.parse(model);
-  const parsedPermissionMode = permissionModeId
-    ? harnessPermissionModeIdSchema.parse(permissionModeId)
-    : undefined;
-  const parsedThinking = thinkingOptionId
-    ? harnessThinkingOptionIdSchema.parse(thinkingOptionId)
-    : undefined;
-  if (parsedThinking) {
-    return `${GROK_TRANSPORT_MODEL_PREFIX}${parsedModel.id}@${parsedPermissionMode ?? ""}@${parsedThinking}`;
-  }
-  return `${GROK_TRANSPORT_MODEL_PREFIX}${parsedModel.id}${parsedPermissionMode ? `@${parsedPermissionMode}` : ""}`;
 }
 
 export function decodeGrokTransportModelId(value: unknown): {
@@ -407,22 +277,6 @@ export function isGrokTransportModelId(value: unknown): value is string {
 
 export function isClaudeTransportModelId(value: unknown): value is string {
   return decodeClaudeTransportModelId(value) !== null;
-}
-
-export function deepSeekHarnessTransportModelId(
-  model?: HarnessModelRef,
-  permissionModeId?: HarnessPermissionModeId,
-): string {
-  if (!model) {
-    if (permissionModeId) {
-      throw new Error("DeepSeek Harness transport Permission Mode requires a Model Ref");
-    }
-    return DEEPSEEK_HARNESS_TRANSPORT_MODEL_ID;
-  }
-  const parsedPermissionModeId = permissionModeId
-    ? harnessPermissionModeIdSchema.parse(permissionModeId)
-    : undefined;
-  return `${DEEPSEEK_HARNESS_TRANSPORT_MODEL_PREFIX}${harnessModelRefSchema.parse(model).id}${parsedPermissionModeId ? `@${parsedPermissionModeId}` : ""}`;
 }
 
 export function decodeDeepSeekHarnessTransportModelId(value: unknown): {
@@ -730,7 +584,7 @@ type ComposerDomIdentity =
   | { kind: "conversation"; threadId: HostThreadId }
   | { kind: "ambiguous" };
 
-function findComposerDomIdentity(composer: Element): ComposerDomIdentity {
+export function findComposerDomIdentity(composer: Element): ComposerDomIdentity {
   // Codex 26.818 renders one direct portal marker inside the Composer root. The
   // conversation attribute is omitted for an unsubmitted client-new-thread and
   // populated once that draft is bound to a real Thread. Prefer this scoped DOM
@@ -771,12 +625,12 @@ function findComposerDraftIds(composer: Element): Set<string> {
 
 export function findComposerModelTarget(composer: Element): readonly unknown[] | null {
   if (orbitComposerKind(composer) !== "codex") return null;
-  const draftIds = findComposerDraftIds(composer);
   const domIdentity = findComposerDomIdentity(composer);
   if (domIdentity.kind === "ambiguous") return null;
   if (domIdentity.kind === "conversation") {
     return ["conversation", domIdentity.threadId];
   }
+  const draftIds = findComposerDraftIds(composer);
   if (domIdentity.kind === "draft") {
     return draftIds.size === 1 ? ["default", draftIds.values().next().value] : null;
   }
@@ -865,6 +719,8 @@ export function installCurrentRendererAdapter(): {
     permissionModeId?: HarnessPermissionModeId,
     composer?: Element,
   ): boolean;
+  canOpenHandoff(composer: Element, hostId?: string | null): boolean;
+  openHandoff(composer: Element, targetHarnessId?: string, anchor?: HTMLElement): boolean;
   dispose(): void;
 } {
   let disposed = false;
@@ -887,6 +743,7 @@ export function installCurrentRendererAdapter(): {
   };
 
   const usageSubscription = createThreadUsageSubscriptionRelay();
+  const harnessAccountsSubscription = createHarnessAccountsSubscriptionRelay();
   const idleReleaseSync = installIdleReleasePreferenceSync(window);
   const preferencesSync = installRendererHarnessPreferenceSync(window);
   const clients = createRendererHostClients(() => window.__codexhostHostRoutingV1, window);
@@ -914,6 +771,10 @@ export function installCurrentRendererAdapter(): {
       : route?.hostId === "local"
         ? client
         : clients.forHost("local");
+    // The Settings page reads the Composer's Host or the local Host. Its Harness Account
+    // notifications follow that connection the same way Usage does, so a Host that replaces its
+    // client keeps updating a page that stays open.
+    harnessAccountsSubscription.connect(client ?? localClient);
     idleReleaseSync.connect(localClient);
     stopGroupSync.connect();
     preferencesSync.connect("local", localClient);
@@ -985,9 +846,30 @@ export function installCurrentRendererAdapter(): {
       return client.listHarnessPlugins();
     },
     forkThread: (input: ExternalThreadForkParams) => currentModelClient().forkThread(input),
+    handoffThread: (input: ThreadHandoffParams) => currentModelClient().handoffThread(input),
     inspectHarness: (...args: Parameters<RendererModelClient["inspectHarness"]>) =>
       currentModelClient().inspectHarness(...args),
+    inspectCodexStatus: async (
+      ...args: Parameters<NonNullable<RendererModelClient["inspectCodexStatus"]>>
+    ) => {
+      const client = settingsModelClient();
+      if (!client.inspectCodexStatus) throw new Error("Codex status is unavailable");
+      return client.inspectCodexStatus(...args);
+    },
+    codexInstallation: async (
+      ...args: Parameters<NonNullable<RendererModelClient["codexInstallation"]>>
+    ) => {
+      const client = settingsModelClient();
+      if (!client.codexInstallation) throw new Error("Codex version management is unavailable");
+      return client.codexInstallation(...args);
+    },
     inspectThread: (input: ThreadInspectionParams) => currentModelClient().inspectThread(input),
+    usesIndependentNativeInference: async (input?: NativeInferenceTarget) => {
+      const client = currentModelClient();
+      return client.usesIndependentNativeInference
+        ? client.usesIndependentNativeInference(input)
+        : false;
+    },
     inspectHarnessCommands: (input: HarnessCommandsInspectParams) =>
       currentModelClient().inspectHarnessCommands(input),
     inspectThreadCommands: (input: ThreadCommandsInspectParams) =>
@@ -1009,10 +891,24 @@ export function installCurrentRendererAdapter(): {
     checkUpdate: () => settingsModelClient().checkUpdate(),
     startUpdate: () => settingsModelClient().startUpdate(),
     readUpdateStatus: () => settingsModelClient().readUpdateStatus(),
+    async getGitHubStarStatus() {
+      const client = disposed ? null : clients.forHost("local");
+      return (await client?.getGitHubStarStatus?.()) ?? { ghAvailable: false, starred: false };
+    },
+    async starGitHubRepository() {
+      const client = disposed ? null : clients.forHost("local");
+      return (await client?.starGitHubRepository?.()) ?? { ghAvailable: false, starred: false };
+    },
     openWeb: async () => {
       const client = disposed ? null : clients.forHost("local");
       if (!client?.openWeb) throw new Error("The local Host is unavailable");
       return client.openWeb();
+    },
+    // The CodexHost window runs on this machine, so the local Host opens it.
+    openDesktopShell: async () => {
+      const client = disposed ? null : clients.forHost("local");
+      if (!client?.openDesktopShell) throw new Error("The local Host is unavailable");
+      return client.openDesktopShell();
     },
     // The console lives on this machine, so it is always opened through the local Host.
     openConsole: async () => {
@@ -1070,6 +966,16 @@ export function installCurrentRendererAdapter(): {
       if (!client.subscribeCodexAccounts) throw new Error("Codex Account updates are unavailable");
       return client.subscribeCodexAccounts(listener);
     },
+    subscribeHarnessAccounts: (
+      listener: Parameters<NonNullable<RendererModelClient["subscribeHarnessAccounts"]>>[0],
+    ) => {
+      // `settingsModelClient` also re-resolves the connection the subscription follows.
+      const client = settingsModelClient();
+      if (!client.subscribeHarnessAccounts) {
+        throw new Error("Harness Account updates are unavailable");
+      }
+      return harnessAccountsSubscription.subscribe(listener);
+    },
   });
   const forkControl = installRendererForkControl({
     getClient: () => modelControl,
@@ -1080,10 +986,24 @@ export function installCurrentRendererAdapter(): {
       );
     },
   });
+  const handoffControl = installRendererHandoffControl({
+    getClient: () => (disposed ? null : modelControl),
+    getHostId: (composer) => modelControl.currentHostId?.(composer) ?? null,
+    resolveComposerThreadId: (composer) =>
+      threadIdFromComposerModelTarget(findComposerModelTarget(composer)),
+    mountTrigger: false,
+    reportError: (error) => {
+      console.error(
+        "codexhost Thread Handoff failed",
+        error instanceof Error ? error.name : "UnknownError",
+      );
+    },
+  });
 
   const selectedPolicies = new Map<string, RendererDraftPrewarmPolicy>();
   const handleRoutingPolicyChange = (): void => {
     currentRequestRoute();
+    handoffControl.refresh();
   };
   window.addEventListener("codexhost:draft-prewarm-policy-changed", handleRoutingPolicyChange);
   currentRequestRoute();
@@ -1106,17 +1026,27 @@ export function installCurrentRendererAdapter(): {
     );
     const carrier = selection?.model;
     if (carrier !== null && carrier !== undefined && typeof carrier !== "string") return false;
+    const rejectDraftSwitch = (reason: string): false => {
+      console.warn("codexhost draft Agent switch unavailable", { reason, agent });
+      return false;
+    };
     const route = window.__codexhostHostRoutingV1?.forComposer(composer);
-    if (!route) return false;
+    if (!route) return rejectDraftSwitch("draft-route-unavailable");
     try {
       const target = composer ? findComposerModelTarget(composer) : null;
       if (target?.[0] === "conversation") return true;
       if (target?.[0] !== "default" || typeof target[1] !== "string" || !composer)
-        return agent === "codex";
-      const binding = findScopedDraftModelBinding(composer, target[1]);
+        return agent === "codex" || rejectDraftSwitch("draft-identity-unavailable");
       const draftKey = target[1];
-      if (!binding || !route.policy.scopedCreation)
-        return agent === "codex" && !draftModels.has(draftKey);
+      const binding = findScopedDraftModelBinding(composer, draftKey);
+      if (!binding || !route.policy.scopedCreation) {
+        return (
+          (agent === "codex" && !draftModels.has(draftKey)) ||
+          rejectDraftSwitch(binding ? "scoped-creation-unavailable" : "draft-writer-unverified")
+        );
+      }
+      if (carrier && route.policy.requiresCreationMode && !binding.creationModes?.length)
+        return rejectDraftSwitch("draft-submit-mode-unverified");
       // The draft write may synchronously render a new creation mode.
       const previous = draftModels.model(draftKey);
       const policyChanged = route.policy.select(carrier ?? null, draftKey, binding.creationModes);
@@ -1140,7 +1070,7 @@ export function installCurrentRendererAdapter(): {
       else draftHosts.delete(draftKey);
     } catch {
       updateStatus("installing", "draft-routing-policy-unavailable", null);
-      return false;
+      return rejectDraftSwitch("draft-routing-policy-unavailable");
     }
     return true;
   };
@@ -1148,6 +1078,13 @@ export function installCurrentRendererAdapter(): {
     status: liveStatus,
     modelControl,
     applyAgent,
+    canOpenHandoff: (composer: Element, hostId?: string | null) =>
+      handoffControl.canOpenForComposer(composer, hostId),
+    openHandoff: (composer: Element, targetHarnessId?: string, anchor?: HTMLElement) =>
+      handoffControl.openForComposer(composer, {
+        ...(targetHarnessId === undefined ? {} : { targetHarnessId }),
+        ...(anchor === undefined ? {} : { anchor }),
+      }),
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -1161,9 +1098,11 @@ export function installCurrentRendererAdapter(): {
       const cleanups = [
         ...[...selectedPolicies.values()].map((policy) => () => policy.select(null)),
         () => forkControl.dispose(),
+        () => handoffControl.dispose(),
         () => stopGroupSync(),
         () => clients.dispose(),
         () => usageSubscription.dispose(),
+        () => harnessAccountsSubscription.dispose(),
         () => idleReleaseSync.dispose(),
         () => preferencesSync.dispose(),
       ];

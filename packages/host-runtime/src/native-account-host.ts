@@ -15,26 +15,64 @@ import {
 } from "./codex-runtime/official-runtime-scope.js";
 import { OfficialAdmissionError } from "./codex-runtime/official-work-gate.js";
 import { createOwnedLoopbackBackend } from "./codex-runtime/owned-official-backends.js";
-import { resolveOfficialCodexExecutable } from "./codex-runtime/command.js";
+import { isCodexDesktopPath, resolveOfficialCodexExecutable } from "./codex-runtime/command.js";
 import {
-  DESKTOP_BROWSER_CONTEXT_ENV,
+  DESKTOP_APP_TOOLS_PIPE_ENV,
+  DESKTOP_CONTEXT_ENV,
   desktopBrowserMcpArguments,
+  withoutDesktopContext,
 } from "./desktop-context-environment.js";
 import {
-  captureCodexRuntimeFiles,
   assertCodexRuntimeFilesPresent,
+  captureCodexRuntimeFiles,
+  codexRuntimeFilesChanged,
+  type CodexRuntimeFile,
 } from "./codex-runtime/backend-files.js";
+
+interface NativeStartup {
+  stockCodexPath: string;
+  arguments: string[];
+  environment: NodeJS.ProcessEnv;
+}
+
+export interface OfficialCodexRuntimeControl {
+  currentStartup(): {
+    readonly stockCodexPath: string;
+    readonly fromDesktop: boolean;
+    readonly environment: NodeJS.ProcessEnv;
+  };
+  /** Update the resolved standalone CLI executable and retire an idle backend so it takes effect without restarting the Host. */
+  applyDiscoveredExecutable(
+    nextPath: string,
+    options?: { readonly forceRestartIdle?: boolean },
+  ): Promise<{ readonly applied: boolean; readonly reason?: "activeWork" }>;
+  /** Retire a running idle official backend before an in-place binary upgrade. */
+  stopIfIdle(): Promise<{ readonly stopped: boolean; readonly reason?: "activeWork" }>;
+}
 
 export interface PreparedLocalCodex {
   officialRuntimeScope: OfficialRuntimeScope;
   accountControl: CodexAccountControl;
-  /** Record Desktop's invocation and retire a differently configured idle backend. */
-  configureStartup(input: {
-    stockCodexPath: string;
-    arguments: string[];
-    environment: NodeJS.ProcessEnv;
-  }): Promise<void>;
+  codexRuntimeControl: OfficialCodexRuntimeControl;
+  /** Record Desktop's invocation and scope runtime context to its live attachment. */
+  configureStartup(input: NativeStartup, attachment: AbortSignal): Promise<void>;
   close(): Promise<void>;
+}
+
+function desktopContextChanged(current: NativeStartup, next: NativeStartup): boolean {
+  return DESKTOP_CONTEXT_ENV.some(
+    (key) =>
+      key !== DESKTOP_APP_TOOLS_PIPE_ENV && current.environment[key] !== next.environment[key],
+  );
+}
+
+function withDesktopContext(startup: NativeStartup, desktop: NodeJS.ProcessEnv): NativeStartup {
+  const environment = withoutDesktopContext(startup.environment);
+  for (const key of DESKTOP_CONTEXT_ENV) {
+    const value = desktop[key];
+    if (value !== undefined) environment[key] = value;
+  }
+  return { ...startup, environment };
 }
 
 async function canonicalCodexHome(home: string): Promise<string> {
@@ -72,18 +110,19 @@ export async function prepareLocalCodex(input: {
     input.environment.CODEX_HOME ?? path.join(homedir(), ".codex"),
   );
   await mkdir(home, { recursive: true });
+  const sharedDesktop = input.deferStart && !input.remoteControl;
   const startupFile =
-    input.deferStart && !input.remoteControl && input.environment.CODEXHOST_DATA_DIR
+    sharedDesktop && input.environment.CODEXHOST_DATA_DIR
       ? path.join(input.environment.CODEXHOST_DATA_DIR, "official-startup-v1.json")
       : undefined;
-  let startup = {
+  let startup: NativeStartup = {
     stockCodexPath: input.stockCodexPath,
-    arguments:
-      input.deferStart && !input.remoteControl
-        ? ["-c", "features.code_mode_host=true", "app-server"]
-        : [...input.arguments],
-    environment: input.environment,
+    arguments: sharedDesktop
+      ? ["-c", "features.code_mode_host=true", "app-server"]
+      : [...input.arguments],
+    environment: input.deferStart ? withoutDesktopContext(input.environment) : input.environment,
   };
+  let startupFromDesktop = isCodexDesktopPath(input.stockCodexPath);
   if (startupFile) {
     try {
       const saved = JSON.parse(await readFile(startupFile, "utf8"));
@@ -93,12 +132,14 @@ export async function prepareLocalCodex(input: {
         Array.isArray(saved.arguments) &&
         saved.arguments.every((argument: unknown) => typeof argument === "string")
       ) {
-        startup.stockCodexPath =
-          input.stockCodexPath ||
-          (await access(saved.stockCodexPath, constants.X_OK).then(
-            () => saved.stockCodexPath,
-            () => "",
-          ));
+        const savedExecutable = await access(saved.stockCodexPath, constants.X_OK).then(
+          () => saved.stockCodexPath,
+          () => "",
+        );
+        startup.stockCodexPath = input.stockCodexPath || savedExecutable;
+        if (!input.stockCodexPath && savedExecutable) {
+          startupFromDesktop = isCodexDesktopPath(savedExecutable);
+        }
         startup.arguments = saved.arguments;
       }
     } catch {
@@ -107,29 +148,44 @@ export async function prepareLocalCodex(input: {
   }
   startup.stockCodexPath =
     (await resolveOfficialCodexExecutable(startup.stockCodexPath, input.environment)) ?? "";
-  // `startup` is what the next backend generation uses; `running` is what the current one used.
-  // A preserved active Turn keeps `running` while `startup` already holds the newer request.
-  let running: typeof startup | undefined;
+  if (!startup.stockCodexPath) startupFromDesktop = false;
+  const desktopStartups = new Map<AbortSignal, NativeStartup>();
+  const nextStartup = () => [...desktopStartups.values()].at(-1) ?? startup;
+  let startupQueue = Promise.resolve();
+  let running: NativeStartup | undefined;
   let startupConfigured = false;
-  let backendFiles: string[] = [];
+  let backendFiles: CodexRuntimeFile[] = [];
   const scope = new OfficialRuntimeScope({
     permanentHome: home,
     diagnosticOutput: input.diagnosticOutput,
     // Local Desktop connections outlive a failed official backend generation.
     recovery: input.recovery ?? {},
+    shouldReplaceIdleBackend: () =>
+      running !== undefined &&
+      ((input.deferStart && desktopContextChanged(running, nextStartup())) ||
+        codexRuntimeFilesChanged(backendFiles)),
     createBackend: () => {
       try {
-        if (!startup.stockCodexPath) throw new Error("Official Codex is unavailable");
-        backendFiles = captureCodexRuntimeFiles(startup.stockCodexPath);
-        running = startup;
+        const next = nextStartup();
+        // An older attachment can outlive a failed first launch and its subsequent recovery.
+        const configuration =
+          input.remoteControl && next !== startup
+            ? withDesktopContext(startup, next.environment)
+            : next;
+        if (!configuration.stockCodexPath) throw new Error("Official Codex is unavailable");
+        backendFiles = captureCodexRuntimeFiles(configuration.stockCodexPath);
+        running = configuration;
         const backend = createOwnedLoopbackBackend({
-          stockCodexPath: startup.stockCodexPath,
+          stockCodexPath: configuration.stockCodexPath,
           cwd: home,
-          arguments: [...startup.arguments, ...desktopBrowserMcpArguments(startup.environment)],
-          environment: { ...officialEnvironment(startup.environment), CODEX_HOME: home },
+          arguments: [
+            ...configuration.arguments,
+            ...desktopBrowserMcpArguments(configuration.environment),
+          ],
+          environment: { ...officialEnvironment(configuration.environment), CODEX_HOME: home },
         });
         startupConfigured = true;
-        // Keep the invocation fixed through startup and until backend exit is confirmed.
+        // Before the first successful start, a failed backend may release this provisional choice.
         void backend.closed.then(() => {
           startupConfigured = false;
         });
@@ -182,70 +238,144 @@ export async function prepareLocalCodex(input: {
     current = currentCodexAccountFromOfficialRead(response.result);
     return snapshot();
   });
-  return {
-    officialRuntimeScope: scope,
-    accountControl: accounts,
-    configureStartup: async (configuration) => {
-      if (
-        !input.deferStart ||
-        scope.closed ||
-        (input.remoteControl &&
-          (startupConfigured || scope.owner.running || scope.owner.hasActiveWork))
-      )
-        return;
+  const remoteInvocationFixed = () =>
+    input.remoteControl && (startupConfigured || scope.owner.hasStartedSuccessfully);
+
+  async function applyStartup(configuration: NativeStartup, attachment: AbortSignal) {
+    if (!input.deferStart || scope.closed || attachment.aborted) return;
+    let next = startup;
+    if (!remoteInvocationFixed()) {
       const stockCodexPath = await resolveOfficialCodexExecutable(
         configuration.stockCodexPath,
         configuration.environment,
       );
-      if (!stockCodexPath) throw new Error("Official Codex executable is a shim or proxy");
-      const next = { ...configuration, stockCodexPath, arguments: [...configuration.arguments] };
-      if (input.remoteControl) {
-        if (scope.closed || startupConfigured || scope.owner.running || scope.owner.hasActiveWork)
-          return;
-        startupConfigured = true;
-        startup = next;
-        return;
+      if (scope.closed || attachment.aborted) return;
+      if (!remoteInvocationFixed()) {
+        if (!stockCodexPath) throw new Error("Official Codex executable is a shim or proxy");
+        next = { ...configuration, stockCodexPath, arguments: [...configuration.arguments] };
       }
-      if (startupFile) {
-        try {
-          await mkdir(path.dirname(startupFile), { recursive: true });
-          await writeFile(
-            startupFile,
-            JSON.stringify({
-              stockCodexPath: next.stockCodexPath,
-              arguments: next.arguments,
-            }),
-            { mode: 0o600 },
-          );
-        } catch {
-          input.diagnosticOutput.write(
-            "codexhost: could not record official Codex startup arguments\n",
-          );
-        }
-      }
-      // Compare with the live generation when one is running; otherwise with the last request.
-      const current = scope.owner.running && running ? running : startup;
-      const changed =
-        current.stockCodexPath !== next.stockCodexPath ||
-        JSON.stringify(current.arguments) !== JSON.stringify(next.arguments) ||
-        DESKTOP_BROWSER_CONTEXT_ENV.some(
-          (key) => current.environment[key] !== next.environment[key],
+    }
+    if (input.remoteControl) {
+      // The listener pins the native invocation; runtime context belongs to each attached Desktop.
+      next = withDesktopContext(next, configuration.environment);
+      startupConfigured = true;
+    }
+    if (startupFile) {
+      try {
+        await mkdir(path.dirname(startupFile), { recursive: true });
+        await writeFile(
+          startupFile,
+          JSON.stringify({
+            stockCodexPath: next.stockCodexPath,
+            arguments: next.arguments,
+          }),
+          { mode: 0o600 },
         );
-      // Whatever happens to the running generation, the next one starts from this request.
-      startup = next;
-      // The running generation, not the next requested invocation, owns these files.
-      // An idle changed backend can still be replaced through the normal path below.
-      if (scope.owner.running && (!changed || scope.owner.hasActiveWork))
-        assertCodexRuntimeFilesPresent(backendFiles);
-      if (changed && scope.owner.generation > 0 && scope.owner.hasActiveWork) {
+      } catch {
         input.diagnosticOutput.write(
-          "codexhost: Desktop startup differs; preserving active official Codex work\n",
+          "codexhost: could not record official Codex startup arguments\n",
         );
-        return;
       }
-      if (changed && scope.owner.generation > 0) await scope.stop();
+    }
+    if (scope.closed || attachment.aborted) return;
+    const current = scope.owner.running && running ? running : nextStartup();
+    const changed =
+      current.stockCodexPath !== next.stockCodexPath ||
+      JSON.stringify(current.arguments) !== JSON.stringify(next.arguments) ||
+      desktopContextChanged(current, next) ||
+      (scope.owner.running && codexRuntimeFilesChanged(backendFiles));
+    startup = { ...next, environment: withoutDesktopContext(next.environment) };
+    startupFromDesktop = isCodexDesktopPath(next.stockCodexPath) || !input.remoteControl;
+    if (desktopStartups.has(attachment)) desktopStartups.delete(attachment);
+    else {
+      attachment.addEventListener("abort", () => desktopStartups.delete(attachment), {
+        once: true,
+      });
+    }
+    desktopStartups.set(attachment, next);
+    // The running generation owns the files it started with.
+    if (scope.owner.running && (!changed || scope.owner.hasActiveWork))
+      assertCodexRuntimeFilesPresent(backendFiles);
+    if (changed && scope.owner.generation > 0 && scope.owner.hasActiveWork) {
+      input.diagnosticOutput.write(
+        "codexhost: Desktop startup differs; preserving active official Codex work\n",
+      );
+      return;
+    }
+    if (changed && scope.owner.generation > 0) await scope.stop();
+  }
+  async function applyDiscoveredExecutable(
+    nextPath: string,
+    options?: { readonly forceRestartIdle?: boolean },
+  ): Promise<{ readonly applied: boolean; readonly reason?: "activeWork" }> {
+    if (scope.closed) return { applied: false };
+    // Never replace a live Desktop attachment's bundled Codex invocation.
+    if (desktopStartups.size > 0) return { applied: false };
+    const current = scope.owner.running && running ? running : nextStartup();
+    const pathChanged = current.stockCodexPath !== nextPath;
+    const filesChanged =
+      scope.owner.running &&
+      (options?.forceRestartIdle === true || codexRuntimeFilesChanged(backendFiles));
+    const needsRestart = pathChanged || filesChanged;
+    if (needsRestart && scope.owner.running && scope.owner.hasActiveWork) {
+      return { applied: false, reason: "activeWork" };
+    }
+    startup = { ...startup, stockCodexPath: nextPath };
+    startupFromDesktop = isCodexDesktopPath(nextPath);
+    if (needsRestart && scope.owner.generation > 0) {
+      await scope.stop();
+    }
+    return { applied: true };
+  }
+
+  async function stopIfIdle(): Promise<{
+    readonly stopped: boolean;
+    readonly reason?: "activeWork";
+  }> {
+    if (scope.closed) return { stopped: true };
+    if (scope.owner.running && scope.owner.hasActiveWork) {
+      return { stopped: false, reason: "activeWork" };
+    }
+    if (scope.owner.running || scope.owner.generation > 0) {
+      await scope.stop();
+    }
+    return { stopped: true };
+  }
+
+  const enqueue = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = startupQueue.then(operation);
+    startupQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  };
+
+  const codexRuntimeControl: OfficialCodexRuntimeControl = {
+    currentStartup() {
+      const current = nextStartup();
+      return {
+        stockCodexPath: current.stockCodexPath,
+        fromDesktop:
+          desktopStartups.size > 0
+            ? isCodexDesktopPath(current.stockCodexPath) || !input.remoteControl
+            : startupFromDesktop,
+        environment: current.environment,
+      };
     },
+    applyDiscoveredExecutable: (nextPath, options) =>
+      enqueue(() => applyDiscoveredExecutable(nextPath, options)),
+    stopIfIdle: () => enqueue(() => stopIfIdle()),
+  };
+
+  return {
+    officialRuntimeScope: scope,
+    accountControl: accounts,
+    codexRuntimeControl,
+    configureStartup: (configuration, attachment) =>
+      enqueue(() => applyStartup(configuration, attachment)),
     close: async () => {
+      desktopStartups.clear();
       await scope.close();
       identityReader.close();
     },

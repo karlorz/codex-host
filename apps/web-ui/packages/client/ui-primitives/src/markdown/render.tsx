@@ -17,27 +17,35 @@
  * may add node types this renderer has no mapping for.
  */
 
-import { Fragment, createElement, useCallback, useState } from "react";
+import { Fragment, createElement, useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { Key, ReactNode } from "react";
 import clsx from "clsx";
 import type * as Md from "mdast";
 import type {} from "mdast-util-math";
 import { normalizeUri } from "micromark-util-sanitize-uri";
 import type { CodeToolbarLabels } from "../CodeToolbar.tsx";
+import type { CodexFileCitationNode } from "./annotation-directives.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
+import { MermaidBlock, type MermaidLabels } from "./MermaidBlock.tsx";
 import { parseFileLink } from "./file-link.ts";
 import { linkContextMenuProps } from "./link-context-menu.ts";
 import { freshImageUrl, nextImageLoad } from "./image-load.ts";
 import { renderTexToReact } from "./katex.tsx";
 import { LinkIconMedium, classifyLinkPath } from "../LinkIcon.tsx";
 import { useMarkdownDelegate } from "./MarkdownDelegate.tsx";
-import { MarkdownAnchor, MarkdownTextLinks, sanitizeMarkdownUrl } from "./MarkdownAnchor.tsx";
+import {
+  MarkdownAnchor,
+  MarkdownTextLinks,
+  sanitizeMarkdownUrl,
+  withLeadingGlyph,
+} from "./MarkdownAnchor.tsx";
 import { HoverCard } from "../HoverCard.tsx";
 import { responseAnnotationIndex } from "@codexhost/shared-contracts";
 import { ResponseAnnotationLabel } from "../ResponseAnnotation.tsx";
 import type { ResponseAnnotationLabels, ResponseAnnotationView } from "../ResponseAnnotation.tsx";
 import { ImageLightbox } from "../ImageLightbox.tsx";
 import { ImagePreview } from "../ImagePreview.tsx";
+import { IconLoadingOutlineRegular } from "../icons/index.tsx";
 import type { PositionedBlock } from "./incremental.ts";
 import css from "./MarkdownText.module.css";
 
@@ -63,6 +71,8 @@ export interface MarkdownCodeLabels {
 export interface MarkdownLabels {
   code: MarkdownCodeLabels;
   footnotes: string;
+  /** Localized diagram chrome; older consumers may use the English defaults. */
+  mermaid?: MermaidLabels | undefined;
 }
 
 function remoteImageUrl(url: string): string | undefined {
@@ -99,19 +109,17 @@ function vocabularyImageUrl(url: string): string | undefined {
  * caller.
  * @param url - The authored markdown destination.
  * @param pathImages - Rewriting vocabulary, when the render pass has one.
- * @param load - The mounted image's load tag for rewritten URLs.
- * @returns The displayable image URL, or undefined.
+ * @returns The displayable image URL and whether it supports cache-busted error retries, or undefined.
  */
 function imageSource(
   url: string,
   pathImages: MarkdownPathImages | undefined,
-  load: number,
-): string | undefined {
+): { readonly src: string; readonly cacheBustable: boolean } | undefined {
   const remote = remoteImageUrl(sanitizeMarkdownUrl(normalizeUri(url)));
-  if (remote !== undefined) return remote;
+  if (remote !== undefined) return { src: remote, cacheBustable: false };
   const rewritten = pathImages?.resolve(url);
   const allowed = rewritten === undefined ? undefined : vocabularyImageUrl(rewritten);
-  return allowed === undefined ? undefined : freshImageUrl(allowed, load);
+  return allowed === undefined ? undefined : { src: allowed, cacheBustable: true };
 }
 
 /** Link/image reference targets collected from a document (first definition per identifier wins, as in CommonMark). */
@@ -166,7 +174,8 @@ export interface MarkdownPathImages {
    * @param value - The destination exactly as the markdown author wrote it.
    * @returns A displayable absolute URL, or undefined when the destination
    * names no displayable image — it then stays inert alt text. Non-data/blob
-   * URLs receive a per-mount `load` query parameter.
+   * URLs keep their stable URL on mount and append a `load` query parameter
+   * only when retrying after a load error.
    */
   resolve(value: string): string | undefined;
 }
@@ -195,6 +204,8 @@ export interface MarkdownRenderContext {
   readonly streaming: boolean;
   /** Localized fence copy-button labels. */
   readonly labels: MarkdownLabels;
+  /** Render single newlines inside phrasing text as `<br />` (chat-style soft breaks). */
+  readonly breaks?: boolean;
   /** Inside a blockquote's children: tables there always fill the quote's width. */
   readonly inBlockquote?: boolean;
   /** Inline-code file mentions; absent wherever no opener vocabulary exists. */
@@ -204,10 +215,17 @@ export interface MarkdownRenderContext {
    * code into the annotation's inline label; absent leaves the token as code.
    */
   readonly responseAnnotations?: MarkdownResponseAnnotations | undefined;
+  /**
+   * Harness file citations: turns `:codex-file-citation{path="..."}` into an
+   * opener for the cited path; absent leaves the marker as its raw text.
+   */
+  readonly fileCitations?: MarkdownFileMentions | undefined;
   /** Local-path image vocabulary; absent wherever no rewriting owner exists. */
   readonly pathImages: MarkdownPathImages | undefined;
   /** Inside an anchor's children: interactive mentions must not nest there. */
   readonly inLink?: boolean;
+  /** Image sits alone in its paragraph or in an image-only grid (uniform row height). */
+  readonly standaloneImage?: boolean;
   /** Reference targets visible to this pass. */
   readonly targets: ReferenceTargets;
   /** Footnote identifiers in first-reference order; a footnote's number is its 1-based index here. */
@@ -267,7 +285,16 @@ function renderBlockEntries(
   const entries: BlockEntry[] = [];
   for (const [index, block] of blocks.entries()) {
     if (block.type === "paragraph") {
-      entries.push({ paragraph: renderChildren(block.children, context) });
+      const images = paragraphImageNodes(block.children, context);
+      if (images !== undefined && images.length > 1) {
+        entries.push({ element: renderImageGrid(images, index, context) });
+      } else if (images !== undefined && images.length === 1) {
+        entries.push({
+          paragraph: renderChildren(images, { ...context, standaloneImage: true }),
+        });
+      } else {
+        entries.push({ paragraph: renderChildren(block.children, context) });
+      }
     } else {
       const element = renderNode(block, index, context);
       if (element !== null) entries.push({ element });
@@ -276,19 +303,113 @@ function renderBlockEntries(
   return entries;
 }
 
+function isBlockImageNode(
+  node: Md.RootContent | undefined,
+  context: MarkdownRenderContext,
+): boolean {
+  if (node === undefined || context.inLink === true) return false;
+  if (node.type === "image") return true;
+  return (
+    node.type === "imageReference" && context.targets.definitions.has(node.identifier.toUpperCase())
+  );
+}
+
+function paragraphImageNodes(
+  children: readonly Md.RootContent[],
+  context: MarkdownRenderContext,
+): Md.RootContent[] | undefined {
+  const images: Md.RootContent[] = [];
+  for (const child of children) {
+    if (isBlockImageNode(child, context)) {
+      images.push(child);
+    } else if (child.type === "break" || (child.type === "text" && /^\s*$/u.test(child.value))) {
+      continue;
+    } else {
+      return undefined;
+    }
+  }
+  return images.length > 0 ? images : undefined;
+}
+
+function renderImageGrid(
+  images: readonly Md.RootContent[],
+  key: Key,
+  context: MarkdownRenderContext,
+): ReactNode {
+  return (
+    <p key={key} className={css.imageGrid}>
+      {renderChildren(images, { ...context, standaloneImage: true })}
+    </p>
+  );
+}
+
+function renderTextNode(
+  value: string,
+  key: Key,
+  context: MarkdownRenderContext,
+  beforeBlockImage: boolean,
+  afterBlockImage: boolean,
+): ReactNode {
+  if (context.breaks !== true) {
+    return context.inLink ? value : <MarkdownTextLinks key={key} value={value} />;
+  }
+  let normalized = value;
+  if (afterBlockImage) normalized = normalized.replace(/^[ \t]*(?:\r?\n|\r)[ \t]*/u, "");
+  if (beforeBlockImage) normalized = normalized.replace(/[ \t]*(?:\r?\n|\r)[ \t]*$/u, "");
+  if (normalized === "") return null;
+  if (!/[\r\n]/u.test(normalized)) {
+    return context.inLink ? normalized : <MarkdownTextLinks key={key} value={normalized} />;
+  }
+  const lines = normalized.split(/\r?\n|\r/u);
+  return (
+    <Fragment key={key}>
+      {lines.map((line, lineIndex) => (
+        <Fragment key={lineIndex}>
+          {lineIndex > 0 && <br />}
+          {line === "" ? null : context.inLink ? line : <MarkdownTextLinks value={line} />}
+        </Fragment>
+      ))}
+    </Fragment>
+  );
+}
+
 function renderChildren(
   nodes: readonly Md.RootContent[],
   context: MarkdownRenderContext,
 ): ReactNode[] {
-  return nodes.map((node, index) => renderNode(node, index, context));
+  return nodes.map((node, index) => {
+    if (node.type === "text") {
+      return renderTextNode(
+        node.value,
+        index,
+        context,
+        isBlockImageNode(nodes[index + 1], context),
+        isBlockImageNode(nodes[index - 1], context),
+      );
+    }
+    if (
+      node.type === "break" &&
+      context.breaks === true &&
+      (isBlockImageNode(nodes[index + 1], context) || isBlockImageNode(nodes[index - 1], context))
+    ) {
+      return null;
+    }
+    return renderNode(node, index, context);
+  });
 }
 
 function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderContext): ReactNode {
   switch (node.type) {
     case "text":
-      return context.inLink ? node.value : <MarkdownTextLinks key={key} value={node.value} />;
-    case "paragraph":
+      return renderTextNode(node.value, key, context, false, false);
+    case "paragraph": {
+      const images = paragraphImageNodes(node.children, context);
+      if (images !== undefined && images.length > 1) return renderImageGrid(images, key, context);
+      if (images !== undefined && images.length === 1) {
+        return <p key={key}>{renderChildren(images, { ...context, standaloneImage: true })}</p>;
+      }
       return <p key={key}>{renderChildren(node.children, context)}</p>;
+    }
     case "heading":
       return createElement(`h${node.depth}`, { key }, ...renderChildren(node.children, context));
     case "blockquote":
@@ -340,10 +461,16 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
               className={css.fileMention}
               title={mention.title}
               aria-label={mention.label}
-              onClick={mention.open}
+              aria-description={mention.title}
+              onClick={(event) => {
+                if (event.currentTarget.ownerDocument.getSelection()?.isCollapsed === false) return;
+                mention.open();
+              }}
             >
-              <LinkIconMedium kind={classifyLinkPath(value)} className={css.linkIcon} />
-              {value}
+              {withLeadingGlyph(
+                <LinkIconMedium kind={classifyLinkPath(value)} className={css.linkIcon} />,
+                [value],
+              )}
             </button>
           </code>
         );
@@ -368,6 +495,35 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
         </span>
       );
     }
+    case "codexFileCitation": {
+      // Desktop opens a cited file through the owner's vocabulary, exactly like
+      // an inline-code file mention; inside an anchor the marker stays text.
+      const citation =
+        context.inLink === true || node.path.trim() === ""
+          ? undefined
+          : context.fileCitations?.resolve(node.path);
+      if (citation !== undefined) {
+        return (
+          <code key={key}>
+            <button
+              type="button"
+              className={css.fileMention}
+              title={citation.title}
+              aria-label={citation.label}
+              onClick={citation.open}
+            >
+              {withLeadingGlyph(
+                <LinkIconMedium kind={classifyLinkPath(node.path)} className={css.linkIcon} />,
+                [node.path],
+              )}
+            </button>
+          </code>
+        );
+      }
+      // Without an opener vocabulary the marker keeps its raw spelling, so no
+      // citation information is lost (matching the file-mention fallback).
+      return <Fragment key={key}>{fileCitationMarker(node)}</Fragment>;
+    }
     case "html":
       // No HTML parser enters the pipeline: raw HTML stays literal text.
       return node.value;
@@ -385,13 +541,7 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
     case "table":
       return renderTable(node, key, context);
     case "link":
-      return renderAnchor(
-        node.url,
-        renderChildren(node.children, { ...context, inLink: true }),
-        key,
-        !anchorWrapsOnlyImages(node.children),
-        context.streaming,
-      );
+      return renderLinkNode(node.url, node.children, key, context);
     case "linkReference":
       return renderLinkReference(node, key, context);
     case "image":
@@ -413,6 +563,33 @@ function renderNode(node: Md.RootContent, key: Key, context: MarkdownRenderConte
   }
 }
 
+function MarkdownCodeBlock({
+  code,
+  lang,
+  streaming,
+  labels,
+}: {
+  readonly code: string;
+  readonly lang: string | undefined;
+  readonly streaming: boolean;
+  readonly labels: MarkdownCodeLabels;
+}): ReactNode {
+  const { collapsibleCodeBlocks, expandCodeLabel, collapseCodeLabel } = useMarkdownDelegate();
+  return (
+    <CodeBlock
+      code={code}
+      lang={lang}
+      streaming={streaming}
+      collapsible={collapsibleCodeBlocks}
+      expandCodeLabel={expandCodeLabel}
+      collapseCodeLabel={collapseCodeLabel}
+      copyLabel={labels.copyLabel}
+      copiedLabel={labels.copiedLabel}
+      toolbarLabels={labels.toolbarLabels}
+    />
+  );
+}
+
 function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): ReactNode {
   const language = node.lang ?? undefined;
   if (node.value === "") {
@@ -431,8 +608,8 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
     // its text extraction saw the code block's trailing newline.
     return <Fragment key={key}>{renderTexToReact(`${node.value}\n`, true)}</Fragment>;
   }
-  return (
-    <CodeBlock
+  const source = (
+    <MarkdownCodeBlock
       key={key}
       // The replaced hast pipeline appended one synthetic newline that
       // CodeBlock's display trim removes; feeding the bare value would make
@@ -445,10 +622,15 @@ function renderCode(node: Md.Code, key: Key, context: MarkdownRenderContext): Re
       // has no content yet and took the empty-fence arm above, so `lang`
       // here is final: it can never re-resolve to a different grammar.
       streaming={context.streaming}
-      copyLabel={context.labels.code.copyLabel}
-      copiedLabel={context.labels.code.copiedLabel}
-      toolbarLabels={context.labels.code.toolbarLabels}
+      labels={context.labels.code}
     />
+  );
+  return !context.streaming && lang?.toLowerCase() === "mermaid" ? (
+    <MermaidBlock key={key} code={node.value} labels={context.labels.mermaid}>
+      {source}
+    </MermaidBlock>
+  ) : (
+    source
   );
 }
 
@@ -586,6 +768,41 @@ function anchorWrapsOnlyImages(children: Md.PhrasingContent[]): boolean {
   );
 }
 
+/**
+ * Return the normalized inline-code text when a link's sole child is an
+ * inline-code token, so the link and its leading glyph render inside the code
+ * pill (matching URL-promoted inline code and file mentions).
+ */
+function singleInlineCodeValue(children: Md.PhrasingContent[]): string | undefined {
+  if (children.length !== 1) return undefined;
+  const only = children[0];
+  if (only?.type !== "inlineCode") return undefined;
+  return only.value.replace(/\r?\n|\r/g, " ");
+}
+
+function renderLinkNode(
+  url: string,
+  children: Md.PhrasingContent[],
+  key: Key,
+  context: MarkdownRenderContext,
+): ReactNode {
+  if (!url.startsWith("group-member://")) {
+    const codeValue = singleInlineCodeValue(children);
+    if (codeValue !== undefined) {
+      return (
+        <code key={key}>{renderAnchor(url, [codeValue], "link", true, context.streaming)}</code>
+      );
+    }
+  }
+  return renderAnchor(
+    url,
+    renderChildren(children, { ...context, inLink: true }),
+    key,
+    !anchorWrapsOnlyImages(children),
+    context.streaming,
+  );
+}
+
 /** Owner-resolved or allowlisted anchor; unsupported destinations retain only their label. */
 function renderSafeLink(href: string, children: ReactNode[], key: Key, glyph = true): ReactNode {
   return (
@@ -603,6 +820,17 @@ function renderAnchor(
   glyph = true,
   streaming = false,
 ): ReactNode {
+  if (url.startsWith("group-member://")) {
+    return (
+      <span
+        key={key}
+        className={css.groupMentionChip}
+        data-group-mention={url.slice("group-member://".length)}
+      >
+        {children}
+      </span>
+    );
+  }
   const file = streaming ? undefined : parseFileLink(url);
   if (file !== undefined) {
     return (
@@ -626,28 +854,40 @@ function MarkdownFileLink({
   readonly children: ReactNode[];
 }): ReactNode {
   const { openFile, onLinkContextMenu, fileImages } = useMarkdownDelegate();
-  const [load] = useState(nextImageLoad);
   if (openFile === undefined) return <>{children}</>;
   // Pure-image anchors already contain their preview and keep one navigation target.
   const preview = glyph && classifyLinkPath(file.path) === "image" ? fileImages : undefined;
-  const resolved = preview?.resolve(file.path);
-  const src = resolved === undefined ? undefined : freshImageUrl(resolved, load);
+  const src = preview?.resolve(file.path);
+  const open = (external: boolean) => {
+    openFile(file.path, {
+      ...(file.line === undefined ? {} : { line: file.line }),
+      ...(external ? { external: true } : {}),
+    });
+  };
   const anchor = (
-    <button
-      type="button"
+    <span
+      role="button"
+      tabIndex={0}
       className={clsx(css.fileMention, css.fileLink)}
       title={src === undefined ? file.path : undefined}
       {...linkContextMenuProps(onLinkContextMenu, { kind: "file", href, ...file })}
       onClick={(event) => {
-        openFile(file.path, {
-          ...(file.line === undefined ? {} : { line: file.line }),
-          ...(event.ctrlKey || event.metaKey ? { external: true } : {}),
-        });
+        if (event.currentTarget.ownerDocument.getSelection()?.isCollapsed === false) return;
+        open(event.ctrlKey || event.metaKey);
+      }}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        open(event.ctrlKey || event.metaKey);
       }}
     >
-      {glyph && <LinkIconMedium kind={classifyLinkPath(file.path)} className={css.linkIcon} />}
-      {children}
-    </button>
+      {glyph
+        ? withLeadingGlyph(
+            <LinkIconMedium kind={classifyLinkPath(file.path)} className={css.linkIcon} />,
+            children,
+          )
+        : children}
+    </span>
   );
   if (src === undefined || preview === undefined) return anchor;
   return (
@@ -667,6 +907,16 @@ function MarkdownFileLink({
       }
     />
   );
+}
+
+/** Rebuild the raw marker of an unresolvable file citation, preserving the data. */
+function fileCitationMarker(node: CodexFileCitationNode): string {
+  const path = node.path.replaceAll('"', '\\"');
+  const attributes =
+    node.purpose === undefined
+      ? `path="${path}"`
+      : `path="${path}" purpose="${node.purpose.replaceAll('"', '\\"')}"`;
+  return `:codex-file-citation{${attributes}}`;
 }
 
 /**
@@ -698,6 +948,7 @@ function renderImage(
       pathImages={context.pathImages}
       streaming={context.streaming}
       inLink={context.inLink === true}
+      standalone={context.standaloneImage === true}
     />
   );
 }
@@ -708,84 +959,164 @@ function MarkdownImage({
   pathImages,
   streaming,
   inLink,
+  standalone,
 }: {
   destination: string;
   alt: string;
   pathImages: MarkdownPathImages | undefined;
   streaming: boolean;
   inLink: boolean;
+  standalone: boolean;
 }): ReactNode {
   const { fileImages } = useMarkdownDelegate();
-  const [load] = useState(nextImageLoad);
   const file = streaming ? undefined : parseFileLink(destination);
   const resolved = file === undefined ? undefined : fileImages?.resolve(file.path);
-  const src =
+  const source =
     resolved === undefined
-      ? imageSource(destination, pathImages, load)
-      : freshImageUrl(resolved, load);
-  if (src === undefined) return <span className={css.imageAlt}>{alt}</span>;
+      ? imageSource(destination, pathImages)
+      : { src: resolved, cacheBustable: true };
+  if (source === undefined) return <span className={css.imageAlt}>{alt}</span>;
   return (
     <LoadedMarkdownImage
-      key={src}
-      src={src}
+      key={source.src}
+      src={source.src}
+      cacheBustable={source.cacheBustable}
       alt={alt}
       destination={destination}
       preview={inLink ? undefined : fileImages}
+      standalone={standalone}
     />
   );
 }
 
 function LoadedMarkdownImage({
   src,
+  cacheBustable,
   alt,
   destination,
   preview,
+  standalone,
 }: {
   src: string;
+  cacheBustable: boolean;
   alt: string;
   destination: string;
   preview: ReturnType<typeof useMarkdownDelegate>["fileImages"];
+  standalone: boolean;
 }): ReactNode {
-  const [failed, setFailed] = useState(false);
+  const [status, setStatus] = useState<"loading" | "ready" | "revealed" | "failed">("loading");
+  const [retryLoad, setRetryLoad] = useState<number | undefined>(undefined);
   const [open, setOpen] = useState(false);
+  const effectiveSrc =
+    cacheBustable && retryLoad !== undefined ? freshImageUrl(src, retryLoad) : src;
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const srcRef = useRef(effectiveSrc);
+  srcRef.current = effectiveSrc;
+  const attachImgRef = useCallback((node: HTMLImageElement | null) => {
+    const prev = imgRef.current;
+    imgRef.current = node;
+    if (prev !== null && prev !== node) {
+      prev.removeAttribute("src");
+    }
+    if (node !== null && !node.hasAttribute("src")) {
+      node.src = srcRef.current;
+    }
+  }, []);
   const close = useCallback(() => {
     setOpen(false);
   }, []);
-  if (failed)
+  useLayoutEffect(() => {
+    const el = imgRef.current;
+    if (el !== null && el.complete && el.naturalWidth > 0) {
+      setStatus("ready");
+    }
+  }, [effectiveSrc]);
+  if (status === "failed")
     return (
       <span className={css.imageAlt}>
         {preview === undefined ? "" : `${preview.labels.failed} · `}
         {alt || destination}
       </span>
     );
+  const loading = status === "loading";
+  const framed = preview !== undefined || standalone;
   const img = (
     <img
-      className={css.image}
-      src={src}
+      ref={attachImgRef}
+      className={clsx(
+        css.image,
+        framed && loading && css.imageLoading,
+        status === "revealed" && css.imageReveal,
+      )}
+      src={effectiveSrc}
       alt={alt}
-      onError={() => {
-        setFailed(true);
+      onLoad={(event) => {
+        if (imgRef.current !== event.currentTarget) return;
+        setStatus((current) => (current === "loading" ? "revealed" : current));
+      }}
+      onError={(event) => {
+        if (imgRef.current !== event.currentTarget) return;
+        if (cacheBustable && retryLoad === undefined) {
+          const load = nextImageLoad();
+          if (freshImageUrl(src, load) !== effectiveSrc) {
+            setRetryLoad(load);
+            return;
+          }
+        }
+        setStatus("failed");
       }}
       loading="lazy"
       decoding="async"
       referrerPolicy="no-referrer"
     />
   );
-  if (preview === undefined) return img;
+  const placeholder =
+    framed && loading ? (
+      <span className={css.imagePlaceholder} role="status" aria-live="polite">
+        <IconLoadingOutlineRegular size={16} className={css.imageSpinner} />
+        {preview !== undefined && <span>{preview.labels.loading}</span>}
+      </span>
+    ) : null;
+  if (preview === undefined) {
+    if (!standalone) return img;
+    return (
+      <span
+        className={clsx(css.imageFrame, loading && css.imageFrameLoading)}
+        aria-busy={loading || undefined}
+      >
+        {placeholder}
+        {img}
+      </span>
+    );
+  }
   return (
     <>
       <button
         type="button"
-        className={css.imageButton}
-        title={preview.labels.open}
-        aria-label={alt ? `${preview.labels.open}: ${alt}` : preview.labels.open}
+        className={clsx(
+          css.imageButton,
+          standalone && css.imageButtonStandalone,
+          loading && css.imageButtonLoading,
+        )}
+        title={loading ? preview.labels.loading : preview.labels.open}
+        aria-label={
+          loading
+            ? preview.labels.loading
+            : alt
+              ? `${preview.labels.open}: ${alt}`
+              : preview.labels.open
+        }
+        aria-busy={loading || undefined}
         onClick={() => {
-          setOpen(true);
+          if (!loading) setOpen(true);
         }}
       >
+        {placeholder}
         {img}
       </button>
-      {open && <ImageLightbox src={src} alt={alt} labels={preview.labels} onClose={close} />}
+      {open && (
+        <ImageLightbox src={effectiveSrc} alt={alt} labels={preview.labels} onClose={close} />
+      )}
     </>
   );
 }
@@ -816,14 +1147,7 @@ function renderLinkReference(
       </Fragment>
     );
   }
-  const rendered = renderChildren(node.children, { ...context, inLink: true });
-  return renderAnchor(
-    definition.url,
-    rendered,
-    key,
-    !anchorWrapsOnlyImages(node.children),
-    context.streaming,
-  );
+  return renderLinkNode(definition.url, node.children, key, context);
 }
 
 function renderImageReference(

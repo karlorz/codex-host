@@ -8,6 +8,9 @@ import { installVoiceCapabilityProjection } from "./renderer-voice-capability.js
 import { installVoiceSettingsExplanation } from "./renderer-voice-settings.js";
 import { installRendererRpcSteering } from "./renderer-rpc-steering.js";
 import { rendererRpcForHostOwns } from "@codexhost/desktop-control/renderer-bindings";
+import { installDesktopExtensionHost } from "./desktop-extension-host.js";
+
+if (window.top === window) installDesktopExtensionHost();
 
 Object.defineProperty(window, "__codexhostInstallRpcSteeringV1", {
   configurable: true,
@@ -17,7 +20,7 @@ Object.defineProperty(window, "__codexhostInstallRpcSteeringV1", {
       return window.__codexhostRpcSteeringV1?.controller === controller;
     const routing = window.__codexhostHostRoutingV1;
     if (!routing) return false;
-    const cleanup = installRendererRpcSteering(controller);
+    const cleanup = installRendererRpcSteering(controller, routing);
     if (!cleanup) return false;
     const originalDispose = routing.dispose;
     const dispose = () => {

@@ -1,4 +1,6 @@
 import type {
+  CodexInstallationState,
+  CodexStatusResult,
   CodexhostError,
   GrokComputerUseSet,
   GrokComputerUseSettings,
@@ -27,8 +29,15 @@ import {
   type ConnectionRowGroupController,
   type ConnectionRowView,
 } from "./connection-row.js";
+import {
+  CODEX_OFFICIAL_WEBSITE_URL,
+  createCodexEngineVersions,
+  renderCodexInspectorBody,
+  type CodexEngineVersionPanel,
+} from "./codex-engine-panel.js";
 import { createConnectionUpdates } from "./connection-updates.js";
 import { createConnectionVersions } from "./connection-versions.js";
+import type { CliInstallationCache } from "./cli-installation-cache.js";
 import type { RendererSettingsPageDefinition, RendererSettingsPageMountContext } from "./core.js";
 import { createGrokComputerUseControls } from "./grok-computer-use-controls.js";
 import { harnessInstallStore } from "./harness-install-store.js";
@@ -48,11 +57,20 @@ export interface RendererConnectionAgentSnapshot {
   readonly webUiAvailable?: true;
 }
 
+export interface RendererConnectionCodexSnapshot {
+  readonly availability: RendererAgentAvailability;
+  readonly status: CodexStatusResult | null;
+  readonly error: CodexhostError | null;
+  readonly legacyFallback?: boolean;
+}
+
 export interface RendererConnectionHostSnapshot {
   readonly hostId: string;
   readonly active: boolean;
+  readonly codex?: RendererConnectionCodexSnapshot;
   readonly agents: readonly RendererConnectionAgentSnapshot[];
   readonly directoryError?: string;
+  readonly directoryUnsupported?: boolean;
 }
 
 export interface RendererConnectionSnapshot {
@@ -63,13 +81,21 @@ export interface RendererConnectionSnapshot {
 export interface RendererConnectionDiagnostics {
   snapshot(): RendererConnectionSnapshot;
   /** With a Host, wait for existing diagnostics and start a fresh post-mutation inspection. */
-  refresh(hostId?: string): Promise<void>;
+  refresh(hostId?: string, credentialAccess?: "retry"): Promise<void>;
   openWebUi?(hostId: string, agent: ExternalRendererAgent): Promise<void>;
   installation?(
     hostId: string,
     agent: ExternalRendererAgent,
     action: "check" | "update" | "install",
+    confirmedVersion?: string,
   ): Promise<HarnessInstallationState>;
+  refreshCodex?(hostId: string): Promise<void>;
+  codexInstallation?(
+    hostId: string,
+    action: "check" | "install" | "update",
+    confirmedVersion?: string,
+  ): Promise<CodexInstallationState>;
+  readonly installationCache?: CliInstallationCache | undefined;
   getLaunchSettings?(hostId: string, agent: ExternalRendererAgent): Promise<HarnessLaunchSettings>;
   setLaunchSettings?(
     hostId: string,
@@ -237,8 +263,10 @@ function createInspectorHeader(
   const title = document.createElement("strong");
   title.textContent = item.name;
   identity.append(createConnectionIdentityIcon(document, item, 20), title);
-  const websiteUrl =
-    item.agentSnapshot?.plugin?.links?.website ?? item.agentSnapshot?.plugin?.links?.documentation;
+  const websiteUrl = item.codexSnapshot
+    ? CODEX_OFFICIAL_WEBSITE_URL
+    : (item.agentSnapshot?.plugin?.links?.website ??
+      item.agentSnapshot?.plugin?.links?.documentation);
   if (websiteUrl) {
     const website = document.createElement("a");
     website.className = "settings-connection-website";
@@ -255,13 +283,22 @@ function createInspectorHeader(
   status.className = "settings-connection-row__status";
   status.dataset.connectionTone = connectionStatusTone(item.availability, item.error !== null);
   status.textContent =
-    item.error?.code === "authenticationRequired"
-      ? messages.connectionLoginRequired
-      : item.error?.code === "configurationRequired"
-        ? messages.connectionConfigurationRequired
-        : item.agentSnapshot && item.availability === "ready" && !item.error
-          ? messages.connectionStatusConnected
-          : connectionStatusLabel(item.availability, messages, item.error !== null);
+    item.codexSnapshot?.status?.status === "outdated"
+      ? messages.codexEngine.statusOutdated.replace(
+          "{minimum}",
+          item.codexSnapshot.status.minimumVersion,
+        )
+      : item.error?.code === "authenticationRequired"
+        ? messages.connectionLoginRequired
+        : item.error?.code === "configurationRequired"
+          ? messages.connectionConfigurationRequired
+          : (item.agentSnapshot || item.codexSnapshot) &&
+              item.availability === "ready" &&
+              !item.error
+            ? item.codexSnapshot
+              ? messages.codexEngine.statusReady
+              : messages.connectionStatusConnected
+            : connectionStatusLabel(item.availability, messages, item.error !== null);
   header.append(identity, status);
   return header;
 }
@@ -271,7 +308,21 @@ function inspectorRenderSignature(
   item: ConnectionListItem,
   messages: RendererSettingsMessages,
   diagnostics: RendererConnectionDiagnostics | null,
+  codexVersionPanel?: CodexEngineVersionPanel,
 ): string {
+  if (item.codexSnapshot) {
+    return JSON.stringify([
+      hostId,
+      item.key,
+      item.name,
+      item.availability,
+      item.codexSnapshot,
+      codexVersionPanel?.codexState ?? null,
+      codexVersionPanel?.statusKind ?? null,
+      codexVersionPanel?.actionError ?? null,
+      Boolean(item.install),
+    ]);
+  }
   const plugin = item.agentSnapshot?.plugin as
     | (HarnessPluginDescriptor & { icon?: unknown; iconStyle?: unknown; installation?: unknown })
     | undefined;
@@ -310,10 +361,28 @@ function renderConnectionInspector(
   diagnostics: RendererConnectionDiagnostics | null,
   existingLaunchControls: HTMLElement | null,
   refresh: () => void,
+  codexVersionPanel?: CodexEngineVersionPanel,
+  refreshCodex?: () => void,
 ): HTMLElement | null {
   inspector.replaceChildren(createInspectorHeader(document, item, messages));
   const body = document.createElement("div");
   body.className = "settings-connection-inspector__body";
+  if (item.codexSnapshot) {
+    renderCodexInspectorBody({
+      document,
+      body,
+      hostId,
+      codex: item.codexSnapshot,
+      ...(codexVersionPanel ? { versionPanel: codexVersionPanel } : {}),
+      messages,
+      copy: (button, command, label) =>
+        copyDiagnosticsToClipboard(document, button, command, messages, label),
+      onRecheck: refreshCodex ?? refresh,
+      ...(item.install ? { onInstall: item.install } : {}),
+    });
+    inspector.append(body);
+    return null;
+  }
   if (item.installError) {
     const error = document.createElement("div");
     error.className = "settings-connection-error-summary";
@@ -492,6 +561,17 @@ function connectionItems(
   diagnostics: RendererConnectionDiagnostics | null,
 ): ConnectionListItem[] {
   return [
+    ...(host.codex
+      ? [
+          {
+            key: "codex",
+            name: rendererAgentLabel("codex"),
+            availability: host.codex.availability,
+            error: host.codex.availability === "notInstalled" ? null : host.codex.error,
+            codexSnapshot: host.codex,
+          },
+        ]
+      : []),
     {
       key: "renderer-adapter",
       name: messages.connectionAdapter,
@@ -504,7 +584,11 @@ function connectionItems(
             key: "plugin-directory",
             name: "Harness plugins",
             availability: "error" as const,
-            error: { code: "unavailable" as const, message: host.directoryError, retryable: true },
+            error: {
+              code: "unavailable" as const,
+              message: host.directoryError,
+              retryable: !host.directoryUnsupported,
+            },
           },
         ]
       : []),
@@ -644,11 +728,20 @@ export function createConnectionsSettingsPage(
 
       const diagnostics = getDiagnostics();
       const versions = createConnectionVersions(
+        context.content,
+        messages,
+        context.signal,
+        diagnostics,
+        scheduleRender,
+      );
+      const codexVersions = createCodexEngineVersions(
         document,
         messages,
         context.signal,
         diagnostics,
         scheduleRender,
+        (button, command, label) =>
+          copyDiagnosticsToClipboard(document, button, command, messages, label),
       );
       const installs = diagnostics ? harnessInstallStore(diagnostics) : null;
       const updates = createConnectionUpdates(
@@ -722,9 +815,13 @@ export function createConnectionsSettingsPage(
       const moreZone = document.createElement("div");
       moreZone.className = "settings-connection-group-more";
       moreZone.setAttribute("role", "presentation");
-      const resetButton = createGroupResetButton(document, messages, () => {
-        groupPreference.resetToDefault();
-      });
+      // The shared order is written to the local connection even when viewing a remote Host.
+      let groupDisabled = false;
+      const resetButton = createGroupResetButton(
+        document,
+        messages,
+        groupPreference.resetToDefault,
+      );
 
       let draggingAgent: ExternalRendererAgent | null = null;
       let currentCatalog: { id: string; name: string }[] = [];
@@ -750,7 +847,7 @@ export function createConnectionsSettingsPage(
       moreZone.addEventListener("drop", (event) => {
         event.preventDefault();
         moreZone.dataset.connectionDragOver = "false";
-        if (!draggingAgent) return;
+        if (groupDisabled || !draggingAgent) return;
         groupPreference.moveAgent(draggingAgent, "more", null, currentCatalog);
         draggingAgent = null;
         clearDropIndicators();
@@ -764,7 +861,7 @@ export function createConnectionsSettingsPage(
           createRendererSettingsIcon("diagnose", 16),
           messages.connectionRefreshing,
         );
-        void context.runLatest(() => diagnostics.refresh(), {
+        void context.runLatest(() => diagnostics.refresh(undefined, "retry"), {
           success() {
             installs?.clearErrors();
             pending = false;
@@ -774,6 +871,9 @@ export function createConnectionsSettingsPage(
               createRendererSettingsIcon("diagnose", 16),
               messages.connectionRefresh,
             );
+            diagnostics.installationCache?.invalidateAll();
+            versions.invalidateAll();
+            codexVersions.invalidateAll();
             render(diagnostics.snapshot());
           },
           failure(error) {
@@ -807,7 +907,17 @@ export function createConnectionsSettingsPage(
 
       const syncSelectedInspector = (hostId: string, item: ConnectionListItem): void => {
         const currentDiagnostics = getDiagnostics();
-        const signature = inspectorRenderSignature(hostId, item, messages, currentDiagnostics);
+        const codexVersionPanel =
+          item.codexSnapshot && item.version
+            ? (item.version as CodexEngineVersionPanel)
+            : undefined;
+        const signature = inspectorRenderSignature(
+          hostId,
+          item,
+          messages,
+          currentDiagnostics,
+          codexVersionPanel,
+        );
         const versionElement = item.version?.element ?? null;
         if (
           renderedInspector?.signature === signature &&
@@ -828,6 +938,18 @@ export function createConnectionsSettingsPage(
           currentDiagnostics,
           existing,
           runRefresh,
+          codexVersionPanel,
+          () => {
+            if (currentDiagnostics?.refreshCodex) {
+              codexVersionPanel?.invalidate();
+              void currentDiagnostics
+                .refreshCodex(hostId)
+                .then(() => codexVersionPanel?.check({ force: true }))
+                .catch(() => undefined);
+            } else {
+              runRefresh();
+            }
+          },
         );
         launchControls = { hostId, itemKey: item.key, element };
         if (versionElement) inspector.append(versionElement);
@@ -835,15 +957,6 @@ export function createConnectionsSettingsPage(
       };
 
       const render = (snapshot: RendererConnectionSnapshot | null): void => {
-        const syncStatus = groupPreference.syncStatus();
-        const groupDisabled = syncStatus === "loading" || syncStatus === "saving";
-        syncMessage.hidden = syncStatus === "ready";
-        syncMessage.textContent =
-          syncStatus === "error"
-            ? messages.connectionGroupSyncFailed
-            : syncStatus === "saving"
-              ? messages.connectionGroupSaving
-              : messages.connectionGroupLoading;
         latestSnapshot = snapshot;
         if (!snapshot) {
           renderedHostId = null;
@@ -860,6 +973,25 @@ export function createConnectionsSettingsPage(
           snapshot.hosts[0];
         if (!selectedHost) return;
         selectedHostId = selectedHost.hostId;
+        const syncStatus = groupPreference.syncStatus();
+        const localUnsupported = snapshot.hosts.some(
+          ({ hostId, directoryUnsupported }) => hostId === "local" && directoryUnsupported,
+        );
+        groupDisabled = localUnsupported || syncStatus === "loading" || syncStatus === "saving";
+        if (groupDisabled && draggingAgent) {
+          draggingAgent = null;
+          clearDropIndicators();
+        }
+        syncMessage.hidden = !localUnsupported && syncStatus === "ready";
+        syncMessage.textContent = localUnsupported
+          ? selectedHost.hostId === "local"
+            ? messages.connectionLocalHarnessUnsupported
+            : messages.connectionGroupUnavailable
+          : syncStatus === "error"
+            ? messages.connectionGroupSyncFailed
+            : syncStatus === "saving"
+              ? messages.connectionGroupSaving
+              : messages.connectionGroupLoading;
 
         const layoutFirstMount = content.children[0] !== layout;
         reconcileElementChildren(content, [layout]);
@@ -928,6 +1060,31 @@ export function createConnectionsSettingsPage(
 
         const items = connectionItems(snapshot, selectedHost, messages, diagnostics).map(
           (item): ConnectionListItem => {
+            if (item.codexSnapshot) {
+              const codexPanel = codexVersions.get(selectedHost.hostId, item.codexSnapshot);
+              const codexInstalling = codexPanel?.installing === true;
+              const codexUpdating = codexPanel?.updating === true;
+              const canInstallCodex =
+                Boolean(codexPanel) &&
+                !item.codexSnapshot.legacyFallback &&
+                (codexPanel?.codexState ? codexPanel.codexState.canInstall : true);
+              return {
+                ...item,
+                ...(codexPanel ? { version: codexPanel } : {}),
+                ...(codexInstalling
+                  ? { availability: "installing" as const }
+                  : codexUpdating
+                    ? { availability: "updating" as const }
+                    : {}),
+                ...(canInstallCodex && codexPanel
+                  ? {
+                      install: () => {
+                        void codexPanel.install();
+                      },
+                    }
+                  : {}),
+              };
+            }
             const agent = item.agentSnapshot?.agent;
             if (!agent) return item;
             const state = installs?.get(selectedHost.hostId, agent);
@@ -938,7 +1095,7 @@ export function createConnectionsSettingsPage(
               (item.agentSnapshot?.availability !== "notInstalled" &&
                 availability !== "installing" &&
                 availability !== "checking")
-                ? versions.get(selectedHost.hostId, agent)
+                ? versions.get(selectedHost.hostId, agent, item.name)
                 : undefined;
             return {
               ...item,
@@ -964,7 +1121,10 @@ export function createConnectionsSettingsPage(
               ? requestedFocus
               : undefined) ??
             items.find(
-              (item) => item.agentSnapshot?.availability === "notInstalled" || item.error !== null,
+              (item) =>
+                item.agentSnapshot?.availability === "notInstalled" ||
+                item.codexSnapshot?.availability === "notInstalled" ||
+                item.error !== null,
             )?.key ??
             items[0]?.key ??
             null;
@@ -1109,7 +1269,7 @@ export function createConnectionsSettingsPage(
           },
           onDrop(event) {
             event.preventDefault();
-            if (!draggingAgent) return;
+            if (groupDisabled || !draggingAgent) return;
             const { beforeAgent } = dropTargetSection(agent, event);
             groupPreference.moveAgent(draggingAgent, section, beforeAgent, currentCatalog);
             draggingAgent = null;

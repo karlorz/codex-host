@@ -11,16 +11,19 @@ import type {
 } from "@deepseek-ai/dsh-client-ui-input-trigger/client";
 import {
   formatDelegationMentionLink,
+  REMOTE_PEER_HOST_ID_PREFIX,
   type HarnessCommandDescriptor,
   type HarnessCommandCatalog,
 } from "@codexhost/shared-contracts";
 import {
+  harnessIconSources,
   RemotePluginIcon,
   IconDataOutlineRegular,
   type IconProps,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { harnessCommandApi } from "./api.ts";
 import { HARNESS_COMMAND_SOURCE, harnessCommandReference } from "./harness-command-reference.ts";
+import { registerRemoteHostDelegation } from "./remote-host-delegation.tsx";
 import type {} from "./HostConnectionStatus.tsx";
 
 declare module "@deepseek-ai/dsh-session-projection/types" {
@@ -38,6 +41,7 @@ export function registerHarnessDiscovery(ctx: Context): void {
       epoch: object | undefined;
       generation: number;
       connection: string | undefined;
+      harnessId: string | undefined;
       promise: Promise<{ catalog: HarnessCommandCatalog; reserved: ReadonlySet<string> }>;
     }
   >();
@@ -52,30 +56,64 @@ export function registerHarnessDiscovery(ctx: Context): void {
   const changed = () => {
     for (const listener of listeners) listener();
   };
-  const supported = (id: SessionId) => {
+  const hostIdOf = (id: SessionId) =>
+    ctx.sessions.list.getSnapshot().byId[id]?.projectionValues?.threadReference?.hostId ?? "local";
+  const isLocal = (id: SessionId) => hostIdOf(id) === "local";
+  const isRemotePeer = (id: SessionId) => hostIdOf(id).startsWith(REMOTE_PEER_HOST_ID_PREFIX);
+  const harnessIdOf = (id: SessionId) => {
     const row = ctx.sessions.list.getSnapshot().byId[id];
     return (
-      !!row &&
-      !row.blank &&
-      row.projectionValues?.nativeDiscovery === true &&
-      row.projectionValues.threadReference?.hostId === "local" &&
-      ctx.sessions.subagentAddress(id) === undefined
+      (row?.blank ? row.projectionValues?.modelSelection?.next?.provider : undefined) ??
+      row?.projectionValues?.harnessIdentity?.id
     );
+  };
+  const connectionStateOf = (id: SessionId) => {
+    const row = ctx.sessions.list.getSnapshot().byId[id];
+    return (
+      row?.projectionValues?.nativeConnection?.state ?? row?.projectionValues?.remoteHost?.state
+    );
+  };
+  const isDirectCommand = (command: HarnessCommandDescriptor) =>
+    command.argumentMode === "none" || command.invocation === "/compact";
+  const supported = (id: SessionId) => {
+    const row = ctx.sessions.list.getSnapshot().byId[id];
+    if (!row || ctx.sessions.subagentAddress(id) !== undefined) return false;
+    if (!isLocal(id) && !isRemotePeer(id)) return false;
+    // A Codex draft has no Thread yet; the Host lists its workspace Skills from the draft's cwd.
+    if (row.blank) return harnessIdOf(id) === "codex";
+    return row.projectionValues?.nativeDiscovery === true;
+  };
+  const directoryOf = (id: SessionId) => {
+    if (!ctx.sessions.scope(id) || !ctx.sessions.binding(id)) return undefined;
+    try {
+      return ctx.modelDirectories.directoryFor(id);
+    } catch {
+      return undefined;
+    }
+  };
+  const delegationGroupsOf = (id: SessionId) => {
+    if (isRemotePeer(id)) {
+      return directoryOf(id)?.store.getSnapshot().harnesses ?? [];
+    }
+    return ctx.modelDirectories.harnessCatalog.getSnapshot().value?.groups ?? [];
   };
   const supportsDelegation = (id: SessionId) => {
     const row = ctx.sessions.list.getSnapshot().byId[id];
-    return (
-      supported(id) ||
-      (row?.blank === true &&
-        row.projectionValues?.harnessIdentity != null &&
-        ctx.sessions.subagentAddress(id) === undefined)
-    );
+    if (!row || ctx.sessions.subagentAddress(id) !== undefined) return false;
+    if (isRemotePeer(id)) {
+      if (connectionStateOf(id) !== "connected") return false;
+      return row.blank || row.projectionValues?.nativeDiscovery === true;
+    }
+    if (!isLocal(id)) return false;
+    if (row.blank) return harnessIdOf(id) != null;
+    return row.projectionValues?.nativeDiscovery === true;
   };
   const reason = (id: SessionId): string | undefined => {
     const row = ctx.sessions.list.getSnapshot().byId[id];
     if (
       !connection.generation.getSnapshot() ||
-      row?.projectionValues?.nativeConnection?.state === "reconnecting"
+      row?.projectionValues?.nativeConnection?.state === "reconnecting" ||
+      (isRemotePeer(id) && connectionStateOf(id) !== "connected")
     )
       return t("discovery.offline");
     if (pending.has(id)) return t("discovery.pending");
@@ -88,13 +126,19 @@ export function registerHarnessDiscovery(ctx: Context): void {
   };
   const notify = (id: SessionId, text: string) => input(id)?.notify("error", text);
   const read = (id: SessionId, req: CandidateRequest) => {
+    const harnessId = harnessIdOf(id);
     let entry = cache.get(id);
-    if (!entry || entry.epoch !== req.menuEpoch || entry.generation !== generation) {
+    if (
+      !entry ||
+      entry.epoch !== req.menuEpoch ||
+      entry.generation !== generation ||
+      entry.harnessId !== harnessId
+    ) {
       entry = {
         epoch: req.menuEpoch,
         generation,
-        connection:
-          ctx.sessions.list.getSnapshot().byId[id]?.projectionValues?.nativeConnection?.state,
+        connection: connectionStateOf(id),
+        harnessId,
         promise: Promise.all([
           harnessCommandApi.inspect(id),
           ctx.commandUi.reservedNames({ sessionId: id }),
@@ -107,7 +151,9 @@ export function registerHarnessDiscovery(ctx: Context): void {
   const subscribe = ({ sessionId }: { sessionId: SessionId }, listener: () => void) => {
     listeners.add(listener);
     const off = ctx.sessions.list.subscribe(listener);
-    const catalogOff = ctx.modelDirectories.harnessCatalog.subscribe(listener);
+    const catalogOff = isRemotePeer(sessionId)
+      ? (directoryOf(sessionId)?.store.subscribe(listener) ?? (() => {}))
+      : ctx.modelDirectories.harnessCatalog.subscribe(listener);
     return () => {
       listeners.delete(listener);
       off();
@@ -124,14 +170,22 @@ export function registerHarnessDiscovery(ctx: Context): void {
       }),
     "ui-codexhost: browser connection generation",
   );
-  // Native Host reconnects are projected independently of the browser transport.
+  ctx.effect(
+    () =>
+      ctx.remote.$on("codexhost/skills/changed", () => {
+        generation++;
+        cache.clear();
+        changed();
+      }),
+    "ui-codexhost: skills changed invalidation",
+  );
+  // Native Host reconnects and draft Harness switches are projected independently of the browser transport.
   ctx.effect(
     () =>
       ctx.sessions.list.subscribe(() => {
         let invalidated = false;
-        const rows = ctx.sessions.list.getSnapshot().byId;
         for (const [id, entry] of cache) {
-          if (entry.connection !== rows[id]?.projectionValues?.nativeConnection?.state) {
+          if (entry.connection !== connectionStateOf(id) || entry.harnessId !== harnessIdOf(id)) {
             cache.delete(id);
             invalidated = true;
           }
@@ -202,9 +256,7 @@ export function registerHarnessDiscovery(ctx: Context): void {
             const { catalog, reserved } = await entry.promise;
             if (cache.get(sessionId) !== entry || !supported(sessionId)) return [];
             const query = req.query.toLocaleLowerCase();
-            const codex =
-              ctx.sessions.list.getSnapshot().byId[sessionId]?.projectionValues?.harnessIdentity
-                ?.id === "codex";
+            const codex = harnessIdOf(sessionId) === "codex";
             const rows: InputTriggerCandidate[] = catalog.commands
               .filter((command) =>
                 `${command.invocation} ${command.label}`.toLocaleLowerCase().includes(query),
@@ -213,7 +265,7 @@ export function registerHarnessDiscovery(ctx: Context): void {
                 const nativeCodexSkill = codex && command.kind === "skill";
                 const disabledReason = reserved.has(command.invocation)
                   ? t("discovery.conflict")
-                  : command.argumentMode === "none" || command.invocation === "/compact"
+                  : isDirectCommand(command)
                     ? reason(sessionId)
                     : undefined;
                 const row: InputTriggerCandidate = {
@@ -294,7 +346,7 @@ export function registerHarnessDiscovery(ctx: Context): void {
             notify(id, t("discovery.stale"));
             return "handled";
           }
-          if (command.argumentMode === "none" || command.invocation === "/compact") {
+          if (isDirectCommand(command)) {
             execute(pick, commandId);
             return "handled";
           }
@@ -323,33 +375,39 @@ export function registerHarnessDiscovery(ctx: Context): void {
         subscribeCandidates: subscribe,
         candidates: async ({ sessionId }, req) => {
           if (!supportsDelegation(sessionId)) return [];
-          const catalog = ctx.modelDirectories.harnessCatalog.getSnapshot().value;
-          return (catalog?.groups ?? [])
-            .filter((group) =>
-              `${group.name} ${group.id}`
-                .toLocaleLowerCase()
-                .includes(req.query.toLocaleLowerCase()),
-            )
+          const remotePeer = isRemotePeer(sessionId);
+          let groups = delegationGroupsOf(sessionId);
+          if (remotePeer) {
+            const directory = directoryOf(sessionId);
+            const snapshot = directory?.store.getSnapshot();
+            if (
+              directory &&
+              snapshot &&
+              snapshot.harnesses.length === 0 &&
+              snapshot.status !== "error"
+            ) {
+              await directory.load().catch(() => null);
+              req.signal.throwIfAborted();
+              if (!supportsDelegation(sessionId)) return [];
+              groups = directory.store.getSnapshot().harnesses;
+            }
+          }
+          const iconHostId = remotePeer ? hostIdOf(sessionId) : undefined;
+          const query = req.query.toLocaleLowerCase();
+          return groups
+            .filter((group) => `${group.name} ${group.id}`.toLocaleLowerCase().includes(query))
             .map((group) => ({
               name: group.id,
               label: group.name,
               value: group.id,
               section: t("discovery.agents"),
-              icon: (props: IconProps) => (
-                <RemotePluginIcon
-                  id={group.id}
-                  src={`/harness-icons/${encodeURIComponent(group.id)}`}
-                  presentationUrl="/harness-icons/presentation.json"
-                  size={props.size ?? 14}
-                  fallback={<IconDataOutlineRegular size={props.size ?? 14} />}
-                />
-              ),
+              icon: harnessAgentIcon(group.id, iconHostId),
             }));
         },
         onPick: (pick) => {
-          const group = ctx.modelDirectories.harnessCatalog
-            .getSnapshot()
-            .value?.groups.find((item) => item.id === pick.candidate.value);
+          const group = delegationGroupsOf(pick.session.sessionId).find(
+            (item) => item.id === pick.candidate.value,
+          );
           if (!supportsDelegation(pick.session.sessionId) || !group) {
             notify(pick.session.sessionId, t("discovery.stale"));
             return "handled";
@@ -368,4 +426,28 @@ export function registerHarnessDiscovery(ctx: Context): void {
       }),
     "ui-codexhost: delegation discovery",
   );
+
+  registerRemoteHostDelegation(ctx, { hostIdOf, supportsDelegation, notify });
+}
+
+type AgentIconComponent = Exclude<InputTriggerCandidate["icon"], string | undefined>;
+const agentIconCache = new Map<string, AgentIconComponent>();
+
+/** Return a stable icon component per Harness icon identity so menu filtering never remounts icons. */
+export function harnessAgentIcon(harnessId: string, hostId?: string): AgentIconComponent {
+  const icon = harnessIconSources(harnessId, hostId);
+  const key = `${harnessId}\0${hostId ?? ""}\0${icon.src ?? ""}\0${icon.presentationUrl ?? ""}`;
+  const cached = agentIconCache.get(key);
+  if (cached !== undefined) return cached;
+  const HarnessAgentIcon: AgentIconComponent = (props: IconProps) => (
+    <RemotePluginIcon
+      id={harnessId}
+      src={icon.src}
+      presentationUrl={icon.presentationUrl}
+      size={props.size ?? 14}
+      fallback={<IconDataOutlineRegular size={props.size ?? 14} />}
+    />
+  );
+  agentIconCache.set(key, HarnessAgentIcon);
+  return HarnessAgentIcon;
 }

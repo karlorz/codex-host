@@ -1284,7 +1284,16 @@ describe("client enrollment store and Runtime", () => {
     ).toBe(0);
     const sendHelpText = outputText(sendHelp);
     expect(sendHelpText).toContain("--enrolled-client");
-    expect(sendHelpText).toContain("Messages are not queued");
+    expect(sendHelpText).toContain("[--mailbox true|false]");
+    expect(sendHelpText).toContain(
+      "Without --interrupt, --steer true or --mailbox true, THREAD_BUSY means the current Turn is still active, or queued Desktop/Web follow-ups go first; the message is not kept.",
+    );
+    expect(sendHelpText).toContain(
+      "--mailbox true sends at once when the Thread is free and nothing else waits for it.",
+    );
+    expect(sendHelpText).toContain("Otherwise the message waits in the Thread's mailbox");
+    expect(sendHelpText).toContain("The response has delivery=started or delivery=mailbox.");
+    expect(sendHelpText).not.toContain("Messages are not queued");
     expect(sendHelpText).toContain("--interrupt");
     expect(sendHelpText).not.toContain("wait or cancel before sending");
     for (const arguments_ of [

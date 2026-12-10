@@ -5,7 +5,33 @@ export const COMPRESSION_THRESHOLD = 1024;
 
 const brotliAsync = promisify(brotliCompress);
 const gzipAsync = promisify(gzip);
-const compressedAssets = new Map<string, Promise<Buffer>>();
+const MAX_COMPRESSED_CACHE_ENTRIES = 64;
+const MAX_COMPRESSED_CACHE_BYTES = 8 * 1024 * 1024;
+/** Large immutable chunks are cached by browsers; skip pinning compressed copies in Node memory. */
+const MAX_CACHED_UNCOMPRESSED_BYTES = 512 * 1024;
+const compressedAssets = new Map<string, Buffer>();
+const inFlightCompressed = new Map<string, Promise<Buffer>>();
+let compressedAssetBytes = 0;
+
+function cacheCompressedAsset(key: string, buffer: Buffer): void {
+  if (buffer.byteLength > MAX_COMPRESSED_CACHE_BYTES) return;
+  const existing = compressedAssets.get(key);
+  if (existing !== undefined) {
+    compressedAssetBytes -= existing.byteLength;
+    compressedAssets.delete(key);
+  }
+  compressedAssets.set(key, buffer);
+  compressedAssetBytes += buffer.byteLength;
+  while (
+    compressedAssets.size > MAX_COMPRESSED_CACHE_ENTRIES ||
+    compressedAssetBytes > MAX_COMPRESSED_CACHE_BYTES
+  ) {
+    const oldest = compressedAssets.entries().next().value;
+    if (!oldest) break;
+    compressedAssets.delete(oldest[0]);
+    compressedAssetBytes -= oldest[1].byteLength;
+  }
+}
 
 function isCompressible(contentType: string): boolean {
   const type = contentType.split(";", 1)[0]?.trim().toLowerCase() ?? "";
@@ -30,12 +56,12 @@ function negotiate(acceptEncoding: string | undefined): "br" | "gzip" | undefine
   return encodings.includes("br") ? "br" : encodings.includes("gzip") ? "gzip" : undefined;
 }
 
-/** URL-keyed caching is only for immutable assets; RPC and unversioned bodies are compressed anew. */
+/** Reuse compressed bytes when the cache key identifies immutable content. */
 export async function compressResponse(
   body: Buffer,
   contentType: string,
   acceptEncoding: string | undefined,
-  cacheUrl?: string,
+  cacheKey?: string,
 ): Promise<{ body: Buffer; headers: Record<string, string> }> {
   const headers: Record<string, string> = {};
   if (!isCompressible(contentType)) return { body, headers };
@@ -43,17 +69,34 @@ export async function compressResponse(
   const encoding = negotiate(acceptEncoding);
   if (encoding === undefined || body.length < COMPRESSION_THRESHOLD) return { body, headers };
 
-  const key = cacheUrl === undefined ? undefined : `${encoding}:${cacheUrl}`;
-  let compressed = key === undefined ? undefined : compressedAssets.get(key);
+  const key = cacheKey === undefined ? undefined : `${encoding}:${cacheKey}`;
+  if (key !== undefined) {
+    const cached = compressedAssets.get(key);
+    if (cached !== undefined) {
+      compressedAssets.delete(key);
+      compressedAssets.set(key, cached);
+      headers["content-encoding"] = encoding;
+      return { body: cached, headers };
+    }
+  }
+  let compressed = key === undefined ? undefined : inFlightCompressed.get(key);
   if (compressed === undefined) {
-    compressed =
+    const shouldCache = key !== undefined && body.byteLength <= MAX_CACHED_UNCOMPRESSED_BYTES;
+    compressed = (
       encoding === "br"
         ? brotliAsync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } })
-        : gzipAsync(body, { level: 6 });
+        : gzipAsync(body, { level: 6 })
+    ).then((result) => {
+      if (shouldCache && key !== undefined) cacheCompressedAsset(key, result);
+      return result;
+    });
     if (key !== undefined) {
-      // Cache the pending result too, so concurrent requests share one compression.
-      compressedAssets.set(key, compressed);
-      if (compressedAssets.size > 64) compressedAssets.clear();
+      const pending = compressed;
+      const cleanup = () => {
+        if (inFlightCompressed.get(key) === pending) inFlightCompressed.delete(key);
+      };
+      inFlightCompressed.set(key, pending);
+      void pending.then(cleanup, cleanup);
     }
   }
   headers["content-encoding"] = encoding;

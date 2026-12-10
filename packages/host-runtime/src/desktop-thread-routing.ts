@@ -20,10 +20,12 @@ import {
 } from "@codexhost/protocol-core";
 import {
   THREAD_ARCHIVE_CONFIRM_METHOD,
+  THREAD_HANDOFF_METHOD,
   THREAD_QUESTIONS_LIST_METHOD,
   THREAD_QUESTION_RESPOND_METHOD,
   harnessCommandsInspectParamsSchema,
   type HarnessId,
+  type AgentRole,
 } from "@codexhost/shared-contracts";
 
 import {
@@ -36,6 +38,7 @@ import {
 import { externalThreadEmptyOfficialResult } from "./external-thread-official-defaults.js";
 import type {
   ExternalThread,
+  ExternalThreadColdRead,
   ExternalThreadLocation,
   ExternalThreadResolution,
 } from "./external-thread-runtime.js";
@@ -89,14 +92,25 @@ export interface DesktopThreadRoutingHost {
   >;
   locateExternalThread(threadId: string): Promise<ExternalThreadLocation>;
   resolveExternalThread(threadId: string): Promise<ExternalThreadResolution>;
+  readColdExternalThread(threadId: string): Promise<ExternalThreadColdRead>;
   /** Answers the request when the Thread could not be resolved; returns whether it did. */
   writeResolutionError(
     request: JsonRpcRequest,
-    resolution: ExternalThreadLocation | ExternalThreadResolution,
+    resolution: ExternalThreadLocation | ExternalThreadResolution | ExternalThreadColdRead,
   ): Promise<boolean>;
   forwardOfficialRequest(request: JsonRpcRequest, frame: Buffer<ArrayBufferLike>): Promise<void>;
-  startExternalThread(request: JsonRpcRequest, harnessId: ExternalHarnessId): Promise<void>;
+  archiveOfficialThread(
+    request: JsonRpcRequest,
+    frame: Buffer<ArrayBufferLike>,
+    threadId: string,
+  ): Promise<void>;
+  startExternalThread(
+    request: JsonRpcRequest,
+    harnessId: ExternalHarnessId,
+    role?: AgentRole,
+  ): Promise<void>;
   forkExternalThreadFromRenderer(request: JsonRpcRequest): Promise<void>;
+  handoffThread(request: JsonRpcRequest): Promise<void>;
   inspectThread(request: JsonRpcRequest): Promise<void>;
   inspectThreadUsage(request: JsonRpcRequest): Promise<void>;
   listThreadOwnership(request: JsonRpcRequest): Promise<void>;
@@ -115,6 +129,9 @@ export interface DesktopThreadRoutingHost {
   inspectThreadCommands(request: JsonRpcRequest, origin: HostRequestOrigin): Promise<void>;
   executeThreadCommand(request: JsonRpcRequest): Promise<void>;
   sendQueuedExternalTurnNow(request: JsonRpcRequest, thread: ExternalThread): Promise<void>;
+  hasExternalQueuedItems(threadId: string): boolean;
+  /** Lists a Thread's follow-up queue without opening its Harness Session. */
+  listUnloadedExternalQueue(request: JsonRpcRequest, threadId: string): Promise<void>;
   handleExternalQueueRequest(request: JsonRpcRequest, thread: ExternalThread): Promise<void>;
   listSectionThreads(
     request: JsonRpcRequest,
@@ -159,6 +176,11 @@ export interface DesktopThreadRoutingHost {
     params: JsonObject,
     historyFresh: boolean,
   ): Promise<void>;
+  listColdExternalHistory(
+    request: JsonRpcRequest,
+    cold: Extract<ExternalThreadColdRead, { kind: "cold" }>,
+    params: JsonObject,
+  ): Promise<void>;
   startExternalTurn(request: JsonRpcRequest, thread: ExternalThread): Promise<void>;
   steerExternalTurn(request: JsonRpcRequest, thread: ExternalThread): Promise<void>;
   interruptExternalTurn(
@@ -172,6 +194,10 @@ export interface DesktopThreadRoutingHost {
     thread: ExternalThread,
     includeTurns: boolean,
     historyFresh: boolean,
+  ): Promise<void>;
+  readColdExternalThreadReply(
+    request: JsonRpcRequest,
+    cold: Extract<ExternalThreadColdRead, { kind: "cold" }>,
   ): Promise<void>;
   resumeExternalThread(
     request: JsonRpcRequest,
@@ -206,6 +232,7 @@ export class DesktopThreadRouting {
     request: JsonRpcRequest,
     frame: Buffer<ArrayBufferLike>,
     origin: HostRequestOrigin,
+    role?: AgentRole,
   ): Promise<boolean> {
     if (request.method === THREAD_ARCHIVE_CONFIRM_METHOD) {
       this.#host.dispatchReply(request, () => this.#host.confirmThreadArchived(request));
@@ -213,6 +240,10 @@ export class DesktopThreadRouting {
     }
     if (request.method === "codexhost/thread/fork") {
       await this.#host.forkExternalThreadFromRenderer(request);
+      return true;
+    }
+    if (request.method === THREAD_HANDOFF_METHOD) {
+      this.#host.dispatchReply(request, () => this.#host.handoffThread(request));
       return true;
     }
     if (request.method === "codexhost/thread/inspect") {
@@ -300,6 +331,24 @@ export class DesktopThreadRouting {
       );
       return true;
     }
+    if (request.method === "thread/queue/list") {
+      // An unloaded Thread with an empty queue needs only persisted ownership. The request
+      // stays in the per-Thread Desktop queue, so it cannot pass an earlier write.
+      const threadId = routingParams(request).threadId;
+      if (typeof threadId === "string") {
+        const location = await this.#host.locateExternalThread(threadId);
+        if (await this.#host.writeResolutionError(request, location)) return true;
+        if (location.kind === "official") return false;
+        if (
+          location.kind === "external" &&
+          !location.thread &&
+          !this.#host.hasExternalQueuedItems(threadId)
+        ) {
+          await this.#host.listUnloadedExternalQueue(request, threadId);
+          return true;
+        }
+      }
+    }
     if (request.method.startsWith("thread/queue/")) {
       const params = routingParams(request);
       const resolution =
@@ -383,7 +432,11 @@ export class DesktopThreadRouting {
           : ({ kind: "official" } as const);
       if (await this.#host.writeResolutionError(request, location)) return true;
       if (location.kind === "official") {
-        await this.#host.forwardOfficialRequest(request, frame);
+        if (request.method === "thread/archive" && typeof threadId === "string") {
+          await this.#host.archiveOfficialThread(request, frame, threadId);
+        } else {
+          await this.#host.forwardOfficialRequest(request, frame);
+        }
         return true;
       }
       if (location.kind === "external") {
@@ -446,7 +499,7 @@ export class DesktopThreadRouting {
       );
     }
     if (createRoute && createRoute.selectedHarness !== "codex") {
-      await this.#host.startExternalThread(request, createRoute.selectedHarness);
+      await this.#host.startExternalThread(request, createRoute.selectedHarness, role);
       return true;
     }
     if (request.method === "thread/fork") {
@@ -529,6 +582,19 @@ export class DesktopThreadRouting {
     }
     if (request.method === "thread/turns/list" || request.method === "thread/items/list") {
       const params = routingParams(request);
+      if (typeof params.threadId === "string") {
+        const cold = await this.#host.readColdExternalThread(params.threadId);
+        if (await this.#host.writeResolutionError(request, cold)) return true;
+        if (cold.kind === "cold") {
+          await this.#host.listColdExternalHistory(request, cold, params);
+          return true;
+        }
+        if (cold.kind === "loaded") {
+          await this.#host.listExternalHistory(request, cold.thread, params, false);
+          return true;
+        }
+        if (cold.kind === "official") return false;
+      }
       const resolution =
         typeof params.threadId === "string"
           ? await this.#host.resolveExternalThread(params.threadId)
@@ -626,6 +692,22 @@ export class DesktopThreadRouting {
           rpcError(request, -32602, "Paginated External Threads require thread/turns/list"),
         );
         return true;
+      }
+      if (typeof params.threadId === "string") {
+        const cold = await this.#host.readColdExternalThread(params.threadId);
+        if (await this.#host.writeResolutionError(request, cold)) return true;
+        if (cold.kind === "cold") {
+          await this.#host.readColdExternalThreadReply(request, cold);
+          return true;
+        }
+        if (cold.kind === "loaded") {
+          await this.#host.readExternalThread(request, cold.thread, true, false);
+          return true;
+        }
+        if (cold.kind === "official") {
+          await this.#host.forwardOfficialRequest(request, frame);
+          return true;
+        }
       }
     }
     if (request.method === "thread/read" || request.method === "thread/resume") {

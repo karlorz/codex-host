@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ImageAttachmentRef } from "@deepseek-ai/dsh-attachment";
 import {
   IconLoadingOutlineRegular,
@@ -8,9 +8,60 @@ import { ImageLightbox } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { ImageLightboxLabels } from "@deepseek-ai/dsh-client-ui-primitives";
 import css from "./MessageImage.module.css";
 
-/** Loads a session-authorized durable image URL and may expose a cached URL synchronously. */
+const IMAGE_LOAD_MARGIN_PX = 600;
+
+interface SharedImageObserver {
+  readonly observer: IntersectionObserver;
+  readonly callbacks: Map<Element, () => void>;
+}
+
+const imageObservers = new WeakMap<Element, SharedImageObserver>();
+let viewportImageObserver: SharedImageObserver | null = null;
+
+function sharedImageObserverFor(root: Element | null): SharedImageObserver {
+  if (root !== null) {
+    const existing = imageObservers.get(root);
+    if (existing !== undefined) return existing;
+  } else if (viewportImageObserver !== null) {
+    return viewportImageObserver;
+  }
+  const callbacks = new Map<Element, () => void>();
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const onVisible = callbacks.get(entry.target);
+        if (onVisible !== undefined) {
+          callbacks.delete(entry.target);
+          observer.unobserve(entry.target);
+          onVisible();
+        }
+      }
+    },
+    { root, rootMargin: `${IMAGE_LOAD_MARGIN_PX}px 0px` },
+  );
+  const created: SharedImageObserver = { observer, callbacks };
+  if (root !== null) {
+    imageObservers.set(root, created);
+  } else {
+    viewportImageObserver = created;
+  }
+  return created;
+}
+
+/** Scoped handle for a full-resolution original image URL opened in the lightbox. */
+export interface OriginalImageLease {
+  readonly url: string;
+  readonly release: () => void;
+}
+
+/** Loads a session-authorized durable image URL and may expose cached metadata and original leases. */
 export type ImageLoader = ((attachment: ImageAttachmentRef) => Promise<string>) & {
   peek?: (attachment: ImageAttachmentRef) => string | undefined;
+  dimensions?: (
+    attachment: ImageAttachmentRef,
+  ) => { readonly width: number; readonly height: number } | undefined;
+  loadOriginal?: (attachment: ImageAttachmentRef) => Promise<OriginalImageLease>;
 };
 
 /** One gallery entry: a durable admitted reference, or a submission echo's local preview. */
@@ -69,13 +120,25 @@ function singleFit(dimensions: { readonly width: number; readonly height: number
   };
 }
 
+function validDimensions(
+  size: { readonly width: number; readonly height: number } | undefined,
+): { readonly width: number; readonly height: number } | undefined {
+  return size !== undefined &&
+    Number.isFinite(size.width) &&
+    Number.isFinite(size.height) &&
+    size.width > 0 &&
+    size.height > 0
+    ? size
+    : undefined;
+}
+
 /** Intrinsic dimensions of one gallery entry; a preview's stay unknown until its intake probe resolved. */
 function dimensionsOf(
   image: MessageImageSpec,
 ): { readonly width: number; readonly height: number } | undefined {
-  if ("attachment" in image) return image.attachment;
+  if ("attachment" in image) return validDimensions(image.attachment);
   return image.preview.width !== undefined && image.preview.height !== undefined
-    ? { width: image.preview.width, height: image.preview.height }
+    ? validDimensions({ width: image.preview.width, height: image.preview.height })
     : undefined;
 }
 
@@ -105,38 +168,93 @@ export function MessageImage({
 }) {
   const preview = "preview" in image ? image.preview : undefined;
   const attachment = "attachment" in image ? image.attachment : undefined;
+  const frameRef = useRef<HTMLButtonElement | null>(null);
   const [loaded, setLoaded] = useState<string | null>(() =>
     attachment === undefined ? null : (load.peek?.(attachment) ?? null),
+  );
+  const [nearViewport, setNearViewport] = useState<boolean>(
+    () =>
+      preview !== undefined ||
+      attachment === undefined ||
+      typeof IntersectionObserver === "undefined" ||
+      load.peek?.(attachment) !== undefined,
   );
   const [error, setError] = useState<"unavailable" | "too-large" | null>(null);
   const [natural, setNatural] = useState<{ width: number; height: number }>();
   const [open, setOpen] = useState(false);
+  const [originalSrc, setOriginalSrc] = useState<string | null>(null);
   // Retry re-arms the one load effect below, so every attempt — first load or
   // retry — runs under the same liveness guard and the same reset.
   const [attempt, setAttempt] = useState(0);
   const request = useCallback(() => {
+    setNearViewport(true);
     setAttempt((a) => a + 1);
   }, []);
   const close = useCallback(() => {
     setOpen(false);
   }, []);
   const dimensions = useMemo(() => dimensionsOf(image), [image]);
+  const recordedOriginal =
+    attachment === undefined ? undefined : validDimensions(load.dimensions?.(attachment));
+  const knownOriginal = recordedOriginal ?? dimensions;
   const fit = useMemo(() => {
     if (variant !== "single") return undefined;
     // A preview whose intake probe has not resolved sizes as a square crop;
-    // the durable replacement restores the exact fit.
-    const size = natural ?? dimensions;
+    // the durable replacement or recorded original naturalWidth/naturalHeight
+    // supplies the exact aspect ratio without layout shift from thumbnail dimensions.
+    const size = knownOriginal ?? natural;
     return size === undefined
-      ? { width: 240, height: 240, objectPosition: "center" }
-      : singleFit(size);
-  }, [dimensions, natural, variant]);
+      ? { width: 240, height: 240, aspectRatio: "1 / 1", objectPosition: "center" }
+      : (() => {
+          const box = singleFit(size);
+          return { ...box, aspectRatio: `${box.width} / ${box.height}` };
+        })();
+  }, [knownOriginal, natural, variant]);
+
+  useLayoutEffect(() => {
+    if (attachment === undefined) return;
+    const cached = load.peek?.(attachment);
+    if (cached !== undefined) {
+      setLoaded(cached);
+      setNearViewport(true);
+      return;
+    }
+    if (nearViewport || typeof IntersectionObserver === "undefined") {
+      if (!nearViewport) setNearViewport(true);
+      return;
+    }
+    const frame = frameRef.current;
+    if (frame === null) return;
+    const scrollport = frame.closest("[data-conversation-scroll]");
+    const shared = sharedImageObserverFor(scrollport);
+    shared.callbacks.set(frame, () => {
+      setNearViewport(true);
+    });
+    shared.observer.observe(frame);
+    return () => {
+      shared.callbacks.delete(frame);
+      shared.observer.unobserve(frame);
+    };
+  }, [attachment, load, nearViewport]);
 
   useEffect(() => {
     if (attachment === undefined) return;
+    const cached = load.peek?.(attachment) ?? null;
+    if (cached !== null) {
+      setError(null);
+      setLoaded(cached);
+      return;
+    }
+    if (!nearViewport && attempt === 0) {
+      setError(null);
+      setNatural(undefined);
+      setLoaded(null);
+      return;
+    }
     let live = true;
     setError(null);
     setNatural(undefined);
-    setLoaded(load.peek?.(attachment) ?? null);
+    setLoaded(null);
     void load(attachment)
       .then((url) => {
         if (live) setLoaded(url);
@@ -156,9 +274,53 @@ export function MessageImage({
     return () => {
       live = false;
     };
-  }, [attachment, load, attempt]);
+  }, [attachment, load, attempt, nearViewport]);
+
+  useEffect(() => {
+    if (!open || attachment === undefined || typeof load.loadOriginal !== "function") {
+      setOriginalSrc(null);
+      return;
+    }
+    let active = true;
+    let lease: OriginalImageLease | null = null;
+    setOriginalSrc(null);
+    void load
+      .loadOriginal(attachment)
+      .then((resolved) => {
+        if (!active) {
+          resolved.release();
+          return;
+        }
+        lease = resolved;
+        setOriginalSrc(resolved.url);
+      })
+      .catch(() => {
+        // Retain the loaded thumbnail inside the lightbox if original fetch fails.
+      });
+    return () => {
+      active = false;
+      setOriginalSrc(null);
+      if (lease !== null) {
+        lease.release();
+        lease = null;
+      }
+    };
+  }, [open, attachment, load]);
 
   const src = preview?.url ?? loaded;
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const srcRef = useRef<string | null>(src);
+  srcRef.current = src;
+  const attachImgRef = useCallback((node: HTMLImageElement | null) => {
+    const prev = imgRef.current;
+    imgRef.current = node;
+    if (prev !== null && prev !== node) {
+      prev.removeAttribute("src");
+    }
+    if (node !== null && !node.hasAttribute("src") && srcRef.current !== null) {
+      node.src = srcRef.current;
+    }
+  }, []);
   const label =
     ("attachment" in image ? image.label : undefined) ??
     preview?.name ??
@@ -193,10 +355,15 @@ export function MessageImage({
   return (
     <>
       <button
+        ref={frameRef}
         type="button"
         className={css.frame}
         data-variant={variant}
-        style={fit === undefined ? undefined : { width: fit.width, height: fit.height }}
+        style={
+          fit === undefined
+            ? undefined
+            : { width: fit.width, height: fit.height, aspectRatio: fit.aspectRatio }
+        }
         title={loadingThumbnail ? labels.loading : labels.open}
         aria-label={loadingThumbnail ? labels.loading : labels.openNamed(label)}
         aria-busy={loadingThumbnail || undefined}
@@ -214,9 +381,13 @@ export function MessageImage({
           </span>
         ) : (
           <img
+            ref={attachImgRef}
             src={src}
             alt={label}
+            loading="lazy"
+            decoding="async"
             onLoad={(event) => {
+              if (imgRef.current !== event.currentTarget || knownOriginal !== undefined) return;
               const { naturalWidth: width, naturalHeight: height } = event.currentTarget;
               if (width > 0 && height > 0)
                 setNatural((previous) =>
@@ -225,13 +396,21 @@ export function MessageImage({
                     : { width, height },
                 );
             }}
-            onError={() => setError("unavailable")}
+            onError={(event) => {
+              if (imgRef.current !== event.currentTarget) return;
+              setError("unavailable");
+            }}
             style={fit === undefined ? undefined : { objectPosition: fit.objectPosition }}
           />
         )}
       </button>
       {open && src !== null && (
-        <ImageLightbox src={src} alt={label} labels={labels.lightbox} onClose={close} />
+        <ImageLightbox
+          src={preview !== undefined ? preview.url : (originalSrc ?? src)}
+          alt={label}
+          labels={labels.lightbox}
+          onClose={close}
+        />
       )}
     </>
   );

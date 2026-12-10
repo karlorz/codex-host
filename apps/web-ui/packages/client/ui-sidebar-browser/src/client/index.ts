@@ -10,8 +10,11 @@ import { BrowserBody, type BrowserBodyProps } from "./view/BrowserBody.tsx";
 import { BrowserTitle } from "./view/BrowserTitle.tsx";
 import { createBrowserControllers } from "./browser/BrowserController.ts";
 import type { BrowserInjected } from "./browser/BrowserController.ts";
+import { DirectSession } from "./remote/DirectSession.ts";
 import { createRemotePage } from "./remote/pages.ts";
 import { createElectronPage } from "./electron/pages.ts";
+import { getTauriSidebarBrowserBridge } from "./tauri/bridge.ts";
+import { createTauriPage } from "./tauri/pages.ts";
 import type { DesktopBrowserBridge } from "../types.ts";
 import { browserWorkspace } from "./electron/workspace.ts";
 import type { BrowserPageFactory } from "./browser/BrowserPage.ts";
@@ -29,6 +32,7 @@ export type {
   BrowserFrame,
   BrowserFrameState,
   BrowserLoadError,
+  BrowserPortForwardInfo,
   BrowserSandboxControl,
 } from "./browser/BrowserFrame.ts";
 export type { BrowserPage, BrowserPageFactory, BrowserPageOptions } from "./browser/BrowserPage.ts";
@@ -98,12 +102,13 @@ export function apply(ctx: Context): void {
     }
   ).dshDesktop;
   const desktop = carrier?.protocolVersion === 1 ? carrier.browser : undefined;
+  const tauriBridge = desktop === undefined ? getTauriSidebarBrowserBridge() : undefined;
   ctx.effect(() => ctx.locale.register(namespace, { zh, en }), "ui-sidebar-browser.copy");
   ctx.effect(
     () =>
       ctx.sidebarRightTabs.register({
         ...browserDefinition(t),
-        keepMounted: desktop !== undefined,
+        keepMounted: desktop !== undefined || tauriBridge !== undefined,
       }),
     "ui-sidebar-browser.type",
   );
@@ -150,13 +155,7 @@ export function apply(ctx: Context): void {
       "ui-sidebar-browser.body",
     );
   };
-  if (desktop === undefined)
-    installFrames(
-      ctx,
-      (sessionId) => (options) =>
-        createRemotePage(options, `${String(sessionId)}:${options.tabId}`, t("remote.input")),
-    );
-  else
+  if (desktop !== undefined) {
     ctx.inject(["workspaces"], (scope) => {
       installFrames(
         scope,
@@ -166,6 +165,32 @@ export function apply(ctx: Context): void {
           ),
       );
     });
+  } else if (tauriBridge !== undefined) {
+    installFrames(
+      ctx,
+      (sessionId) => (options) =>
+        createTauriPage(
+          options,
+          `${String(sessionId)}:${options.tabId}`,
+          String(sessionId),
+          tauriBridge,
+        ),
+    );
+  } else {
+    const direct = new DirectSession();
+    ctx.effect(() => () => direct.dispose(), "ui-sidebar-browser.direct");
+    installFrames(
+      ctx,
+      (sessionId) => (options) =>
+        createRemotePage(
+          options,
+          `${String(sessionId)}:${options.tabId}`,
+          t("remote.input"),
+          direct,
+          String(sessionId),
+        ),
+    );
+  }
   ctx.effect(
     () =>
       ctx.slots.inject("sidebar.right.pane.tab.title", () =>

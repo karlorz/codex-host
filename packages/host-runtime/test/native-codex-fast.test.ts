@@ -2,11 +2,14 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { JsonObject, JsonValue } from "@codexhost/protocol-core";
 import { ClientChannelEvents } from "../src/client-channel-events.js";
 import { NativeClientChannel } from "../src/native-client-channel.js";
-import { encodeOfficialCodexModelRef } from "../src/official-codex-model-ref.js";
+import { officialCodexModelRef } from "../src/official-codex-model-ref.js";
 import { updateNativeThreadSettings } from "../src/codex-runtime/native-thread-controls.js";
 import { createFixture, stopFixture } from "./app-server-host-fixture.js";
 import type { DelegationControlApi } from "../src/delegation-types.js";
-import { harnessThinkingOptionIdSchema } from "@codexhost/shared-contracts";
+import {
+  HARNESS_MODEL_LABEL_MAX_LENGTH,
+  harnessThinkingOptionIdSchema,
+} from "@codexhost/shared-contracts";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -14,7 +17,10 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-it("advertises Fast only from the official priority service tier", async () => {
+it("advertises Fast and Ultrafast only from the official service tiers", async () => {
+  const suffix = " · Ultrafast";
+  const labelPrefix = "a".repeat(HARNESS_MODEL_LABEL_MAX_LENGTH - suffix.length - 1);
+  const longLabel = `${labelPrefix}😀 tail`;
   const fixture = createFixture();
   cleanup.push(() => stopFixture(fixture));
   await fixture.ready;
@@ -33,12 +39,19 @@ it("advertises Fast only from the official priority service tier", async () => {
                   model: "priority-capable",
                   serviceTiers: [
                     { id: "priority", name: "Fast", description: "Priority processing" },
+                    { id: "ultrafast", name: "Ultrafast" },
                   ],
+                  supportedReasoningEfforts: [{ reasoningEffort: "high" }],
                 },
                 { model: "flex-only", serviceTiers: [{ id: "flex", name: "Fast" }] },
-                { model: "legacy-fast", additionalSpeedTiers: ["fast", "priority"] },
+                { model: "legacy-fast", additionalSpeedTiers: ["fast", "priority", "ultrafast"] },
                 { model: "no-tiers" },
-              ].map((model, i) => ({ ...model, displayName: model.model, isDefault: i === 0 })),
+                {
+                  model: "long-label",
+                  displayName: longLabel,
+                  serviceTiers: [{ id: "ultrafast" }],
+                },
+              ].map((model, i) => ({ displayName: model.model, ...model, isDefault: i === 0 })),
             }
           : { data: [] };
       fixture.official.stdout.write(`${JSON.stringify({ id: request.id, result })}\n`);
@@ -53,12 +66,22 @@ it("advertises Fast only from the official priority service tier", async () => {
       catalog: {
         models: [
           {
-            ref: encodeOfficialCodexModelRef("priority-capable"),
-            fastModel: encodeOfficialCodexModelRef("priority-capable", "priority"),
+            ref: { id: "priority-capable" },
+            fastModel: { id: "priority-capable", serviceTier: "priority" },
           },
-          { ref: encodeOfficialCodexModelRef("flex-only") },
-          { ref: encodeOfficialCodexModelRef("legacy-fast") },
-          { ref: encodeOfficialCodexModelRef("no-tiers") },
+          {
+            ref: { id: "priority-capable", serviceTier: "ultrafast" },
+            label: "priority-capable · Ultrafast",
+            supportedThinkingOptionIds: ["high"],
+          },
+          { ref: { id: "flex-only" } },
+          { ref: { id: "legacy-fast" } },
+          { ref: { id: "no-tiers" } },
+          { ref: { id: "long-label" }, label: longLabel },
+          {
+            ref: { id: "long-label", serviceTier: "ultrafast" },
+            label: labelPrefix + suffix,
+          },
         ],
       },
     },
@@ -68,7 +91,86 @@ it("advertises Fast only from the official priority service tier", async () => {
   expect(models.slice(1).every((model) => model.fastModel === undefined)).toBe(true);
 });
 
-it("selects priority and clears it only after matching confirmation, preserving Thinking", async () => {
+it.each([
+  {
+    name: "prefers config/read model present in model/list over model/list isDefault",
+    configReply: { result: { config: { model: "o3" }, origins: {} } },
+    expectedDefault: { id: "o3" },
+    expectedModelIds: ["gpt-5.4", "o3"],
+  },
+  {
+    name: "surfaces custom config/read model absent from model/list as defaultModel",
+    configReply: { result: { config: { model: "custom-proxy-model" }, origins: {} } },
+    expectedDefault: { id: "custom-proxy-model" },
+    expectedModelIds: ["custom-proxy-model", "gpt-5.4", "o3"],
+  },
+  {
+    name: "falls back to model/list isDefault when config/read model is null",
+    configReply: { result: { config: { model: null }, origins: {} } },
+    expectedDefault: { id: "gpt-5.4" },
+    expectedModelIds: ["gpt-5.4", "o3"],
+  },
+  {
+    name: "falls back to model/list isDefault when config/read returns an RPC error",
+    configReply: { error: { code: -32601, message: "Method not found" } },
+    expectedDefault: { id: "gpt-5.4" },
+    expectedModelIds: ["gpt-5.4", "o3"],
+  },
+])("$name", async ({ configReply, expectedDefault, expectedModelIds }) => {
+  const fixture = createFixture();
+  cleanup.push(() => stopFixture(fixture));
+  await fixture.ready;
+  let configReadParams: JsonObject | undefined;
+  let buffer = "";
+  fixture.official.stdin.on("data", (chunk: Buffer) => {
+    buffer += chunk.toString();
+    let end: number;
+    while ((end = buffer.indexOf("\n")) >= 0) {
+      const request = JSON.parse(buffer.slice(0, end));
+      buffer = buffer.slice(end + 1);
+      if (request.method === "model/list") {
+        fixture.official.stdout.write(
+          `${JSON.stringify({
+            id: request.id,
+            result: {
+              data: [
+                { model: "gpt-5.4", displayName: "GPT-5.4", isDefault: true },
+                { model: "o3", displayName: "o3", isDefault: false },
+              ],
+            },
+          })}\n`,
+        );
+      } else if (request.method === "config/read") {
+        configReadParams = request.params as JsonObject;
+        fixture.official.stdout.write(`${JSON.stringify({ id: request.id, ...configReply })}\n`);
+      } else {
+        fixture.official.stdout.write(
+          `${JSON.stringify({ id: request.id, result: { data: [] } })}\n`,
+        );
+      }
+    }
+  });
+  const reply = await fixture.host.handleClientRequest("codexhost/harness/inspect", {
+    harnessId: "codex",
+    cwd: "/workspace/demo",
+  });
+  expect(configReadParams).toEqual({ includeLayers: false, cwd: "/workspace/demo" });
+  expect(reply).toMatchObject({
+    result: {
+      status: "ready",
+      catalog: {
+        defaultModel: expectedDefault,
+      },
+    },
+  });
+  if (!("result" in reply)) throw new Error("Missing inspection");
+  const ids = (
+    reply.result as { catalog: { models: Array<{ ref: { id: string } }> } }
+  ).catalog.models.map((m) => m.ref.id);
+  expect(ids).toEqual(expectedModelIds);
+});
+
+it("changes the native speed tier only after matching confirmation, preserving Thinking", async () => {
   const fixture = createFixture();
   cleanup.push(() => stopFixture(fixture));
   await fixture.ready;
@@ -94,12 +196,12 @@ it("selects priority and clears it only after matching confirmation, preserving 
         params: { threadId: "official", threadSettings: value },
       })}\n`,
     );
-  for (const tier of ["priority", null, "priority"]) {
+  for (const tier of ["priority", "ultrafast", null, "ultrafast"]) {
     let resolved = false;
     const selecting = fixture.host
       .handleClientRequest("codexhost/thread/model/select", {
         threadId: "official",
-        model: encodeOfficialCodexModelRef("native", tier),
+        model: officialCodexModelRef("native", tier),
       })
       .then((reply) => {
         resolved = true;
@@ -115,7 +217,7 @@ it("selects priority and clears it only after matching confirmation, preserving 
     notify(settings);
     expect(await selecting).toMatchObject({
       result: {
-        effectiveModel: encodeOfficialCodexModelRef("native", tier),
+        effectiveModel: officialCodexModelRef("native", tier),
         effectiveThinkingOptionId: "high",
       },
     });
@@ -130,13 +232,13 @@ it("selects priority and clears it only after matching confirmation, preserving 
   notify(settings);
   expect(await thinking).toMatchObject({
     result: {
-      effectiveModel: encodeOfficialCodexModelRef("native", "priority"),
+      effectiveModel: { id: "native", serviceTier: "ultrafast" },
       effectiveThinkingOptionId: "low",
     },
   });
 });
 
-it("uses native Model and priority parameters when the shared official catalog is used for delegation", async () => {
+it.each(["priority", "ultrafast"])("delegates %s with Max", async (serviceTier) => {
   let api: DelegationControlApi | undefined;
   const fixture = createFixture({
     onDelegationApi: (value) => {
@@ -162,8 +264,8 @@ it("uses native Model and priority parameters when the shared official catalog i
               data: [
                 {
                   model: "native",
-                  serviceTiers: [{ id: "priority" }],
-                  supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+                  serviceTiers: [{ id: "priority" }, { id: "ultrafast" }],
+                  supportedReasoningEfforts: [{ reasoningEffort: "max" }],
                 },
               ],
             }
@@ -171,7 +273,7 @@ it("uses native Model and priority parameters when the shared official catalog i
             ? {
                 thread: { id: "native-child" },
                 model: "native",
-                serviceTier: "priority",
+                serviceTier,
               }
             : request.method === "turn/start"
               ? { turn: { id: "turn-child" } }
@@ -181,25 +283,31 @@ it("uses native Model and priority parameters when the shared official catalog i
       fixture.official.stdout.write(`${JSON.stringify({ id: request.id, result })}\n`);
     }
   });
-  const fast = encodeOfficialCodexModelRef("native", "priority");
   if (!api) throw new Error("Delegation API was not registered");
+  const { inspection } = await api.inspect({ harnessId: "codex", cwd: "/synthetic" });
+  if (inspection.status !== "ready") throw new Error("Missing catalog");
+  const model =
+    serviceTier === "priority"
+      ? inspection.catalog.models.find(({ label }) => label === "native")?.fastModel
+      : inspection.catalog.models.find(({ label }) => label === "native · Ultrafast")?.ref;
+  if (!model) throw new Error(`Missing advertised ${serviceTier} selection`);
   const result = await api.start({
     harnessId: "codex",
     parentThreadId: "parent",
     task: "test",
     cwd: "/synthetic",
-    model: fast,
-    thinkingOptionId: harnessThinkingOptionIdSchema.parse("high"),
+    model,
+    thinkingOptionId: harnessThinkingOptionIdSchema.parse("max"),
   });
   for (const method of ["thread/start", "turn/start"])
     expect(calls.find((call) => call.method === method)).toMatchObject({
-      params: { model: "native", serviceTier: "priority" },
+      params: { model: "native", serviceTier },
     });
   expect(calls.find((call) => call.method === "turn/start")).toMatchObject({
-    params: { effort: "high" },
+    params: { effort: "max" },
   });
   expect(result).toMatchObject({
-    configuration: { requested: { model: fast }, effective: { effectiveModel: fast } },
+    configuration: { requested: { model }, effective: { effectiveModel: model } },
   });
 });
 
@@ -215,7 +323,7 @@ it("projects confirmed Fast on creation, resume and Desktop settings changes wit
     request,
     respond: async () => {},
   });
-  const fast = encodeOfficialCodexModelRef("native", "priority");
+  const fast = { id: "native", serviceTier: "priority" };
   await channel.request("thread/start", {});
   expect(await channel.request("codexhost/thread/inspect", { threadId: "official" })).toMatchObject(
     { result: { effectiveModel: fast } },
@@ -235,7 +343,7 @@ it("projects confirmed Fast on creation, resume and Desktop settings changes wit
   expect(await channel.request("codexhost/thread/inspect", { threadId: "official" })).toMatchObject(
     {
       result: {
-        effectiveModel: encodeOfficialCodexModelRef("native"),
+        effectiveModel: { id: "native" },
         effectiveThinkingOptionId: "low",
       },
     },

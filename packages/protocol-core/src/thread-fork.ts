@@ -168,10 +168,28 @@ export function mapExternalThreadHarnessError(
       return { code: -32079, message: "External Native Session is unavailable" };
     case "checkpointNotFound":
       return { code: -32080, message: "External Fork Checkpoint is unavailable" };
+    case "credentialAccessRequired":
+      return { code: -32077, message: error.message };
+    case "rateLimited":
+      return { code: -32077, message: "External Harness rate limit reached" };
+    case "quotaExhausted":
+      return { code: -32077, message: "External Harness quota exhausted" };
     case "notInstalled":
-    case "unavailable":
+      return {
+        code: -32077,
+        message: "External Harness CLI is not installed. Install it and retry.",
+      };
     case "authenticationRequired":
+      return {
+        code: -32077,
+        message: "External Harness requires authentication. Sign in to its CLI and retry.",
+      };
     case "configurationRequired":
+      return {
+        code: -32077,
+        message: "External Harness requires configuration. Check its CLI settings and retry.",
+      };
+    case "unavailable":
       return { code: -32077, message: "External Harness is unavailable" };
     case "nativeFailure":
     case "protocolError":

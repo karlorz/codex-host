@@ -14,8 +14,10 @@ and permission requests. Devin-specific translation remains inside
 `@codexhost/adapter-devin`. For the explicit ACP authentication handshake, the
 plugin reads `CODEXHOST_DEVIN_API_KEY`, then `DEVIN_API_KEY`, or the
 `windsurf_api_key` field in Devin's `credentials.toml` under
-`${XDG_DATA_HOME:-~/.local/share}/devin`. It passes that key to the local Devin
-process without copying it to Host storage or implicitly opening browser login.
+`${XDG_DATA_HOME:-~/.local/share}/devin` (`%APPDATA%\devin` on Windows). It
+passes that key to the local Devin process without copying it to Host storage
+or implicitly opening browser login. The same key is also sent to Devin's own
+API server (`api_server_url`) for the read-only [account quota](#account-quota) query.
 
 `devin acp` (CLI `3000.10.31`) reports `protocolVersion: 1` with
 `agentCapabilities.loadSession: true`, image prompt support, and session
@@ -28,10 +30,10 @@ catalog (385 entries when tested) and the permission modes `accept-edits`,
 
 - Native create, resume, text prompt, streaming text/reasoning, tool progress
   and cancellation.
-- Dynamic native model catalog. Native model values are encoded into
-  transport-safe opaque Host refs (`devin.<base64url>`) without losing the
-  original value; `model.select` resolves them back and rejects models outside
-  the session's native catalog. Selection during an active Turn goes directly
+- Dynamic native model catalog. The native model value is the Host Model Ref
+  ID unchanged; `model.select` rejects models outside the session's native
+  catalog. Refs saved as `devin.<base64url>` by earlier releases are read
+  through `normalizeStoredModelRef`. Selection during an active Turn goes directly
   to the native configuration interface; Devin determines when it takes effect.
   Native rejection does not publish the requested value; a complete native
   readback publishes the actual state even when it differs from the request.
@@ -64,6 +66,47 @@ catalog (385 entries when tested) and the permission modes `accept-edits`,
   uses the transport request timeout, and Adapter close terminates in-flight
   probes, including initialization, before returning.
 
+## Account quota
+
+`inspectAccount()` and the `credits()` / `refreshCredits()` cache report the
+plan's daily and weekly quota without starting the CLI or a Turn. The adapter
+makes the same Connect RPC that Devin CLI uses for `/usage` and
+`devin auth status`:
+`POST {api_server_url}/exa.seat_management_pb.SeatManagementService/GetUserStatus`
+with Connect JSON (`Content-Type: application/json`,
+`Connect-Protocol-Version: 1`). The body is
+`{ metadata: { apiKey, ideName, ideVersion, extensionName, extensionVersion, locale } }`
+and identifies the client as `codexhost`. The server rejects metadata that
+omits these identity fields, and it also returns `400 invalid_argument` for an
+invalid key.
+
+- Only the stored `devin auth login` (`windsurf_api_key` with its
+  `api_server_url`) is used. When `CODEXHOST_DEVIN_API_KEY`, `DEVIN_API_KEY` or
+  the CLI's own `WINDSURF_API_KEY` is set, Sessions may bill another account,
+  so no quota is reported. `api_server_url` must be HTTPS without userinfo. Its
+  path is kept, redirects are refused, and the key is sent nowhere else.
+- `userStatus.planStatus.planInfo.billingStrategy` must be
+  `BILLING_STRATEGY_QUOTA`. Credits and ACU billing (legacy Windsurf credits,
+  Devin Enterprise) have no percentage here and report nothing.
+- `dailyQuotaRemainingPercent` / `weeklyQuotaRemainingPercent` (0–100) and
+  `dailyQuotaResetAtUnix` / `weeklyQuotaResetAtUnix` (int64 strings, Unix
+  seconds) become used percentages. Daily is the primary window, labeled
+  `Daily limit` (`日额度`) with `periodType: "unknown"` because the shared period enum has no
+  daily value. Weekly uses `periodType: "weekly"`. Windows flagged by
+  `hideDailyQuota` / `hideWeeklyQuota` (for example the Max plan's daily
+  window) are omitted, matching the CLI.
+- proto3 JSON omits zero, so an exhausted window arrives with only its reset
+  time. It is reported as 100% used. A window with neither field is absent.
+- `userStatus.email` and `planInfo.planName` provide the identity and plan.
+- HTTP 4xx other than 429 yields null. Network errors, timeouts, 429, 5xx and
+  malformed bodies keep the cached value. Background refreshes are coalesced
+  and rate limited to once per minute per login, and a changed or removed login
+  drops the previous value.
+
+Field names come from the `exa.codeium_common_pb` descriptors embedded in the
+Devin CLI 3000.16.16 binary. The live response was checked on Windows for a Pro
+quota plan.
+
 ## Thinking configuration
 
 [Devin v3000.11.1](https://docs.devin.ai/cli/changelog/stable) adds ACP model,
@@ -75,8 +118,8 @@ describes model-dependent reasoning levels; wire fields follow
   `configOptions`. Missing/unknown categories, `model_config` speed options,
   selector names/IDs and Model suffixes do not establish Thinking support.
   No usable selector means false capability and typed `unsupported`.
-- Preserve native labels and grouped values. Host IDs encode
-  `devin.<base64url(native value)>`; writes use the advertised selector `id`
+- Preserve native labels and grouped values. Host IDs are the native values;
+  writes use the advertised selector `id`
   and original `value` as `session/set_config_option`'s `configId`/`value`.
 - Complete responses, `config_option_update` notifications and reloads replace
   effective state and available options. Selector removal clears Thinking;
@@ -102,6 +145,18 @@ successful turn must establish exactly one such ID; missing or ambiguous
 identity prevents the adapter from claiming a successful terminal state and
 never fabricates turn keys from positions or text hashes.
 
+When a turn compacts its context, Devin (`3000.14.30821`) ends it with
+`end_turn` but no `userMessageId`, while `listSteps` still holds the turn's
+prompt step. With native history negotiated, the adapter lists steps before
+each prompt and, when the response lacks the ID, takes the nonempty
+`userMessageId` of the single prompt step added during the turn, provided no
+earlier step carries it. No added step, more than one, a blank or reused ID, or
+a missing/failed listing keeps the protocol error. Both the pre-prompt baseline
+and the missing-ID recovery listing are optional `listSteps` reads with a short
+timeout budget and at most one unsettled optional read per connection: timeouts
+or skipped reads leave a healthy connection open and do not block prompts or
+reuse late responses as a later turn's baseline.
+
 Devin locks a native session to one `devin acp` process: `session/load` for a
 session that is already open elsewhere fails with "already open in another
 process". `readSnapshot()` therefore re-replays history through the session's
@@ -112,8 +167,8 @@ A real end-to-end run on macOS (CLI `3000.10.31`, pre-authenticated, model
 `swe-2-high`, mode `accept-edits`) verified plugin load through the actual
 Loader, inspect, create, a successful turn, a live snapshot, and a fresh-process
 resume whose replayed `nativeTurnRef.nativeTurnKey` exactly matched the live
-turn's. Cancellation persistence across reload and compacted histories have not
-been established.
+turn's. Cancellation persistence across reload has not been established; compacted
+sessions keep the original prompt step in `listSteps` (observed 2026-11-21).
 
 ## History derivation
 
@@ -211,11 +266,9 @@ pseudonymize IDs consistently while retaining field names, types and ordering.
 
 - Desktop discovery, icons and installation links use the dynamic plugin
   catalog and shared route. There is no Devin-specific Host or Renderer branch.
-- Steering, speed selection, usage/account reporting,
+- Steering, speed selection, session/request usage reporting,
   native session deletion wiring and subagent transcript browsing are
-  not advertised. `devin auth status` exposes identity and plan but no valid
-  usage percentage, so no `inspectAccount()` credits are fabricated. Image
-  prompt input is outside the current Host text contract.
+  not advertised. Image prompt input is outside the current Host text contract.
 - Devin-specific extensions outside identity/tool metadata and the negotiated
   native history path (slash commands, embedded context payloads) are not surfaced.
 - Background `purpose: "availability"` inspection uses only initialization,

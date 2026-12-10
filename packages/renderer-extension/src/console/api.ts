@@ -1,7 +1,9 @@
-import type {
-  UpdateCheckResult,
-  UpdateStartResult,
-  UpdateStatusResult,
+import {
+  clientChannelEventSchema,
+  type MacOsLocalSigningStatus,
+  type UpdateCheckResult,
+  type UpdateStartResult,
+  type UpdateStatusResult,
 } from "@codexhost/shared-contracts";
 
 import type { RendererUpdateClient } from "../settings/pages.js";
@@ -109,11 +111,38 @@ export function hostRequestManager(): {
   };
 }
 
+export function subscribeHarnessInspectionChanged(
+  listener: (harnessId?: string) => void,
+): () => void {
+  const source = new EventSource("/api/host/display-events");
+  // Events published before the stream (re)opened are not replayed, so every open resyncs.
+  source.onopen = () => listener();
+  source.addEventListener("harness-inspection-changed", (message: MessageEvent<string>) => {
+    let value: unknown;
+    try {
+      value = JSON.parse(message.data);
+    } catch {
+      return;
+    }
+    const event = clientChannelEventSchema.safeParse(value);
+    if (event.success && event.data.type === "harness-inspection-changed") {
+      listener(event.data.harnessId);
+    }
+  });
+  return () => source.close();
+}
+
 /** Updates go through the console, which uses the running Host when there is one. */
 export function consoleUpdateClient(): RendererUpdateClient {
   return {
     checkUpdate: () => consolePost<UpdateCheckResult | null>("/api/update/check"),
     startUpdate: () => consolePost<UpdateStartResult>("/api/update/start"),
     readUpdateStatus: () => consoleGet<UpdateStatusResult>("/api/update/status"),
+    getMacOsSigningStatus: () =>
+      consoleGet<MacOsLocalSigningStatus | null>("/api/update/macos-signing/status"),
+    setupMacOsSigning: () =>
+      consolePost<MacOsLocalSigningStatus>("/api/update/macos-signing/setup"),
+    removeMacOsSigning: () =>
+      consolePost<MacOsLocalSigningStatus>("/api/update/macos-signing/remove"),
   };
 }

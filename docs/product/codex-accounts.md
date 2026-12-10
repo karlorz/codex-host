@@ -18,7 +18,7 @@
 - Codex 当前额度来自官方 `account/rateLimits/read`。加载、读取失败、暂无数据分别展示；失败可重试，未知数据不按 0% 处理。页面关闭后的响应不会更新页面。
 - Codex 套餐类型来自官方当前身份。`prolite` 按当前产品对应关系高亮显示为 Pro 5x，`pro` 高亮显示为 Pro 20x；Plus、Team 等保持普通标签，`unknown` 不显示。5x/20x 是展示层映射，不改变协议原值。官方接口不提供订阅续期时间，因此不显示续期日期。
 
-菜单栏 / 任务栏的当前 Codex 额度展示保持现有行为；本次不新增展示面或刷新机制。
+菜单栏 / 任务栏的当前 Codex 额度展示保持现有行为。独立 Web 应用另在视口右侧边缘提供可收起、可上下拖动的「账号额度悬浮球」，复用相同的只读账号额度接口展示当前 Codex 与其他 Harness 的紧缺窗口及预付费余额：页面可见时每 12 分钟自动刷新，关闭设置后及点击弹窗刷新按钮（显式传 `refresh: true` 绕过 Host 15 秒缓存）时更新；瞬态 RPC 失败保留已有额度且不推进刷新时间戳；显示开关与垂直位置保存在当前浏览器的 `localStorage`，可在弹窗底部隐藏或在「设置 → 外观 → 侧边栏与会话」重新开启。Host 强制刷新外部 Harness 账号缓存后会通知悬浮球只读补拉（该通知触发的补拉不传 `refresh: true`）；设置页打开或页面不可见期间到达的通知延后到关闭设置或页面重新可见时补拉一次。
 
 ## Codex 额度与外部 Harness 发送
 
@@ -30,20 +30,34 @@ ChatGPT 登录的 Codex 订阅额度耗尽时，Desktop 在 Renderer 中用两�
 
 门按其 selector 实际读取的字段识别，不依赖压缩名或 hook 序号。兼容直接 `[store, atom]` 订阅及 Desktop 26.928 的 readonly signal adapter / lazy snapshot wrapper：以成对的订阅 effect 和原生快照一致性验证 wrapper，限量重放 readonly 布尔 selector 的依赖以识别间接 reserve 门；拒绝循环依赖、追踪型 render、混合门和快照不匹配。Desktop 26.1002 的 Account 门可读取 reserve `active` 作为豁免，并同时由 submit owner 和编辑器到 owner 之间的子组件订阅；这些订阅按组件分别投影。每次重试从 React 当前已提交树重新发现作用域，包括 alternate 切换后才挂载的子组件；无法确认当前作用域时恢复原生限制。释放时分别恢复 subscriber 与 React instance 原来的 getter，不把 wrapper 替换成另一个函数。无法唯一识别时保留原生限制，并在 Agent 控件悬停提示中说明。升级后的诊断步骤见 [Desktop 更新兼容性诊断手册](../operations/codex-desktop-upgrade-diagnosis-playbook.md#检查-codex-额度门)。
 
+### 原生 Codex 的独立 Provider
+
+原生 Codex 也可以使用与官方订阅额度无关的 custom Provider。Renderer 通过同一 Host 的 `config/read` 核验有效配置，要求非官方 HTTP(S) endpoint，以及显式独立 bearer、环境 Key 或 `requires_openai_auth=false`。`openai`、`cc-switch-official`、Host 的外部投影 Provider、官方 endpoint 和未知配置保留原生额度门。不根据 `gpt-*` 模型名或 ChatGPT 登录状态猜测 Billing Source，也不重置或伪造官方额度。
+
+已有 Thread 先通过同一 Host 的 `thread/read` 核验真实 `modelProvider` 与工作目录 `cwd`，并按该目录读取 `config/read`，避免把新 Thread 的默认 custom 配置用于历史官方 Thread；历史 Thread 不会因默认 Provider 改变而迁移，缺少可核验 `cwd` 时保守保留原生额度门。新草稿的额度豁免绑定当前 Composer 的草稿身份与已确认工作区，工作区缺失、切换、过期或同 Host 多草稿无法唯一关联时保守保留原生额度门，不退回全局配置证明独立推理。判定缓存绑定 Host 客户端、Thread 或草稿身份与工作区。就绪的原生 Composer 每 5 秒自动复核；同一目标的已确认结果在最多 5 秒的复核期间保持，避免周期性撤销额度隔离而闪烁。返回官方配置、读取失败或复核超时立即撤销；Host/Thread/草稿切换、ownership 加载/错误及切换中不复用旧结果。Composer 移除和扩展卸载清除定时器，过期响应不能恢复旧投影。Renderer 状态只保留布尔判定，不保存凭据。空输入、附件等其他提交限制不变。独立 Provider 自身的额度或认证失败仍由真实后端处理。
+
+额度隔离成功的 Composer 同时隐藏其原生「Codex 和工作使用额度已用完」横幅。`renderer-native-provider-usage-banner.ts` 只识别该 Composer 内 `aside[role="status"]` 的已提交 React 祖先中明确的 `banner.banner_type`（`rate_limit_reached` 及套餐前缀），不按翻译文案、模型名或 CSS 压缩类名隐藏。局部 MutationObserver 在绘制前处理原生节点替换及样式重写，不等待下一 animation frame。其他警告与未知横幅保持原样；隔离撤销、Composer 移除或扩展卸载时恢复原来的可见性与样式。账号设置与额度入口继续展示真实官方余额。
+
+使用独立代理凭据时可保留 `requires_openai_auth=true` 和官方账号展示，官方已用额度不会因此变成可用。此判定复用已有组件局部额度门适配，无法识别门控形态时保留原生限制，不能仅凭独立 Provider 判定绕过。
+
 ## 其他 Harness 的只读账号额度
 
-统一列表中展示 Grok Build、agy（Antigravity）、Claude Code、Cursor、Kimi Code、Qoder 和 Pi 当前原生认证可读取的真实额度或预付费余额。导入 Pi 的入口位于账号信息下方，不单独占列；原生管理边界保留在账号信息的说明中。这不是多账号管理：不提供添加、删除、切换、设为默认或重置卡操作，也不修改 Codex 当前账号。搜索和已用/剩余切换作用于所有行，刷新按钮重新查询两类额度。各 Harness 独立并行查询，任一有效结果返回后立即显示，不等待其他 Harness；全局刷新期间同样逐项恢复。
+统一列表中展示 Grok Build、agy（Antigravity）、Claude Code、Cursor、Devin、Kimi Code、Qoder、DeepSeek Harness（DSH）和 Pi 当前原生认证可读取的真实额度或预付费余额。导入 Pi 的入口位于账号信息下方，不单独占列；原生管理边界保留在账号信息的说明中。这不是多账号管理：不提供添加、删除、切换、设为默认或重置卡操作，也不修改 Codex 当前账号。搜索和已用/剩余切换作用于所有行，刷新按钮重新查询两类额度。各 Harness 独立并行查询，任一有效结果返回后立即显示，不等待其他 Harness；全局刷新期间同样逐项恢复。
 
-- 仅在返回有效额度窗口或预付费余额时显示账号。API Key 或第三方 Provider 不自动代表存在套餐额度；未登录、无可用数据或查询失败时不显示占位行。Host 按 Harness 缓存完成的账号检查结果 15 秒，关闭后立即重开设置页可复用该短期结果；工具栏「刷新额度」显式绕过缓存，刷新后不复用上一份账号额度，避免退出或改变认证后展示旧账号。
+- 仅在返回有效额度窗口或预付费余额时显示账号。API Key 或第三方 Provider 不自动代表存在套餐额度；未登录、无可用数据或查询失败时不显示占位行。Host 按 Harness 缓存完成的账号检查结果 15 秒，关闭后立即重开设置页可复用该短期结果；工具栏「刷新额度」显式绕过缓存，刷新后不复用上一份账号额度，避免退出或改变认证后展示旧账号。缓存被强制刷新后（工具栏「刷新额度」，或 CLI 的 `codexhost harness account list --refresh` / `codexhost harness recycle --refresh-account`），Host 向已连接的 Desktop 与 Web 发送 `codexhost/harness/accounts/changed`；已打开的账号页静默补拉一次：不清空已展示的列表、不显示刷新态、请求不传 `refresh: true`，也不允许刷新原生凭据；整个读取失败时保留已展示的列表，单个 Harness 检查失败时沿用既有规则移除该 Harness 的行，不展示过期身份。普通读取（复用缓存或缓存过期后的静默重查）不发通知，因此通知不会引发下一次强制探测；关闭设置页后不再补拉。
 - 左侧展示各 Harness/供应商的产品 Logo；主标题优先显示邮箱或可识别名称，Harness 名称和套餐作为次级信息。没有账号身份时以 Harness 名称为主标题，不重复名称或显示「当前登录账号」，不会猜测邮箱。邮箱按列宽省略，悬停可查看完整身份。不记录或展示账号快照更新时间；原型中的示例套餐不作为真实数据来源。预付费余额没有套餐上限或重置时间，因此只显示 Provider 返回的金额和币种，不编造百分比。
 - Pi 在配置了 DeepSeek API Key 时显示该 Provider 报告的预付费余额。`models.json` 中带 API Key 和 base URL 的自定义 Provider 会向该站点自己的 `GET /v1/usage` 查询 sub2api 钱包或 Key 额度；只有响应明确给出币种和非负可用金额时才显示。Key 只发送给用户配置的站点且不跟随重定向。一个 Pi 可报告多个 Billing Source，Host 最多投影八个独立账号行。
-- Cursor 使用原生 OAuth 凭据读取 DashboardService 的 Auto 与 API 月度比例和账期结束时间；API Key 与内存凭据模式不读取无关的已保存 OAuth。Kimi Code 读取 coding usages，原生 Token 过期或接口返回 401 时通过原 refresh token 刷新并更新原生凭据文件。Qoder 通过 SDK `getUsageInfo()` 与 `accountInfo()` 读取套餐 Credits、身份以及共享资源包；不会把 Session 累计消耗冒充账号额度。
+- DeepSeek Harness（DSH）此处仅显示官方 API Key 的预付费余额，不显示 DSH 登录账号的额度。Key 按以下顺序读取，不包括 DSH 调用目录中的项目 `.env`：`$DSH_HOME/.credentials.yaml`（默认 `~/.dsh`）的 `refs.DEEPSEEK_API_KEY`，其次进程环境变量 `DEEPSEEK_API_KEY`，最后 `$DSH_HOME/.env`。只向 `GET https://api.deepseek.com/user/balance` 发送且不跟随重定向，不启动 dsh 进程或模型 Turn。每个有余额的币种各一行，全部为 0 时保留第一项显示 0。如果进程环境或 `$DSH_HOME/.env` 的 `DEEPSEEK_BASE_URL` 不是官方 HTTPS 地址，或 DSH 主目录、默认 Web profile 中存在非空 `cordis.patch.yml` 配置覆盖，则不查询，避免把自定义 Provider 的凭据发给 DeepSeek。同一余额也通过 `balance()` 缓存显示在 DSH 会话的对话框额度胶囊中，缓存最多 30 秒刷新一次。
+- Cursor 使用原生 OAuth 凭据读取 DashboardService 的 Auto 与 API 月度比例和账期结束时间；API Key 与内存凭据模式不读取无关的已保存 OAuth。Devin 以 CLI 自身使用的 `GetUserStatus` 和 `devin auth login` 保存的登录，向 credentials.toml 中的 `api_server_url` 查询邮箱、套餐及日、周额度和重置时间；仅 quota 计费展示，遵守套餐隐藏的窗口，credits/ACU 计费以及设置了环境变量 Key 覆盖时不展示。同一额度通过 `credits()` 缓存显示在 Devin 会话的对话框额度胶囊中，每个登录最多每分钟刷新一次。Kimi Code 读取 coding usages；设置页刷新额度时，原生 Token 过期或接口返回 401 时通过原 refresh token 刷新并更新原生凭据文件；CLI 维护接口（`harness account list` / `harness recycle --refresh-account`）不刷新、不写回原生凭据。Qoder 通过 SDK `getUsageInfo()` 与 `accountInfo()` 读取套餐 Credits、身份以及共享资源包；不会把 Session 累计消耗冒充账号额度。
 - Grok Build 复用原生 xAI OAuth 认证和 billing 查询，展示周期、重置时间及产品用量；设置页查询时并行读取原生 CLI 使用的 `/v1/settings`，以其中的 `subscription_tier_display`（如 X Premium）作为套餐名，最多等待 2 秒，失败、超时或字段无效时只省略套餐，不影响身份和额度；对话框额度轮询不发起该请求。不将其他 issuer 的 Token 发到 xAI。套餐使用比例优先读取 `creditUsagePercent`；省略时按原生规则使用旧版套餐额度 `monthlyLimit` / `used`，没有正数套餐上限但有可识别的周/月周期及有效重置时间时，按原生零用量语义展示已用 0% / 剩余 100%，保留账号行。请求失败、空配置或异常用量字段不补成 0%；不使用 `onDemandCap` / `onDemandUsed` 的按需消费金额替代套餐比例。显式配置 `XAI_API_KEY`、`GROK_API_KEY` 或 `GROK_TOKEN` 时保守地不展示保存的 OAuth 账号。此页展示 Harness 账号额度，不判定某个 Thread 的逐模型凭据或实际 Billing Source。
-- agy 执行原生 `--print=/usage --output-format stream-json`，由 CLI 自己解析认证，展示实际模型组与窗口。当前该输出不提供账号邮箱或套餐，以 Harness 名称为主标题。
+- agy 执行原生 `usage --output-format stream-json`（CLI 1.5.22+），由 CLI 静默认证并展示实际模型组与窗口。认证或网络失败、旧版 CLI 不支持该子命令时，额度读取失败并沿用缓存与退避规则，不回退到可能打开浏览器授权页的 `--print=/usage`；登录仍由用户在原生 CLI 中发起。当前该输出不提供账号邮箱或套餐，以 Harness 名称为主标题。agy Thread 的输入框额度以当前模型所属的模型组为主额度（模型 ID 首段如 `claude`、`gpt`、`gemini` 出现在组名中即归属该组），其他组作为附属窗口保留；切换模型后立即更新，无匹配组时回退到账号级排序。
 - Claude Code 使用 Agent SDK 0.3.220 的 `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()` 主动查询，并通过 `accountInfo()` 读取身份。仅投影 `rate_limits_available` 为真且有效的套餐窗口，包括原生返回的模型独立窗口；不将 session Token、会话花费或额外用量金额混为额度百分比。当前不展示 `extra_usage` 金额。旧 SDK/CLI 不支持该实验性操作时不展示。
+- Claude Code 配置了非官方 HTTP(S) `ANTHROPIC_BASE_URL` 与 `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`（读取进程环境及 `$CLAUDE_CONFIG_DIR/settings.json` 的 `env`，`settings.json` 优先）时，会向该站点自己的 origin 发起只读查询（不向官方 Anthropic 域名发送，也不跟随重定向）：优先读取 `GET /quota-api/seats`（`object: "key_seats"`，最多投影八个绑定号及其 5 小时/7 天/模型独立窗口），无绑定号或接口不可用时回退到 `GET /v1/me/quota`（`object: "api_key_quota"`，仅在存在明确正数美元上限时投影窗口百分比或剩余美元余额，不限额、已过期或响应格式不符时不展示）。命中自定义 Provider 额度时直接返回，不再额外启动短命 Claude CLI 进程；对话框额度胶囊同步复用同一缓存，最多每 60 秒按需刷新一次。自定义站点未返回有效额度时仍回退到原生 SDK 查询。
 - 查询不需要已有 Thread，不发起 Model Turn；Claude SDK 检查使用空输入流、无工具且不持久化 Session，并在成功、失败、超时后关闭检查进程。Broker 路径转发同一个只读能力。
 
-公共数据链路是 `HarnessAdapter.inspectAccount()` / `inspectAccounts()` → `codexhost/harness/accounts/sources` / `codexhost/harness/accounts/inspect` → 设置页；旧 Host 仍可回退到聚合的 `codexhost/harness/accounts/list`。`inspectAccounts()` 只用于一个 Harness 同时报告多个 Billing Source，兼容字段 `account` 始终保留第一项。渐进式与聚合路由共享同一份按 Harness 的 15 秒缓存和在途请求。账号快照只有可展示身份、套餐、额度或余额，无凭据、原生路径或原始 SDK 对象；Host 不直接依赖具体 Adapter。仅查询当前 Host 已加载插件，单插件失败或超时不会阻断其他账号的返回与展示。
+公共数据链路是 `HarnessAdapter.inspectAccount()` / `inspectAccounts()` → `codexhost/harness/accounts/sources` / `codexhost/harness/accounts/inspect` → 设置页；旧 Host 仍可回退到聚合的 `codexhost/harness/accounts/list`。`inspectAccounts()` 只用于一个 Harness 同时报告多个 Billing Source，兼容字段 `account` 始终保留第一项。渐进式与聚合路由共享同一份按 Harness 的 15 秒缓存和在途请求；允许与禁止刷新凭据的读取分别缓存，禁止方可以读到允许方强制刷新后的快照，反之不成立。账号快照只有可展示身份、套餐、额度或余额，无凭据、原生路径或原始 SDK 对象；Host 不直接依赖具体 Adapter。仅查询当前 Host 已加载插件，单插件失败或超时不会阻断其他账号的返回与展示。
+
+CLI 读取的是同一份快照：`codexhost harness account list [<harness>] [--refresh [true|false]]` 只读，不改变、切换或登录任何账号，不写回凭据（账号探测不刷新原生令牌），也不列出官方 Codex 账号（仍使用既有官方账号入口）。`--refresh` 绕过 Host 缓存并广播上述通知，只有支持强制探测的 Adapter 会绕过自身冷却，其余按原生状态返回。`codexhost harness recycle [<harness>] [--refresh-account]` 在回收外部 Harness 空闲会话后执行同样的强制刷新；官方 Codex 的会话与账号都不在回收范围内。两者都只作用于本机 Host，路由与权限见[外部客户端](../architecture/external-clients.md#harness-账号与空闲会话回收)。
 
 ## 手动导入到 Pi
 
@@ -93,4 +107,5 @@ SSH 维持远端原生单账号，不传输本地凭据。
 - `packages/host-runtime/src/harness-accounts.ts`：公共只读账号聚合与校验。
 - `packages/shared-contracts/src/harness-accounts.ts`：浏览器安全的只读快照与请求契约。
 - `packages/renderer-extension/src/settings/accounts.css`：明暗主题及窄窗口布局。
+- `apps/web-ui/packages/client/ui-codexhost/src/client/QuotaFloatingOrb.tsx`：独立 Web 可自由拖动与四边吸附半收起的账号额度悬浮球、统一展开列表、弹窗与刷新控制。
 - `packages/renderer-extension/test/settings/`：设置页及额度单元测试。

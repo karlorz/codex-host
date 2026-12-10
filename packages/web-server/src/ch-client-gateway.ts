@@ -4,24 +4,72 @@ import {
   clientChannelResponseSchema,
   clientSnapshotRequestSchema,
   CLIENT_REQUEST_LIMIT_BYTES,
+  AGENT_ROLES_CAPABILITY,
+  GROUP_ROOMS_CAPABILITY,
+  GROUP_TURN_NOTIFICATIONS_CAPABILITY,
+  HARNESS_ACCOUNTS_CHANGED_CAPABILITY,
+  EXTENSION_AUTO_STAR_GET_METHOD,
+  EXTENSION_AUTO_STAR_SET_METHOD,
+  EXTENSION_STAR_BACKFILL_GET_METHOD,
+  EXTENSION_STAR_BACKFILL_SET_METHOD,
+  GITHUB_STAR_ADD_METHOD,
+  GITHUB_STAR_PROMPT_ACTION_METHOD,
+  GITHUB_STAR_PROMPT_GET_METHOD,
+  GITHUB_STAR_STATUS_METHOD,
+  THREAD_SECTION_CAPABILITY,
+  isHostExtensionManagementMethod,
+  PEER_DELEGATION_CHANNEL_METHOD,
+  PEER_WATCH_NUDGE_METHOD,
+  PRODUCT_TELEMETRY_SET_METHOD,
+  PRODUCT_TELEMETRY_SIGNAL_METHOD,
 } from "@codexhost/shared-contracts";
+import { LOCAL_CREDENTIAL, type RequestAuth } from "./auth.ts";
 import type { ChHostClient } from "./ch-host-client.ts";
+import { compressResponse } from "./compression.ts";
+import { isLocalConnection, type RequestTrust } from "./request-trust.ts";
 import { RpcError } from "./transport.ts";
+
+export function isLocalOwnerRequest(
+  request: IncomingMessage,
+  trust: RequestTrust,
+  authEnabled: boolean,
+  requestAuth: Pick<RequestAuth, "credential" | "local"> | undefined,
+): boolean {
+  if (trust.relaySockets.has(request.socket)) return false;
+  if (!isLocalConnection(request)) return false;
+  if (authEnabled) {
+    return requestAuth?.local === true && requestAuth.credential === LOCAL_CREDENTIAL;
+  }
+  return !trust.isExplicitTrustedProxy(request) && !trust.trustLoopback;
+}
 
 /** Generic App protocol behind the Web server's auth + same-origin gate. Never
  * exposes the private loopback descriptor/token or creates an execution owner. */
 export async function serveChClientGateway(
-  host: ChHostClient | undefined,
+  host: Pick<ChHostClient, "realtime"> | undefined,
   request: IncomingMessage,
   response: ServerResponse,
+  { authenticated = false, safeMode = false, localOwner = false } = {},
 ): Promise<void> {
-  const reply = (status: number, value: unknown) => {
-    response.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-    response.end(JSON.stringify(value));
+  const reply = async (status: number, value: unknown): Promise<void> => {
+    const contentType = "application/json; charset=utf-8";
+    const compressed = await compressResponse(
+      Buffer.from(JSON.stringify(value)),
+      contentType,
+      request.headers["accept-encoding"],
+    );
+    if (response.destroyed || response.writableEnded || response.headersSent) return;
+    response
+      .writeHead(status, {
+        "content-type": contentType,
+        "cache-control": "no-store",
+        ...compressed.headers,
+      })
+      .end(compressed.body);
   };
   const channel = host?.realtime;
   if (!channel) {
-    reply(503, {
+    await reply(503, {
       error: {
         code: -32090,
         message: "This Host does not provide client channel v1; update CH to enable it",
@@ -39,11 +87,23 @@ export async function serveChClientGateway(
             sequence: Number(url.searchParams.get("after")),
           })
         : undefined;
+      const supportsSections = url.searchParams.get(THREAD_SECTION_CAPABILITY) === "1";
+      const supportsGroups = url.searchParams.get(GROUP_ROOMS_CAPABILITY) === "1";
+      const supportsRoles = url.searchParams.get(AGENT_ROLES_CAPABILITY) === "1";
+      const supportsGroupTurnNotifications =
+        url.searchParams.get(GROUP_TURN_NOTIFICATIONS_CAPABILITY) === "1";
+      const supportsHarnessAccountsChanged =
+        url.searchParams.get(HARNESS_ACCOUNTS_CHANGED_CAPABILITY) === "1";
       const stop = channel.subscribe((event) => {
         if (event.type === "connection") {
           if (!event.online && !response.writableEnded && !response.destroyed) {
             if (!response.headersSent)
-              reply(503, { error: { code: -32090, message: "CH is reconnecting" } });
+              response
+                .writeHead(503, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                })
+                .end(JSON.stringify({ error: { code: -32090, message: "CH is reconnecting" } }));
             else response.end();
           }
           return;
@@ -58,7 +118,17 @@ export async function serveChClientGateway(
           response.destroy();
           return;
         }
-        response.write(JSON.stringify(event) + "\n");
+        // Legacy clients still need to advance the cursor for hidden capability-gated events.
+        const hidden =
+          (event.type === "sections-changed" && !supportsSections) ||
+          (event.type === "groups-changed" && !supportsGroups) ||
+          (event.type === "roles-changed" && !supportsRoles) ||
+          (event.type === "group-turn-notification" && !supportsGroupTurnNotifications) ||
+          (event.type === "harness-accounts-changed" && !supportsHarnessAccountsChanged);
+        const frame = hidden
+          ? { type: "hello", version: 1, cursor: event.cursor, reset: true }
+          : event;
+        response.write(JSON.stringify(frame) + "\n");
       }, after);
       const heartbeat = setInterval(() => {
         if (response.headersSent && !response.writableEnded) response.write("\n");
@@ -71,7 +141,7 @@ export async function serveChClientGateway(
       return;
     }
     if (request.method !== "POST") {
-      reply(404, { error: { code: -32601, message: "Not found" } });
+      await reply(404, { error: { code: -32601, message: "Not found" } });
       return;
     }
     let size = 0;
@@ -88,20 +158,99 @@ export async function serveChClientGateway(
     const input = value as Record<string, unknown>;
     if (route === "/v1/snapshot" && typeof input.threadId === "string") {
       const { threadId, ...options } = clientSnapshotRequestSchema.parse(input);
-      reply(200, { result: await channel.snapshot(threadId, options) });
+      await reply(200, { result: await channel.snapshot(threadId, options) });
     } else if (route === "/v1/respond")
-      reply(200, { result: await channel.respond(clientChannelResponseSchema.parse(input)) });
+      await reply(200, { result: await channel.respond(clientChannelResponseSchema.parse(input)) });
     else if (
       route === "/v1/rpc" &&
       typeof input.method === "string" &&
       input.params &&
       typeof input.params === "object" &&
       !Array.isArray(input.params)
-    )
-      reply(200, {
+    ) {
+      if (input.method === PEER_DELEGATION_CHANNEL_METHOD) {
+        await reply(403, {
+          error: {
+            code: -32601,
+            message: "Peer delegation must use /api/peer/v1/delegation",
+          },
+        });
+        return;
+      }
+      if (input.method === PEER_WATCH_NUDGE_METHOD) {
+        await reply(403, {
+          error: {
+            code: -32601,
+            message: "Peer watch nudge is internal to the Web server",
+          },
+        });
+        return;
+      }
+      if (
+        (input.method === GITHUB_STAR_STATUS_METHOD || input.method === GITHUB_STAR_ADD_METHOD) &&
+        !localOwner
+      ) {
+        // A remote Web client cannot use the local Host owner's GitHub credentials.
+        await reply(200, { result: { ghAvailable: false, starred: false } });
+        return;
+      }
+      if (
+        (input.method === GITHUB_STAR_PROMPT_GET_METHOD ||
+          input.method === GITHUB_STAR_PROMPT_ACTION_METHOD) &&
+        !localOwner
+      ) {
+        await reply(200, { result: { ghAvailable: false, starred: false, showCard: false } });
+        return;
+      }
+      if (
+        (input.method === EXTENSION_AUTO_STAR_GET_METHOD ||
+          input.method === EXTENSION_AUTO_STAR_SET_METHOD) &&
+        !localOwner
+      ) {
+        await reply(200, { result: { ghAvailable: false, enabled: null } });
+        return;
+      }
+      if (input.method === EXTENSION_STAR_BACKFILL_GET_METHOD && !localOwner) {
+        await reply(200, { result: { show: false, count: 0 } });
+        return;
+      }
+      if (input.method === EXTENSION_STAR_BACKFILL_SET_METHOD && !localOwner) {
+        await reply(200, { result: { status: "failed", starred: 0 } });
+        return;
+      }
+      if (input.method === PRODUCT_TELEMETRY_SIGNAL_METHOD) {
+        await reply(403, {
+          error: {
+            code: -32601,
+            message: "Telemetry signal ingestion is internal to the Web server",
+          },
+        });
+        return;
+      }
+      if (!authenticated && input.method === PRODUCT_TELEMETRY_SET_METHOD) {
+        await reply(403, {
+          error: {
+            code: -32000,
+            message: "Authentication must be enabled to change telemetry settings.",
+          },
+        });
+        return;
+      }
+      if ((!authenticated || safeMode) && isHostExtensionManagementMethod(input.method)) {
+        await reply(403, {
+          error: {
+            code: -32000,
+            message: safeMode
+              ? "Extension management is unavailable in safe mode."
+              : "Authentication must be enabled to manage extensions.",
+          },
+        });
+        return;
+      }
+      await reply(200, {
         result: await channel.request(input.method, input.params as Record<string, unknown>),
       });
-    else reply(404, { error: { code: -32601, message: "Not found" } });
+    } else await reply(404, { error: { code: -32601, message: "Not found" } });
   } catch (error) {
     if (response.headersSent) {
       response.destroy();
@@ -113,7 +262,7 @@ export async function serveChClientGateway(
         : error instanceof Error && "code" in error
           ? error.code
           : undefined;
-    reply(400, {
+    await reply(400, {
       error: {
         code: typeof code === "number" ? code : -32603,
         message: error instanceof Error ? error.message : "Client operation failed",

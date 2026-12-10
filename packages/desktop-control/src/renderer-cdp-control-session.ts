@@ -31,6 +31,7 @@ import {
   isPrimaryRendererUrl,
   parseCodexAppUrl,
 } from "./renderer-app-url.js";
+import type { RendererDesktopExtensions } from "./renderer-desktop-extensions.js";
 
 export interface ProductionRendererStatus {
   version: 2;
@@ -49,6 +50,7 @@ export interface RendererCdpControlSnapshot {
 
 interface RendererCdpClient extends RendererModuleCdpClient {
   evaluate<T>(expression: string, timeoutMs?: number): Promise<T>;
+  onClose?(listener: () => void): () => void;
   close(): void;
 }
 
@@ -66,6 +68,7 @@ export interface RendererCdpControlSession {
   attachVoiceHost(voiceHost: RendererVoiceHostOwner): Promise<void>;
   activateDesktop(): Promise<number>;
   executeRenderer<T>(expression: string, timeoutMs?: number): Promise<T>;
+  onInvalidate?(listener: () => void): () => void;
   close(): void;
 }
 
@@ -79,6 +82,7 @@ export interface InstallRendererCdpControlOptions {
   enabledAgents?: readonly string[];
   pollIntervalMs?: number;
   timeoutMs?: number;
+  desktopExtensions?: RendererDesktopExtensions;
   signal?: AbortSignal;
   voiceHost?: RendererVoiceHostOwner;
   /** Windows Store 26.1106.51428: Page load before Runtime.enable, so splash
@@ -400,8 +404,65 @@ async function evaluateSource(renderer: RendererCdpClient, source: string): Prom
   }
 }
 
+const RENDERER_HEALTH_CHECK_EXPRESSION = `(() => {
+  const routing = window.__codexhostHostRoutingV1;
+  if (!routing) {
+    return {
+      binding: window.__codexhostRendererBindingProbeV1?.status() ?? null,
+      healthy: false,
+    };
+  }
+  const localRoute = routing.forHost?.("local") ?? null;
+  const connected =
+    localRoute?.manager?.kind === "main-process-rpc" ||
+    routing.forComposer?.() != null ||
+    localRoute != null ||
+    (routing.knownHostIds?.() ?? []).some((id) => routing.forHost?.(id) != null);
+  const binding = window.__codexhostRendererBindingProbeV1?.status() ?? null;
+  if (!binding || !connected) return { binding, healthy: false };
+  const steering = window.__codexhostRpcSteeringV1;
+  const steeringOk = Boolean(steering && steering.controller?.forHost === steering.forHost);
+  const nativeRpcInstalled = Boolean(window.__codexhostNativeRpcRemoteControlV1);
+  if (steeringOk && nativeRpcInstalled) return { binding, healthy: true };
+  const localManager = localRoute?.manager ?? routing.forHost?.("local")?.manager;
+  const isMainProcessRpc = localManager?.kind === "main-process-rpc";
+  const needsSteering =
+    !steeringOk &&
+    (isMainProcessRpc ||
+      (routing.knownHostIds?.() ?? []).some(
+        (id) => id !== "local" && routing.forHost?.(id)?.manager?.kind === "main-process-rpc",
+      ));
+  if (needsSteering || (steering && !steeringOk)) return { binding, healthy: false };
+  if (isMainProcessRpc && !nativeRpcInstalled) {
+    const catalog = window.__codexhostLoadedModulesV1;
+    if (catalog?.complete) {
+      const key = JSON.stringify([
+        catalog.owner,
+        catalog.urls.filter((url) => /renderer-app-server-managers|app-shared/.test(url)).sort(),
+      ]);
+      const prev = window.__codexhostNativeRpcDiscoveryV1;
+      const settled =
+        prev?.key === key &&
+        prev.owner === localManager &&
+        (prev.state !== "unavailable" || prev.attempts >= 3 || Date.now() < prev.nextRetryAt);
+      if (!settled) return { binding, healthy: false };
+    }
+  }
+  return { binding, healthy: true };
+})()`;
+
 async function readBinding(renderer: RendererCdpClient): Promise<unknown> {
   return renderer.evaluate<unknown>("window.__codexhostRendererBindingProbeV1?.status() ?? null");
+}
+
+async function readRendererHealth(
+  renderer: RendererCdpClient,
+): Promise<{ binding: unknown; healthy: boolean }> {
+  const value = await renderer.evaluate<unknown>(RENDERER_HEALTH_CHECK_EXPRESSION);
+  if (isRecord(value) && "binding" in value && typeof value.healthy === "boolean") {
+    return { binding: value.binding, healthy: value.healthy };
+  }
+  return { binding: value, healthy: false };
 }
 
 async function waitForBinding(
@@ -864,6 +925,12 @@ async function installAuxiliaryRenderers(
   }
 }
 
+/** Reconnecting CDP must not dispose an already installed instance of this bundle. */
+function reconnectableRendererSource(source: string): string {
+  const hash = JSON.stringify(createHash("sha256").update(source).digest("hex"));
+  return `if (window.top === window && (window.__codexhostControllerBundleHash !== ${hash} || !window.__codexhostRendererBindingProbeV1)) {\n${source}\nwindow.__codexhostControllerBundleHash = ${hash};\n}`;
+}
+
 async function installTarget(
   target: CdpTarget,
   rendererSource: string,
@@ -875,10 +942,13 @@ async function installTarget(
   voiceHostDisposals?: VoiceHostDisposals,
   signal?: AbortSignal,
   waitForDocumentLoad?: boolean,
+  extensions?: RendererDesktopExtensions,
+  replacingSession = false,
 ): Promise<{
   renderer: RendererCdpClient;
   snapshot: RendererCdpControlSnapshot;
-  disposeModules(): void;
+  attachExtensions(): void;
+  disposeModules(retireSurfaces?: boolean): Promise<void> | undefined;
 }> {
   const timeoutMessage = "Primary Renderer installation timed out";
   const loadSignal = signal ?? (waitForDocumentLoad ? AbortSignal.timeout(timeoutMs) : undefined);
@@ -888,6 +958,10 @@ async function installTarget(
     ? await connectRendererTarget(target, operations, loadSignal, timeoutMessage)
     : await operations.connect(target.webSocketDebuggerUrl);
   let disposeModules: (() => void) | undefined;
+  let detach: ((retireSurfaces?: boolean) => Promise<void>) | undefined;
+  const attachExtensions = () => {
+    detach ??= extensions?.attach(target.id, renderer);
+  };
   try {
     if (voiceHost && voiceHostDisposals)
       await run(() =>
@@ -898,12 +972,14 @@ async function installTarget(
     if (waitForDocumentLoad) {
       await waitForRendererDocumentLoad(renderer, run, loadSignal, timeoutMessage);
     }
-    disposeModules = await run(() => installRendererLoadedModules(renderer));
-    await run(() => renderer.command("Page.enable"));
-    await run(() =>
-      renderer.command("Page.addScriptToEvaluateOnNewDocument", { source: rendererSource }),
+    disposeModules = await run(() =>
+      installRendererLoadedModules(renderer, extensions ? () => extensions.hint() : undefined),
     );
-    await run(() => evaluateSource(renderer, rendererSource));
+    const source = extensions ? reconnectableRendererSource(rendererSource) : rendererSource;
+    await run(() => renderer.command("Page.enable"));
+    await run(() => renderer.command("Page.addScriptToEvaluateOnNewDocument", { source }));
+    if (!replacingSession) attachExtensions();
+    await run(() => evaluateSource(renderer, source));
     const draftPrewarmPolicy = await run(() => operations.installDraftPrewarmPolicy(renderer));
     const binding = await waitForBinding(
       renderer,
@@ -912,11 +988,24 @@ async function installTarget(
       pollIntervalMs,
       signal,
     );
-    return { renderer, snapshot: { target, draftPrewarmPolicy, binding }, disposeModules };
+    extensions?.hint();
+    return {
+      renderer,
+      snapshot: { target, draftPrewarmPolicy, binding },
+      attachExtensions,
+      disposeModules: (retireSurfaces) => {
+        disposeModules?.();
+        return detach?.(retireSurfaces);
+      },
+    };
   } catch (error) {
     disposeModules?.();
     if (voiceHostDisposals) unbindRendererVoiceHost(renderer, voiceHostDisposals);
-    renderer.close();
+    try {
+      await detach?.();
+    } finally {
+      renderer.close();
+    }
     throw error;
   }
 }
@@ -931,6 +1020,9 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
   // close() aborts this deadline, so discovery, connects, installs, and
   // liveness probes in flight stop instead of running to their own timeouts.
   readonly #shutdown = new AbortController();
+  #needsReconcile = false;
+  #invalidateListeners = new Set<() => void>();
+  #unsubscribeRenderer: (() => void) | undefined;
 
   constructor(
     private renderer: RendererCdpClient,
@@ -945,14 +1037,62 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
     private readonly pollIntervalMs: number,
     private readonly operations: RendererCdpControlOperations,
     private currentSnapshot: RendererCdpControlSnapshot,
-    private disposeModules: () => void,
+    private disposeModules: (retireSurfaces?: boolean) => Promise<void> | undefined,
     private readonly voiceHost: RendererVoiceHostOwner | undefined,
     private readonly voiceHostDisposals: VoiceHostDisposals,
     private readonly waitForDocumentLoad: boolean,
-  ) {}
+    private readonly extensions?: RendererDesktopExtensions,
+  ) {
+    this.#subscribeRenderer(this.renderer);
+  }
 
   get snapshot(): RendererCdpControlSnapshot {
     return this.currentSnapshot;
+  }
+
+  onInvalidate(listener: () => void): () => void {
+    if (this.#closed) return () => {};
+    this.#invalidateListeners.add(listener);
+    if (this.#needsReconcile) listener();
+    return () => {
+      this.#invalidateListeners.delete(listener);
+    };
+  }
+
+  #invalidate(): void {
+    if (this.#closed) return;
+    this.#needsReconcile = true;
+    for (const listener of [...this.#invalidateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Invalidation listeners must not disrupt CDP event handling.
+      }
+    }
+  }
+
+  #subscribeRenderer(renderer: RendererCdpClient): void {
+    this.#unsubscribeRenderer?.();
+    const unsubscribes = [
+      renderer.on("Runtime.executionContextsCleared", () => {
+        this.#invalidate();
+      }),
+      renderer.on("Page.frameNavigated", (params) => {
+        if (isRecord(params) && isRecord(params.frame) && !params.frame.parentId) {
+          this.#invalidate();
+        }
+      }),
+    ];
+    if (renderer.onClose) {
+      unsubscribes.push(
+        renderer.onClose(() => {
+          this.#invalidate();
+        }),
+      );
+    }
+    this.#unsubscribeRenderer = () => {
+      for (const unsubscribe of unsubscribes) unsubscribe();
+    };
   }
 
   async ensureInstalled(): Promise<RendererCdpControlSnapshot> {
@@ -993,7 +1133,17 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
 
   async #reconcilePrimary(target: CdpTarget): Promise<void> {
     try {
-      const existing = await this.#runWhileOpen(() => readBinding(this.renderer));
+      const health = await this.#runWhileOpen(() => readRendererHealth(this.renderer));
+      if (!this.#needsReconcile && health.healthy && health.binding !== null) {
+        const binding = validateBindingStatus(health.binding, this.enabledAgents);
+        if (binding.adapter.reason === "ready") {
+          this.currentSnapshot = { ...this.currentSnapshot, target, binding };
+          this.extensions?.ensureInstalled();
+          return;
+        }
+      }
+      this.#needsReconcile = false;
+      const existing = health.binding;
       if (existing === null)
         await this.#runWhileOpen(() => evaluateSource(this.renderer, this.rendererSource));
       // A Host switch can temporarily leave the Adapter installing. Reconcile
@@ -1010,6 +1160,7 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
       );
       this.#assertOpen();
       this.currentSnapshot = { target, draftPrewarmPolicy, binding };
+      this.extensions?.ensureInstalled();
     } catch {
       // close() already released the installed connection; it must not be
       // followed by a replacement install for the same target.
@@ -1031,6 +1182,8 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
       this.voiceHostDisposals,
       this.#shutdown.signal,
       this.waitForDocumentLoad,
+      this.extensions,
+      true,
     );
     if (this.#closed) {
       // Everything this install acquired belongs to a closed session: release it
@@ -1040,12 +1193,22 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
       replacement.renderer.close();
       throw new Error("Renderer CDP Control Session is closed");
     }
-    this.disposeModules();
+    await this.disposeModules(target.id !== this.currentSnapshot.target.id);
+    if (this.#closed) {
+      await replacement.disposeModules();
+      unbindRendererVoiceHost(replacement.renderer, this.voiceHostDisposals);
+      replacement.renderer.close();
+      throw new Error("Renderer CDP Control Session is closed");
+    }
+    this.#unsubscribeRenderer?.();
+    replacement.attachExtensions();
     unbindRendererVoiceHost(this.renderer, this.voiceHostDisposals);
     this.renderer.close();
     this.renderer = replacement.renderer;
     this.disposeModules = replacement.disposeModules;
     this.currentSnapshot = replacement.snapshot;
+    this.#needsReconcile = false;
+    this.#subscribeRenderer(this.renderer);
   }
 
   #assertOpen(): void {
@@ -1192,9 +1355,7 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
     if (this.#closed) return;
     this.#closed = true;
     this.#shutdown.abort(new Error("Renderer CDP Control Session is closed"));
-    this.disposeModules();
     unbindRendererVoiceHost(this.renderer, this.voiceHostDisposals);
-    this.renderer.close();
     for (const client of this.browserStyleClients.values()) client.close();
     this.browserStyleClients.clear();
     for (const client of this.overlayClients.values()) {
@@ -1205,6 +1366,17 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
     for (const dispose of this.voiceHostDisposals.values()) dispose();
     this.voiceHostDisposals.clear();
     this.#disposeLateVoiceBindings();
+    this.#unsubscribeRenderer?.();
+    this.#unsubscribeRenderer = undefined;
+    this.#invalidateListeners.clear();
+    const renderer = this.renderer;
+    const detached = this.disposeModules();
+    if (detached)
+      void detached.then(
+        () => renderer.close(),
+        () => renderer.close(),
+      );
+    else renderer.close();
   }
 }
 
@@ -1246,6 +1418,7 @@ export async function createRendererCdpControlSession(
     voiceHostDisposals,
     options.signal,
     options.waitForDocumentLoad,
+    options.desktopExtensions,
   );
   const browserStyleClients = new Map<string, RendererCdpClient>();
   const overlayClients = new Map<string, RendererCdpClient>();
@@ -1279,6 +1452,7 @@ export async function createRendererCdpControlSession(
     options.voiceHost,
     voiceHostDisposals,
     options.waitForDocumentLoad === true,
+    options.desktopExtensions,
   );
 }
 

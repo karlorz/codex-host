@@ -149,6 +149,8 @@ export interface ModelCatalogModel {
   readonly description?: string;
   /** Model id of this Model's Fast variant; absent when the Harness offers none. */
   readonly fastModel?: string;
+  /** Model id of this Model's Ultrafast variant when the Host advertises it. */
+  readonly ultrafastModel?: string;
   readonly reasoning?: ModelReasoning;
 }
 
@@ -156,6 +158,8 @@ export interface ModelCatalogModel {
 export interface ModelProviderGroup {
   readonly id: string;
   readonly name: string;
+  readonly defaultModelId?: string;
+  readonly defaultModelLabel?: string;
   readonly models: readonly ModelCatalogModel[];
 }
 
@@ -164,6 +168,14 @@ export interface ModelCatalogFailure {
   readonly id: string;
   readonly name: string;
   readonly message: string;
+  readonly credentialAccessRequired?: true;
+}
+
+/** One supported Harness plugin that is currently not installed on the Host. */
+export interface ModelCatalogNotInstalled {
+  readonly id: string;
+  readonly name: string;
+  readonly installUrl?: string;
 }
 
 /** Host-generation model catalog and the default used by unconfigured Sessions. */
@@ -172,13 +184,16 @@ export interface ModelCatalog {
   readonly rememberedSelections?: Readonly<Record<string, ModelSelection>>;
   readonly modelFavorites?: Readonly<Record<string, readonly string[]>>;
   readonly preferencesAvailable?: boolean;
-  /** Presentation only, shared with Desktop; includes unavailable Harness rows. */
+  /** Presentation only, shared with Desktop; includes unavailable and uninstalled Harness rows. */
   readonly harnessOrder?: readonly string[];
-  readonly default: ModelSelection;
+  /** Harness ids folded into the collapsible "More" section by Desktop/Host display settings. */
+  readonly moreHarnesses?: readonly string[];
+  readonly default?: ModelSelection;
   /** Provider routes with at least one currently available catalog model. */
   readonly routableProviders: readonly string[];
   readonly groups: readonly ModelProviderGroup[];
   readonly failures: readonly ModelCatalogFailure[];
+  readonly notInstalled?: readonly ModelCatalogNotInstalled[];
 }
 
 /** One client-requested mutation of a still-pending queue item. */
@@ -249,6 +264,7 @@ declare module "@deepseek-ai/dsh-typert-protocol" {
     "session/tool-output-stale": Record<string, never>;
     "session/queue-item-not-found": { readonly itemId: MessageId };
     "session/steer-unavailable": { readonly itemId: MessageId };
+    "remote/turn-changed": Record<string, never>;
     "session/title-invalid": { readonly sessionId: SessionId };
     "session/fork-unavailable": { readonly sessionId: SessionId };
     "subagent/not-found": {
@@ -292,6 +308,12 @@ export interface SessionListRequest {
   /** Resolve one direct-link identity without enumerating its historical page. */
   readonly sessionId?: SessionId;
   readonly cursor?: string;
+  /** With a cursor: read on until the page reaches a Session of this Workspace. */
+  readonly workspaceId?: WorkspaceId;
+  /** Load one bounded page of recursive descendants under this parent Session. */
+  readonly parentSessionId?: SessionId;
+  /** Optional page size cap for `parentSessionId` descendant pagination. */
+  readonly limit?: number;
   /** Include archived summaries in this request; defaults to false. */
   readonly includeArchived?: boolean;
 }
@@ -322,6 +344,10 @@ export interface SessionCreateRequest {
   readonly cwd?: string;
   readonly sessionId?: SessionId;
   readonly agentPreset?: string;
+  /** Require an adopted blank draft to match the project's current default Harness. */
+  readonly matchProjectDefault?: boolean;
+  /** Bind the new draft to a Role; its Harness, Model, and Thinking prefill the selection. */
+  readonly roleSlug?: string;
 }
 
 /** Session creation response value. */
@@ -333,6 +359,8 @@ export interface SessionCreateValue {
 /** Session model-selection request. */
 export interface SessionSelectModelRequest extends ModelSelection {
   readonly sessionId: SessionId;
+  /** Draft-only Role binding: a slug binds, null clears, omitted keeps it within the same Harness. */
+  readonly roleSlug?: string | null;
 }
 
 /** Accepted model selection after Host resolution. */
@@ -370,6 +398,10 @@ export interface SessionPromptRequest {
   readonly requestId: SessionRequestId;
   readonly sessionId: SessionId;
   readonly mode: "queue" | "steer";
+  /** A normal remote send made while idle can use the legacy idle entry point. */
+  readonly sendWhenIdle?: true;
+  /** Host Turn observed at the send gesture. Null means no target was observed. */
+  readonly expectedTurnId?: string | null;
   /** At least one non-whitespace text part or attachment. */
   readonly content: readonly PromptContentPart[];
   readonly clientTimeZone?: string;
@@ -378,6 +410,8 @@ export interface SessionPromptRequest {
 /** Receipt after one prompt enters the target Agent inbox. */
 export interface SessionPromptValue {
   readonly accepted: true;
+  /** Queue admission is confirmed. The subsequent automatic start was not confirmed. */
+  readonly queueStartUnconfirmed?: true;
 }
 
 /** Durable image read request. */
@@ -416,6 +450,8 @@ export interface SessionCancelValue {
 
 /** Request to open one path prepared by a Session-aware caller on the Host desktop. */
 export interface SessionOpenWorkspacePathRequest {
+  /** Session owning the requested path; remote sessions are rejected by the Hub. */
+  readonly sessionId?: SessionId;
   /** File-manager navigation when requested; omission uses the default application. */
   readonly action?: "reveal";
   /** Registered application identifier; ignored for reveal. Omission preserves the operating system default. */

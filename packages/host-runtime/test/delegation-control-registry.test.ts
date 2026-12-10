@@ -166,6 +166,43 @@ describe("DelegationControlRegistry", () => {
     await registry.listHarnesses();
     expect(native.listHarnesses).toHaveBeenCalledOnce();
   });
+
+  it("uses the shared catalog when multiple sessions observe its parent Thread", async () => {
+    const registry = new DelegationControlRegistry();
+    const threadId = "shared-parent";
+    const hostId = "ssh:mac";
+    const owner = registration(threadId);
+    owner.executionHostId = () => hostId;
+    const readOnlyObserver = async () => {
+      throw new Error("Observer does not handle delegation operations");
+    };
+    registry.register({
+      ...registration(threadId),
+      executionHostId: () => hostId,
+      start: readOnlyObserver,
+      send: readOnlyObserver,
+      cancel: readOnlyObserver,
+      read: readOnlyObserver,
+    });
+    registry.register(owner, { harnessCatalog: true });
+    await expect(
+      registry.start({
+        harnessId: "pi",
+        task: "review",
+        cwd: "/synthetic",
+        parentThreadId: threadId,
+      }),
+    ).resolves.toMatchObject({ threadId: "child-shared-parent" });
+    await expect(registry.read({ threadId, view: "result" })).resolves.toMatchObject({ threadId });
+    await expect(registry.send({ threadId, message: "continue" })).resolves.toMatchObject({
+      threadId,
+    });
+    await expect(registry.cancel({ threadId })).resolves.toMatchObject({ threadId });
+    await expect(
+      registry.read({ threadId, view: "result", hostId, callerThreadId: threadId }),
+    ).resolves.toMatchObject({ threadId, hostId });
+    registry.close();
+  });
   it("rejects conflicting or non-boolean send options before choosing a session", async () => {
     const registry = new DelegationControlRegistry();
     const target = registration("target");
@@ -223,6 +260,23 @@ describe("DelegationControlRegistry", () => {
     expect(first.cancel).toHaveBeenCalledOnce();
     expect(second.answer).toHaveBeenCalledOnce();
     expect(first.answer).not.toHaveBeenCalled();
+  });
+
+  it("rejects implicit start when the catalog and another session have different active parents", async () => {
+    const registry = new DelegationControlRegistry();
+    registry.register({ ...registration("parent-a"), canHandleStart: () => true });
+    registry.register(
+      { ...registration("parent-b"), canHandleStart: () => true },
+      { harnessCatalog: true },
+    );
+
+    await expect(
+      registry.start({ harnessId: "pi", task: "review", cwd: "/synthetic" }),
+    ).rejects.toMatchObject({
+      code: "PARENT_THREAD_AMBIGUOUS",
+      details: { matchingRuntimeCount: 2 },
+    });
+    registry.close();
   });
 
   it("requires a unique active session for implicit start and unscoped list", async () => {
@@ -839,3 +893,65 @@ describe("DelegationControlRegistry list paging across sessions", () => {
     registry.close();
   });
 });
+
+describe("local Harness maintenance", () => {
+  it("recycles and reads Accounts on the local Host only", async () => {
+    const registry = new DelegationControlRegistry();
+    const recycleHarness = vi.fn(async () => recycleResult("pi"));
+    const listHarnessAccounts = vi.fn(async () => ({ accounts: [] }));
+    registry.register({ ...registration("parent"), recycleHarness, listHarnessAccounts });
+
+    await expect(
+      registry.recycleHarness({ harnessId: "pi", refreshAccount: true }),
+    ).resolves.toMatchObject({ harnesses: [{ harnessId: "pi", status: "recycled" }] });
+    expect(recycleHarness).toHaveBeenCalledWith({ harnessId: "pi", refreshAccount: true });
+    // `hostId: "local"` names this Host, so it is not an argument the session sees.
+    await registry.recycleHarness({ hostId: "local" });
+    expect(recycleHarness).toHaveBeenLastCalledWith({});
+    await registry.listHarnessAccounts({ harnessId: "pi", refresh: true });
+    expect(listHarnessAccounts).toHaveBeenLastCalledWith({ harnessId: "pi", refresh: true });
+
+    // Neither operation can run on another Host, so every remote id is refused the same way.
+    for (const hostId of ["ssh:mac", "remote-peer:mac"]) {
+      await expect(registry.recycleHarness({ hostId, harnessId: "pi" })).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+      });
+      await expect(registry.listHarnessAccounts({ hostId })).rejects.toMatchObject({
+        code: "UNSUPPORTED",
+      });
+    }
+    expect(recycleHarness).toHaveBeenCalledTimes(2);
+    expect(listHarnessAccounts).toHaveBeenCalledOnce();
+    registry.close();
+  });
+
+  it("reports a session that has no recycle support as unsupported", async () => {
+    const registry = new DelegationControlRegistry();
+    registry.register(registration("parent"));
+    await expect(registry.recycleHarness()).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+      message: "This Host Runtime does not support recycling idle Sessions",
+    });
+    await expect(registry.listHarnessAccounts()).rejects.toMatchObject({
+      code: "UNSUPPORTED",
+      message: "This Host Runtime does not support listing Harness Accounts",
+    });
+    // Two sessions make the target ambiguous rather than silently picking one.
+    registry.register(registration("other-parent"));
+    await expect(registry.recycleHarness()).rejects.toMatchObject({
+      code: "PARENT_THREAD_AMBIGUOUS",
+    });
+    registry.close();
+  });
+});
+
+/** Only which Session answered matters here, so the body is the minimal valid result. */
+function recycleResult(harnessId: string) {
+  return {
+    released: [],
+    skipped: [],
+    prewarmsDiscarded: [],
+    prewarmsSkipped: [],
+    harnesses: [{ harnessId, status: "recycled" as const }],
+  };
+}

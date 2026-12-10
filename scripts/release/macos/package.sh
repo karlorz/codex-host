@@ -29,6 +29,7 @@ for relative in \
   app/console-server.mjs \
   app/console-web.js \
   app/desktop-controller.mjs \
+  app/desktop-mcp-client.mjs \
   app/host-runtime.mjs \
   app/web-server.mjs \
   app/web/index.html \
@@ -79,6 +80,17 @@ chmod 755 \
   "$RESOURCES/libexec/codexhost-shim" \
   "$RESOURCES/libexec/codexhost-updater" \
   "$RESOURCES/runtime/node"
+
+# Move the embedded desktop shell bundle into Contents/Helpers so strict
+# macOS deep signing accepts the nested app bundle.
+if [[ -d "$RESOURCES/libexec/CodexHost.app" ]]; then
+  mkdir -p "$CONTENTS/Helpers"
+  mv "$RESOURCES/libexec/CodexHost.app" "$CONTENTS/Helpers/CodexHost.app"
+  chmod 755 "$CONTENTS/Helpers/CodexHost.app/Contents/MacOS/CodexHost"
+  /usr/bin/plutil -lint "$CONTENTS/Helpers/CodexHost.app/Contents/Info.plist" >/dev/null
+elif [[ -f "$PAYLOAD_ROOT/libexec/codexhost-shell" ]]; then
+  chmod 755 "$RESOURCES/libexec/codexhost-shell"
+fi
 
 mkdir -p "$ASSETS_DIR"
 node "$(cd "$(dirname "$0")" && pwd)/assets.mjs" --output "$ASSETS_DIR"
@@ -131,14 +143,22 @@ PLIST
 # launch uses LaunchServices (`open -n`) so the official bundle owns privacy.
 
 /usr/bin/plutil -lint "$CONTENTS/Info.plist" >/dev/null
-/usr/bin/codesign --force --sign - "$RESOURCES/runtime/node"
-/usr/bin/codesign --force --sign - "$RESOURCES/libexec/codexhost-shim"
-/usr/bin/codesign --force --sign - "$RESOURCES/libexec/codexhost-updater"
-/usr/bin/codesign --force --sign - "$CONTENTS/MacOS/codexhost"
-/usr/bin/codesign --force --sign - "$APP_PATH"
+SIGN_IDENTITY="${CODEXHOST_MACOS_SIGN_IDENTITY:--}"
+
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/runtime/node"
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/libexec/codexhost-shim"
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/libexec/codexhost-updater"
+if [[ -d "$CONTENTS/Helpers/CodexHost.app" ]]; then
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$CONTENTS/Helpers/CodexHost.app/Contents/MacOS/CodexHost"
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$CONTENTS/Helpers/CodexHost.app"
+elif [[ -f "$RESOURCES/libexec/codexhost-shell" ]]; then
+  /usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$RESOURCES/libexec/codexhost-shell"
+fi
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$CONTENTS/MacOS/codexhost"
+/usr/bin/codesign --force --sign "$SIGN_IDENTITY" "$APP_PATH"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 if /usr/bin/lipo "$RESOURCES/runtime/node" -verify_arch "$(uname -m)" >/dev/null 2>&1; then
-  "$RESOURCES/runtime/node" -e 'if (process.version !== "v24.13.1") process.exit(1)'
+  "$RESOURCES/runtime/node" -e 'if (process.version !== "v24.22.1") process.exit(1)'
 else
   /usr/bin/lipo "$RESOURCES/runtime/node" -info | /usr/bin/grep -Eq 'arm64|x86_64'
 fi

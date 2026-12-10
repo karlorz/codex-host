@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -23,6 +23,77 @@ function successfulFetch(body: unknown): typeof fetch {
   ) as unknown as typeof fetch;
 }
 
+const runtimeEnvironment = {
+  [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
+  [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
+};
+
+/** The minimum a listed Account must report; quotas are required, identity is not. */
+const balance = { amount: 12, currency: "USD" };
+
+async function runCli(arguments_: string[], response: unknown) {
+  const output = new PassThrough();
+  const diagnosticOutput = new PassThrough();
+  const fetchImpl = successfulFetch(response);
+  const code = await runDelegationCli({
+    arguments: arguments_,
+    environment: runtimeEnvironment,
+    output,
+    diagnosticOutput,
+    fetchImpl,
+  });
+  const [call] = vi.mocked(fetchImpl).mock.calls;
+  return {
+    code,
+    stdout: outputText(output),
+    stderr: outputText(diagnosticOutput),
+    route: call ? new URL(String(call[0])).pathname : undefined,
+    body: call ? (JSON.parse(String(call[1]?.body)) as Record<string, unknown>) : undefined,
+  };
+}
+
+async function answersFixture() {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "codexhost-cli-answers-"));
+  return {
+    directory,
+    async write(content: string) {
+      const file = path.join(directory, "answers.json");
+      await writeFile(file, content);
+      return file;
+    },
+    close: () => rm(directory, { recursive: true, force: true }),
+  };
+}
+
+function answerCli(file: string, fetchImpl: typeof fetch) {
+  const output = new PassThrough();
+  const diagnosticOutput = new PassThrough();
+  return {
+    output,
+    diagnosticOutput,
+    run: (extraArguments: string[] = []) =>
+      runDelegationCli({
+        arguments: [
+          "thread",
+          "answer",
+          "codex://threads/child",
+          "--interaction",
+          "interaction-1",
+          "--answers-file",
+          file,
+          ...extraArguments,
+        ],
+        environment: {
+          [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
+          [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
+        },
+        output,
+        diagnosticOutput,
+        fetchImpl,
+      }),
+  };
+}
+
 describe("delegation CLI", () => {
   it.each([
     ["harness", "list", "--help"],
@@ -32,6 +103,7 @@ describe("delegation CLI", () => {
     ["thread", "cancel", "--help"],
     ["thread", "read", "--help"],
     ["thread", "wait", "--help"],
+    ["thread", "answer", "--help"],
     ["thread", "watch", "--help"],
     ["thread", "watches", "--help"],
     ["thread", "list", "--help"],
@@ -43,7 +115,13 @@ describe("delegation CLI", () => {
     expect(await runDelegationCli({ arguments: [group, command, help], output, fetchImpl })).toBe(
       0,
     );
-    expect(outputText(output)).toContain(`codexhost ${group} ${command}`);
+    const text = outputText(output);
+    expect(text).toContain(`codexhost ${group} ${command}`);
+    if (`${group} ${command}` === "delegate start") {
+      expect(text).toContain("--model <id>");
+      expect(text).toContain("gpt-6.2-sol~fast");
+      expect(text).toContain("gpt-6.2-sol~ultrafast");
+    }
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
@@ -130,8 +208,57 @@ describe("delegation CLI", () => {
     expect(outputText(output)).toBe(DELEGATION_HELP);
   });
 
+  it("recycles idle Sessions and lists Accounts through the Runtime", async () => {
+    const recycled = {
+      released: [{ threadId: "idle-1", harnessId: "pi" }],
+      skipped: [{ threadId: "busy-1", harnessId: "pi", reason: "operation" }],
+      prewarmsDiscarded: [],
+      prewarmsSkipped: [],
+      harnesses: [
+        {
+          harnessId: "pi",
+          status: "recycled",
+          releasedCount: 1,
+          skippedCount: 1,
+          prewarmsDiscardedCount: 0,
+          prewarmsSkippedCount: 0,
+        },
+      ],
+      accounts: [
+        { harnessId: "pi", harnessName: "Pi", account: { email: "a@b.test", balance: balance } },
+      ],
+    };
+    const listed = {
+      accounts: [{ harnessId: "pi", harnessName: "Pi", account: { email: "a@b.test", balance } }],
+    };
+
+    const recycle = await runCli(["harness", "recycle", "pi", "--refresh-account"], recycled);
+    expect(recycle.code).toBe(0);
+    expect(recycle.route).toBe("/v1/harness/recycle");
+    expect(recycle.body).toEqual({ harnessId: "pi", refreshAccount: true });
+    expect(JSON.parse(recycle.stdout)).toEqual(recycled);
+
+    const accounts = await runCli(["harness", "account", "list", "pi", "--refresh"], listed);
+    expect(accounts.code).toBe(0);
+    expect(accounts.route).toBe("/v1/harness/accounts");
+    expect(accounts.body).toEqual({ harnessId: "pi", refresh: true });
+    expect(JSON.parse(accounts.stdout)).toEqual(listed);
+
+    const compact = await runCli(["harness", "account", "list", "--format", "compact"], listed);
+    expect(compact.body).toEqual({});
+    expect(JSON.parse(compact.stdout)).toEqual({
+      accounts: [{ harnessId: "pi", harnessName: "Pi", account: "a@b.test" }],
+    });
+
+    const text = await runCli(["harness", "account", "list", "--format", "text"], listed);
+    expect(text.stdout).toBe("pi (Pi): a@b.test\n");
+  });
+
   it("inspects Harness configuration through the Runtime", async () => {
-    const fetchImpl = successfulFetch({ harnessId: "pi", inspection: { status: "ready" } });
+    const fetchImpl = successfulFetch({
+      harnessId: "pi",
+      inspection: { status: "ready", catalog: { models: [], thinkingOptions: [] } },
+    });
     const output = new PassThrough();
     await expect(
       runDelegationCli({
@@ -151,14 +278,18 @@ describe("delegation CLI", () => {
       harnessId: "pi",
       cwd: path.resolve("/synthetic"),
       refresh: true,
+      credentialAccess: "retry",
     });
   });
 
   it("preserves the caller Thread while resolving a relative Harness inspection cwd", async () => {
-    const fetchImpl = successfulFetch({ harnessId: "pi", inspection: { status: "ready" } });
+    const fetchImpl = successfulFetch({
+      harnessId: "pi",
+      inspection: { status: "ready", catalog: { models: [], thinkingOptions: [] } },
+    });
     await expect(
       runDelegationCli({
-        arguments: ["harness", "inspect", "pi", "--cwd", "."],
+        arguments: ["harness", "inspect", "pi", "--cwd", ".", "--refresh", "true"],
         environment: {
           [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
           [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
@@ -172,58 +303,62 @@ describe("delegation CLI", () => {
       harnessId: "pi",
       parentThreadId: "inspection-parent",
       cwd: process.cwd(),
+      refresh: true,
     });
   });
 
-  it("normalizes deep links and sends delegate start as JSON", async () => {
-    const fetchImpl = successfulFetch({ threadId: "child-1" });
-    const output = new PassThrough();
-    const environment = {
-      [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
-      [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
-    };
-    await expect(
-      runDelegationCli({
-        arguments: [
-          "delegate",
-          "start",
-          "--harness",
-          "claude-code",
-          "--task",
-          "review auth",
-          "--task-name",
-          "Auth review",
-          "--cwd",
-          "/workspace/project",
-          "--model",
-          "model-ref",
-          "--thinking",
-          "high",
-          "--parent-thread",
-          "codex://threads/parent-1",
-          "--request-id",
-          "request-1",
-        ],
-        environment,
-        output,
-        fetchImpl,
-      }),
-    ).resolves.toBe(0);
-    const firstCall = vi.mocked(fetchImpl).mock.calls[0];
-    if (!firstCall) throw new Error("Runtime fetch was not called");
-    const [, init] = firstCall;
-    expect(JSON.parse(String(init?.body))).toMatchObject({
-      harnessId: "claude-code",
-      task: "review auth",
-      taskName: "Auth review",
-      cwd: path.resolve("/workspace/project"),
-      parentThreadId: "parent-1",
-      requestId: "request-1",
-      model: { id: "model-ref" },
-      thinkingOptionId: "high",
-    });
-    expect(JSON.parse(outputText(output))).toEqual({ threadId: "child-1" });
-  });
+  it.each(["claude-code", "codex"])(
+    "normalizes deep links and sends Model selection for %s",
+    async (harnessId) => {
+      const fetchImpl = successfulFetch({ threadId: "child-1" });
+      const output = new PassThrough();
+      const environment = {
+        [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
+        [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
+      };
+      await expect(
+        runDelegationCli({
+          arguments: [
+            "delegate",
+            "start",
+            "--harness",
+            harnessId,
+            "--task",
+            "review auth",
+            "--task-name",
+            "Auth review",
+            "--cwd",
+            "/workspace/project",
+            "--model",
+            "provider/vendor/model: v1~fast",
+            "--thinking",
+            "high",
+            "--parent-thread",
+            "codex://threads/parent-1",
+            "--request-id",
+            "request-1",
+          ],
+          environment,
+          output,
+          fetchImpl,
+        }),
+      ).resolves.toBe(0);
+      const firstCall = vi.mocked(fetchImpl).mock.calls[0];
+      if (!firstCall) throw new Error("Runtime fetch was not called");
+      const [, init] = firstCall;
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        harnessId,
+        task: "review auth",
+        taskName: "Auth review",
+        cwd: path.resolve("/workspace/project"),
+        parentThreadId: "parent-1",
+        requestId: "request-1",
+        model: "provider/vendor/model: v1~fast",
+        thinkingOptionId: "high",
+      });
+      expect(JSON.parse(outputText(output))).toEqual({ threadId: "child-1" });
+    },
+  );
 
   it("uses the Host-provided current Thread when --parent-thread is omitted", async () => {
     const fetchImpl = successfulFetch({ threadId: "child-1" });
@@ -487,6 +622,45 @@ describe("delegation CLI", () => {
     },
   );
 
+  it("sends a mailbox message with the calling Thread as its sender", async () => {
+    const fetchImpl = successfulFetch({
+      threadId: "coord",
+      status: "running",
+      delivery: "mailbox",
+    });
+    const environment = {
+      [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
+      [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
+      [DELEGATION_THREAD_ID_ENV]: "line-1",
+    };
+    const run = (extra: string[]) =>
+      runDelegationCli({
+        arguments: [
+          "thread",
+          "send",
+          "coord",
+          "--message",
+          "progress",
+          "--mailbox",
+          "true",
+          ...extra,
+        ],
+        environment,
+        output: new PassThrough(),
+        diagnosticOutput: new PassThrough(),
+        fetchImpl,
+      });
+    expect(await run([])).toBe(0);
+    expect(JSON.parse(String(vi.mocked(fetchImpl).mock.calls[0]?.[1]?.body))).toEqual({
+      threadId: "coord",
+      callerThreadId: "line-1",
+      message: "progress",
+      mailbox: true,
+    });
+    expect(await run(["--steer", "true"])).toBe(1);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it("reports a rejected steer without retrying", async () => {
     const error = {
       code: "DELEGATION_FAILED",
@@ -683,24 +857,25 @@ describe("delegation CLI", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("preserves structured Runtime errors", async () => {
+  it.each([
+    {
+      code: "THREAD_NOT_FOUND",
+      message: "Thread was not found",
+      details: { thread: "missing" },
+    },
+    {
+      code: "INTERNAL_ERROR",
+      message: "External Session shutdown could not be confirmed",
+      details: { externalThreadCode: -32075 },
+    },
+  ])("preserves structured Runtime errors: $code", async (error) => {
     const diagnosticOutput = new PassThrough();
     const fetchImpl = vi.fn(
-      async () =>
-        new Response(
-          JSON.stringify({
-            error: {
-              code: "THREAD_NOT_FOUND",
-              message: "Thread was not found",
-              details: { thread: "missing" },
-            },
-          }),
-          { status: 400 },
-        ),
+      async () => new Response(JSON.stringify({ error }), { status: 400 }),
     ) as unknown as typeof fetch;
     await expect(
       runDelegationCli({
-        arguments: ["thread", "read", "missing"],
+        arguments: ["thread", "read", "thread-1", "--format", "compact"],
         environment: {
           [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
           [DELEGATION_RUNTIME_TOKEN_ENV]: "token",
@@ -709,13 +884,7 @@ describe("delegation CLI", () => {
         fetchImpl,
       }),
     ).resolves.toBe(1);
-    expect(JSON.parse(outputText(diagnosticOutput))).toEqual({
-      error: {
-        code: "THREAD_NOT_FOUND",
-        message: "Thread was not found",
-        details: { thread: "missing" },
-      },
-    });
+    expect(JSON.parse(outputText(diagnosticOutput))).toEqual({ error });
   });
 
   it("fails with structured Runtime errors and does not discover a fallback", async () => {
@@ -919,6 +1088,78 @@ describe("delegation CLI", () => {
       notifyThreadId: "parent",
       timeoutMs: 1_740_000,
     });
+  });
+
+  it("answers a pending Question from an answers file", async () => {
+    const files = await answersFixture();
+    const fetchImpl = successfulFetch({
+      threadId: "child",
+      interactionId: "interaction-1",
+      turnId: "turn-1",
+      harnessId: "pi",
+      status: "running",
+      next: { read: "read", wait: "wait" },
+    });
+    try {
+      const file = await files.write(
+        JSON.stringify({
+          answers: { decision: { answers: ["Continue"] }, note: { answers: ["typed"] } },
+        }),
+      );
+      const cli = answerCli(file, fetchImpl);
+      expect(await cli.run(["--format", "compact"])).toBe(0);
+      const [url, init] = vi.mocked(fetchImpl).mock.calls[0] ?? [];
+      expect(String(url)).toContain("/v1/thread/answer");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        threadId: "child",
+        interactionId: "interaction-1",
+        result: { answers: { decision: { answers: ["Continue"] }, note: { answers: ["typed"] } } },
+      });
+      expect(JSON.parse(outputText(cli.output))).toEqual({
+        thread: "codex://threads/child",
+        interaction: "interaction-1",
+        turn: "turn-1",
+        harnessId: "pi",
+        status: "running",
+      });
+    } finally {
+      await files.close();
+    }
+  });
+
+  it("passes the answers file shape through and reports structured answer errors", async () => {
+    const files = await answersFixture();
+    const fetchImpl = successfulFetch({});
+    try {
+      const invalid = await files.write("not json");
+      expect(await answerCli(invalid, fetchImpl).run()).toBe(1);
+      expect(fetchImpl).not.toHaveBeenCalled();
+      // The CLI passes the existing reply result through, including native extensions.
+      for (const result of [
+        { answers: { decision: { answers: ["Continue"] } }, nativeExtension: true },
+        { answers: {} },
+      ]) {
+        const file = await files.write(JSON.stringify(result));
+        expect(await answerCli(file, fetchImpl).run()).toBe(0);
+        const [, init] = vi.mocked(fetchImpl).mock.calls.at(-1) ?? [];
+        expect(JSON.parse(String(init?.body))).toMatchObject({ result });
+      }
+      expect(await answerCli(path.join(files.directory, "missing.json"), fetchImpl).run()).toBe(1);
+
+      const stale = successfulFetch({
+        error: { code: "QUESTION_NOT_PENDING", message: "Question request is not pending" },
+      });
+      const file = await files.write(
+        JSON.stringify({ answers: { decision: { answers: ["Continue"] } } }),
+      );
+      const cli = answerCli(file, stale);
+      expect(await cli.run()).toBe(1);
+      expect(JSON.parse(outputText(cli.diagnosticOutput))).toEqual({
+        error: { code: "QUESTION_NOT_PENDING", message: "Question request is not pending" },
+      });
+    } finally {
+      await files.close();
+    }
   });
 
   it("requests a send watch even when no caller identity is available locally", async () => {

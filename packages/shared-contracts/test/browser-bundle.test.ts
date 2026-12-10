@@ -19,6 +19,7 @@ describe("shared-contracts browser bundle", () => {
           "export const schemas = { codexhostErrorSchema, deepSeekModernSessionImportParamsSchema, deepSeekModernSessionListResultSchema, harnessCommandDescriptorSchema, harnessInspectionSchema, harnessSessionImportCandidateSchema, harnessThinkingOptionSchema, hostThreadIdSchema, jsonRpcEnvelopeSchema, nativeSessionRefSchema, threadModelSelectParamsSchema, threadThinkingSelectParamsSchema };",
           'export { decodeHarnessPluginRoute, encodeHarnessPluginRoute, harnessPluginManifestSchema, harnessPluginListResultSchema } from "@codexhost/shared-contracts";',
           'export { threadQuestionsResultSchema, threadQuestionRespondParamsSchema } from "@codexhost/shared-contracts";',
+          'export { decodeSidebarBrowserFrameHeader, encodeSidebarBrowserFrameHeader, parseSidebarBrowserClientMessage } from "@codexhost/shared-contracts/sidebar-browser";',
         ].join("\n"),
         loader: "ts",
         resolveDir: resolve(import.meta.dirname, "../../.."),

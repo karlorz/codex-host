@@ -126,9 +126,9 @@ describe("Renderer trigger chip squeeze layout", () => {
 
   it("exposes max-width budgets that fit a squeezed composer footer", () => {
     expect(rendererModelTriggerMaxWidth()).toBe("min(280px, 36vw)");
-    expect(rendererPermissionModeTriggerMaxWidth()).toBe("min(160px, 24vw)");
+    expect(rendererPermissionModeTriggerMaxWidth()).toBe("min(184px, 28vw)");
     expect(rendererUsageTriggerMaxWidth()).toBe("min(240px, 30vw)");
-    expect(rendererCreditsTriggerMaxWidth()).toBe("min(72px, 16vw)");
+    expect(rendererCreditsTriggerMaxWidth()).toBe("min(96px, 22vw)");
   });
 
   it("makes chip roots shrinkable flex items with overflow clipping", () => {
@@ -161,10 +161,10 @@ describe("Renderer trigger chip squeeze layout", () => {
 
 it("cancels pending compact writes when the Composer is disposed", () => {
   let resize: ResizeObserverCallback | undefined;
-  let frame: FrameRequestCallback | undefined;
-  const cancel = vi.fn();
+  const frames = new Map<number, FrameRequestCallback>();
+  const cancel = vi.fn((id: number) => frames.delete(id));
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-    frame = callback;
+    frames.set(7, callback);
     return 7;
   });
   vi.stubGlobal("cancelAnimationFrame", cancel);
@@ -185,10 +185,18 @@ it("cancels pending compact writes when the Composer is disposed", () => {
     removeAttribute: vi.fn(),
   } as unknown as Element;
   const stop = observeRendererCompactComposer(composer);
+  expect(toggle.mock.calls).toEqual([
+    ["data-codexhost-compact-permission-composer", true],
+    ["data-codexhost-compact-composer", false],
+  ]);
   resize?.([], {} as ResizeObserver);
   resize?.([], {} as ResizeObserver);
-  expect(frame).toBeTypeOf("function");
+  expect([...frames.keys()]).toEqual([7]);
+  const writesBeforeDispose = toggle.mock.calls.length;
   stop();
   expect(cancel).toHaveBeenCalledExactlyOnceWith(7);
-  expect(toggle).toHaveBeenCalledTimes(1);
+  expect([...frames.keys()]).toEqual([]);
+  // The cancelled frame must not reach update() after disposal.
+  frames.forEach((callback) => callback(0));
+  expect(toggle).toHaveBeenCalledTimes(writesBeforeDispose);
 });

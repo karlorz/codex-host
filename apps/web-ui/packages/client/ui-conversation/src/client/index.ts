@@ -1,4 +1,11 @@
 /** Browser Conversation assemble core, React adapter, shell, and input plugin. */
+declare module "@deepseek-ai/dsh-session-projection/types" {
+  interface SessionProjectionMap {
+    /** Confirmed native Codex mode, or the selection for an unstarted draft. */
+    codexPlanMode: boolean | null;
+  }
+}
+
 export { apply, Config, inject } from "./apply.ts";
 export type { Config as ConversationConfig } from "./apply.ts";
 export { UiConversation } from "./conversation/assembly.ts";
@@ -22,7 +29,7 @@ export type {
   RenderEntry,
 } from "./contract/groups.ts";
 export { ConversationController } from "./service.ts";
-export type { IConversation } from "./service.ts";
+export type { IConversation, SplitWorkspacePaneSummary, SplitWorkspaceSummary } from "./service.ts";
 export type {
   ConversationContextReader,
   ConversationLocation,
@@ -114,11 +121,14 @@ export type {
   ComposerAttachmentsProps,
   ComposerFileAttachment,
   ComposerImageAttachment,
+  RestoredQueuedAttachment,
+  RestoredQueuedMessage,
   DraftFileUpload,
   DraftFileUploads,
   ComposerBarInjected,
   ComposerBarOwnerProps,
   ComposerBarProps,
+  DroppedDirectories,
   ComposerChainProps,
   ConversationHeaderActionOwnerProps,
   ConversationHeaderCornerOwnerProps,
@@ -127,6 +137,7 @@ export type {
   ConversationContentInputProps,
   ConversationContentProps,
   ConversationInjected,
+  ConversationOverlayOwnerProps,
   ConversationSessionHeaderInjected,
   ConversationSessionHeaderSlotProps,
   ConversationSessionInjected,
@@ -146,6 +157,7 @@ export type {
   MessageImageLoader,
   MessageImageSource,
   MessageImagesOwnerProps,
+  OriginalImageLease,
   RenderMessageImages,
   UseConversation,
   UseConversationViews,
@@ -159,6 +171,8 @@ export type {
   DraftInitializationOptions,
   DraftInitializationResult,
   DraftReferenceInsertion,
+  DraftResponseAnnotation,
+  DraftResponseAnnotationInput,
   InputActions,
   InputState,
   InsertReferenceRequest,
@@ -169,6 +183,7 @@ export type {
   SubmitAttachment,
   SubmitOutcome,
 } from "./contract/input.ts";
+export type { ResponseAnnotationAnchor } from "./contract/response-annotation-anchor.ts";
 export type {
   ArbitrateKey,
   ArbitrateOutcome,

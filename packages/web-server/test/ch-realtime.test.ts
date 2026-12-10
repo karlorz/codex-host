@@ -4,8 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { REASONING_TRANSCRIPT_COMMAND, type ClientInteraction } from "@codexhost/shared-contracts";
+import {
+  NATIVE_CODEX_GOAL_METHOD,
+  REASONING_TRANSCRIPT_COMMAND,
+  type ClientInteraction,
+  type NativeCodexGoal,
+  type NativeCodexGoalView,
+} from "@codexhost/shared-contracts";
 import { FakeChChannel } from "./support/ch-channel.ts";
+import { nativeCodex } from "./support/native-codex.ts";
 import { defined } from "./support/defined.ts";
 import { ChSessions } from "../src/ch-sessions.ts";
 import { ChThreadView } from "../src/ch-thread-view.ts";
@@ -56,6 +63,311 @@ async function wait(check: () => boolean) {
   }
 }
 
+it("registers shared Host observation before reading a followed Thread and releases it on last close", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-native-follow-"));
+  const host = nativeCodex(new FakeChChannel());
+  const row = host.add("native-follow", root);
+  row.modelProvider = "openai";
+  const signals: AbortSignal[] = [];
+  const disconnected: Array<() => void> = [];
+  const initial = Promise.withResolvers<void>();
+  let registrationConfirmed = false;
+  Object.assign(host.realtime, {
+    followThread: (id: string, signal: AbortSignal, onDisconnect: () => void) => {
+      assert.equal(id, row.id);
+      signals.push(signal);
+      disconnected.push(onDisconnect ?? (() => {}));
+      if (signals.length === 1) return initial.promise;
+      return Promise.resolve();
+    },
+  });
+  host.delaySnapshot = async () => {
+    assert.ok(registrationConfirmed, "snapshot must wait for follow confirmation");
+    assert.ok(signals.some((signal) => !signal.aborted));
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  const streams = new Streams();
+  const first = sink(),
+    second = sink();
+  t.after(async () => {
+    if (!first.sink.closed) first.sink.end();
+    if (!second.sink.closed) second.sink.end();
+    await sessions.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  sessions.register(new RpcRegistry(), streams);
+  const follow = defined(streams.endpoints.get("session/follow"));
+  const args = { request: { address: { sessionId: row.id } } };
+  const opened = follow(args, first.sink);
+  await wait(() => signals.length === 1);
+  assert.equal(host.snapshots, 0);
+  registrationConfirmed = true;
+  initial.resolve();
+  await opened;
+  await follow(args, second.sink);
+  assert.equal(signals.length, 1);
+  first.sink.end();
+  assert.equal(signals[0]?.aborted, false);
+
+  const reads = host.snapshots;
+  // The lost stream re-registers on its own, without waiting for an unrelated change.
+  defined(disconnected[0])();
+  await wait(() => signals.length === 2 && host.snapshots > reads);
+
+  host.connection(false);
+  host.connection(true);
+  await wait(() => signals.length === 3);
+  defined(disconnected[0])();
+  host.changed(row.id);
+  const resumedReads = host.snapshots;
+  await wait(() => host.snapshots > resumedReads);
+  assert.equal(signals.length, 3, "an obsolete disconnect must not replace the current follow");
+  second.sink.end();
+  assert.equal(signals[2]?.aborted, true);
+});
+
+it("retries a failed follow registration on the next reconciliation", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-retry-follow-"));
+  const host = nativeCodex(new FakeChChannel());
+  const row = host.add("native-retry-follow", root);
+  row.modelProvider = "openai";
+  let attempts = 0;
+  Object.assign(host.realtime, {
+    followThread: async () => {
+      if (++attempts === 1) throw new Error("Follow unavailable");
+    },
+  });
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  const streams = new Streams();
+  const failed = sink();
+  const retry = sink();
+  t.after(async () => {
+    failed.sink.end();
+    retry.sink.end();
+    await sessions.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  sessions.register(new RpcRegistry(), streams);
+  const follow = defined(streams.endpoints.get("session/follow"));
+  const args = { request: { address: { sessionId: row.id } } };
+  await assert.rejects(follow(args, failed.sink), /Follow unavailable/u);
+  // The rejected registration must not be shared with the next snapshot.
+  await follow(args, retry.sink);
+  assert.equal(attempts, 2);
+  assert.ok(retry.frames.some((frame) => (frame as { type: string }).type === "snapshot"));
+});
+
+it("projects native goals on open, mutation, notification and reconnect without stale-read rollback", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-goal-projection-"));
+  const host = nativeCodex(new FakeChChannel());
+  const row = host.add("native-goal", root);
+  row.modelProvider = "openai";
+  host.add("external-thread", root);
+  let goal: NativeCodexGoal | null = {
+    threadId: row.id,
+    objective: "Keep the native goal visible",
+    status: "active",
+    tokenBudget: 1000,
+    tokensUsed: 120,
+    timeUsedSeconds: 3,
+  };
+  let holdRead: Promise<void> | undefined;
+  let reading = false;
+  let skipReadHolds = 0;
+  let holdWrite: Promise<void> | undefined;
+  let writing = false;
+  let failRead = false;
+  const request = host.request.bind(host);
+  host.request = async <R>(method: string, params: Record<string, unknown>): Promise<R> => {
+    if (method !== NATIVE_CODEX_GOAL_METHOD) return request<R>(method, params);
+    if (params.action === "get") {
+      const result = structuredClone({ goal });
+      if (failRead) throw new Error("Goal read failed");
+      if (holdRead && skipReadHolds-- <= 0) {
+        reading = true;
+        await holdRead;
+      }
+      return result as R;
+    }
+    assert.equal(params.action, "pause");
+    writing = true;
+    await holdWrite;
+    assert.ok(goal);
+    goal = { ...goal, status: "paused" };
+    return { goal } as R;
+  };
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  const rpc = new RpcRegistry(),
+    streams = new Streams(),
+    follow = sink();
+  t.after(async () => {
+    follow.sink.end();
+    await sessions.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  sessions.register(rpc, streams);
+  sessions.registerCommands(rpc);
+  await rpc.dispatch("session/list", { args: {} });
+  await defined(streams.endpoints.get("session/follow"))(
+    { request: { address: { sessionId: row.id } } },
+    follow.sink,
+  );
+  const latest = () =>
+    (
+      follow.frames as Array<{
+        key?: string;
+        value?: NativeCodexGoalView | null;
+        projections?: { values: { codexGoal?: NativeCodexGoalView | null } };
+      }>
+    )
+      .map((frame) =>
+        frame.key === "codexGoal" ? frame.value : frame.projections?.values.codexGoal,
+      )
+      .filter((value) => value !== undefined)
+      .at(-1);
+  await wait(() => latest()?.goal?.objective === goal?.objective);
+  const other = await rpc.dispatch("session/projections", {
+    args: { request: { sessionId: "external-thread" } },
+  });
+  assert.ok(other.ok);
+  assert.equal((other.value as { values: Record<string, unknown> }).values.codexGoal, null);
+
+  const pending = Promise.withResolvers<void>();
+  holdRead = pending.promise;
+  host.changed(row.id, "thread/goal/updated");
+  await wait(() => reading);
+  const paused = await rpc.dispatch("commands/execute", {
+    args: { agentId: row.id, line: "/goal pause" },
+  });
+  assert.ok(paused.ok);
+  assert.equal(latest()?.goal?.status, "paused");
+  holdRead = undefined;
+  pending.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(latest()?.goal?.status, "paused", "an older active read must not undo pause");
+
+  const commandRead = Promise.withResolvers<void>();
+  goal = { ...goal!, status: "active" };
+  holdRead = commandRead.promise;
+  reading = false;
+  const oldCommand = rpc.dispatch("commands/execute", { args: { agentId: row.id, line: "/goal" } });
+  await wait(() => reading);
+  assert.ok(
+    (await rpc.dispatch("commands/execute", { args: { agentId: row.id, line: "/goal pause" } })).ok,
+  );
+  holdRead = undefined;
+  commandRead.resolve();
+  assert.ok((await oldCommand).ok);
+  assert.equal(latest()?.goal?.status, "paused", "an old command read must not undo pause");
+
+  const overlappingRead = Promise.withResolvers<void>();
+  skipReadHolds = 1;
+  holdRead = overlappingRead.promise;
+  reading = false;
+  const oldSnapshot = rpc.dispatch("commands/execute", {
+    args: { agentId: row.id, line: "/goal" },
+  });
+  await wait(() => reading);
+  holdRead = undefined;
+  goal = { ...goal!, status: "complete" };
+  host.changed(row.id, "thread/goal/updated");
+  await wait(() => latest()?.goal?.status === "complete");
+  overlappingRead.resolve();
+  assert.ok((await oldSnapshot).ok);
+  assert.equal(
+    latest()?.goal?.status,
+    "complete",
+    "an old command read must not undo a newer refresh",
+  );
+  goal = { ...goal!, status: "paused" };
+  host.changed(row.id, "thread/goal/updated");
+  await wait(() => latest()?.goal?.status === "paused");
+
+  failRead = true;
+  host.changed(row.id, "thread/goal/updated");
+  await wait(() => latest()?.error === "Goal read failed");
+  assert.equal(latest()?.goal?.status, "paused");
+  host.connection(false);
+  failRead = false;
+  goal = { ...goal!, objective: "Updated by native Codex", status: "complete", tokensUsed: 200 };
+  host.connection(true);
+  await wait(() => latest()?.goal?.status === "complete" && latest()?.error === null);
+  assert.equal(latest()?.goal?.objective, "Updated by native Codex");
+  goal = null;
+  host.changed(row.id, "thread/goal/cleared");
+  await wait(() => latest()?.goal === null);
+
+  goal = {
+    threadId: row.id,
+    objective: "Read-only transition",
+    status: "paused",
+    tokenBudget: null,
+    tokensUsed: 0,
+    timeUsedSeconds: 0,
+  };
+  host.changed(row.id, "thread/goal/updated");
+  await wait(() => latest()?.goal?.objective === "Read-only transition");
+  assert.ok(
+    (
+      await rpc.dispatch("session/archive", {
+        args: { request: { sessionId: row.id, scope: "single" } },
+      })
+    ).ok,
+  );
+  host.changed(row.id, "thread/status/changed");
+  await wait(() => latest() === null);
+  const archivedCommands = await rpc.dispatch("commands/list", { args: { agentId: row.id } });
+  assert.ok(archivedCommands.ok);
+  assert.ok(!(archivedCommands.value as { name: string }[]).some(({ name }) => name === "goal"));
+  assert.equal(
+    (await rpc.dispatch("commands/execute", { args: { agentId: row.id, line: "/goal pause" } })).ok,
+    false,
+  );
+  assert.ok(
+    (
+      await rpc.dispatch("session/unarchive", {
+        args: { request: { sessionId: row.id, scope: "single" } },
+      })
+    ).ok,
+  );
+  host.changed(row.id, "thread/status/changed");
+  await wait(() => latest()?.goal?.objective === "Read-only transition");
+  const readonlyRead = Promise.withResolvers<void>();
+  holdRead = readonlyRead.promise;
+  reading = false;
+  host.changed(row.id, "thread/goal/updated");
+  await wait(() => reading);
+  const commandWrite = Promise.withResolvers<void>();
+  holdWrite = commandWrite.promise;
+  writing = false;
+  const latePause = rpc.dispatch("commands/execute", {
+    args: { agentId: row.id, line: "/goal pause" },
+  });
+  await wait(() => writing);
+  row.canAcceptDirectInput = false;
+  host.changed(row.id, "thread/status/changed");
+  await wait(() => latest() === null);
+  holdRead = undefined;
+  readonlyRead.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  holdWrite = undefined;
+  commandWrite.resolve();
+  assert.ok((await latePause).ok);
+  assert.equal(latest(), null, "an old read must not restore controls on a read-only Thread");
+});
+
 it("coalesces changes, reconciles a change during snapshot read, and stops reading after unfollow", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "ch-realtime-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -103,6 +415,91 @@ it("coalesces changes, reconciles a change during snapshot read, and stops readi
   host.changed("thread");
   await delay(150);
   assert.equal(host.snapshots, count);
+});
+
+it("ignores thread/closed without re-snapshotting a followed Thread or refreshing the catalog", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-realtime-closed-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const host = new FakeChChannel();
+  host.add("thread", root);
+  const events = new EventHub(root),
+    sessions = new ChSessions(host, new Workspaces(new DataDir(root), root), events),
+    rpc = new RpcRegistry(),
+    streams = new Streams();
+  t.after(() => sessions.close());
+  sessions.register(rpc, streams);
+  await rpc.dispatch("session/list", { args: {} });
+  const follow = sink();
+  t.after(() => follow.sink.end());
+  await streams.endpoints.get("session/follow")?.(
+    { request: { address: { sessionId: "thread" } } },
+    follow.sink,
+  );
+  // Let the initial hello catalog debounce settle before asserting on thread/closed.
+  await delay(150);
+  const snapshotsBefore = host.snapshots;
+  const catalogBefore = host.requests.filter(
+    (request) => request.method === "codexhost/thread/catalog/read",
+  ).length;
+  host.changed("thread", "thread/closed");
+  await delay(200);
+  assert.equal(host.snapshots, snapshotsBefore);
+  assert.equal(
+    host.requests.filter((request) => request.method === "codexhost/thread/catalog/read").length,
+    catalogBefore,
+  );
+});
+
+it("refreshes followed usage after a read fails with a newer invalidation pending", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-usage-refresh-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const failedRead = Promise.withResolvers<never>();
+  let failNext = false;
+  let reading = false;
+  let outputTokens = 2;
+  const host = new (class extends FakeChChannel {
+    override async request<T>(method: string, params: Record<string, unknown>): Promise<T> {
+      if (method !== "codexhost/thread/usage/inspect") return super.request<T>(method, params);
+      if (failNext) {
+        failNext = false;
+        reading = true;
+        await failedRead.promise;
+      }
+      return {
+        threadId: params.threadId,
+        usage: { outputTokens },
+        accountCreditsSupported: false,
+      } as T;
+    }
+  })();
+  const row = host.add("thread", root);
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  t.after(() => sessions.close());
+  const rpc = new RpcRegistry();
+  const streams = new Streams();
+  sessions.register(rpc, streams);
+  await rpc.dispatch("session/list", { args: {} });
+  const follow = sink();
+  t.after(() => follow.sink.end());
+  await defined(streams.endpoints.get("session/follow"))(
+    { request: { address: { sessionId: row.id } } },
+    follow.sink,
+  );
+  const sawUsage = (tokens: number) =>
+    JSON.stringify(follow.frames).includes(`"outputTokens":${tokens}`);
+  await wait(() => sawUsage(2));
+
+  failNext = true;
+  host.changed(row.id, "codexhost/thread/usage/updated");
+  await wait(() => reading);
+  outputTokens = 7;
+  host.changed(row.id, "codexhost/thread/usage/updated");
+  failedRead.reject(new Error("Usage unavailable"));
+  await wait(() => sawUsage(7));
 });
 
 it("withdraws cross-client approvals and restores only current pending interactions after reconnect", async (t) => {
@@ -394,4 +791,136 @@ it("projects running tool output and individual completion without rebroadcastin
   assert.equal(view.log.events.filter((event) => event.type === "tool/result").length, 1);
   view.update(structuredClone(row));
   assert.equal(view.log.events.filter((event) => event.type === "tool/result").length, 1);
+});
+
+it("retries an invalidated initial refresh instead of delivering an empty session/follow snapshot", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-unloaded-follow-"));
+  const host = new FakeChChannel();
+  const row = host.add("unloaded-follow", root);
+  row.turns = [
+    {
+      id: "turn-1",
+      status: "completed",
+      startedAt: 1_700_000_000,
+      completedAt: 1_700_000_010,
+      items: [
+        { id: "u1", type: "userMessage", content: [{ type: "text", text: "Hello" }] },
+        { id: "a1", type: "agentMessage", text: "World" },
+      ],
+    },
+  ];
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  const rpc = new RpcRegistry();
+  const streams = new Streams();
+  const follower = sink();
+  t.after(async () => {
+    if (!follower.sink.closed) follower.sink.end();
+    await sessions.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  sessions.register(rpc, streams);
+  await rpc.dispatch("session/list", { args: {} });
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let snapshotCalls = 0;
+  host.delaySnapshot = async () => {
+    snapshotCalls += 1;
+    if (snapshotCalls === 1) {
+      started.resolve();
+      await release.promise;
+    }
+  };
+
+  const follow = defined(streams.endpoints.get("session/follow"));
+  const opening = follow(
+    { request: { address: { sessionId: row.id }, assistantStream: true } },
+    follower.sink,
+  );
+  await started.promise;
+  // Same-epoch reset invalidates the in-flight initial refresh before turns are applied.
+  host.connection(false);
+  host.connection(true);
+  release.resolve();
+  await opening;
+
+  const firstSnapshot = defined(
+    follower.frames.find(
+      (frame): frame is { type: "snapshot"; cursor: number; records: unknown[] } =>
+        typeof frame === "object" &&
+        frame !== null &&
+        (frame as { type?: unknown }).type === "snapshot",
+    ),
+  );
+  assert.ok(
+    firstSnapshot.records.length > 0,
+    `opening snapshot must include loaded records, got ${firstSnapshot.records.length}`,
+  );
+  assert.notEqual(firstSnapshot.cursor, -1);
+});
+
+it("flushes dirty watched threads queued while offline once connection(true) arrives", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "ch-realtime-dirty-online-"));
+  const host = new FakeChChannel();
+  const row = host.add("dirty-online", root);
+  row.turns = [
+    {
+      id: "turn-1",
+      status: "completed",
+      items: [
+        { id: "u1", type: "userMessage", content: [{ type: "text", text: "Q1" }] },
+        { id: "a1", type: "agentMessage", text: "A1" },
+      ],
+    },
+  ];
+  const sessions = new ChSessions(
+    host,
+    new Workspaces(new DataDir(root), root),
+    new EventHub(root),
+  );
+  const rpc = new RpcRegistry();
+  const streams = new Streams();
+  const follower = sink();
+  t.after(async () => {
+    if (!follower.sink.closed) follower.sink.end();
+    await sessions.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  sessions.register(rpc, streams);
+  await rpc.dispatch("session/list", { args: {} });
+  const follow = defined(streams.endpoints.get("session/follow"));
+  await follow(
+    { request: { address: { sessionId: row.id }, assistantStream: true } },
+    follower.sink,
+  );
+  const readsBefore = host.snapshots;
+
+  row.turns.push({
+    id: "turn-2",
+    status: "completed",
+    items: [
+      { id: "u2", type: "userMessage", content: [{ type: "text", text: "Q2" }] },
+      { id: "a2", type: "agentMessage", text: "A2" },
+    ],
+  });
+  // Queue a dirty invalidation while offline, then emit connection(true) without a trailing hello.
+  host.online = false;
+  for (const listener of host.listeners) listener({ type: "connection", online: false });
+  for (const listener of host.listeners) {
+    listener({
+      type: "changed",
+      cursor: { epoch: host.epoch, sequence: ++host.sequence },
+      threadId: row.id,
+      method: "turn/completed",
+    });
+  }
+  host.online = true;
+  for (const listener of host.listeners) listener({ type: "connection", online: true });
+
+  await wait(() => host.snapshots > readsBefore);
+  assert.match(JSON.stringify(follower.frames), /A2/);
 });

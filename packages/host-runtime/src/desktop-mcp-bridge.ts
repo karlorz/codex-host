@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { Readable, type Writable } from "node:stream";
+import path from "node:path";
+import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { once } from "node:events";
 import {
@@ -10,11 +11,8 @@ import {
   getDefaultEnvironment,
 } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.js";
 import type { JsonObject } from "@codexhost/protocol-core";
-import { readLfFrames } from "@codexhost/protocol-core";
 import {
   DesktopMcpConfigTransform,
   desktopStdioConfig,
@@ -22,6 +20,7 @@ import {
 } from "./desktop-mcp-config.js";
 import { jsonBody } from "./delegation-control-server.js";
 import { OfficialProcessLifecycle } from "./official-process-lifecycle.js";
+import { MAX_MCP_REQUEST_BYTES, runDesktopMcpClient } from "./desktop-mcp-client.js";
 import { desktopAppToolsResolver } from "./desktop-app-tools.js";
 import type { desktopAppToolsDiagnostic } from "./desktop-app-tools.js";
 import { createDesktopAppToolsDiagnostics } from "./desktop-app-tools-diagnostics.js";
@@ -31,7 +30,102 @@ import {
   DESKTOP_BROWSER_MCP_ARGUMENTS_ENV,
 } from "./desktop-context-environment.js";
 
-const MAX_MCP_REQUEST_BYTES = 16 * 1024 * 1024;
+export { runDesktopMcpClient };
+
+// A live client keeps its standalone SSE stream open and reconnects it within seconds.
+const DETACHED_SESSION_TIMEOUT_MS = 30_000;
+// Tool hosts that have only completed discovery (no tools/call yet) hibernate until needed.
+const UNTOUCHED_TOOL_IDLE_TIMEOUT_MS = 2 * 60_000;
+const TOOL_REINIT_TIMEOUT_MS = 10_000;
+const SSE_KEEP_ALIVE_MS = 15_000;
+
+/**
+ * Resolves the dedicated lightweight client helper bundle sitting beside `runtimePath`
+ * so MCP child clients avoid parsing the full Host Runtime, falling back to
+ * `runtimePath` when only the monolithic entrypoint is present.
+ */
+export function resolveDesktopMcpClientPath(runtimePath: string): string {
+  const base = path.basename(runtimePath);
+  const directory = path.dirname(runtimePath);
+  const candidate =
+    base === "host-runtime.mjs"
+      ? path.join(directory, "desktop-mcp-client.mjs")
+      : base === "main.js" || base === "release-main.js"
+        ? path.join(directory, "desktop-mcp-client-main.js")
+        : undefined;
+  return candidate && statSync(candidate, { throwIfNoEntry: false })?.isFile()
+    ? candidate
+    : runtimePath;
+}
+
+const STATELESS_MCP_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "notifications/cancelled",
+  "ping",
+  "tools/list",
+  "resources/list",
+  "resources/templates/list",
+  "prompts/list",
+]);
+
+/**
+ * Self-contained ESM stdio wrapper executed by the signed Desktop Node runtime without loading
+ * the 4.3 MB Host Runtime bundle. Preserves parent/grandparent runtime lineage and 500ms
+ * EOF -> SIGTERM -> SIGKILL shutdown draining.
+ */
+const DESKTOP_MCP_SERVER_WRAPPER_SCRIPT = `
+import { spawn } from "node:child_process";
+const [command, ...args] = JSON.parse(Buffer.from(process.argv[1], "base64").toString("utf8"));
+const child = spawn(command, args, { stdio: "pipe", windowsHide: true });
+let settled = false;
+let exitResult;
+const exitWaiters = [];
+const settle = (res) => {
+  if (settled) return;
+  settled = true;
+  exitResult = res;
+  for (const resolve of exitWaiters.splice(0)) resolve(res);
+};
+let spawned = child.pid !== undefined;
+child.once("spawn", () => { spawned = true; });
+child.on("error", (err) => { if (!spawned && child.pid === undefined) settle({ code: 1, err }); });
+child.once("exit", (code) => settle({ code: code ?? 1 }));
+const waitExit = (ms) => settled ? Promise.resolve(true) : new Promise((r) => {
+  const t = setTimeout(() => r(false), ms);
+  exitWaiters.push(() => { clearTimeout(t); r(true); });
+});
+let stopping;
+const stop = () => {
+  if (settled) return Promise.resolve();
+  stopping ??= (async () => {
+    try { child.stdin.end(); } catch {}
+    if (await waitExit(500)) return;
+    try { child.kill("SIGTERM"); } catch {}
+    if (await waitExit(500)) return;
+    try { child.kill("SIGKILL"); } catch {}
+    await waitExit(500);
+  })();
+  return stopping;
+};
+const interrupt = () => { try { child.kill("SIGINT"); } catch {} void stop(); };
+process.on("SIGINT", interrupt);
+process.on("SIGTERM", stop);
+process.stdin.once("end", stop);
+process.stdin.once("close", stop);
+for (const s of [child.stdin, child.stdout, child.stderr, process.stdin, process.stdout, process.stderr]) {
+  s.on("error", stop);
+}
+process.stdin.pipe(child.stdin);
+child.stdout.pipe(process.stdout, { end: false });
+child.stderr.pipe(process.stderr, { end: false });
+if (process.stdin.readableEnded || process.stdin.destroyed) void stop();
+const final = settled ? exitResult : await new Promise((r) => exitWaiters.push(r));
+process.stdin.unpipe(child.stdin);
+process.stdin.pause();
+child.stdin.destroy();
+process.exitCode = final.code ?? 1;
+`;
 
 interface Profile {
   kind: "browser" | "app-tools";
@@ -45,120 +139,395 @@ interface Profile {
   sessions: Map<string, DesktopMcpSession>;
 }
 
-/** One genuine stdio tool process for each standard MCP HTTP session. */
+interface ActiveStdioHandle {
+  readonly transport: StdioClientTransport;
+  readonly closed: PromiseWithResolvers<undefined>;
+  hibernating: boolean;
+  reinitRequestId: string | undefined;
+  reinitDone: PromiseWithResolvers<void> | undefined;
+  reinitAbort: PromiseWithResolvers<never> | undefined;
+}
+
+/** One genuine stdio tool process for each standard MCP HTTP session, hibernating while untouched. */
 class DesktopMcpSession {
   readonly http: WebStandardStreamableHTTPServerTransport;
-  readonly #stdio: StdioClientTransport;
-  readonly #closed = Promise.withResolvers<undefined>();
+  readonly #profile: Profile;
+  readonly #remove: () => void;
   readonly #pending = new Set<RequestId>();
   readonly #queued: JSONRPCMessage[] = [];
+  #stdio: ActiveStdioHandle | undefined;
+  #pendingStartHandle: ActiveStdioHandle | undefined;
+  #startingStdio: Promise<StdioClientTransport> | undefined;
+  #hibernatingStdio: Promise<void> | undefined;
   #outgoing = Promise.resolve();
+  #incoming = Promise.resolve();
   #standaloneReady = false;
-  #closing?: Promise<void>;
-  #starting?: Promise<void>;
+  #standaloneGeneration = 0;
+  #closing: Promise<void> | undefined;
+  #starting: Promise<void> | undefined;
+  readonly #detachedTimeoutMs: number;
+  readonly #untouchedToolIdleTimeoutMs: number;
+  readonly #toolReinitTimeoutMs: number;
+  #connections = 0;
+  #detached: NodeJS.Timeout | undefined;
+  #idleToolTimer: NodeJS.Timeout | undefined;
+  #forwardedInitializeParams: unknown;
+  #forwardedInitialize = false;
+  #forwardedInitializedNotification = false;
+  #stateful = false;
+  #inFlightIncoming = 0;
+
+  readonly #diagnostics: ReturnType<typeof createDesktopAppToolsDiagnostics>;
+  #initialization: RequestId | undefined;
 
   constructor(
     profile: Profile,
     remove: () => void,
+    detachedTimeoutMs: number,
+    sseKeepAliveMs: number,
+    untouchedToolIdleTimeoutMs: number,
+    toolReinitTimeoutMs: number,
     diagnostics: ReturnType<typeof createDesktopAppToolsDiagnostics>,
   ) {
-    const report = (
-      status: Parameters<typeof desktopAppToolsDiagnostic>[0],
-      reason?: Parameters<typeof desktopAppToolsDiagnostic>[1],
-    ) => {
-      if (profile.kind === "app-tools") diagnostics.record(status, reason);
-    };
-    const reported = new Set<string>();
-    const reportFailure = (text: string) => {
-      if (profile.kind !== "app-tools") return;
-      for (const [pattern, reason] of [
-        ["Codex app tools pipe closed", "pipe-closed"],
-        ["EPIPE", "broken-pipe"],
-      ] as const) {
-        if (text.includes(pattern) && !reported.has(reason)) {
-          reported.add(reason);
-          report("failed", reason);
-        }
-      }
-    };
-    let initialization: RequestId | undefined;
-    this.#stdio = new StdioClientTransport({
-      command: process.execPath,
-      args: [
-        profile.runtimePath,
-        "--codexhost-desktop-mcp-server",
-        profile.command,
-        ...profile.args,
-      ],
-      env: profile.env,
-      ...(profile.cwd === undefined ? {} : { cwd: profile.cwd }),
-      stderr: "pipe",
-      maxBufferSize: Number.MAX_SAFE_INTEGER,
-    });
+    this.#profile = profile;
+    this.#remove = remove;
+    this.#diagnostics = diagnostics;
+    this.#detachedTimeoutMs = detachedTimeoutMs;
+    this.#untouchedToolIdleTimeoutMs = untouchedToolIdleTimeoutMs;
+    this.#toolReinitTimeoutMs = toolReinitTimeoutMs;
     this.http = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: randomUUID,
       onsessioninitialized: (id) => {
         profile.sessions.set(id, this);
       },
       onsessionclosed: () => this.close(),
+      keepAliveMs: sseKeepAliveMs,
     });
     this.http.onmessage = (message) => {
+      this.#inFlightIncoming += 1;
+      this.#recordClientArrival(message);
       if ("method" in message && message.method === "initialize" && "id" in message) {
-        initialization = message.id;
-        report("starting");
+        this.#initialization = message.id;
+        this.#report("starting");
       }
-      if ("method" in message && "id" in message) this.#pending.add(message.id);
-      if ("method" in message && message.method === "notifications/cancelled") {
-        const id = message.params?.requestId;
-        if (typeof id === "string" || typeof id === "number") this.#pending.delete(id);
-      }
-      void this.#flush()
-        .then(() => this.#stdio.send(message))
-        .catch(() => this.close().catch(() => undefined));
+      this.#incoming = this.#incoming
+        .then(async () => {
+          const stdio = await this.#ensureStdio();
+          await this.#flush();
+          this.#recordForwardedHandshake(message);
+          await stdio.send(message);
+        })
+        .catch(() => {
+          void this.close().catch(() => undefined);
+        })
+        .finally(() => {
+          this.#inFlightIncoming -= 1;
+          this.#scheduleToolIdleHibernate();
+        });
     };
-    this.#stdio.onmessage = (message) => {
-      if ("error" in message) reportFailure(message.error.message);
-      if (!("method" in message) && message.id === initialization && initialization !== undefined) {
-        report(
+    this.http.onclose = () => {
+      void this.close().catch(() => undefined);
+    };
+  }
+
+  #report(
+    status: Parameters<typeof desktopAppToolsDiagnostic>[0],
+    reason?: Parameters<typeof desktopAppToolsDiagnostic>[1],
+  ): void {
+    if (this.#profile.kind === "app-tools") this.#diagnostics.record(status, reason);
+  }
+
+  #reportFailure(text: string): void {
+    if (this.#profile.kind !== "app-tools") return;
+    for (const [pattern, reason] of [
+      ["Codex app tools pipe closed", "pipe-closed"],
+      ["EPIPE", "broken-pipe"],
+    ] as const) {
+      if (text.includes(pattern)) this.#report("failed", reason);
+    }
+  }
+
+  #cleanupRegistration(): void {
+    if (this.http.sessionId) this.#profile.sessions.delete(this.http.sessionId);
+    this.#remove();
+  }
+
+  #recordForwardedHandshake(message: JSONRPCMessage): void {
+    if (!("method" in message)) return;
+    if (message.method === "initialize") {
+      this.#forwardedInitializeParams = message.params;
+      this.#forwardedInitialize = true;
+    } else if (message.method === "notifications/initialized") {
+      this.#forwardedInitializedNotification = true;
+    }
+  }
+
+  #recordClientArrival(message: JSONRPCMessage): void {
+    clearTimeout(this.#idleToolTimer);
+    this.#idleToolTimer = undefined;
+    if ("method" in message) {
+      if (!STATELESS_MCP_METHODS.has(message.method)) {
+        this.#stateful = true;
+      }
+      if ("id" in message) {
+        this.#pending.add(message.id);
+      }
+      if (message.method === "notifications/cancelled") {
+        const id = message.params?.requestId;
+        if (typeof id === "string" || typeof id === "number") {
+          this.#pending.delete(id);
+          this.#scheduleToolIdleHibernate();
+        }
+      }
+    } else {
+      // Client responses (e.g. elicitation / sampling) imply interactive session state.
+      this.#stateful = true;
+    }
+  }
+
+  #scheduleToolIdleHibernate(): void {
+    clearTimeout(this.#idleToolTimer);
+    this.#idleToolTimer = undefined;
+    if (
+      this.#closing ||
+      this.#stateful ||
+      this.#inFlightIncoming > 0 ||
+      this.#pending.size > 0 ||
+      !this.#stdio ||
+      !this.#forwardedInitialize ||
+      this.#untouchedToolIdleTimeoutMs <= 0
+    ) {
+      return;
+    }
+    this.#idleToolTimer = setTimeout(() => {
+      this.#idleToolTimer = undefined;
+      if (
+        this.#closing ||
+        this.#stateful ||
+        this.#inFlightIncoming > 0 ||
+        this.#pending.size > 0 ||
+        !this.#stdio
+      ) {
+        return;
+      }
+      void this.#hibernateStdio();
+    }, this.#untouchedToolIdleTimeoutMs).unref();
+  }
+
+  #failReinit(handle: ActiveStdioHandle, reason: Error): void {
+    const abort = handle.reinitAbort;
+    const waiter = handle.reinitDone;
+    handle.reinitAbort = undefined;
+    handle.reinitDone = undefined;
+    handle.reinitRequestId = undefined;
+    abort?.reject(reason);
+    waiter?.reject(reason);
+    if (abort || waiter) {
+      handle.hibernating = true;
+      void handle.transport.close().catch(() => undefined);
+    }
+  }
+
+  #createStdioHandle(): ActiveStdioHandle {
+    const encodedTarget = Buffer.from(
+      JSON.stringify([this.#profile.command, ...this.#profile.args]),
+    ).toString("base64");
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: [
+        "--max-old-space-size=32",
+        "--input-type=module",
+        "--eval",
+        DESKTOP_MCP_SERVER_WRAPPER_SCRIPT,
+        encodedTarget,
+      ],
+      env: this.#profile.env,
+      ...(this.#profile.cwd === undefined ? {} : { cwd: this.#profile.cwd }),
+      stderr: "pipe",
+      maxBufferSize: Number.MAX_SAFE_INTEGER,
+    });
+    const handle: ActiveStdioHandle = {
+      transport,
+      closed: Promise.withResolvers<undefined>(),
+      hibernating: false,
+      reinitRequestId: undefined,
+      reinitDone: undefined,
+      reinitAbort: undefined,
+    };
+    transport.onmessage = (message) => {
+      if (
+        !("method" in message) &&
+        handle.reinitRequestId !== undefined &&
+        message.id === handle.reinitRequestId
+      ) {
+        if ("error" in message) {
+          this.#failReinit(handle, new Error("Desktop MCP tool re-initialization failed"));
+        } else {
+          const waiter = handle.reinitDone;
+          handle.reinitDone = undefined;
+          handle.reinitRequestId = undefined;
+          waiter?.resolve();
+        }
+        return;
+      }
+      if ("error" in message) this.#reportFailure(message.error.message);
+      if (
+        !("method" in message) &&
+        message.id === this.#initialization &&
+        this.#initialization !== undefined
+      ) {
+        this.#report(
           "error" in message ? "failed" : "ready",
           "error" in message ? "initialize" : undefined,
         );
-        initialization = undefined;
+        this.#initialization = undefined;
       }
       this.#outgoing = this.#outgoing
         .then(() => this.#forward(message))
         .catch(() => this.close().catch(() => undefined));
     };
-    this.#stdio.onclose = () => {
-      report("closed");
-      this.#closed.resolve(undefined);
-      if (this.http.sessionId) profile.sessions.delete(this.http.sessionId);
-      remove();
-      void this.http.close();
-    };
-    this.http.onclose = () => {
-      void this.close().catch(() => undefined);
+    transport.onclose = () => {
+      if (!handle.hibernating) this.#report("closed");
+      handle.closed.resolve(undefined);
+      this.#failReinit(
+        handle,
+        new Error("Desktop MCP tool exited before re-initialization completed"),
+      );
+      if (this.#stdio === handle) {
+        this.#stdio = undefined;
+      }
+      if (!handle.hibernating && !this.#closing) {
+        this.#cleanupRegistration();
+        void this.http.close();
+      }
     };
     let stderrTail = "";
-    this.#stdio.stderr?.on("data", (chunk: Buffer) => {
-      if (profile.kind !== "app-tools") return;
+    transport.stderr?.on("data", (chunk: Buffer) => {
+      if (this.#profile.kind !== "app-tools") return;
       const text = stderrTail + chunk.toString();
-      reportFailure(text);
+      this.#reportFailure(text);
       stderrTail = text.slice(-64);
     });
-    this.#stdio.onerror = () => {
-      report("failed", "transport");
-      void this.close().catch(() => undefined);
+    transport.onerror = () => {
+      this.#report("failed", "transport");
+      this.#failReinit(
+        handle,
+        new Error("Desktop MCP tool transport failed during re-initialization"),
+      );
+      if (!handle.hibernating) {
+        void this.close().catch(() => undefined);
+      }
     };
+    return handle;
+  }
+
+  async #closeStdioHandle(handle: ActiveStdioHandle): Promise<void> {
+    await handle.transport.close();
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(
+        () => reject(new Error("Desktop MCP tool host exit could not be confirmed")),
+        2_000,
+      );
+      void handle.closed.promise.then(() => {
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+  }
+
+  #hibernateStdio(): Promise<void> {
+    if (this.#hibernatingStdio) return this.#hibernatingStdio;
+    const handle = this.#stdio;
+    if (!handle) return Promise.resolve();
+    handle.hibernating = true;
+    this.#stdio = undefined;
+    this.#startingStdio = undefined;
+    const task = this.#closeStdioHandle(handle)
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.#hibernatingStdio === task) this.#hibernatingStdio = undefined;
+      });
+    this.#hibernatingStdio = task;
+    return task;
+  }
+
+  #ensureStdio(initialStart = false): Promise<StdioClientTransport> {
+    if (this.#stdio) return Promise.resolve(this.#stdio.transport);
+    this.#startingStdio ??= (async () => {
+      await this.#hibernatingStdio?.catch(() => undefined);
+      if (this.#closing) throw new Error("Desktop MCP session is closing");
+      const handle = this.#createStdioHandle();
+      this.#pendingStartHandle = handle;
+      let reinitTimer: NodeJS.Timeout | undefined;
+      try {
+        await handle.transport.start();
+        if (this.#closing) throw new Error("Desktop MCP session is closing");
+        if (!initialStart && this.#forwardedInitialize) {
+          const reinitId = `__codexhost_reinit_${randomUUID()}`;
+          const waiter = Promise.withResolvers<void>();
+          const abort = Promise.withResolvers<never>();
+          // Prevent unhandledRejection when timeout/close fires while send() is backpressured.
+          waiter.promise.catch(() => undefined);
+          abort.promise.catch(() => undefined);
+          handle.reinitRequestId = reinitId;
+          handle.reinitDone = waiter;
+          handle.reinitAbort = abort;
+          reinitTimer = setTimeout(() => {
+            this.#failReinit(handle, new Error("Desktop MCP tool re-initialization timed out"));
+          }, this.#toolReinitTimeoutMs).unref();
+          await Promise.race([
+            (async () => {
+              await handle.transport.send({
+                jsonrpc: "2.0",
+                id: reinitId,
+                method: "initialize",
+                params: (this.#forwardedInitializeParams ?? {
+                  protocolVersion: "2025-11-25",
+                  capabilities: {},
+                  clientInfo: { name: "codexhost-mcp-bridge", version: "1" },
+                }) as Record<string, unknown>,
+              });
+              await waiter.promise;
+              if (this.#forwardedInitializedNotification) {
+                await handle.transport.send({
+                  jsonrpc: "2.0",
+                  method: "notifications/initialized",
+                  params: {},
+                });
+              }
+            })(),
+            abort.promise,
+          ]);
+          handle.reinitAbort = undefined;
+          clearTimeout(reinitTimer);
+          reinitTimer = undefined;
+        }
+        if (this.#closing) throw new Error("Desktop MCP session is closing");
+        this.#stdio = handle;
+        return handle.transport;
+      } catch (error) {
+        handle.hibernating = true;
+        this.#failReinit(handle, error instanceof Error ? error : new Error(String(error)));
+        if (this.#stdio === handle) this.#stdio = undefined;
+        await this.#closeStdioHandle(handle).catch(() => undefined);
+        throw error;
+      } finally {
+        clearTimeout(reinitTimer);
+        if (this.#pendingStartHandle === handle) {
+          this.#pendingStartHandle = undefined;
+        }
+        this.#startingStdio = undefined;
+      }
+    })();
+    return this.#startingStdio;
   }
 
   start(): Promise<void> {
     this.#starting ??= (async () => {
       try {
         await this.http.start();
-        await this.#stdio.start();
+        await this.#ensureStdio(true);
       } catch (error) {
-        this.#closed.resolve(undefined);
         void this.close().catch(() => undefined);
         throw error;
       }
@@ -166,17 +535,41 @@ class DesktopMcpSession {
     return this.#starting;
   }
 
+  /**
+   * Counts one open HTTP exchange; the returned release ends it. A session left without any
+   * exchange (no standalone stream, no request in flight) past the timeout is abandoned, as a
+   * killed client never sends DELETE.
+   */
+  attach(): () => void {
+    this.#connections += 1;
+    clearTimeout(this.#detached);
+    let attached = true;
+    return () => {
+      if (!attached) return;
+      attached = false;
+      this.#connections -= 1;
+      if (this.#connections > 0 || this.#closing) return;
+      this.#detached = setTimeout(() => {
+        void this.close().catch(() => undefined);
+      }, this.#detachedTimeoutMs).unref();
+    };
+  }
+
   async handle(request: Request, body?: unknown): Promise<Response> {
     const response = await this.http.handleRequest(request, { parsedBody: body });
     if (request.method === "GET" && response.status === 200) {
+      const generation = ++this.#standaloneGeneration;
+      const closeStandalone = () => {
+        if (this.#standaloneGeneration !== generation) return;
+        this.#standaloneReady = false;
+        this.http.closeStandaloneSSEStream();
+      };
+      if (request.signal.aborted) {
+        closeStandalone();
+        return response;
+      }
       this.#standaloneReady = true;
-      request.signal.addEventListener(
-        "abort",
-        () => {
-          this.#standaloneReady = false;
-        },
-        { once: true },
-      );
+      request.signal.addEventListener("abort", closeStandalone, { once: true });
       await this.#flush();
     }
     return response;
@@ -185,10 +578,17 @@ class DesktopMcpSession {
   async #forward(message: JSONRPCMessage): Promise<void> {
     if (!("method" in message)) {
       await this.http.send(message);
-      if (message.id !== undefined) this.#pending.delete(message.id);
+      if (message.id !== undefined) {
+        this.#pending.delete(message.id);
+        this.#scheduleToolIdleHibernate();
+      }
       await this.#flush();
       return;
     }
+    // Server-initiated requests/notifications indicate active server state; keep tool host pinned.
+    this.#stateful = true;
+    clearTimeout(this.#idleToolTimer);
+    this.#idleToolTimer = undefined;
     if (!this.#standaloneReady && this.#pending.size !== 1) {
       this.#queued.push(message);
       return;
@@ -211,20 +611,30 @@ class DesktopMcpSession {
   }
 
   close(): Promise<void> {
+    clearTimeout(this.#detached);
+    clearTimeout(this.#idleToolTimer);
+    this.#idleToolTimer = undefined;
     this.#closing ??= Promise.resolve().then(async () => {
-      await this.#starting?.catch(() => undefined);
-      await this.http.close();
-      await this.#stdio.close();
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(
-          () => reject(new Error("Desktop MCP tool host exit could not be confirmed")),
-          2_000,
-        );
-        void this.#closed.promise.then(() => {
-          clearTimeout(timeout);
-          resolve();
-        });
-      });
+      try {
+        const startingHandle = this.#pendingStartHandle;
+        if (startingHandle) {
+          startingHandle.hibernating = true;
+          this.#failReinit(startingHandle, new Error("Desktop MCP session closed"));
+          void startingHandle.transport.close().catch(() => undefined);
+        }
+        await this.#starting?.catch(() => undefined);
+        await this.#startingStdio?.catch(() => undefined);
+        await this.#hibernatingStdio?.catch(() => undefined);
+        await this.http.close();
+        const active = this.#stdio;
+        this.#stdio = undefined;
+        if (active) {
+          active.hibernating = true;
+          await this.#closeStdioHandle(active);
+        }
+      } finally {
+        this.#cleanupRegistration();
+      }
     });
     return this.#closing;
   }
@@ -236,24 +646,60 @@ export interface DesktopMcpBridge {
   close(): Promise<void>;
 }
 
-/** Hosts verified Desktop-selected browser and app-tool MCP processes inside its tree. */
+function isTrustedBrowserServer(
+  definition: ReturnType<typeof desktopStdioConfig.parse>,
+  nodeReplExecutable: string | undefined,
+): boolean {
+  if (!nodeReplExecutable) return false;
+  try {
+    const wrapper =
+      definition.command === "/bin/sh" &&
+      definition.args.length === 4 &&
+      definition.args[0] === "-c" &&
+      definition.args[1] ===
+        'export BROWSER_USE_ACCESS_EXECUTOR_ID="${BROWSER_USE_ACCESS_EXECUTOR_ID-}"; exec "$@"' &&
+      definition.args[2] === "cua-repl";
+    const target = wrapper ? definition.args[3] : definition.command;
+    if (target === undefined || realpathSync(target) !== nodeReplExecutable) return false;
+  } catch {
+    return false;
+  }
+  let services: unknown;
+  try {
+    services = JSON.parse(String(definition.env.NODE_REPL_TRUSTED_SERVICES ?? "{}"));
+  } catch {
+    return false;
+  }
+  return typeof services === "object" && services !== null && "browser" in services;
+}
+
+/** Hosts only Desktop-selected first-party browser and app-tools MCP processes inside its tree. */
 export async function createDesktopMcpBridge(options: {
   nodeReplPath: string;
   runtimePath: string;
   environment: NodeJS.ProcessEnv;
   native?: { executable: string; arguments: readonly string[] };
+  detachedSessionTimeoutMs?: number;
+  sseKeepAliveMs?: number;
+  untouchedToolIdleTimeoutMs?: number;
+  toolReinitTimeoutMs?: number;
 }): Promise<DesktopMcpBridge | undefined> {
-  let executable: string;
+  let nodeReplExecutable: string | undefined;
   try {
-    executable = realpathSync(options.nodeReplPath);
+    nodeReplExecutable = realpathSync(options.nodeReplPath);
   } catch {
+    nodeReplExecutable = undefined;
+  }
+  if (!nodeReplExecutable && !options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]) {
     return undefined;
   }
   const profiles = new Map<string, Profile>();
   const configurations = new Map<string, Profile>();
   const sessions = new Set<DesktopMcpSession>();
   const appToolsConfigurations = new WeakSet<JsonObject>();
-  const appTools = desktopAppToolsResolver(executable, options.environment);
+  const appToolsResolver = nodeReplExecutable
+    ? desktopAppToolsResolver(nodeReplExecutable, options.environment)
+    : undefined;
   const diagnostics = createDesktopAppToolsDiagnostics(options.environment);
   let closing: Promise<void> | undefined;
   let address = "";
@@ -262,61 +708,41 @@ export async function createDesktopMcpBridge(options: {
     const parsed = desktopStdioConfig.safeParse(config);
     if (!parsed.success) return;
     const definition = parsed.data;
-    const appLaunch = appTools?.(definition, threadCwd);
+    const isBrowser = isTrustedBrowserServer(definition, nodeReplExecutable);
+    const appLaunch = isBrowser ? undefined : appToolsResolver?.(definition, threadCwd);
     const appToolsPipe = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV];
     if (appLaunch && !appToolsPipe) {
       diagnostics.record("unavailable", "pipe-unavailable");
       return;
     }
-    try {
-      const wrapper =
-        definition.command === "/bin/sh" &&
-        definition.args.length === 4 &&
-        definition.args[0] === "-c" &&
-        definition.args[1] ===
-          'export BROWSER_USE_ACCESS_EXECUTOR_ID="${BROWSER_USE_ACCESS_EXECUTOR_ID-}"; exec "$@"' &&
-        definition.args[2] === "cua-repl";
-      const target = wrapper ? definition.args[3] : definition.command;
-      if (!appLaunch && (target === undefined || realpathSync(target) !== executable)) {
-        if (definition.command.endsWith("/launch_codex_app_tools_mcp"))
-          diagnostics.record("unavailable", "definition-mismatch");
-        return;
+    if (!isBrowser && !appLaunch) {
+      if (definition.command.endsWith("/launch_codex_app_tools_mcp")) {
+        diagnostics.record("unavailable", "definition-mismatch");
       }
-    } catch {
       return;
     }
-    const { args, env: overrides, env_vars: inherited } = definition;
-    let services: unknown;
-    try {
-      services = JSON.parse(String(overrides.NODE_REPL_TRUSTED_SERVICES ?? "{}"));
-    } catch {
-      return;
-    }
-    if (
-      !appLaunch &&
-      (typeof services !== "object" || services === null || !("browser" in services))
-    )
-      return;
+    const { env: overrides, env_vars: inherited } = definition;
+    const command = appLaunch ? appLaunch.command : definition.command;
+    const args = appLaunch ? appLaunch.args : definition.args;
     const env = { ...getDefaultEnvironment() };
     for (const key of Object.keys(env)) {
       const value = options.environment[key];
       if (value !== undefined) env[key] = value;
     }
-    for (const name of [...DESKTOP_BROWSER_ACCESS_ENV, ...inherited]) {
+    const bridgeContextEnv = isBrowser ? DESKTOP_BROWSER_ACCESS_ENV : [DESKTOP_APP_TOOLS_PIPE_ENV];
+    for (const name of [...bridgeContextEnv, ...inherited]) {
       const value = options.environment[name];
       if (value !== undefined) env[name] = value;
     }
     const childEnv = { ...env, ...overrides };
-    if (appLaunch && appToolsPipe) {
-      childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = appToolsPipe;
+    if (appLaunch) {
+      if (appToolsPipe !== undefined) childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = appToolsPipe;
       delete childEnv.NODE_OPTIONS;
       delete childEnv.NODE_PATH;
     }
-    const cwd = appLaunch?.cwd ?? definition.cwd ?? threadCwd;
-    const command = appLaunch?.command ?? definition.command;
-    const launchArgs = appLaunch?.args ?? args;
+    const cwd = appLaunch ? appLaunch.cwd : (definition.cwd ?? threadCwd);
     const signature = createHash("sha256")
-      .update(JSON.stringify([command, launchArgs, childEnv, cwd]))
+      .update(JSON.stringify([command, args, childEnv, cwd]))
       .digest("hex");
     let profile = configurations.get(signature);
     if (!profile) {
@@ -326,7 +752,7 @@ export async function createDesktopMcpBridge(options: {
         token: randomBytes(32).toString("base64url"),
         runtimePath: options.runtimePath,
         command,
-        args: launchArgs,
+        args,
         env: childEnv,
         ...(cwd === undefined ? {} : { cwd }),
         sessions: new Map(),
@@ -339,7 +765,7 @@ export async function createDesktopMcpBridge(options: {
       ...config,
       command: process.execPath,
       args: [
-        options.runtimePath,
+        resolveDesktopMcpClientPath(options.runtimePath),
         "--codexhost-desktop-mcp-client",
         `${address}/${profile.id}`,
         `Bearer ${profile.token}`,
@@ -371,6 +797,18 @@ export async function createDesktopMcpBridge(options: {
       response.writeHead(401, { "www-authenticate": "Bearer" }).end();
       return;
     }
+    const sseKeepAliveMs = options.sseKeepAliveMs ?? SSE_KEEP_ALIVE_MS;
+    const attachResponse = (target: DesktopMcpSession) => {
+      const release = target.attach();
+      if (response.closed || response.destroyed) {
+        release();
+      } else {
+        response.once("close", release);
+      }
+    };
+    const id = request.headers["mcp-session-id"];
+    let session = typeof id === "string" ? profile.sessions.get(id) : undefined;
+    if (session) attachResponse(session);
     let body: Record<string, unknown> | undefined;
     if (request.method === "POST") {
       try {
@@ -380,17 +818,17 @@ export async function createDesktopMcpBridge(options: {
         return;
       }
     }
-    const id = request.headers["mcp-session-id"];
-    let session = typeof id === "string" ? profile.sessions.get(id) : undefined;
     const initializing = session === undefined;
     const controller = new AbortController();
-    response.once("close", () => {
-      if (!response.writableEnded) {
-        controller.abort();
-        if (initializing) void session?.close().catch(() => undefined);
-      }
-    });
-    if (response.destroyed) return;
+    const onResponseClose = () => {
+      controller.abort();
+      if (!response.writableEnded && initializing) void session?.close().catch(() => undefined);
+    };
+    if (response.closed || response.destroyed) {
+      onResponseClose();
+      return;
+    }
+    response.once("close", onResponseClose);
     if (!session) {
       if (id !== undefined || request.method !== "POST" || body?.method !== "initialize") {
         response.writeHead(id === undefined ? 400 : 404).end();
@@ -401,12 +839,17 @@ export async function createDesktopMcpBridge(options: {
         () => {
           sessions.delete(created);
         },
+        options.detachedSessionTimeoutMs ?? DETACHED_SESSION_TIMEOUT_MS,
+        sseKeepAliveMs,
+        options.untouchedToolIdleTimeoutMs ?? UNTOUCHED_TOOL_IDLE_TIMEOUT_MS,
+        options.toolReinitTimeoutMs ?? TOOL_REINIT_TIMEOUT_MS,
         diagnostics,
       );
       sessions.add(created);
       session = created;
-      await session.start();
+      attachResponse(session);
     }
+    if (initializing) await session.start();
     if (controller.signal.aborted) {
       if (initializing) await session.close();
       return;
@@ -425,19 +868,71 @@ export async function createDesktopMcpBridge(options: {
       body,
     );
     if (initializing && result.status >= 400) await session.close();
+    if (response.closed || response.destroyed) {
+      await result.body?.cancel().catch(() => undefined);
+      return;
+    }
     response.writeHead(result.status, Object.fromEntries(result.headers));
     if (!result.body) {
       response.end();
       return;
     }
+    const isStandaloneSse = request.method === "GET" && result.status === 200;
     const readable = Readable.fromWeb(result.body as unknown as NodeReadableStream<Uint8Array>);
-    response.once("close", () => {
-      readable.destroy();
-    });
-    readable.on("error", () => {
-      response.destroy();
-    });
-    readable.pipe(response);
+    const destroyResponse = () => {
+      if (!response.destroyed) response.destroy();
+    };
+    response.on("error", destroyResponse);
+    readable.on("error", destroyResponse);
+    if (isStandaloneSse) {
+      request.socket?.setKeepAlive(true, sseKeepAliveMs);
+      response.flushHeaders();
+      let stallTimer: NodeJS.Timeout | undefined;
+      const clearStallTimer = () => {
+        clearTimeout(stallTimer);
+        stallTimer = undefined;
+      };
+      const onDrain = () => {
+        clearStallTimer();
+        if (!response.closed && !response.destroyed && !readable.destroyed) readable.resume();
+      };
+      response.once("close", () => {
+        clearStallTimer();
+        response.off("drain", onDrain);
+        readable.destroy();
+      });
+      readable.on("data", (chunk: Buffer | Uint8Array) => {
+        if (response.closed || response.destroyed || response.writableEnded) {
+          readable.destroy();
+          return;
+        }
+        let ok: boolean;
+        try {
+          ok = response.write(chunk, (error) => {
+            if (error) destroyResponse();
+          });
+        } catch {
+          destroyResponse();
+          return;
+        }
+        if (!ok) {
+          readable.pause();
+          clearStallTimer();
+          stallTimer = setTimeout(destroyResponse, sseKeepAliveMs).unref();
+          response.once("drain", onDrain);
+        }
+      });
+      readable.once("end", () => {
+        clearStallTimer();
+        response.off("drain", onDrain);
+        if (!response.writableEnded && !response.destroyed) response.end();
+      });
+    } else {
+      response.once("close", () => {
+        readable.destroy();
+      });
+      readable.pipe(response);
+    }
   }
 
   const server = createServer((request, response) => {
@@ -462,7 +957,7 @@ export async function createDesktopMcpBridge(options: {
   return {
     input: new DesktopMcpConfigTransform((config, cwd, name) => {
       const definition = desktopStdioConfig.safeParse(config);
-      return name === "codex_app" && definition.success && appTools?.(definition.data, cwd)
+      return name === "codex_app" && definition.success && appToolsResolver?.(definition.data, cwd)
         ? undefined
         : register(config, cwd);
     }),
@@ -495,68 +990,6 @@ export async function createDesktopMcpBridge(options: {
       return closing;
     },
   };
-}
-
-/** Preserves the native stdio contract while its genuine tool process is owned by Desktop. */
-export async function runDesktopMcpClient(
-  arguments_: string[],
-  streams: { input: Readable; output: Writable } = {
-    input: process.stdin,
-    output: process.stdout,
-  },
-): Promise<number> {
-  const [url, authorization] = arguments_;
-  if (!url || !authorization) throw new Error("Desktop MCP connection is unavailable");
-  const http = new StreamableHTTPClientTransport(new URL(url), {
-    requestInit: { headers: { Authorization: authorization } },
-  });
-  const input = Readable.from(
-    (async function* () {
-      for await (const frame of readLfFrames(streams.input, {
-        maxFrameBytes: MAX_MCP_REQUEST_BYTES + 1,
-      })) {
-        const body = frame.at(-1) === 0x0d ? frame.subarray(0, -1) : frame;
-        if (body.length > MAX_MCP_REQUEST_BYTES)
-          throw new Error("Desktop MCP request exceeds its limit");
-        yield Buffer.concat([body, Buffer.from("\n")]);
-      }
-    })(),
-    // Deliver each bounded frame separately to the SDK's aggregate read buffer.
-    { objectMode: true, highWaterMark: 1 },
-  );
-  const stdio = new StdioServerTransport(input, streams.output, {
-    maxBufferSize: MAX_MCP_REQUEST_BYTES + 1,
-  });
-  const done = Promise.withResolvers<number>();
-  const failed = () => done.resolve(1);
-  input.on("error", failed);
-  http.onmessage = (message) => {
-    void stdio.send(message).catch(failed);
-  };
-  stdio.onmessage = (message) => {
-    void http.send(message).catch(failed);
-  };
-  http.onclose = () => done.resolve(0);
-  stdio.onclose = () => done.resolve(0);
-  http.onerror = failed;
-  stdio.onerror = failed;
-  const inputClosed = () => done.resolve(0);
-  input.once("end", inputClosed);
-  input.once("close", inputClosed);
-  if (input.readableEnded || input.destroyed) inputClosed();
-  try {
-    await http.start();
-    await stdio.start();
-    return await done.promise;
-  } finally {
-    input.off("end", inputClosed);
-    input.off("close", inputClosed);
-    await http.terminateSession().catch(() => undefined);
-    await http.close();
-    input.destroy();
-    streams.input.destroy();
-    await stdio.close();
-  }
 }
 
 /** Keeps the tool's peer, parent and grandparent on genuine signed Desktop runtimes. */

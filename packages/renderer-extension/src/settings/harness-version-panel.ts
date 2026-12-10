@@ -1,6 +1,10 @@
 import type { HarnessInstallationState } from "@codexhost/shared-contracts";
 
 import type { ExternalRendererAgent } from "../agent-selection-state.js";
+import {
+  CLI_INSTALLATION_CACHE_TTL_MS,
+  type CachedHarnessInstallation,
+} from "./cli-installation-cache.js";
 import { harnessVersionLabel, harnessVersionNote } from "./harness-version-messages.js";
 import type { RendererSettingsMessages } from "./localization.js";
 
@@ -8,11 +12,14 @@ export interface HarnessVersionPanel {
   readonly element: HTMLElement;
   readonly state: HarnessInstallationState | undefined;
   readonly updating: boolean;
-  update(): Promise<boolean>;
+  update(): Promise<boolean | "skipped">;
 }
 
 export type HarnessVersionStatusKind =
   "checking" | "updating" | "idle" | "updated" | "failed" | "unsupported";
+
+/** An update returns version state instead of a verdict when preflight requires confirmation. */
+type HarnessVersionUpdateOutcome = boolean | HarnessInstallationState;
 
 export interface HarnessVersionSession {
   readonly state: HarnessInstallationState | undefined;
@@ -20,9 +27,19 @@ export interface HarnessVersionSession {
   readonly updating: boolean;
   /** Prepares state for a newly mounted panel; returns true when a fresh check should be scheduled. */
   prepareMount(): boolean;
-  check(): Promise<void>;
-  update(): Promise<boolean>;
+  invalidate(): void;
+  check(options?: { readonly force?: boolean }): Promise<void>;
+  update(confirmedVersion?: string): Promise<HarnessVersionUpdateOutcome>;
   subscribe(listener: (pageChange: boolean) => void): () => void;
+}
+
+export interface HarnessVersionSessionOptions {
+  readonly signal?: AbortSignal;
+  readonly ttlMs?: number;
+  readonly now?: () => number;
+  readonly readCached?: () => CachedHarnessInstallation | undefined;
+  readonly onStateChange?: (state: HarnessInstallationState, checkedAt: number) => void;
+  readonly onInvalidate?: () => void;
 }
 
 function isUnsupportedInstallationError(error: unknown): boolean {
@@ -35,47 +52,75 @@ function isUnsupportedInstallationError(error: unknown): boolean {
 }
 
 export function createHarnessVersionSession(
-  client: { run(action: "check" | "update"): Promise<HarnessInstallationState> },
-  options?: { readonly signal?: AbortSignal },
+  client: {
+    run(action: "check" | "update", confirmedVersion?: string): Promise<HarnessInstallationState>;
+  },
+  options?: HarnessVersionSessionOptions,
 ): HarnessVersionSession {
   let state: HarnessInstallationState | undefined;
+  let checkedAt: number | null = null;
   let statusKind: HarnessVersionStatusKind = "checking";
   let checkPromise: Promise<void> | null = null;
-  let updatePromise: Promise<boolean> | null = null;
+  let updatePromise: Promise<HarnessVersionUpdateOutcome> | null = null;
+  let checkGeneration = 0;
   const listeners = new Set<(pageChange: boolean) => void>();
   const signal = options?.signal;
+  const ttlMs = options?.ttlMs ?? CLI_INSTALLATION_CACHE_TTL_MS;
+  const now = options?.now ?? (() => Date.now());
 
   const notify = (pageChange: boolean): void => {
     if (signal?.aborted) return;
     for (const listener of [...listeners]) listener(pageChange);
   };
 
-  const check = (): Promise<void> => {
+  const invalidate = (): void => {
+    checkGeneration += 1;
+    checkedAt = null;
+    checkPromise = null;
+    options?.onInvalidate?.();
+  };
+
+  const check = (checkOptions?: { readonly force?: boolean }): Promise<void> => {
     if (signal?.aborted || updatePromise) return Promise.resolve();
-    if (checkPromise) return checkPromise;
+    const force = checkOptions?.force === true;
+    if (checkPromise && !force) return checkPromise;
+    if (force) {
+      checkGeneration += 1;
+      checkedAt = null;
+      checkPromise = null;
+      options?.onInvalidate?.();
+    }
+    const generation = checkGeneration;
     statusKind = "checking";
     notify(false);
-    checkPromise = (async () => {
+    let settled = false;
+    let run: Promise<void> | null = null;
+    run = (async () => {
       try {
         const result = await client.run("check");
-        if (signal?.aborted || updatePromise) return;
+        if (signal?.aborted || updatePromise || generation !== checkGeneration) return;
         state = result;
+        checkedAt = now();
         statusKind = "idle";
+        options?.onStateChange?.(result, checkedAt);
       } catch (error) {
-        if (signal?.aborted || updatePromise) return;
+        if (signal?.aborted || updatePromise || generation !== checkGeneration) return;
+        checkedAt = null;
         statusKind = isUnsupportedInstallationError(error) ? "unsupported" : "failed";
         if (state) state = { ...state, canUpdate: false };
       } finally {
-        checkPromise = null;
-        if (!signal?.aborted && !updatePromise) {
+        settled = true;
+        if (checkPromise === run) checkPromise = null;
+        if (!signal?.aborted && !updatePromise && generation === checkGeneration) {
           notify(true);
         }
       }
     })();
-    return checkPromise;
+    if (!settled) checkPromise = run;
+    return run;
   };
 
-  const update = (): Promise<boolean> => {
+  const update = (confirmedVersion?: string): Promise<HarnessVersionUpdateOutcome> => {
     if (updatePromise) return updatePromise;
     updatePromise = (async () => {
       if (signal?.aborted) return false;
@@ -91,13 +136,23 @@ export function createHarnessVersionSession(
       statusKind = "updating";
       notify(true);
       try {
-        const result = await client.run("update");
+        const result = await (confirmedVersion === undefined
+          ? client.run("update")
+          : client.run("update", confirmedVersion));
         if (signal?.aborted) return false;
         state = result;
+        checkedAt = now();
+        options?.onStateChange?.(result, checkedAt);
+        if (result.confirmationRequired) {
+          statusKind = "idle";
+          return result;
+        }
         statusKind = !result.canUpdate ? "updated" : result.updateAvailable ? "failed" : "updated";
         return result.canUpdate && !result.updateAvailable;
       } catch (error) {
         if (signal?.aborted) return false;
+        checkedAt = null;
+        options?.onInvalidate?.();
         statusKind = isUnsupportedInstallationError(error) ? "unsupported" : "failed";
         if (state) state = { ...state, canUpdate: false };
         return false;
@@ -123,9 +178,32 @@ export function createHarnessVersionSession(
     },
     prepareMount() {
       if (updatePromise || checkPromise) return false;
+      const current = now();
+      const cached = options?.readCached?.();
+      if (
+        cached &&
+        current - cached.checkedAt < ttlMs &&
+        (checkedAt === null || cached.checkedAt > checkedAt || statusKind === "failed")
+      ) {
+        state = cached.state;
+        checkedAt = cached.checkedAt;
+        statusKind = "idle";
+        return false;
+      }
+      if (
+        state !== undefined &&
+        checkedAt !== null &&
+        statusKind !== "failed" &&
+        statusKind !== "unsupported" &&
+        current - checkedAt < ttlMs
+      ) {
+        if (statusKind === "updated") statusKind = "idle";
+        return false;
+      }
       statusKind = "checking";
       return true;
     },
+    invalidate,
     check,
     update,
     subscribe(listener) {
@@ -143,9 +221,12 @@ export function createHarnessVersionPanel(
   messages: RendererSettingsMessages,
   signal: AbortSignal,
   agent: ExternalRendererAgent,
-  client: { run(action: "check" | "update"): Promise<HarnessInstallationState> },
+  client: {
+    run(action: "check" | "update", confirmedVersion?: string): Promise<HarnessInstallationState>;
+  },
   onChange: () => void = () => undefined,
   sharedSession?: HarnessVersionSession,
+  confirmUpdate?: (target: string, verified?: string) => Promise<boolean>,
 ): HarnessVersionPanel {
   const session = sharedSession ?? createHarnessVersionSession(client, { signal });
   const shouldScheduleCheck = session.prepareMount();
@@ -227,8 +308,28 @@ export function createHarnessVersionPanel(
       : messages.harnessVersionNote;
   };
 
+  let pendingUpdate: Promise<boolean | "skipped"> | undefined;
+  const requestUpdate = (): Promise<boolean | "skipped"> => {
+    return (pendingUpdate ??= (async () => {
+      let target = session.state;
+      while (!signal.aborted) {
+        let confirmedVersion: string | undefined;
+        if (target?.latestVerifiedVersion || target?.confirmationRequired) {
+          const proceed = await confirmUpdate?.(target.latestVersion, target.latestVerifiedVersion);
+          if (!proceed || signal.aborted) return "skipped";
+          confirmedVersion = target.latestVersion;
+        }
+        const outcome = await session.update(confirmedVersion);
+        if (typeof outcome === "boolean") return outcome;
+        target = outcome;
+      }
+      return "skipped";
+    })().finally(() => {
+      pendingUpdate = undefined;
+    }));
+  };
   update.addEventListener("click", () => {
-    if (!signal.aborted) void session.update();
+    if (!update.disabled) void requestUpdate();
   });
 
   const unsubscribe = session.subscribe((pageChange) => {
@@ -260,10 +361,10 @@ export function createHarnessVersionPanel(
     if (owner?.requestAnimationFrame) {
       checkFrame = owner.requestAnimationFrame(() => {
         checkFrame = null;
-        if (signal.aborted) return;
+        if (signal.aborted || session.statusKind !== "checking") return;
         checkTimer = owner.setTimeout(() => {
           checkTimer = null;
-          if (!signal.aborted) void session.check();
+          if (!signal.aborted && session.statusKind === "checking") void session.check();
         }, 0);
       });
     } else {
@@ -279,6 +380,6 @@ export function createHarnessVersionPanel(
     get updating() {
       return session.updating;
     },
-    update: () => (signal.aborted ? Promise.resolve(false) : session.update()),
+    update: requestUpdate,
   };
 }

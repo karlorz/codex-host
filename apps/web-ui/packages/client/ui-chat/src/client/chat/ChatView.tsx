@@ -4,6 +4,8 @@
 import {
   memo,
   useCallback,
+  useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -11,6 +13,7 @@ import {
   type ComponentProps,
 } from "react";
 import type {
+  DraftResponseAnnotationInput,
   NodeKey,
   RenderEntry,
   RenderMessageImages,
@@ -38,11 +41,21 @@ import { assertNever } from "@deepseek-ai/dsh-util-values";
 import { TurnNavigator } from "./TurnNavigator.tsx";
 import { RunningStatus } from "./RunningStatus.tsx";
 import { mergeTurnRailItems } from "./turn-rail-items.ts";
+import { useTailFirstHydration } from "./tail-hydration.ts";
 import { useChatScroll } from "./use-chat-scroll.ts";
+import {
+  REMOTE_PEER_FILE_PROXY_PATH,
+  REMOTE_PEER_HOST_ID_PREFIX,
+  WEB_HANDOFF_PROJECTION,
+  type ThreadHandoffMetadata,
+} from "@codexhost/shared-contracts";
 import { fileMediaUrl, resolveWorkspacePath } from "@deepseek-ai/dsh-util-workspace-path";
 import { useSentMessageEditing } from "./SentMessageEditor.tsx";
 import { SelectionActions } from "./SelectionActions.tsx";
 import { ChatMarkdown } from "./ChatMarkdown.tsx";
+import { HandoffDivider } from "./HandoffDivider.tsx";
+import { HandoffModal } from "./HandoffModal.tsx";
+import { useNearViewport } from "./near-viewport.ts";
 import css from "./ChatView.module.css";
 
 declare module "@deepseek-ai/dsh-session-projection/types" {
@@ -52,13 +65,43 @@ declare module "@deepseek-ai/dsh-session-projection/types" {
     /** Last failed remote history read; cleared by a successful authoritative read. */
     remoteHistoryError: { code: string; message: string } | null;
     nativeConnection: { state: "connected" | "reconnecting"; message?: string } | null;
+    /** Cross-Harness context handoff provenance for derived Threads. */
+    codexhostHandoff: ThreadHandoffMetadata | null;
   }
+}
+
+/** Resolve a remote-peer image path to the Hub file proxy without touching local workspace roots. */
+function remotePeerFileMediaUrl(
+  base: string,
+  sessionId: string,
+  rawPath: string,
+): string | undefined {
+  if (!/^https?:/u.test(base) || rawPath === "" || /[\u0000-\u001f\u007f]/u.test(rawPath)) {
+    return undefined;
+  }
+  return new URL(
+    `${REMOTE_PEER_FILE_PROXY_PATH}?sessionId=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(rawPath)}`,
+    base,
+  ).href;
 }
 
 /** Host/OS refusal text for the file-open dialog; empty throws keep a locale fallback. */
 function openFailureMessage(error: unknown, fallback: string): string {
   const message = error instanceof Error ? error.message : String(error);
   return message === "" ? fallback : message;
+}
+
+function parseAnnotatedNodeKey(answerKey: string | undefined): string | undefined {
+  if (answerKey === undefined) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(answerKey);
+    if (Array.isArray(parsed) && typeof parsed[0] === "string") {
+      return parsed[0];
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 /**
@@ -135,6 +178,7 @@ const ChatNodeList = memo(function ChatNodeList({
         key={item.requestId}
         submission={item}
         renderMessageImages={seatProps.renderMessageImages}
+        onOpenFile={seatProps.openFile}
         t={seatProps.t}
       />
     ) : (
@@ -142,6 +186,7 @@ const ChatNodeList = memo(function ChatNodeList({
         key={item.id}
         content={item.content}
         renderMessageImages={seatProps.renderMessageImages}
+        onOpenFile={seatProps.openFile}
         t={seatProps.t}
       />
     ),
@@ -187,18 +232,29 @@ export function ChatView({
   openLinkInSidebar,
   useBrowserAvailable,
   resolveLink,
+  retryOpen,
   loadOlder,
   loadThrough,
   loadImage,
   inspectCall,
   chatScroll,
   forkAt,
+  openSession,
+  handoff,
+  handoffGroupBindings,
+  loadHandoffGroupBindings,
+  clearHandoffRequest,
+  loadModelCatalog,
   loadTurnDiffs,
   editMessage,
   fileMentions,
   usePresentation,
+  useHandoffRequest,
   useProjection,
+  useInput,
   inputActions,
+  viewRequest,
+  completeViewRequest,
   t,
 }: ChatViewSlotProps) {
   const order = useChat((s) => s.order);
@@ -232,11 +288,31 @@ export function ChatView({
   const inbox = useProjection("inbox") as unknown as InboxState | undefined;
   // Workspace root off the session list row: path summaries display relative to it.
   const cwd = useSessions((s) => s.byId[sessionId]?.cwd);
-  const remote = useSessions((s) => Boolean(s.byId[sessionId]?.projectionValues?.remoteHost));
+  const remoteHostId = useSessions((s) => s.byId[sessionId]?.projectionValues?.remoteHost?.hostId);
+  const currentHarnessId = useSessions(
+    (s) =>
+      (
+        s.byId[sessionId]?.projectionValues as
+          { readonly harnessIdentity?: { readonly id?: string } | null } | undefined
+      )?.harnessIdentity?.id,
+  );
+  const isRemote = useSessions((s) => Boolean(s.byId[sessionId]?.projectionValues?.remoteHost));
+  const remotePeerFilePreview = useSessions((s) => {
+    const remoteHost = s.byId[sessionId]?.projectionValues?.remoteHost;
+    return (
+      remoteHost?.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX) === true &&
+      remoteHost.filePreview === true
+    );
+  });
   const fileImages = useMemo(
     () => ({
-      resolve: (path: string) =>
-        remote ? undefined : fileMediaUrl(document.baseURI, resolveWorkspacePath(cwd, path)),
+      resolve: (path: string) => {
+        if (remotePeerFilePreview) {
+          return remotePeerFileMediaUrl(document.baseURI, sessionId, path);
+        }
+        if (isRemote) return undefined;
+        return fileMediaUrl(document.baseURI, resolveWorkspacePath(cwd, path));
+      },
       labels: {
         open: t("image.open"),
         loading: t("image.loading"),
@@ -245,20 +321,62 @@ export function ChatView({
         close: t("image.close"),
       },
     }),
-    [cwd, remote, t],
+    [cwd, isRemote, remotePeerFilePreview, sessionId, t],
   );
   // The transcript column holds every rendered answer: a selection is offered
   // the attach action only when it stays inside one of them.
   const attachSelection = useCallback(
-    (text: string) => {
-      return inputActions?.addResponseAnnotation({ text }, { focus: "end" }) !== undefined;
+    (annotation: DraftResponseAnnotationInput) => {
+      return inputActions?.addResponseAnnotation(annotation, { focus: "end" }) !== undefined;
     },
     [inputActions],
   );
   const running = useSession((s) => s.running);
+  const subagent = useSession((s) => s.subagent);
+  const removed = useSession((s) => s.removed);
+  const canAnnotate =
+    inputActions !== undefined &&
+    !removed &&
+    (subagent === null ||
+      (subagent.address.mode === "continuable" && subagent.parentAvailable === true));
   const carrier = useSyncExternalStore(connection.state.subscribe, connection.state.getSnapshot);
   const recoveryLasting = useSustainedRecovery(carrier !== "connected");
   const compacting = useProjection("compacting");
+  const handoffMeta = useProjection(WEB_HANDOFF_PROJECTION);
+  const pendingHandoffRequest = useHandoffRequest((request) => request);
+  const [handoffTarget, setHandoffTarget] = useState<{
+    readonly sessionId: string;
+    readonly atSeq?: number;
+    readonly initialHarnessId?: string;
+  } | null>(null);
+  const activeHandoffTarget = handoffTarget?.sessionId === sessionId ? handoffTarget : null;
+  const openHandoffAt = useCallback(
+    (seq: number) => {
+      setHandoffTarget({ sessionId, atSeq: seq });
+    },
+    [sessionId],
+  );
+  const closeHandoffModal = useCallback(() => {
+    setHandoffTarget(null);
+  }, []);
+  const handoffEnabled = handoff !== undefined && loadModelCatalog !== undefined;
+  useEffect(() => {
+    if (
+      pendingHandoffRequest === null ||
+      pendingHandoffRequest.sessionId !== sessionId ||
+      !handoffEnabled
+    ) {
+      return;
+    }
+    setHandoffTarget({
+      sessionId,
+      ...(pendingHandoffRequest.atSeq === undefined ? {} : { atSeq: pendingHandoffRequest.atSeq }),
+      ...(pendingHandoffRequest.targetHarnessId === undefined
+        ? {}
+        : { initialHarnessId: pendingHandoffRequest.targetHarnessId }),
+    });
+    clearHandoffRequest(pendingHandoffRequest.seq);
+  }, [clearHandoffRequest, handoffEnabled, pendingHandoffRequest, sessionId]);
   const openState = useSession((s) => s.openState);
   const historyError = useProjection("remoteHistoryError");
   const nativeConnection = useProjection("nativeConnection");
@@ -382,15 +500,44 @@ export function ChatView({
   const firstKey = order[0];
   const firstSeq = firstKey === undefined ? null : (nodeStore.get(firstKey)?.anchorSeq ?? null);
   const lastKey = order.at(-1) ?? null;
+  const lastIsUser = lastKey !== null && nodeStore.get(lastKey)?.kind === "user";
+  const latestTranscriptSubmission = visibleSubmissions.findLast(
+    (submission) => submission.placement === "transcript",
+  );
+  const latestLocalSteering = visibleSubmissions.findLast(
+    (submission) => submission.placement === "steering",
+  );
   const latestSteering = pendingInputs.findLast((item) => "source" in item);
   const steeringId =
     latestSteering?.source.kind === "user" && "rpcId" in latestSteering.source
       ? latestSteering.source.rpcId
-      : (latestSteering?.id ?? null);
+      : (latestSteering?.id ?? latestLocalSteering?.requestId ?? null);
+  const beforeTailPrependRef = useRef<(() => void) | undefined>(undefined);
+  const hydrationPriorityRef = useRef<"end" | "all" | null>(null);
+  const handleBeforeTailPrepend = useCallback(() => {
+    beforeTailPrependRef.current?.();
+  }, []);
+  const { visibleEntries, tailStartIndex, tailEndIndex, tailHydrating, flushTailHydration } =
+    useTailFirstHydration({
+      sessionId,
+      entries,
+      nodeStore,
+      chatScroll,
+      viewRequest,
+      onBeforePrepend: handleBeforeTailPrepend,
+      hydrationPriorityRef,
+    });
   const scroll = useChatScroll({
     displayReady: openState === "open" || order.length > 0,
     historyReady: openState === "open",
     order,
+    renderedCount: visibleEntries.length,
+    tailStartIndex,
+    tailEndIndex,
+    tailHydrating,
+    onFlushTailHydration: flushTailHydration,
+    beforeTailPrependRef,
+    hydrationPriorityRef,
     firstSeq,
     lastKey,
     running,
@@ -400,11 +547,53 @@ export function ChatView({
     chatScroll,
     loadOlder,
     loadThrough,
-    lastIsUser: lastKey !== null && nodeStore.get(lastKey)?.kind === "user",
+    lastIsUser,
     steeringId,
-    submissionId: visibleSubmissions.at(-1)?.requestId ?? null,
+    submissionId: latestTranscriptSubmission?.requestId ?? null,
     loadedTurns: turnNavigationItems,
   });
+  const annotationToReveal = useInput((state) =>
+    state.responseAnnotations.find((annotation) => annotation.id === viewRequest?.focus),
+  );
+  const revealNodeKey =
+    viewRequest?.view === "chat"
+      ? parseAnnotatedNodeKey(annotationToReveal?.anchor?.answerKey)
+      : undefined;
+  const [revealRetry, setRevealRetry] = useState(0);
+  const revealRetryRef = useRef<{ request: typeof viewRequest; attempts: number }>({
+    request: null,
+    attempts: 0,
+  });
+  const { initialized, revealResponseAnnotation } = scroll;
+  const handoffGateRef = useRef<HTMLDivElement>(null);
+  const showHandoffDivider = !hasMore && handoffMeta != null;
+  useNearViewport(handoffGateRef, showHandoffDivider);
+  useLayoutEffect(() => {
+    if (!initialized || viewRequest?.view !== "chat") return;
+    if (annotationToReveal !== undefined) {
+      const landed = revealResponseAnnotation(annotationToReveal);
+      if (!landed && revealNodeKey !== undefined) {
+        if (revealRetryRef.current.request !== viewRequest) {
+          revealRetryRef.current = { request: viewRequest, attempts: 0 };
+        }
+        if (revealRetryRef.current.attempts < 2) {
+          revealRetryRef.current.attempts += 1;
+          setRevealRetry((count) => count + 1);
+          return;
+        }
+      }
+    }
+    revealRetryRef.current = { request: null, attempts: 0 };
+    completeViewRequest();
+  }, [
+    initialized,
+    viewRequest,
+    annotationToReveal,
+    revealNodeKey,
+    revealRetry,
+    revealResponseAnnotation,
+    completeViewRequest,
+  ]);
 
   return (
     <div className={css.frame}>
@@ -424,8 +613,20 @@ export function ChatView({
               <div className={css.hint}>{t("chat.loadingHistory")}</div>
             )}
             {openState === "error" && openError !== null && (
-              <div className={css.openError}>
-                {t("chat.loadError", { message: openError.message, code: openError.code })}
+              <div className={css.openError} role="alert">
+                <span className={css.openErrorText}>
+                  {t("chat.loadError", { message: openError.message, code: openError.code })}
+                </span>
+                {retryOpen !== undefined && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className={css.openErrorAction}
+                    onClick={retryOpen}
+                  >
+                    {t("retry")}
+                  </Button>
+                )}
               </div>
             )}
             {hasMore && (
@@ -446,19 +647,31 @@ export function ChatView({
                 )}
               </div>
             )}
+            {showHandoffDivider && (
+              <div ref={handoffGateRef} data-chat-near-viewport-gate="">
+                <HandoffDivider
+                  handoff={handoffMeta}
+                  hostId={remoteHostId}
+                  onOpenSource={openSession}
+                  t={t}
+                />
+              </div>
+            )}
             <ChatMarkdown
               key={sessionId}
               openExternalLink={openExternalLink}
               openLinkInSidebar={browserAvailable ? openLinkInSidebar : undefined}
+              hideLocalFileActions={isRemote}
               resolveLink={resolveLink}
               openFile={requestOpenFile}
               fileImages={fileImages}
               t={t}
             >
               <ChatNodeList
-                entries={entries}
+                entries={visibleEntries}
                 pendingInputs={pendingInputs}
                 lastInputTurn={lastInputTurn}
+                revealNodeKey={revealNodeKey}
                 nodeStore={nodeStore}
                 useChatGroup={useChatGroup}
                 useChatNode={useChatNode}
@@ -471,6 +684,7 @@ export function ChatView({
                 openSkill={openSkill}
                 inspectCall={inspectCall}
                 forkAt={forkAt}
+                handoffAt={handoffEnabled ? openHandoffAt : undefined}
                 loadTurnDiffs={loadTurnDiffs}
                 messageEditing={messageEditing}
                 loadImage={loadImage}
@@ -484,6 +698,7 @@ export function ChatView({
               <SentMessageRecovery
                 editing={messageEditing}
                 renderMessageImages={renderMessageImages}
+                onOpenFile={requestOpenFile}
                 t={t}
               />
             )}
@@ -507,11 +722,21 @@ export function ChatView({
           </div>
         </div>
       </div>
-      <SelectionActions
-        labels={{ addToChat: t("selection.addToChat") }}
-        onAdd={attachSelection}
-        container={() => scroll.columnRef.current}
-      />
+      {canAnnotate && (
+        <SelectionActions
+          key={sessionId}
+          labels={{
+            addToChat: t("selection.addToChat"),
+            comment: t("selection.comment"),
+            placeholder: t("selection.commentPlaceholder"),
+            submit: t("selection.commentSubmit"),
+            cancel: t("message.edit.cancel"),
+            unavailable: t("selection.commentUnavailable"),
+          }}
+          onAdd={attachSelection}
+          container={scroll.columnRef}
+        />
+      )}
       {!scroll.followingTail && (
         <div className={css.toBottomSlot}>
           <button
@@ -523,6 +748,21 @@ export function ChatView({
             <IconChevronDownOutlineRegular />
           </button>
         </div>
+      )}
+      {activeHandoffTarget !== null && handoff !== undefined && loadModelCatalog !== undefined && (
+        <HandoffModal
+          key={`${sessionId}:${activeHandoffTarget.atSeq ?? "latest"}:${activeHandoffTarget.initialHarnessId ?? "auto"}`}
+          open
+          atSeq={activeHandoffTarget.atSeq}
+          currentHarnessId={currentHarnessId}
+          initialHarnessId={activeHandoffTarget.initialHarnessId}
+          groupBindingsState={handoffGroupBindings?.()}
+          loadGroupBindings={loadHandoffGroupBindings}
+          loadModelCatalog={loadModelCatalog}
+          onSubmit={handoff}
+          onClose={closeHandoffModal}
+          t={t}
+        />
       )}
       {fileOpenError !== null && (
         <FileOpenErrorDialog

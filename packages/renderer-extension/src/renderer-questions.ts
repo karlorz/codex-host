@@ -33,6 +33,10 @@ import {
 } from "./renderer-composer-request.js";
 import { isUnsupportedMethod, type RendererRequestOptions } from "./renderer-request-sender.js";
 
+const ACTIVE_POLL_MS = 750;
+const IDLE_POLL_MS = 10_000;
+const ACTIVITY_WINDOW_MS = 15_000;
+
 export interface QuestionContext {
   hostId: string;
   threadId: string;
@@ -40,6 +44,8 @@ export interface QuestionContext {
   route: {
     sendRequest(method: string, params: unknown, options?: RendererRequestOptions): unknown;
   };
+  active?: boolean;
+  isThreadRunning?: () => boolean | Promise<boolean>;
 }
 function sameOwner(a: QuestionContext | null, b: QuestionContext | null): boolean {
   if (!a || !b) return a === b;
@@ -93,15 +99,22 @@ export function installRendererQuestions(
 ) {
   let disposed = false;
   let inFlight = false;
+  let pendingRefresh = false;
   let revision = 0;
   let placement = readHarnessQuestionPlacement(window);
   let historyMode = readHarnessQuestionHistory(window);
+  let runningProbeSeq = 0;
+  let runningProbeInFlight = false;
+  let threadRunning = false;
   let context: QuestionContext | null = null;
   let card: ReturnType<typeof createQuestionCard> | null = null;
   let cardKey: string | null = null;
   let layoutKey: string | null = null;
   let jump: HTMLButtonElement | null = null;
   let stopActivity: (() => void) | undefined;
+  let lastActivityAt = Date.now();
+  let timer: number | null = null;
+  let scheduledDelayMs: number | null = null;
   const unsupported = new WeakSet<object>();
   const unsupportedRecords = new WeakSet<object>();
   const listUnobserved = (current: QuestionContext) => {
@@ -247,9 +260,85 @@ export function installRendererQuestions(
       return;
     }
   };
-  const refresh = async () => {
+  const pollDelayMs = (): number =>
+    card !== null ||
+    context?.active === true ||
+    threadRunning ||
+    Date.now() - lastActivityAt < ACTIVITY_WINDOW_MS
+      ? ACTIVE_POLL_MS
+      : IDLE_POLL_MS;
+  const clearPollTimer = (): void => {
+    if (timer === null) return;
+    window.clearTimeout(timer);
+    timer = null;
+    scheduledDelayMs = null;
+  };
+  const schedulePoll = (): void => {
+    clearPollTimer();
     if (disposed) return;
-    const next = readContext();
+    const delay = pollDelayMs();
+    scheduledDelayMs = delay;
+    timer = window.setTimeout(() => {
+      timer = null;
+      scheduledDelayMs = null;
+      if (disposed) return;
+      if (window.document?.visibilityState !== "hidden") {
+        void refresh();
+      }
+      schedulePoll();
+    }, delay);
+  };
+  const markActive = (): void => {
+    lastActivityAt = Date.now();
+  };
+  const applyThreadRunning = (
+    running: boolean,
+    probeSeq: number,
+    expectedRevision: number,
+    owner: QuestionContext,
+  ): void => {
+    if (
+      disposed ||
+      probeSeq !== runningProbeSeq ||
+      revision !== expectedRevision ||
+      !same(owner, context)
+    )
+      return;
+    if (threadRunning === running) return;
+    threadRunning = running;
+    if (scheduledDelayMs !== pollDelayMs()) schedulePoll();
+  };
+  const probeThreadRunning = (owner: QuestionContext, expectedRevision: number): void => {
+    if (!owner.isThreadRunning) {
+      runningProbeSeq++;
+      runningProbeInFlight = false;
+      applyThreadRunning(false, runningProbeSeq, expectedRevision, owner);
+      return;
+    }
+    if (runningProbeInFlight) return;
+    const probeSeq = ++runningProbeSeq;
+    try {
+      const result = owner.isThreadRunning();
+      if (typeof result === "boolean") {
+        applyThreadRunning(result, probeSeq, expectedRevision, owner);
+      } else {
+        runningProbeInFlight = true;
+        void Promise.resolve(result).then(
+          (running) => {
+            if (probeSeq === runningProbeSeq) runningProbeInFlight = false;
+            applyThreadRunning(running === true, probeSeq, expectedRevision, owner);
+          },
+          () => {
+            if (probeSeq === runningProbeSeq) runningProbeInFlight = false;
+            applyThreadRunning(false, probeSeq, expectedRevision, owner);
+          },
+        );
+      }
+    } catch {
+      applyThreadRunning(false, probeSeq, expectedRevision, owner);
+    }
+  };
+  const syncContext = (next: QuestionContext | null): boolean => {
     if (!same(context, next)) {
       if (context && context.threadId !== next?.threadId) listUnobserved(context);
       if (!sameOwner(context, next)) {
@@ -261,12 +350,33 @@ export function installRendererQuestions(
         syncNativeCover(context, false);
       }
       context = next;
+      threadRunning = false;
+      runningProbeSeq++;
+      runningProbeInFlight = false;
+      revision++;
+      markActive();
+      return true;
     }
-    const active = context;
-    if (!active || inFlight || unsupported.has(active.route)) return;
-    let current: QuestionContext = active;
+    if (next) {
+      const becameActive =
+        Boolean(context?.active) !== Boolean(next.active) && next.active === true;
+      context = next;
+      if (becameActive) markActive();
+    }
+    return false;
+  };
+  const refresh = async () => {
+    if (disposed) return;
+    syncContext(readContext());
+    const currentContext = context;
+    if (!currentContext || inFlight || unsupported.has(currentContext.route)) {
+      if (!disposed && scheduledDelayMs !== pollDelayMs()) schedulePoll();
+      return;
+    }
+    let current: QuestionContext = currentContext;
     const startedRevision = revision;
     inFlight = true;
+    probeThreadRunning(current, startedRevision);
     try {
       const listParams = { threadId: current.threadId };
       const listOptions = { priority: "background" as const, timeoutMs: 5000 };
@@ -355,7 +465,10 @@ export function installRendererQuestions(
           if (sameOwner(current, context)) {
             // An older in-flight list must not resurrect an already answered card.
             revision++;
+            runningProbeSeq++;
+            runningProbeInFlight = false;
             if (cardKey === key) clear(false);
+            markActive();
             void refresh();
           }
         },
@@ -395,11 +508,26 @@ export function installRendererQuestions(
       }
     } finally {
       inFlight = false;
+      if (!disposed && pendingRefresh) {
+        pendingRefresh = false;
+        if (window.document?.visibilityState !== "hidden") {
+          void refresh();
+        } else if (scheduledDelayMs !== pollDelayMs()) {
+          schedulePoll();
+        }
+      } else if (!disposed && scheduledDelayMs !== pollDelayMs()) {
+        schedulePoll();
+      }
     }
   };
-  const timer = window.setInterval(() => {
+  const onVisibilityOrFocus = (): void => {
+    if (disposed || window.document?.visibilityState === "hidden") return;
+    if (inFlight) {
+      pendingRefresh = true;
+      return;
+    }
     void refresh();
-  }, 750);
+  };
   const onPlacement = () => {
     placement = readHarnessQuestionPlacement(window);
     void refresh();
@@ -414,29 +542,77 @@ export function installRendererQuestions(
     const current = context ?? readContext();
     if (current) listUnobserved(current);
   };
+  const doc = window.document;
+  if (typeof doc?.addEventListener === "function") {
+    doc.addEventListener("visibilitychange", onVisibilityOrFocus);
+    doc.addEventListener("visibilitychange", onVisibility);
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("focus", onVisibilityOrFocus);
+  }
   window.addEventListener(HARNESS_QUESTION_PLACEMENT_CHANGE_EVENT, onPlacement);
   window.addEventListener(HARNESS_QUESTION_HISTORY_CHANGE_EVENT, onHistory);
-  window.document.addEventListener("visibilitychange", onVisibility);
-  void refresh();
+  schedulePoll();
+  if (window.document?.visibilityState !== "hidden") {
+    void refresh();
+  }
   return {
     refresh,
+    notifyActivity() {
+      if (disposed) return;
+      markActive();
+      schedulePoll();
+      if (window.document?.visibilityState === "hidden") return;
+      if (inFlight) {
+        pendingRefresh = true;
+        return;
+      }
+      void refresh();
+    },
     refreshContext() {
+      if (disposed) return;
       if (context && (card || jump)) coverNativeComposerRequest(context.composer);
       else if (context) uncoverNativeComposerRequest(context.composer.ownerDocument);
       // Streaming DOM mutations must not turn the background poll into a request per token.
-      if (
-        !same(context, readContext()) ||
-        (card && !card.root.isConnected) ||
-        jump?.isConnected === false
-      )
+      const next = readContext();
+      const changed = syncContext(next);
+      const disconnected = card !== null && !card.root.isConnected;
+      if (changed || disconnected) {
+        if (disconnected) clear();
+        if (!context || unsupported.has(context.route)) {
+          if (scheduledDelayMs !== pollDelayMs()) schedulePoll();
+          return;
+        }
+        if (window.document?.visibilityState === "hidden") {
+          if (scheduledDelayMs !== pollDelayMs()) schedulePoll();
+          return;
+        }
+        if (inFlight) {
+          pendingRefresh = true;
+          if (scheduledDelayMs !== pollDelayMs()) schedulePoll();
+          return;
+        }
         void refresh();
+        return;
+      }
+      if (scheduledDelayMs !== pollDelayMs()) schedulePoll();
     },
     dispose() {
       disposed = true;
-      window.clearInterval(timer);
+      pendingRefresh = false;
+      threadRunning = false;
+      runningProbeSeq++;
+      runningProbeInFlight = false;
+      clearPollTimer();
+      if (typeof doc?.removeEventListener === "function") {
+        doc.removeEventListener("visibilitychange", onVisibilityOrFocus);
+        doc.removeEventListener("visibilitychange", onVisibility);
+      }
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", onVisibilityOrFocus);
+      }
       window.removeEventListener(HARNESS_QUESTION_PLACEMENT_CHANGE_EVENT, onPlacement);
       window.removeEventListener(HARNESS_QUESTION_HISTORY_CHANGE_EVENT, onHistory);
-      window.document.removeEventListener("visibilitychange", onVisibility);
       if (context) syncNativeCover(context, false);
       clear(false);
       clearRecords();

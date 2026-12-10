@@ -1,7 +1,8 @@
 import type { IncomingMessage } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { AppServerHost } from "./app-server-host.js";
+import { AppServerHost, type AppServerHostOptions } from "./app-server-host.js";
+import type { HostExtensionManager } from "./host-extension-manager.js";
 import { SharedThreadBridge } from "./shared-thread-bridge.js";
 import type { SharedThreadOwner } from "./shared-thread-owner.js";
 import type { ExternalThreadStore } from "./external-thread-repository.js";
@@ -17,13 +18,15 @@ import {
 import type { ModelPriceCatalog } from "./model-prices.js";
 import { RuntimeMaintenance } from "./runtime-maintenance.js";
 import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js";
+import { createHostDesktopShellOpener } from "./desktop-shell-opener.js";
 import { createHostWebOpener } from "./web-opener.js";
 import type { HostUpdateCoordinator } from "./update-coordinator.js";
 import { parseDesktopAppToolsCapability } from "./desktop-app-tools-policy.js";
-import {
-  DESKTOP_BROWSER_CONTEXT_ENV,
-  isDesktopContextVariable,
-} from "./desktop-context-environment.js";
+import type { HostReleaseAnnouncement } from "./release-announcement.js";
+import type { HostProductTelemetry } from "./product-telemetry.js";
+import { isDesktopContextVariable, withoutDesktopContext } from "./desktop-context-environment.js";
+import type { HarnessAvailabilityCache } from "./availability-cache.js";
+import type { HarnessAccountInspectionCache } from "./harness-accounts.js";
 
 /** Runtime/control context is private to an authenticated Desktop connection. It
  * cannot change the service's data root, native account home or execution owner. */
@@ -57,12 +60,7 @@ function desktopContext(
   return {
     arguments: envelope.arguments as string[],
     environment: {
-      ...Object.fromEntries(
-        Object.entries(base).filter(
-          ([key]) =>
-            !DESKTOP_BROWSER_CONTEXT_ENV.includes(key) && key !== "CODEXHOST_DESKTOP_APP_TOOLS",
-        ),
-      ),
+      ...withoutDesktopContext(base),
       ...context,
       CODEXHOST_DATA_DIR: base.CODEXHOST_DATA_DIR,
       CODEX_HOME: base.CODEX_HOME,
@@ -79,9 +77,15 @@ export function sharedHostDesktop(
     stockCodex: string;
     official: PreparedLocalCodex;
     owner: SharedThreadOwner;
+    sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
+    hostExtensions?: HostExtensionManager | undefined;
     store: ExternalThreadStore;
     prices: ModelPriceCatalog;
     updateCoordinator?: HostUpdateCoordinator;
+    releaseAnnouncement?: HostReleaseAnnouncement;
+    productTelemetry?: HostProductTelemetry;
+    availabilityCache?: HarnessAvailabilityCache;
+    accountInspections?: HarnessAccountInspectionCache;
     delegation(): DelegationControlRegistration | undefined;
     register(
       api: DelegationControlRegistration,
@@ -103,32 +107,27 @@ export function sharedHostDesktop(
   );
   const environment = { ...desktopEnvironment };
   delete environment.CODEXHOST_DESKTOP_APP_TOOLS;
-  let startup: Promise<void> | undefined;
-  if (nativeArguments) {
-    const stockCodexPath = environment.CODEXHOST_STOCK_CODEX_PATH ?? options.stockCodex;
-    if (!path.isAbsolute(stockCodexPath))
-      throw new Error("Desktop requires an absolute native Codex executable");
-    startup = options.official.configureStartup({
-      stockCodexPath,
-      arguments: nativeArguments,
-      environment,
-    });
-  }
+  const stockCodexPath = environment.CODEXHOST_STOCK_CODEX_PATH ?? options.stockCodex;
+  if (nativeArguments && !path.isAbsolute(stockCodexPath))
+    throw new Error("Desktop requires an absolute native Codex executable");
   const runtime = environment.CODEXHOST_HOST_RUNTIME_PATH;
   const runtimePath = runtime && path.isAbsolute(runtime) ? runtime : undefined;
   const entry = runtimePath ? consoleEntrypoint(runtimePath) : null;
   const delegation = options.delegation();
   const webOpener = createHostWebOpener(options.environment);
+  const desktopShellOpener = createHostDesktopShellOpener(options.environment);
   const createHost = () =>
     new AppServerHost({
       stockCodexPath: options.stockCodex,
       arguments: [],
       environment,
       ...(desktopAppTools ? { desktopAppTools } : {}),
+      hostExtensions: options.hostExtensions,
       desktopInput: streams.input,
       desktopOutput: streams.output,
       diagnosticOutput: streams.diagnosticOutput,
       officialRuntimeScope: options.official.officialRuntimeScope,
+      codexRuntimeControl: options.official.codexRuntimeControl,
       accountControl: options.official.accountControl,
       mappingStore: options.store,
       closeMappingStoreOnExit: false,
@@ -136,8 +135,12 @@ export function sharedHostDesktop(
       sharedThreads: new SharedThreadBridge({
         connect: async () => options.owner.connect(),
         delegateCreates: true,
+        ownsNativeSections: true,
         diagnose: (error) => streams.diagnosticOutput.write(`Shared Host: ${String(error)}\n`),
       }),
+      ...(options.sharedExternalStoreOwner
+        ? { sharedExternalStoreOwner: options.sharedExternalStoreOwner }
+        : {}),
       ...(delegation ? { sharedDelegation: delegation } : {}),
       ...installedHarnessPluginOptions(
         environment,
@@ -149,37 +152,51 @@ export function sharedHostDesktop(
             runtimeMaintenance: new RuntimeMaintenance({ runtimePath, remote: false, environment }),
           }
         : {}),
+      ...(options.releaseAnnouncement ? { releaseAnnouncement: options.releaseAnnouncement } : {}),
+      ...(options.productTelemetry ? { productTelemetry: options.productTelemetry } : {}),
       ...(options.updateCoordinator ? { updateCoordinator: options.updateCoordinator } : {}),
+      ...(options.availabilityCache ? { availabilityCache: options.availabilityCache } : {}),
+      ...(options.accountInspections ? { accountInspections: options.accountInspections } : {}),
       ...(entry
         ? { consoleOpener: createHostConsoleOpener({ entrypoint: entry, environment }) }
         : {}),
       ...(webOpener ? { webOpener } : {}),
+      ...(desktopShellOpener ? { desktopShellOpener } : {}),
       enrollment: options.enrollment,
       onDelegationApi: options.register,
     });
   let host: AppServerHost | undefined;
-  let closed = false;
+  const attachment = new AbortController();
   return {
     run: async () => {
-      await startup;
-      if (closed) return 0;
-      const active = (host = createHost());
-      options.connected.add(active);
-      const running = active.run();
-      options.running.add(running);
+      let running: Promise<number> | undefined;
       try {
+        if (nativeArguments) {
+          await options.official.configureStartup(
+            { stockCodexPath, arguments: nativeArguments, environment },
+            attachment.signal,
+          );
+        }
+        if (attachment.signal.aborted) return 0;
+        options.productTelemetry?.recordSurface("codex-desktop");
+        host = createHost();
+        options.connected.add(host);
+        void options.hostExtensions?.seedDefaultDesktopExtensions(undefined, environment);
+        running = host.run();
+        options.running.add(running);
         return await running;
       } finally {
-        options.connected.delete(active);
-        options.running.delete(running);
+        attachment.abort();
+        if (host) options.connected.delete(host);
+        if (running) options.running.delete(running);
       }
     },
     disconnect: () => {
-      closed = true;
+      attachment.abort();
       host?.disconnect();
     },
     close: () => {
-      closed = true;
+      attachment.abort();
       host?.close();
     },
   };

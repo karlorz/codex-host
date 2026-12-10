@@ -26,8 +26,11 @@ export interface WorkspaceView {
     readonly hostId: string;
     readonly displayName: string;
     readonly state: string;
+    readonly color?: string;
   };
   readonly workspaceId: WorkspaceId;
+  /** Canonical project identity when Codex owns the workspace. */
+  readonly projectId?: string;
   /** Canonical host directory path. */
   readonly path: string;
   /** User-visible title. */
@@ -125,6 +128,7 @@ export interface WorkspaceInsertSessionBeforeRequest {
 /** Session requested for archival from Workspace grouping surfaces. */
 export interface WorkspaceArchiveSessionRequest {
   readonly sessionId: SessionId;
+  readonly scope?: "single";
   /**
    * Stop the Session's running work — its turn, subagent descendants, owned
    * background jobs, and active schedules — instead of refusing the archive
@@ -138,7 +142,16 @@ export interface WorkspaceArchiveSessionRequest {
 /** Session requested for restoration from the archived Session list. */
 export interface WorkspaceUnarchiveSessionRequest {
   readonly sessionId: SessionId;
+  readonly scope?: "single";
 }
+
+/** Session requested for deletion from Workspace grouping surfaces. */
+export interface WorkspaceDeleteSessionRequest {
+  readonly sessionId: SessionId;
+}
+
+/** Result returned after deleting a Session. */
+export type WorkspaceDeleteSessionValue = Record<string, never>;
 
 /** Complete archived Session set after a mutation. */
 export interface WorkspaceArchiveValue {
@@ -160,6 +173,106 @@ export interface WorkspacePinValue {
   readonly pinnedSessionIds: readonly SessionId[];
 }
 
+/** Workspace requested for pinning or unpinning in the shared sidebar projection. */
+export interface WorkspaceSetPinnedRequest {
+  readonly workspaceId: WorkspaceId;
+  readonly pinned: boolean;
+}
+
+/** Complete pinned Workspace set after a mutation, most recently pinned in Web first. */
+export interface WorkspacePinnedWorkspacesValue {
+  readonly pinnedWorkspaceIds: readonly WorkspaceId[];
+}
+
+export interface WorkspaceMoveSessionToSectionRequest {
+  readonly sessionId: SessionId;
+  readonly sectionId: string | null;
+  /**
+   * Optional positioning anchor within `sectionId`.
+   * Omit for legacy behavior, pass `null` to append to the end, or pass a target
+   * member `SessionId` to insert before it (rejected when `sectionId === null`).
+   */
+  readonly beforeSessionId?: SessionId | null;
+  /** Compare the current section at the Owner before a drag removes the Thread. */
+  readonly expectedSourceSectionId?: string;
+}
+
+export interface WorkspaceMoveWorkspaceToSectionRequest {
+  readonly workspaceId: WorkspaceId;
+  readonly sectionId: string | null;
+}
+
+export interface WorkspaceMoveToSectionValue {
+  readonly sectionId: string | null;
+}
+
+export type WorkspaceMoveSessionToSectionValue = WorkspaceMoveToSectionValue;
+
+/**
+ * Remember the section an unsent blank draft joins once its first prompt starts
+ * the Thread. `null` clears an earlier target so a reused blank starts unsectioned.
+ */
+export interface WorkspaceSetDraftSectionRequest {
+  readonly sessionId: SessionId;
+  readonly sectionId: string | null;
+}
+
+export type WorkspaceSetDraftSectionValue = WorkspaceMoveToSectionValue;
+
+/** Native section appearance supplied by Codex Desktop / official app-server. */
+export interface WorkspaceThreadSectionAppearance {
+  readonly icon: string | null;
+  readonly color: string | null;
+}
+
+/** Definition of one custom Thread section returned by management RPCs. */
+export interface WorkspaceThreadSectionDefinition {
+  readonly id: string;
+  readonly name: string;
+  readonly appearance: WorkspaceThreadSectionAppearance | null;
+}
+
+/** Result of create/update/delete custom Thread section RPCs. */
+export type WorkspaceThreadSectionMutationValue =
+  | { readonly status: "unknown" }
+  | {
+      readonly status: "confirmed";
+      readonly sectionId: string;
+      readonly section: WorkspaceThreadSectionDefinition | null;
+      readonly syncPending: boolean;
+    };
+
+export interface WorkspaceCreateThreadSectionRequest {
+  readonly name: string;
+}
+
+export type WorkspaceCreateThreadSectionValue = WorkspaceThreadSectionMutationValue;
+
+export interface WorkspaceUpdateThreadSectionRequest {
+  readonly sectionId: string;
+  readonly name: string;
+  /** Omit to preserve existing appearance; pass null to clear. */
+  readonly appearance?: WorkspaceThreadSectionAppearance | null;
+}
+
+export type WorkspaceUpdateThreadSectionValue = WorkspaceThreadSectionMutationValue;
+
+export interface WorkspaceDeleteThreadSectionRequest {
+  readonly sectionId: string;
+}
+
+export type WorkspaceDeleteThreadSectionValue = WorkspaceThreadSectionMutationValue;
+
+/** Groups supplied by the native Codex app-server. */
+export interface WorkspaceThreadSection {
+  readonly id: string;
+  readonly name: string;
+  readonly appearance?: WorkspaceThreadSectionAppearance | null;
+  readonly threadIds: readonly SessionId[];
+  /** Workspaces of the Desktop projects placed in this section, in Desktop order. */
+  readonly workspaceIds?: readonly WorkspaceId[];
+}
+
 /** Complete reconnect baseline for Workspace browser state. */
 export interface WorkspaceBaseline {
   /** Shared owner allocates no-project cwd on first submission. */
@@ -168,6 +281,10 @@ export interface WorkspaceBaseline {
   readonly archivedSessionIds: readonly SessionId[];
   /** Registry-global pin set, most recently pinned first. */
   readonly pinnedSessionIds: readonly SessionId[];
+  /** Registry-global pinned Workspaces, recent Web pins first then Desktop order. */
+  readonly pinnedWorkspaceIds?: readonly WorkspaceId[];
+  readonly threadSections?: readonly WorkspaceThreadSection[];
+  readonly threadSectionsV1?: true;
 }
 
 /** One ordered Workspace change after a generation's baseline. */
@@ -176,7 +293,13 @@ export type WorkspaceFollowIncrement =
   | { readonly type: "remove"; readonly workspaceId: WorkspaceId }
   | { readonly type: "order"; readonly workspaceIds: readonly WorkspaceId[] }
   | { readonly type: "archived"; readonly archivedSessionIds: readonly SessionId[] }
-  | { readonly type: "pinned"; readonly pinnedSessionIds: readonly SessionId[] };
+  | { readonly type: "pinned"; readonly pinnedSessionIds: readonly SessionId[] }
+  | { readonly type: "pinnedWorkspaces"; readonly pinnedWorkspaceIds: readonly WorkspaceId[] }
+  | {
+      readonly type: "threadSections";
+      readonly threadSections: readonly WorkspaceThreadSection[];
+      readonly threadSectionsV1?: true;
+    };
 
 /** Workspace state stream; every generation starts with exactly one baseline. */
 export type WorkspaceFollowFrame =

@@ -61,6 +61,9 @@ export async function packReleaseWeb(options: {
   writeFileSync(join(app, "web-server.mjs"), 'import "./web-modules/server.mjs";\n');
   const banner =
     'import { createRequire as __codexhostCreateRequire } from "node:module"; const require = __codexhostCreateRequire(import.meta.url);';
+  const releaseVersion =
+    (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version?: string })
+      .version ?? "0.0.0";
   await build({
     entryPoints: [join(root, "packages/web-server/src/main.ts")],
     outfile: join(modules, "server.mjs"),
@@ -68,7 +71,10 @@ export async function packReleaseWeb(options: {
     platform: "node",
     format: "esm",
     target: "node22",
-    define: { CODEXHOST_RELEASE_WEB: "true" },
+    define: {
+      CODEXHOST_RELEASE_WEB: "true",
+      CODEXHOST_SERVER_VERSION: JSON.stringify(releaseVersion),
+    },
     minifySyntax: true,
     banner: { js: banner },
     external: [
@@ -144,6 +150,8 @@ export async function packReleaseWeb(options: {
     ["node_modules/image-size/LICENSE", "image-size-MIT.txt"],
     ["node_modules/js-yaml/LICENSE", "js-yaml-MIT.txt"],
     ["node_modules/import-meta-resolve/license", "import-meta-resolve-MIT.txt"],
+    ["scripts/release/licenses/werift-0.28.0-NOTICES.txt", "werift-NOTICES.txt"],
+    ["node_modules/werift/THIRD_PARTY_LICENSES_LIBWEBRTC.txt", "werift-libwebrtc-NOTICES.txt"],
   ] as const)
     cpSync(resolve(root, source), join(licenses, name));
 }

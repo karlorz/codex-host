@@ -47,11 +47,58 @@ export interface ComposerImageAttachment {
   height?: number;
 }
 
-/** Browser-owned generic file whose bytes upload to the Host as soon as it is picked. */
-export interface ComposerFileAttachment {
-  kind: "file";
-  id: DraftAttachmentId;
-  file: File;
+/** Browser-owned generic file whose bytes upload to the Host as soon as it is picked, or a Host-stored file restored from a queued message. */
+export type ComposerFileAttachment =
+  | {
+      kind: "file";
+      id: DraftAttachmentId;
+      file: File;
+    }
+  | {
+      kind: "file";
+      id: DraftAttachmentId;
+      stored: FileAttachmentRef;
+    };
+
+/** One Host-staged attachment returned when a queued message is taken back into the composer. */
+export interface RestoredQueuedAttachment {
+  readonly kind: "image" | "file";
+  readonly receiptId: FileUploadReceiptId;
+  readonly file: FileAttachmentRef;
+}
+
+/** Text and re-staged Web attachments returned after removing a queued message for editing. */
+export interface RestoredQueuedMessage {
+  readonly text: string;
+  readonly attachments: readonly RestoredQueuedAttachment[];
+}
+
+/** Directory members of one drop or paste, with the entry used to describe them. */
+export type DroppedDirectories = ReadonlyMap<File, FileSystemDirectoryEntry | undefined>;
+
+declare module "@deepseek-ai/cordis" {
+  interface Context {
+    /** Host lookup of a dropped folder the browser reports without a path. */
+    droppedFolderResolution?: {
+      resolve(
+        sessionId: string,
+        folder: import("../host-path-reference.ts").DroppedFolderDescription,
+      ): Promise<
+        | { readonly status: "resolved"; readonly path: string }
+        | { readonly status: "ambiguous"; readonly candidates: readonly string[] }
+        | { readonly status: "not-found" }
+        | { readonly status: "unsupported" }
+      >;
+    };
+    queueMessageEditing?: {
+      takeForEdit(
+        sessionId: string,
+        itemId: string,
+        revision: string,
+      ): Promise<RestoredQueuedMessage>;
+      reorder(sessionId: string, itemIds: readonly string[]): Promise<void>;
+    };
+  }
 }
 
 /** Upload lifecycle of one picked image or file draft. */
@@ -61,6 +108,8 @@ export type DraftFileUpload =
       readonly status: "ready";
       readonly receiptId: FileUploadReceiptId;
       readonly file: FileAttachmentRef;
+      /** Stored path from the upload response. Not part of the receipt identity. */
+      readonly nativePath?: string;
     }
   | { readonly status: "error"; readonly message: string; readonly transport: boolean };
 
@@ -78,7 +127,7 @@ export interface ComposerAttachmentsOwnerProps {
    * @param files - dropped, pasted, or picked browser files in source order.
    * @param directories - members of `files` the drop source identified as directories.
    */
-  onAddFiles: (files: readonly File[], directories?: ReadonlySet<File>) => void;
+  onAddFiles: (files: readonly File[], directories?: DroppedDirectories) => void;
   /** Remove one draft attachment through the Conversation service. */
   onRemoveAttachment: (id: DraftAttachmentId) => void;
   /** Current per-draft upload states for all attachments. */
@@ -111,9 +160,19 @@ export type MessageImageSource =
       };
     };
 
-/** Durable image loader with an optional synchronous cache read. */
+/** Scoped lease over an on-demand full-resolution original image URL. */
+export interface OriginalImageLease {
+  readonly url: string;
+  readonly release: () => void;
+}
+
+/** Durable image loader with an optional synchronous cache read and on-demand original lease. */
 export type MessageImageLoader = ((attachment: ImageAttachmentRef) => Promise<string>) & {
   peek?: (attachment: ImageAttachmentRef) => string | undefined;
+  dimensions?: (
+    attachment: ImageAttachmentRef,
+  ) => { readonly width: number; readonly height: number } | undefined;
+  loadOriginal?: (attachment: ImageAttachmentRef) => Promise<OriginalImageLease>;
 };
 
 /** Message image group handed to the optional attachment presentation plugin. */
@@ -164,6 +223,18 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
     };
     /** Persistent product notices below navigation, including without a selected Session. */
     "conversation.header.notice": { kind: "list"; scope: "session-maybe" };
+    /** Floating overlays anchored to the main conversation container without shifting layout. */
+    "conversation.overlay": {
+      kind: "list";
+      scope: "session-maybe";
+      owner: ConversationOverlayOwnerProps;
+    };
+    /** Resident header trailing action paired with the corner control on phone frames. */
+    "conversation.header.trailing": {
+      kind: "single";
+      scope: "root";
+      owner: ConversationHeaderTrailingOwnerProps;
+    };
     /** Strict per-Session title, actions, and View navigation. */
     "conversation.session.header": {
       kind: "single";
@@ -173,6 +244,8 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
         hideChrome: boolean;
         /** Resident header-owned control; title and lineage keep their own click behavior. */
         titleNavigation?: ReactNode;
+        /** Resident trailing action housed in the phone right capsule beside the corner button. */
+        trailingAction?: ReactNode;
       };
     };
     /** Optional replacement for one Session breadcrumb title. */
@@ -357,6 +430,12 @@ export interface ConversationHeaderLeadingOwnerProps {
   children?: never;
 }
 
+/** The trailing seat exposes a global header action independently of a Session. */
+export interface ConversationHeaderTrailingOwnerProps {
+  /** Marker field: the occupant receives no owner-specific values. */
+  children?: never;
+}
+
 /** Focus lifetime shared by resident navigation controls, independent of Session incarnations. */
 export interface ConversationHeaderNavigationOwnerProps {
   /** Return to the visible data-navigation-focus-return control, or the header if absent. */
@@ -394,14 +473,44 @@ export interface ConvViewOwnerProps {
 /** Base props of one target-owned Conversation View entry. */
 export type ConvViewProps = PropsRuntime<"conversation.view">;
 
+/** Classified failure categories for New Session creation shown on the Hero surface. */
+export type SessionCreationFailureReason = "no-harness" | "workspace-required" | "unknown";
+
+/** Structural view of pending or failed New Session creation from uiWorkspace. */
+export type SessionCreationView =
+  | { readonly state: "idle" }
+  | {
+      readonly state: "creating";
+      readonly workspaceId: WorkspaceId | null;
+      readonly token: number;
+    }
+  | {
+      readonly state: "error";
+      readonly workspaceId: WorkspaceId | null;
+      readonly reason: SessionCreationFailureReason;
+      readonly message?: string;
+      readonly token: number;
+    };
+
+/** Plain-text editor face bound to InputBar while a New Session is being created. */
+export interface PendingDraftFace {
+  readonly editor: LexicalEditor;
+  paste(text: string): void;
+}
+
 /** Business callbacks injected into the resident Conversation shell. */
 export interface ConversationInjected {
   /** Borrowed current Composer editor for the package-owned native reference drop target. */
   referenceEditor: LexicalEditor | undefined;
   /** Connect a blank Session; null explicitly selects no project on a supporting Host. */
   selectWorkspace: (workspaceId: WorkspaceId | null) => Promise<void>;
-  /** Session-addressed composer block source, or the stable absent source. */
-  hooks: { composerBlock: ObservableSnapshot<ComposerBlock | undefined> };
+  /** Retry a failed New Session creation without clearing the pending draft. */
+  retrySessionCreation: () => void;
+  /** Session-addressed composer block source and New Session creation state. */
+  hooks: {
+    composerBlock: ObservableSnapshot<ComposerBlock | undefined>;
+    sessionCreation: ObservableSnapshot<SessionCreationView>;
+  };
 }
 
 /** Business callbacks injected into the strict Session body. */
@@ -413,6 +522,8 @@ export interface ConversationSessionInjected {
   };
   /** Bind input draft persistence to the Session-owned store instance. */
   bindDraftPersistence: (write: (draft: DraftSnapshot) => void) => () => void;
+  /** Subscribe to composer requests that reveal an unsent response annotation. */
+  onRevealResponseAnnotation: (listener: (id: DraftAttachmentId) => void) => () => void;
   /** Select and activate one View while addressing an opaque focus request to it. */
   openView: (view: string, focus: string) => void;
 }
@@ -435,36 +546,74 @@ export interface ComposerBarOwnerProps {
   blocked?: { readonly reason: string };
   /** Lock all message actions while preserving the resident composer surface. */
   disabled?: boolean;
+  /** Keep typing enabled while the newly created blank Session finishes opening, keeping send/upload locked. */
+  preparingDraft?: boolean;
+  /** Active New Session creation progress or error shown on the Hero surface before a Session exists. */
+  sessionCreation?: SessionCreationView;
+  /** Retry a failed New Session creation from the inline Hero error banner. */
+  onRetrySessionCreation?: () => void;
   /** Whether the shared Workspace picker is expanded. */
   workspacePickerOpen?: boolean;
   /** Open the Workspace picker from the inert composer surface. */
   onRequestWorkspace?: () => void;
   placeholder?: string;
+  /** Optional seamless cap bar docked flush at the top of the composer card (Hero mode). */
+  topBar?: ReactNode;
   /** Optional content rendered above the composer surface. */
   accessory?: ReactNode;
 }
 
+/** One mounted composer registered for document-level file pastes outside editable controls. */
+export interface ComposerFileIntakeTarget {
+  /** Mounted composer card; focus inside it selects this composer and modal/inert ancestry gates routing. */
+  readonly card: HTMLElement;
+  /** Occurrence kind: main is the fallback when no previously focused composer can accept files. */
+  readonly occurrence: ConversationContentInputProps["variant"];
+  /** Whether this composer currently accepts pasted files. */
+  accepts(): boolean;
+  /** Deliver pasted files through the composer's normal intake and validation path. */
+  add(files: readonly File[], directories?: DroppedDirectories): void;
+}
+
+/** Register one mounted composer with the plugin's document-level file-paste router. */
+export type ComposerFileIntake = (target: ComposerFileIntakeTarget) => () => void;
+
 /** Package-private operations injected into the resident composer bar. */
 export interface ComposerBarInjected {
   keyboard: ComposerKeyboard | undefined;
+  /** Lightweight plain-text draft editor used while a New Session is still creating. */
+  pendingDraft: PendingDraftFace | undefined;
+  /** Register this mounted composer as a document-level file-paste target. */
+  registerFileIntake: ComposerFileIntake;
   /**
    * Register one picked batch; resolves to the rejection copy or null. Where
    * the browser shell reports host paths (the Desktop application), files
    * and folders with a real path become `@path` references in the draft
-   * instead of uploads; `directories` names the members the drop source
-   * identified as directories.
+   * instead of uploads; `directories` maps the members the drop source
+   * identified as directories to their entries. Without a shell path, a
+   * folder is located on the Host by `droppedFolderResolution`, so the
+   * result may settle later; it settles to undefined when the lookup outlived
+   * its draft and was dropped.
    */
   addFiles:
-    ((files: readonly File[], directories?: ReadonlySet<File>) => string | null) | undefined;
+    | ((
+        files: readonly File[],
+        directories?: DroppedDirectories,
+      ) => string | null | Promise<string | null | undefined>)
+    | undefined;
   removeAttachment: ((id: DraftAttachmentId) => void) | undefined;
   resolveDraftAttachments:
     ((ids: readonly DraftAttachmentId[]) => readonly ComposerAttachment[]) | undefined;
   /** Restart one failed file upload; absent without a session. */
   retryFileUpload: ((id: DraftAttachmentId) => void) | undefined;
+  /** Reveal a selected response annotation in the current Chat view. */
+  revealResponseAnnotation: ((id: DraftAttachmentId) => void) | undefined;
   /** Toggle the existing command menu at the editor selection. */
   toggleCommandMenu: ((selection: EditSelection) => void) | undefined;
   stop: (() => void) | undefined;
   hooks: {
+    /** Live plain-text content of the pending New Session draft. */
+    pendingDraftText: ObservableSnapshot<string>;
     /** Readable sequence while the fixed Stop command is registered. */
     stopShortcut: ObservableSnapshot<readonly string[]>;
     /**
@@ -527,9 +676,15 @@ export interface HeroBrandMarkOwnerProps {
   className?: string | undefined;
 }
 
+/** Owner share of floating overlays anchored to the main Conversation root. */
+export interface ConversationOverlayOwnerProps {
+  /** Current Conversation body phase (`settling`, `hero`, or `active`). */
+  readonly phase: ConversationContentInputProps["phase"];
+}
+
 /** Full props of the resident optional-Session Conversation shell. */
 export type ConversationSlotProps = PropsRuntime<"main.conversation"> &
-  PropsRenderSlots<"conversation.header" | "conversation.header.notice"> &
+  PropsRenderSlots<"conversation.header" | "conversation.header.notice" | "conversation.overlay"> &
   PropsRenderFactories;
 
 /** Inputs shared by main and embedded Conversation content occurrences. */
@@ -543,6 +698,8 @@ export interface ConversationContentInputProps {
 export interface ConversationWidthControlsInputProps {
   /** Mounted Conversation body measured and styled by the selected controls. */
   container: HTMLDivElement | null;
+  /** Optional ref to the Conversation body so Commit-1 layout effects avoid a state round-trip. */
+  containerRef?: RefObject<HTMLDivElement | null> | undefined;
   /** Current body phase; handles render only for an active transcript. */
   phase: ConversationContentInputProps["phase"];
 }
@@ -574,8 +731,10 @@ export type ConversationHeaderProps = PropsRuntime<"conversation.header"> &
     | "conversation.header.leading"
     | "conversation.header.navigation"
     | "conversation.header.shortcuts"
+    | "conversation.header.trailing"
     | "conversation.session.header"
-  >;
+  > &
+  PropsLocale<"conversation">;
 
 /** Full props of the strict Session header. */
 export type ConversationSessionHeaderSlotProps = PropsRuntime<"conversation.session.header"> &
@@ -599,6 +758,10 @@ export interface EmptyWorkspaceOwnerProps {
   anchorRef?: RefObject<HTMLElement>;
   /** Currently selected Workspace, when available. */
   selectedId?: WorkspaceId | undefined;
+  /** Optional fallback display title while the workspace list is still hydrating. */
+  fallbackLabel?: string | undefined;
+  /** Called when the picker toggles its own project popover visibility. */
+  onOpenChange?: (open: boolean) => void;
   onPick: (workspaceId: WorkspaceId | null) => void;
   onClose: () => void;
 }
