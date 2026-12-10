@@ -3,7 +3,7 @@ import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const SKILL_VERSION = 16;
+const SKILL_VERSION = 17;
 export const DELEGATION_SKILL_NAME = "codexhost-delegation";
 const SKILL_RELATIVE_PATH = path.join("skills", DELEGATION_SKILL_NAME, "SKILL.md");
 const PREVIOUS_MANAGED_DIGESTS: readonly string[] = [
@@ -37,6 +37,8 @@ const PREVIOUS_MANAGED_DIGESTS: readonly string[] = [
   "41c2672e34b7a52dee9111f8284a4261b4dbcd42908262dcc814b323bb278e59",
   // v15, before the CodexHost-specific trigger scope.
   "1ff56f80948aae392c908ae87e7c3763d329c60fd305c4b1f1a29cf32b8f93a3",
+  // v16, before the existing-Thread single-message guidance.
+  "112f34807620f49b327f32d34345c100f9bea5515602acdc71592f7021c0ebf4",
 ];
 
 export const CODEXHOST_DELEGATION_SKILL = `---
@@ -82,11 +84,28 @@ Use the Harness native defaults unless a Model or Thinking selection is needed.
 For a new delegation, create an independent child session and submit the
 requested task. Give it a short task name that tells it apart from sibling
 tasks. When the change is large, or parallel tasks may touch the same files, an
-isolated git worktree for the child is an option. For an existing external
-session, resolve the target from the user-provided session link, identifier, or
-context and operate on that Thread directly; it need not have been created by
+isolated git worktree for the child is an option.
+
+For an existing external session, resolve the exact target (account, workspace,
+Thread, and read state) from the user-provided session link, identifier, or
+context, and operate on that Thread directly; it need not have been created by
 the current assistant. If the target is ambiguous, ask the user to identify it.
 Keep requests to view or summarize a session read-only.
+
+Use this session's own supplied caller identity for the parent and watch
+recipient. Never copy another process's CODEXHOST_THREAD_ID or
+CODEX_THREAD_ID, or source a shared runtime environment file. If this session
+has no supplied identity, use an independently verified chat ID with the
+explicit parent or notify option; otherwise report the missing caller context.
+Verify the returned parent before registering a watch.
+
+For a follow-up, set finite submission and completion deadlines, send the
+message once, then prefer a bounded wait followed by a read. If an external
+session refuses with sessionBusy, stop and report it. Match the returned turn or
+request to the successful answer before reporting; acceptance alone establishes
+no answer. If acceptance is ambiguous, reconcile the original request only when
+the installed help documents duplicate-safe receipt recovery; otherwise stop.
+Send a fresh duplicate only with renewed user authorization.
 
 Then choose the next action from the user's request: send a follow-up, cancel,
 read now, answer a pending question, wait for a bounded period, check later, or

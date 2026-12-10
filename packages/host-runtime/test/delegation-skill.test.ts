@@ -64,6 +64,7 @@ describe("delegation Skill installation", () => {
   });
 
   it.each([
+    ["v16 Skill before existing-Thread single-message guidance", "codexhost-delegation-v16.md"],
     ["v15 Skill with broad delegation triggers", "codexhost-delegation-v15.md"],
     ["upstream v14 Skill with split CLI help", "codexhost-delegation-v14.md"],
     ["fork v13 Skill with question instructions", "codexhost-delegation-fork-v13.md"],
@@ -86,20 +87,33 @@ describe("delegation Skill installation", () => {
     }
   });
 
-  it("preserves a user-modified copy while independently installing the other destination", async () => {
+  it("preserves a user-modified copy while repeatedly upgrading .claude", async () => {
     const root = await home();
-    const [agents] = paths(root);
-    if (!agents) throw new Error("Missing Agent Skill destination");
-    await import("node:fs/promises").then(({ mkdir }) =>
-      mkdir(path.dirname(agents), { recursive: true }),
-    );
+    const [agents, claude] = paths(root);
+    if (!agents || !claude) throw new Error("Missing Skill destination");
     const edited =
       (await readFile(new URL("./fixtures/codexhost-delegation-v14.md", import.meta.url), "utf8")) +
       "\nUser instructions\n";
+    const v16 = await readFile(
+      new URL("./fixtures/codexhost-delegation-v16.md", import.meta.url),
+      "utf8",
+    );
+    await mkdir(path.dirname(agents), { recursive: true });
+    await mkdir(path.dirname(claude), { recursive: true });
     await writeFile(agents, edited, "utf8");
-    const results = await installDelegationSkills({ homeDirectory: root });
-    expect(results.map((result) => result.status)).toEqual(["conflict", "installed"]);
+    await writeFile(claude, v16, "utf8");
+
+    const first = await installDelegationSkills({ homeDirectory: root });
+    expect(first.map((result) => result.status)).toEqual(["conflict", "updated"]);
     await expect(readFile(agents, "utf8")).resolves.toBe(edited);
+    await expect(readFile(claude, "utf8")).resolves.toBe(CODEXHOST_DELEGATION_SKILL);
+    await expect(managedDelegationSkillReference({ homeDirectory: root })).resolves.toBeNull();
+
+    const second = await installDelegationSkills({ homeDirectory: root });
+    expect(second.map((result) => result.status)).toEqual(["conflict", "current"]);
+    await expect(readFile(agents, "utf8")).resolves.toBe(edited);
+    await expect(readFile(claude, "utf8")).resolves.toBe(CODEXHOST_DELEGATION_SKILL);
+    await expect(managedDelegationSkillReference({ homeDirectory: root })).resolves.toBeNull();
   });
 
   it("briefly explains external integration and credentials without replacing Host access", () => {
@@ -119,10 +133,28 @@ describe("delegation Skill installation", () => {
     expect(CODEXHOST_DELEGATION_SKILL).toContain("is ambiguous, ask the user to identify it");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("session read-only");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("short task name that tells it apart");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("account, workspace,\nThread, and read state");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("own supplied caller identity");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("Never copy another process's CODEXHOST_THREAD_ID");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("report the missing caller context");
+  });
+
+  it("bounds a single follow-up and stops on a busy or ambiguous send", () => {
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("finite submission and completion deadlines");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("send the\nmessage once");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("bounded wait followed by a read");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("refuses with sessionBusy, stop and report it");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("request to the successful answer");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("acceptance alone establishes\nno answer");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("help documents duplicate-safe receipt recovery");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain(
+      "fresh duplicate only with renewed user authorization",
+    );
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("reports execution state only");
   });
 
   it("scopes delegation requests to CodexHost and points execution to the authoritative help", () => {
-    expect(CODEXHOST_DELEGATION_SKILL).toContain("version: 16");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("version: 17");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("Use in a CodexHost-managed session");
     expect(CODEXHOST_DELEGATION_SKILL).toContain(
       "when the user explicitly requests\n  delegation or Thread operations through the codexhost CLI bridge",
