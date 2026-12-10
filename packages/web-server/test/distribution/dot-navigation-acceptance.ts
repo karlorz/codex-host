@@ -1,5 +1,6 @@
 /** Isolated Linux CI navigation acceptance; no live Dot or Harness turns. */
 import assert from "node:assert/strict";
+import { connect } from "node:net";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -59,6 +60,8 @@ const checks: Array<{ view: string; result: string }> = [];
 const captures: Array<Record<string, unknown>> = [];
 const browserErrors: string[] = [];
 const blocked: string[] = [];
+const httpErrors: unknown[] = [];
+const containment: unknown[] = [];
 const require = createRequire(import.meta.url);
 const packageVersion = (require("playwright/package.json") as { version: string }).version;
 const report: Record<string, unknown> = {
@@ -67,11 +70,14 @@ const report: Record<string, unknown> = {
   authentication: "random isolated local token; redacted",
   network: { isolation: "separate Linux network namespace; loopback only", interfaces: Object.keys(interfaces), namespace: networkNamespace },
   repository: "karlorz/codex-host", ref: "refs/heads/feat/dot-entry-handoff-item87-ci",
-  frozenProduct: "7b8a96ec7af7c4160b3286a4436c1af2f2cda9d6",
-  sourceTree: process.env.SOURCE_TREE, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+  originalProduct: "91a57e466368b9d6f0938ff6092fde336cfe5790",
+  revisionBase: "fc85b037b21c11720a5d7f379064b2fa5c088e03",
+  acceptance: "revised desktop-only launch, mobile guidance and strict URL/storage rules",
+  managedSkill: "Separate focused unit test log; screenshots provide no skill or migration acceptance",
+  committedSourceTree: process.env.SOURCE_TREE, executedSource: "Committed source plus captured remote Prettier-only normalization; report.files hashes executed bytes", runAttempt: process.env.GITHUB_RUN_ATTEMPT,
   coverage: "Chromium desktop and mobile emulation; native Safari and macOS unverified",
   omitted: ["live Dot", "performance", "loading/reconnecting states and unexpected-failure screenshots", "visual clipping/overlap acceptance requires human image review"],
-  checks, captures, browserErrors, blocked,
+  checks, captures, browserErrors, blocked, httpErrors, containment,
 };
 const scrub = (value: string) => value.replaceAll(token, "[REDACTED]").replace(/https?:\/\/[^\s)]+\?[^\s)]*/gu, "[URL query redacted]");
 const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
@@ -98,6 +104,7 @@ async function sidebar(page: Page): Promise<void> {
 
 async function settings(page: Page): Promise<void> {
   if (await page.locator("[data-dot-settings]").isVisible()) return;
+  await page.locator('[data-cx-region="app"]').waitFor({ state: "visible", timeout: 30000 });
   await sidebar(page);
   await activate(page, page.locator('[data-cx-region="sidebar"] button[aria-haspopup="dialog"]'));
   await page.locator("[data-shortcut-modal=settings]").waitFor({ state: "visible" });
@@ -155,6 +162,90 @@ async function openSynthetic(page: Page, target: Locator): Promise<void> {
   } finally { await external.close(); }
 }
 
+async function verifyContainment(browser: import("playwright").Browser, origin: string): Promise<void> {
+  await exec(join(distribution, "native/codexhost"), [
+    "host", "ensure", "--node", process.execPath,
+    "--host-runtime", join(distribution, "app/host-runtime.mjs"), "--data", join(root, "host"),
+  ], { cwd: root, env: cleanEnvironment, timeout: 60000, maxBuffer: 65536 });
+  const destination = "http://192.0.2.1:81/item87-synthetic-probe";
+  const nodeProbe = await new Promise<string>((resolve, reject) => {
+    const socket = connect({ host: "192.0.2.1", port: 81 });
+    socket.setTimeout(3000);
+    socket.once("connect", () => { socket.destroy(); reject(new Error("Unexpected external connection")); });
+    socket.once("timeout", () => { socket.destroy(); reject(new Error("Inconclusive containment timeout")); });
+    socket.once("error", (error: NodeJS.ErrnoException) => { socket.destroy(); resolve(error.code ?? "UNKNOWN"); });
+  });
+  assert.ok(["ENETUNREACH", "EHOSTUNREACH", "EACCES", "EPERM"].includes(nodeProbe), nodeProbe);
+  const childProbe = await exec(process.execPath, ["-e", `
+    const fs = require('node:fs'), net = require('node:net');
+    const socket = net.connect({host:'192.0.2.1',port:81});
+    socket.setTimeout(3000);
+    socket.on('connect',()=>{socket.destroy();process.exitCode=1});
+    socket.on('timeout',()=>{socket.destroy();process.exitCode=2});
+    socket.on('error',e=>{console.log(JSON.stringify({code:e.code,namespace:fs.readlinkSync('/proc/self/ns/net')}))});
+  `], { cwd: root, env: cleanEnvironment, timeout: 5000, maxBuffer: 4096 });
+  const childResult = JSON.parse(childProbe.stdout) as { code: string; namespace: string };
+  assert.equal(childResult.namespace, networkNamespace);
+  assert.ok(["ENETUNREACH", "EHOSTUNREACH", "EACCES", "EPERM"].includes(childResult.code));
+  const context = await browser.newContext({ serviceWorkers: "block" });
+  try {
+    const page = await context.newPage();
+    let requestFailure = "";
+    page.on("requestfailed", (request) => { requestFailure = request.failure()?.errorText ?? ""; });
+    await page.goto(destination, { timeout: 5000, waitUntil: "domcontentloaded" }).then(() => assert.fail("External browser navigation succeeded"), (error: Error) => {
+      assert.match(error.message, /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED)/u);
+    });
+    assert.match(requestFailure, /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED)/u);
+    await context.addCookies([{ name: "codexhost_token", value: token, url: origin, httpOnly: true }]);
+    const response = await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30000 });
+    assert.equal(response?.status(), 200);
+    const opened = context.waitForEvent("page", { timeout: 5000 });
+    await page.evaluate(() => window.open("about:blank", "_blank", "noopener,noreferrer"));
+    const popup = await opened;
+    let popupError = "";
+    await popup.goto(destination, { timeout: 5000, waitUntil: "domcontentloaded" }).then(() => assert.fail("External popup navigation succeeded"), (error: Error) => {
+      popupError = scrub(error.message);
+      assert.match(error.message, /ERR_(ADDRESS_UNREACHABLE|NETWORK_UNREACHABLE|ACCESS_DENIED)/u);
+    });
+    const websocketProbe = await page.evaluate(async () => {
+      return new Promise<string>((resolve) => {
+        const socket = new WebSocket("ws://192.0.2.1:81/item87-synthetic-probe");
+        const timer = setTimeout(() => { socket.close(); resolve("timeout"); }, 3000);
+        socket.onopen = () => { clearTimeout(timer); socket.close(); resolve("connected"); };
+        socket.onerror = () => { clearTimeout(timer); socket.close(); resolve("error"); };
+      });
+    });
+    assert.equal(websocketProbe, "error", "External WebSocket probe must fail");
+    containment.push({ destination, nodeProbe, childResult, websocketProbe, browser: requestFailure, popup: popupError, routing: "No Playwright request routes in probe context" });
+    assert.ok(child.pid);
+    assert.equal(await readlink(`/proc/${child.pid}/ns/net`), networkNamespace);
+    const pids: number[] = [];
+    async function children(pid: number): Promise<void> {
+      const text = await readFile(`/proc/${pid}/task/${pid}/children`, "utf8");
+      for (const value of text.trim().split(/\s+/u).filter(Boolean)) {
+        const id = Number(value); pids.push(id); await children(id);
+      }
+    }
+    await children(process.pid);
+    assert.ok(pids.length > 0);
+    const namespaces = await Promise.all(pids.map(async (pid) => ({ pid, namespace: await readlink(`/proc/${pid}/ns/net`) })));
+    assert.ok(namespaces.every((entry) => entry.namespace === networkNamespace));
+    assert.ok(await readFile(`/proc/${child.pid}/cmdline`, "utf8"));
+    const ready = JSON.parse(await readFile(join(root, "host/shared-host-ready.json"), "utf8")) as { pid: number; runtime: string };
+    assert.ok(Number.isInteger(ready.pid) && ready.pid > 0);
+    assert.equal(resolve(ready.runtime), join(distribution, "app/host-runtime.mjs"));
+    assert.equal(await readlink(`/proc/${ready.pid}/ns/net`), networkNamespace);
+    if (!pids.includes(ready.pid)) { pids.push(ready.pid); await children(ready.pid); }
+    const hostNamespaces = await Promise.all(pids.map(async (pid) => ({ pid, namespace: await readlink(`/proc/${pid}/ns/net`) })));
+    assert.ok(hostNamespaces.every((entry) => entry.namespace === networkNamespace));
+    const routes = await readFile("/proc/net/route", "utf8");
+    assert.ok(routes.trim().split("\n").slice(1).every((line) => line.trim().split(/\s+/u)[1] !== "00000000"), "Default IPv4 route found");
+    containment.push({ nativeHost: { pid: ready.pid, namespace: networkNamespace }, defaultIpv4Route: false });
+    containment.push({ processNamespaces: hostNamespaces, popup: "target kept open during owned Chromium process-tree inspection", scope: "owned descendants observed at probe time; exited processes fail closed" });
+    await popup.close();
+  } finally { await context.close(); }
+}
+
 async function network(context: BrowserContext, origin: string): Promise<void> {
   await context.route("**/*", async (route) => {
     const url = new URL(route.request().url());
@@ -170,6 +261,9 @@ async function network(context: BrowserContext, origin: string): Promise<void> {
     else { failure = true; blocked.push("unexpected WebSocket blocked"); socket.close(); }
   });
   context.on("page", (page) => {
+    page.on("response", (response) => {
+      if (response.status() >= 400) httpErrors.push({ status: response.status(), url: scrub(response.url()) });
+    });
     page.on("pageerror", (error) => browserErrors.push(scrub(error.message)));
     page.on("console", (message) => { if (message.type() === "error") browserErrors.push(scrub(message.text())); });
   });
@@ -186,12 +280,11 @@ try {
   }
   assert.ok(address, "Isolated Web readiness exceeded 30 seconds");
   report.readiness = { timeoutMs: 30000, observedAt: new Date().toISOString(), state: "Web address and populated Dot settings required" };
-  report.files = await Promise.all([
-    ".github/workflows/ci.yml", "packages/web-server/test/distribution/dot-navigation-acceptance.ts",
-  ].map(async (file) => ({ file, sha256: createHash("sha256").update(await readFile(file)).digest("hex") })));
+  report.files = await Promise.all([".github/workflows/ci.yml", "apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.module.css", "apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.tsx", "apps/web-ui/packages/client/ui-codexhost/src/client/dot-entry.ts", "apps/web-ui/packages/client/ui-codexhost/src/client/locales.ts", "apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts", "docs/product/standalone-web.md", "packages/host-runtime/src/delegation-skill.ts", "packages/host-runtime/test/delegation-skill.test.ts", "packages/host-runtime/test/fixtures/codexhost-delegation-v17.md", "packages/web-server/test/distribution/dot-navigation-acceptance.ts"].map(async (file) => ({ file, sha256: createHash("sha256").update(await readFile(file)).digest("hex") })));
   const origin = new URL(address).origin;
   browser = await chromium.launch({ env: { ...cleanEnvironment, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } });
   report.browser = browser.version();
+  await verifyContainment(browser, origin);
   for (const mobile of [false, true]) for (const theme of ["light", "dark"] as const) for (const locale of ["en", "zh"] as const) {
     const descriptor = devices["iPhone 15 Pro"];
     assert.ok(descriptor, "Pinned mobile descriptor missing");
@@ -199,68 +292,105 @@ try {
       ...(mobile ? descriptor : {}), viewport: mobile ? { width: 393, height: 852 } : { width: 1920, height: 1080 },
       deviceScaleFactor: mobile ? 3 : 1, locale: locale === "zh" ? "zh-CN" : "en-US", colorScheme: theme, serviceWorkers: "block",
     });
+    await network(context, origin);
+    await context.addCookies([{ name: "codexhost_token", value: token, url: origin, httpOnly: true, sameSite: "Strict" }]);
     try {
-      await network(context, origin);
       const page = await context.newPage();
-      page.setDefaultTimeout(30000);
-      await page.goto(`${origin}/?token=${token}`, { waitUntil: "domcontentloaded" });
+      const response = await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30000 });
+      assert.equal(response?.status(), 200, "Initial application document must succeed");
       await page.evaluate(({ theme, locale }) => {
         localStorage.setItem("codexhost.web.preferences.v1:ui-theme", JSON.stringify({ user: { preference: theme }, revision: 1 }));
         localStorage.setItem("codexhost.web.preferences.v1:locale", JSON.stringify({ user: { preference: locale }, revision: 1 }));
       }, { theme, locale });
       await page.reload({ waitUntil: "domcontentloaded" });
       await settings(page);
-      for (const [namespace, preference] of [["ui-theme", theme], ["locale", locale]]) {
-        assert.equal(await page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "null")?.user?.preference, `codexhost.web.preferences.v1:${namespace}`), preference);
-      }
+      assert.equal(await page.locator("html").getAttribute("lang"), locale === "zh" ? "zh-CN" : "en");
+      assert.equal(await page.locator("body").evaluate((element) => element.hasAttribute("data-ds-dark-theme")), theme === "dark");
       const view = `${mobile ? "mobile" : "desktop"}-${theme}-${locale}`;
       report.mobileDescriptor = { name: "iPhone 15 Pro", ...descriptor, overrideViewport: { width: 393, height: 852 }, overrideDpr: 3 };
       const row = page.locator("[data-dot-settings]");
-      assert.equal(await page.locator('[data-sidebar-entry="codexhost-dot"]').count(), 0);
+      const action = page.locator('[data-sidebar-entry="codexhost-dot"]');
+      assert.equal(await row.locator("[data-dot-open-link], a, button[data-dot-launch]").count(), 0);
+      assert.equal(await action.count(), 0);
+      if (mobile) {
+        await row.locator("[data-dot-mobile-guidance]").waitFor({ state: "visible" });
+        assert.equal(await row.locator("input,button,a").count(), 0);
+        await capture(page, `${view}-guidance`, "[data-dot-settings]");
+        await page.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: storageKey, value: synthetic });
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await settings(page);
+        assert.equal(await action.count(), 0);
+        assert.equal(await row.locator("input,button,a").count(), 0);
+        assert.equal(context.pages().length, 1);
+        await row.locator("[data-dot-mobile-guidance]").waitFor({ state: "visible" });
+        await page.setViewportSize({ width: 320, height: 852 });
+        await row.locator("[data-dot-mobile-guidance]").waitFor({ state: "visible" });
+        await capture(page, `${view}-reflow320`, "[data-dot-settings]");
+        checks.push({ view, result: "Guidance only; no launch/configuration controls even with saved URL; 320px reflow" });
+        continue;
+      }
       const input = row.locator("input");
-      await input.fill("https://invalid.example/dots/fixture");
-      await activate(page, row.locator('button[type="submit"]'));
-      await row.getByRole("alert").waitFor();
-      await capture(page, `${view}-invalid`, "[data-dot-settings]");
-      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
       await input.fill(synthetic);
       await input.press("Enter");
-      await row.locator("[data-dot-open-link]").waitFor();
-      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), synthetic);
-      assert.match(await row.locator("[data-dot-open-link]").getAttribute("rel") ?? "", /noopener/u);
-      assert.match(await row.locator("[data-dot-open-link]").getAttribute("rel") ?? "", /noreferrer/u);
+      await page.waitForFunction(({ key, value }) => localStorage.getItem(key) === value, { key: storageKey, value: synthetic });
+      for (const invalid of ["https://invalid.example/dots/fixture", `${synthetic}?q=fixture`, `${synthetic}#fixture`, `${synthetic}?`, `${synthetic}#`]) {
+        await input.fill(invalid);
+        await activate(page, row.locator('button[type="submit"]'));
+        await row.getByRole("alert").waitFor();
+        assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), synthetic);
+      }
+      await capture(page, `${view}-invalid`, "[data-dot-settings]");
+      await activate(page, row.locator('button[type="button"]'));
+      const stale = `${synthetic}?legacy=fixture`;
+      await page.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: storageKey, value: stale });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await settings(page);
+      assert.equal(await input.inputValue(), "");
+      assert.equal(await action.count(), 0);
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), stale);
+      await capture(page, `${view}-legacy-hidden`, "[data-dot-settings]");
+      await input.fill(synthetic);
+      await input.press("Enter");
+      await page.waitForFunction(({ key, value }) => localStorage.getItem(key) === value, { key: storageKey, value: synthetic });
+      await action.waitFor({ state: "attached" });
+      assert.equal(await action.count(), 1);
+      assert.equal(await row.locator("[data-dot-open-link],a,button[data-dot-launch]").count(), 0);
+      assert.equal(await row.locator("button").count(), 2);
       await page.reload({ waitUntil: "domcontentloaded" });
       await settings(page);
       assert.equal(await input.inputValue(), synthetic);
-      assert.equal(await input.getAttribute("type"), "url");
       await input.focus();
       await page.keyboard.press("Tab");
       assert.equal(await row.locator('button[type="submit"]').evaluate((element) => element === document.activeElement), true);
-      assert.equal(await page.locator("html").getAttribute("lang"), locale === "zh" ? "zh-CN" : "en");
-      assert.equal(await page.locator("body").evaluate((element) => element.hasAttribute("data-ds-dark-theme")), theme === "dark");
       await capture(page, `${view}-settings`, "[data-dot-settings]");
-      const previousBlocked = blocked.length;
-      await openSynthetic(page, row.locator("[data-dot-open-link]"));
-      assert.ok(blocked.length > previousBlocked, "Synthetic destination was not intercepted");
+      await page.setViewportSize({ width: 393, height: 852 });
+      await row.locator("[data-dot-mobile-guidance]").waitFor({ state: "visible" });
+      assert.equal(await action.count(), 0);
+      assert.equal(await row.locator("input,button,a").count(), 0);
+      await page.setViewportSize({ width: 1920, height: 1080 });
+      await input.waitFor({ state: "visible" });
+      assert.equal(await input.inputValue(), synthetic);
       await page.keyboard.press("Escape");
       await page.locator("[data-shortcut-modal=settings]").waitFor({ state: "hidden" });
-      const action = page.locator('[data-sidebar-entry="codexhost-dot"]');
       await sidebar(page);
       await action.waitFor({ state: "visible" });
+      assert.equal(await action.count(), 1);
       await capture(page, `${view}-sidebar`, '[data-sidebar-entry="codexhost-dot"]');
       await openSynthetic(page, action);
       await settings(page);
       const peer = await context.newPage();
       await peer.goto(origin, { waitUntil: "domcontentloaded" });
+      await peer.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: storageKey, value: stale });
+      await page.waitForFunction(() => (document.querySelector("[data-dot-settings] input") as HTMLInputElement | null)?.value === "");
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), stale);
+      assert.equal(await action.count(), 0);
       await peer.evaluate((key) => localStorage.removeItem(key), storageKey);
-      await input.waitFor();
       await page.waitForFunction(() => (document.querySelector("[data-dot-settings] input") as HTMLInputElement | null)?.value === "");
       await peer.close();
       await input.fill(synthetic);
       await input.press("Enter");
-      await row.locator("[data-dot-open-link]").waitFor();
+      await page.waitForFunction(({ key, value }) => localStorage.getItem(key) === value, { key: storageKey, value: synthetic });
       await activate(page, row.locator('button[type="button"]'));
-      await page.waitForFunction(() => document.querySelector('[data-sidebar-entry="codexhost-dot"]') === null);
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
       await page.evaluate((key) => {
         const setItem = Storage.prototype.setItem;
@@ -273,17 +403,14 @@ try {
       await activate(page, row.locator('button[type="submit"]'));
       await row.getByRole("alert").waitFor();
       assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
-      assert.equal(await row.locator("[data-dot-open-link]").count(), 0);
+      assert.equal(await action.count(), 0);
       await capture(page, `${view}-storage-denied`, "[data-dot-settings]");
-      if (mobile) {
-        await page.setViewportSize({ width: 320, height: 852 });
-        await capture(page, `${view}-reflow320`, "[data-dot-settings]");
-      }
-      checks.push({ view, result: "unset, invalid, save, persistence, keyboard, settings and sidebar intercepted navigation, touch on mobile, cross-tab clear, clear, synthetic storage-denied save and layout passed" });
+      checks.push({ view, result: "Single desktop launch; no Settings launch; strict URL validation; legacy preservation/hiding; persistence, keyboard, cross-tab clear, clear and denied storage" });
     } finally { await context.close(); }
   }
   assert.ok(blocked.includes("synthetic Dot navigation intercepted"));
   assert.deepEqual(browserErrors, []);
+  assert.deepEqual(httpErrors, []);
   assert.equal(failure, false);
 } catch (error) {
   failure = true;

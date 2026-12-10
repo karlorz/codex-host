@@ -48,6 +48,11 @@ describe("validateDotUrl", () => {
     ["foreign scheme", "javascript:alert(1)"],
     ["relative", "/dots/example"],
     ["single slash", "https:/chatgpt.com/dots/example"],
+    ["empty query delimiter", "https://chatgpt.com/dots/example?"],
+    ["empty fragment delimiter", "https://chatgpt.com/dots/example#"],
+    ["query", "https://chatgpt.com/dots/example?x=1"],
+    ["fragment", "https://chatgpt.com/dots/example#section"],
+    ["query and fragment", "https://chatgpt.com/dots/example?x=1#section"],
   ])("rejects %s", (_name, value) => {
     expect(validateDotUrl(value).ok).toBe(false);
     expect(resolveDotUrl(value)).toBeNull();
@@ -94,10 +99,13 @@ describe("dot URL storage", () => {
     expect(dotUrlStore.getSnapshot().url).toBe(VALID_URL);
   });
 
-  it("keeps invalid persisted values non-clickable", () => {
-    window.localStorage.setItem(DOT_URL_STORAGE_KEY, "https://example.test/dots/example");
+  it("keeps invalid persisted values non-clickable and unchanged", () => {
+    const invalid = "https://example.test/dots/example";
+    window.localStorage.setItem(DOT_URL_STORAGE_KEY, invalid);
     reloadDotUrl();
     expect(resolveDotUrl(dotUrlStore.getSnapshot().url)).toBeNull();
+    expect(dotUrlStore.getSnapshot().url).toBe(invalid);
+    expect(window.localStorage.getItem(DOT_URL_STORAGE_KEY)).toBe(invalid);
   });
 
   it("reports unreadable storage instead of treating it as unset", () => {

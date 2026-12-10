@@ -63,51 +63,15 @@
   color: var(--dsw-alias-state-error-primary);
 }
 
-.anchor {
-  display: inline-flex;
-  align-items: center;
-  align-self: flex-start;
-  gap: 6px;
-  min-height: 32px;
-  color: var(--dsw-alias-state-business-primary);
-  font-size: 13px;
-  line-height: 20px;
-  text-decoration: none;
+.status {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
 }
 
-.anchor:focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: 2px;
-  border-radius: var(--dsw-radius-xs, 4px);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .anchor:hover {
-    text-decoration: underline;
-  }
-}
-
-@media (max-width: 600px) {
-  .form {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .field {
-    flex: auto;
-  }
-
-  .actions {
-    flex-wrap: wrap;
-  }
-}
-
-@media (pointer: coarse) {
-  .actions button {
-    min-height: 44px;
-  }
-
-  .anchor {
-    min-height: 44px;
-  }
+.guidance {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
 }

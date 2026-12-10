@@ -64,6 +64,7 @@ describe("delegation Skill installation", () => {
   });
 
   it.each([
+    ["v17 Skill before the CLI THREAD_BUSY error name", "codexhost-delegation-v17.md"],
     ["v16 Skill before existing-Thread single-message guidance", "codexhost-delegation-v16.md"],
     ["v15 Skill with broad delegation triggers", "codexhost-delegation-v15.md"],
     ["upstream v14 Skill with split CLI help", "codexhost-delegation-v14.md"],
@@ -94,14 +95,14 @@ describe("delegation Skill installation", () => {
     const edited =
       (await readFile(new URL("./fixtures/codexhost-delegation-v14.md", import.meta.url), "utf8")) +
       "\nUser instructions\n";
-    const v16 = await readFile(
-      new URL("./fixtures/codexhost-delegation-v16.md", import.meta.url),
+    const v17 = await readFile(
+      new URL("./fixtures/codexhost-delegation-v17.md", import.meta.url),
       "utf8",
     );
     await mkdir(path.dirname(agents), { recursive: true });
     await mkdir(path.dirname(claude), { recursive: true });
     await writeFile(agents, edited, "utf8");
-    await writeFile(claude, v16, "utf8");
+    await writeFile(claude, v17, "utf8");
 
     const first = await installDelegationSkills({ homeDirectory: root });
     expect(first.map((result) => result.status)).toEqual(["conflict", "updated"]);
@@ -145,7 +146,7 @@ describe("delegation Skill installation", () => {
     expect(CODEXHOST_DELEGATION_SKILL).toContain("finite submission and completion deadlines");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("send the\nmessage once");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("bounded wait followed by a read");
-    expect(CODEXHOST_DELEGATION_SKILL).toContain("refuses with sessionBusy, stop and report it");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("refuses with THREAD_BUSY, stop and report it");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("request to the successful answer");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("acceptance alone establishes\nno answer");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("help documents duplicate-safe receipt recovery");
@@ -156,7 +157,7 @@ describe("delegation Skill installation", () => {
   });
 
   it("scopes delegation requests to CodexHost and points execution to the authoritative help", () => {
-    expect(CODEXHOST_DELEGATION_SKILL).toContain("version: 17");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain("version: 18");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("Use in a CodexHost-managed session");
     expect(CODEXHOST_DELEGATION_SKILL).toContain(
       "when the user explicitly requests\n  delegation or Thread operations through the codexhost CLI bridge",

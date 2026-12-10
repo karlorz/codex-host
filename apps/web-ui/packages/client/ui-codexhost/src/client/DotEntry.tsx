@@ -44,17 +44,40 @@ const ExternalLinkIcon = ({ size = 16 }: { readonly size?: number }): ReactNode 
   </svg>
 );
 
+const COMPACT_VIEWPORT_QUERY = "(max-width: 767px), (pointer: coarse)";
+
+function matchesCompactViewport(): boolean {
+  return typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia(COMPACT_VIEWPORT_QUERY).matches
+    : false;
+}
+
+function useIsCompactViewport(): boolean {
+  const [compact, setCompact] = useState(matchesCompactViewport);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia(COMPACT_VIEWPORT_QUERY);
+    const sync = () => setCompact(query.matches);
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
+  return compact;
+}
+
 export function DotAction({
   size,
   renderAction,
   t,
 }: PropsRuntime<"sidebar.primary.action"> & PropsLocale<"codexhostImport">): ReactNode {
+  const compact = useIsCompactViewport();
   const snapshot = useSyncExternalStore(dotUrlStore.subscribe, dotUrlStore.getSnapshot);
   const url = resolveDotUrl(snapshot.url);
-  if (url === null) return null;
+  if (compact || url === null) return null;
   return renderAction({
     label: t("dot.open"),
     onClick: () => {
+      if (matchesCompactViewport()) return;
       const current = resolveDotUrl(dotUrlStore.getSnapshot().url);
       if (current === null) return;
       window.open(current, "_blank", "noopener,noreferrer");
@@ -66,18 +89,32 @@ export function DotAction({
 export function DotSettingsRow({
   t,
 }: PropsRuntime<"settings.general.item"> & PropsLocale<"codexhostImport">): ReactNode {
+  const compact = useIsCompactViewport();
   const snapshot = useSyncExternalStore(dotUrlStore.subscribe, dotUrlStore.getSnapshot);
   const inputId = useId();
   const errorId = useId();
-  const [draft, setDraft] = useState(() => snapshot.url ?? "");
+  const [draft, setDraft] = useState(() => resolveDotUrl(snapshot.url) ?? "");
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft(snapshot.url ?? "");
+    setDraft(resolveDotUrl(snapshot.url) ?? "");
     setError(null);
   }, [snapshot.url]);
 
+  if (compact) {
+    return (
+      <div className={css.section} data-dot-settings>
+        <div className={css.heading}>
+          <div className={css.title}>{t("dot.settings.title")}</div>
+          <div className={css.description}>{t("dot.settings.description")}</div>
+        </div>
+        <p className={css.guidance} data-dot-mobile-guidance>{t("dot.settings.mobileGuidance")}</p>
+      </div>
+    );
+  }
+
   const savedUrl = resolveDotUrl(snapshot.url);
+  const invalidSavedUrl = snapshot.url !== null && savedUrl === null;
   const feedback = error ?? (snapshot.storageUnavailable ? t("dot.settings.storageError") : null);
 
   const handleSave = (event: FormEvent<HTMLFormElement>): void => {
@@ -151,17 +188,10 @@ export function DotSettingsRow({
           {feedback}
         </div>
       ) : null}
-      {savedUrl !== null ? (
-        <a
-          className={css.anchor}
-          href={savedUrl}
-          target="_blank"
-          rel="noopener noreferrer"
-          data-dot-open-link
-        >
-          <ExternalLinkIcon />
-          <span>{t("dot.settings.openSaved")}</span>
-        </a>
+      {feedback === null && invalidSavedUrl ? (
+        <div className={css.status} role="status">
+          {t("dot.settings.invalidSaved")}
+        </div>
       ) : null}
     </div>
   );

@@ -46,13 +46,17 @@ Web 新建的本机 Codex／外部 Harness 会话，在首条消息成功发送�
 
 ## Dot 快捷入口（未发布原型）
 
-**Source-only prototype:** this entry is unreleased. Full Web build and rendered acceptance remain pending; the shared CodexHost Dot coordination wiki plan records validation evidence and adoption gates.
+**Source-only prototype:** this entry is unreleased. Build and rendered acceptance of this revision remain pending. The shared CodexHost Dot coordination wiki plan records validation evidence and adoption gates.
 
 The selected scope is an explicit external navigation entry. The owner identified ChatGPT Your Dot and the Ego Lite space named `dot`; opening an external URL leaves browser profile, account and conversation selection to the browser and ChatGPT. In-Web chat remains design-only pending evidence of a supported transport and a separate approval. Operator handoffs to Orca or an existing CodexHost Thread use their installed skills and require their own exact destination and send authorization.
 
-Web「设置 → 通用设置 → 其他」提供 Dot 链接设置。保存有效的 `https://chatgpt.com/dots/<id>` 链接后，侧栏显示「打开 Dot」；清除链接后隐藏入口。链接只保存在当前浏览器源的 `localStorage`（`codexhost.dot.url`），同源代码和浏览器配置的操作者可以读取，不作为凭据存储，也不上传到共享 Host。只接受 HTTPS、`chatgpt.com` 和默认端口，拒绝含用户名或密码的链接；存储失败时保留已保存值并显示错误。
+Web「设置 → 通用设置 → 其他」在桌面端提供 Dot 链接设置。保存有效的 `https://chatgpt.com/dots/<id>` 链接后，侧栏显示且只显示一个「打开 Dot」入口；清除链接后隐藏入口。设置页只负责配置，不提供第二个打开链接。链接只保存在当前浏览器源的 `localStorage`（`codexhost.dot.url`），同源代码和浏览器配置的操作者可以读取，不作为凭据存储，也不上传到共享 Host。只接受 HTTPS、`chatgpt.com` 和默认端口，拒绝含用户名或密码的链接，也拒绝任何字面 `?` 或 `#`（包括空查询或空片段分隔符）；存储失败时保留已保存值并显示错误。
 
-点击侧栏入口或设置中的已保存链接会在外部打开 ChatGPT。浏览器决定目标标签页和登录状态，使用前需确认账号与空间；此入口不指定 Ego Lite 空间，也不承诺复用已有标签页。消息输入、回复和通话由 ChatGPT 页面处理。
+视口不超过 767px 或使用粗指针（coarse pointer）时，设置页只显示桌面端使用说明，不显示 Dot 操作、URL 表单或按钮；侧栏不显示 Dot 入口。点击处理也会再次检查该条件。
+
+已保存但不符合上述规则的字符串不会自动删除或改写，也不会填入输入框或生成入口；设置页只显示通用提示。只有用户保存有效链接或清除时才会改变存储。
+
+在桌面端点击侧栏入口会在外部打开 ChatGPT。浏览器决定目标标签页和登录状态，使用前需确认账号与空间；此入口不指定 Ego Lite 空间，也不承诺复用已有标签页。消息输入、回复和通话由 ChatGPT 页面处理。
 
 ## 自定义背景图片
 

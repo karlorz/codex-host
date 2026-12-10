@@ -1446,10 +1446,13 @@ export const en = {
   "dot.settings.placeholder": "https://chatgpt.com/dots/…",
   "dot.settings.save": "Save",
   "dot.settings.clear": "Clear",
-  "dot.settings.invalid": "Enter an https://chatgpt.com/dots/<id> link without credentials.",
+  "dot.settings.invalid": "Enter an https://chatgpt.com/dots/<id> link without credentials, query parameters or fragments.",
   "dot.settings.storageError":
     "Could not use this browser's local storage. Your saved link was left unchanged.",
-  "dot.settings.openSaved": "Open saved Dot in ChatGPT",
+  "dot.settings.mobileGuidance":
+    "Dot settings and the sidebar shortcut are available on desktop. Open this page in a desktop browser to configure or open Dot.",
+  "dot.settings.invalidSaved":
+    "A saved link is invalid and was left unchanged. Saving a valid link replaces it.",
 } as const;
 
 export type ImportLocaleKey = keyof typeof en;
@@ -2800,7 +2803,9 @@ export const zh: Record<ImportLocaleKey, string> = {
   "dot.settings.placeholder": "https://chatgpt.com/dots/…",
   "dot.settings.save": "保存",
   "dot.settings.clear": "清除",
-  "dot.settings.invalid": "请输入不含凭据的 https://chatgpt.com/dots/<id> 链接。",
+  "dot.settings.invalid": "请输入不含凭据、查询参数或片段的 https://chatgpt.com/dots/<id> 链接。",
   "dot.settings.storageError": "无法使用此浏览器的本地存储，已保存的链接保持不变。",
-  "dot.settings.openSaved": "在 ChatGPT 中打开已保存的 Dot",
+  "dot.settings.mobileGuidance":
+    "Dot 设置和侧边栏快捷入口仅在桌面端可用。请在桌面浏览器中打开此页面以配置或打开 Dot。",
+  "dot.settings.invalidSaved": "已保存的链接无效，已保持原样。保存有效链接后会替换它。",
 };

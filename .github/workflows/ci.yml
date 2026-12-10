@@ -574,7 +574,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify frozen product and trial scope
+      - name: Verify revised product and trial scope
         env:
           PLATFORM: ${{ inputs.platform }}
           EXPORT_SELECTED: ${{ inputs.export_web_trial }}
@@ -585,10 +585,11 @@ jobs:
           test "$EXPORT_SELECTED" != true
           test "$GITHUB_RUN_ATTEMPT" = 1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git merge-base --is-ancestor 7b8a96ec7af7c4160b3286a4436c1af2f2cda9d6 HEAD
-          test "$(git diff --name-only 7b8a96ec7af7c4160b3286a4436c1af2f2cda9d6 HEAD)" = "$(printf '%s\n' .github/workflows/ci.yml packages/web-server/test/distribution/dot-navigation-acceptance.ts)"
+          test "$(git rev-parse HEAD^)" = fc85b037b21c11720a5d7f379064b2fa5c088e03
+          test "$(git diff --name-only fc85b037b21c11720a5d7f379064b2fa5c088e03 HEAD)" = "$(printf '%s\n' .github/workflows/ci.yml apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.module.css apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.tsx apps/web-ui/packages/client/ui-codexhost/src/client/dot-entry.ts apps/web-ui/packages/client/ui-codexhost/src/client/locales.ts apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts docs/product/standalone-web.md packages/host-runtime/src/delegation-skill.ts packages/host-runtime/test/delegation-skill.test.ts packages/host-runtime/test/fixtures/codexhost-delegation-v17.md packages/web-server/test/distribution/dot-navigation-acceptance.ts)"
           git diff --exit-code
           git diff --cached --exit-code
+          echo "57e5ef7962338687572329085187d5cfc3914530647d4b611c6123ca925832af  packages/host-runtime/test/fixtures/codexhost-delegation-v17.md" | sha256sum --check
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -604,15 +605,33 @@ jobs:
         with:
           toolchain: 1.97.1
 
-      - name: Build frozen Linux Web and browser runtime
+      - name: Prepare combined source and formatting evidence
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/item87-browsers
         run: |
           npm ci --prefer-offline
           mkdir -p "$RUNNER_TEMP/item87-navigation"
-          npx prettier --write .github/workflows/ci.yml packages/web-server/test/distribution/dot-navigation-acceptance.ts
-          npx prettier --check .github/workflows/ci.yml packages/web-server/test/distribution/dot-navigation-acceptance.ts
+          npx prettier --write .github/workflows/ci.yml apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.module.css apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.tsx apps/web-ui/packages/client/ui-codexhost/src/client/dot-entry.ts apps/web-ui/packages/client/ui-codexhost/src/client/locales.ts apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts docs/product/standalone-web.md packages/host-runtime/src/delegation-skill.ts packages/host-runtime/test/delegation-skill.test.ts packages/web-server/test/distribution/dot-navigation-acceptance.ts
+          npx prettier --check .github/workflows/ci.yml apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.module.css apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.tsx apps/web-ui/packages/client/ui-codexhost/src/client/dot-entry.ts apps/web-ui/packages/client/ui-codexhost/src/client/locales.ts apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts docs/product/standalone-web.md packages/host-runtime/src/delegation-skill.ts packages/host-runtime/test/delegation-skill.test.ts packages/web-server/test/distribution/dot-navigation-acceptance.ts
           git diff --binary > "$RUNNER_TEMP/item87-navigation/source-format.patch"
+          echo "57e5ef7962338687572329085187d5cfc3914530647d4b611c6123ca925832af  packages/host-runtime/test/fixtures/codexhost-delegation-v17.md" | sha256sum --check
+          printf 'commit=%s\ncommitted_tree=%s\n' "$GITHUB_SHA" "$(git rev-parse HEAD^{tree})" > "$RUNNER_TEMP/item87-navigation/source-identity.txt"
+          sha256sum .github/workflows/ci.yml apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.module.css apps/web-ui/packages/client/ui-codexhost/src/client/DotEntry.tsx apps/web-ui/packages/client/ui-codexhost/src/client/dot-entry.ts apps/web-ui/packages/client/ui-codexhost/src/client/locales.ts apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts docs/product/standalone-web.md packages/host-runtime/src/delegation-skill.ts packages/host-runtime/test/delegation-skill.test.ts packages/host-runtime/test/fixtures/codexhost-delegation-v17.md packages/web-server/test/distribution/dot-navigation-acceptance.ts > "$RUNNER_TEMP/item87-navigation/executed-source-sha256.txt"
+
+      - name: Check revised Dot URL and storage rules
+        run: |
+          set -o pipefail
+          npx vitest run apps/web-ui/packages/client/ui-codexhost/test/dot-entry.test.ts 2>&1 | tee "$RUNNER_TEMP/item87-navigation/dot-unit-tests.log"
+
+      - name: Check managed skill wording and migrations
+        run: |
+          set -o pipefail
+          npx vitest run packages/host-runtime/test/delegation-skill.test.ts 2>&1 | tee "$RUNNER_TEMP/item87-navigation/skill-unit-tests.log"
+
+      - name: Build revised Linux Web and browser runtime
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/item87-browsers
+        run: |
           npm run build:web
           npx playwright install --with-deps chromium
 

@@ -29,6 +29,7 @@ export function validateDotUrl(value: string): DotUrlValidation {
   const trimmed = value.trim();
   if (trimmed.length === 0) return { ok: false };
   if (CONTROL_OR_BACKSLASH.test(trimmed)) return { ok: false };
+  if (trimmed.includes("?") || trimmed.includes("#")) return { ok: false };
   if (!HTTPS_PREFIX.test(trimmed)) return { ok: false };
   let parsed: URL;
   try {

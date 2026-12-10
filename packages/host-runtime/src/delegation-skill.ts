@@ -3,10 +3,12 @@ import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const SKILL_VERSION = 17;
+const SKILL_VERSION = 18;
 export const DELEGATION_SKILL_NAME = "codexhost-delegation";
 const SKILL_RELATIVE_PATH = path.join("skills", DELEGATION_SKILL_NAME, "SKILL.md");
 const PREVIOUS_MANAGED_DIGESTS: readonly string[] = [
+  // v17, before the CLI THREAD_BUSY error name.
+  "57e5ef7962338687572329085187d5cfc3914530647d4b611c6123ca925832af",
   "9d2f491850fb0b4084a31ba9b5e4a550b5e833747af322090d8ed0ff80b88c30",
   "2bb0aebb9b06febbc6c0c0bcdb0b32506c7cdbf8dc3b734cc6b2a86621270e4e",
   "aff258622dc8ff321f32b15620d081e578cb9c9ed1134d6a57f35ca8e7762c0a",
@@ -101,7 +103,7 @@ Verify the returned parent before registering a watch.
 
 For a follow-up, set finite submission and completion deadlines, send the
 message once, then prefer a bounded wait followed by a read. If an external
-session refuses with sessionBusy, stop and report it. Match the returned turn or
+session refuses with THREAD_BUSY, stop and report it. Match the returned turn or
 request to the successful answer before reporting; acceptance alone establishes
 no answer. If acceptance is ambiguous, reconcile the original request only when
 the installed help documents duplicate-safe receipt recovery; otherwise stop.
