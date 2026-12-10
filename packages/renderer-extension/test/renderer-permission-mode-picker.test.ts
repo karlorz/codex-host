@@ -477,6 +477,18 @@ describe("Renderer Permission Mode picker presentation", () => {
         disconnect();
       }
     }
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrame = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.set(++nextFrame, callback);
+      return nextFrame;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+    const flushFrame = (): void => {
+      const pending = [...frames.values()];
+      frames.clear();
+      pending.forEach((callback) => callback(0));
+    };
     vi.stubGlobal("ResizeObserver", FakeResizeObserver);
     try {
       const composer = {
@@ -496,10 +508,12 @@ describe("Renderer Permission Mode picker presentation", () => {
 
       width = 560;
       resizeCallback?.();
+      flushFrame();
       expect([...attributes]).toEqual(["data-codexhost-compact-permission-composer"]);
 
       width = 420;
       resizeCallback?.();
+      flushFrame();
       expect([...attributes].sort()).toEqual([
         "data-codexhost-compact-composer",
         "data-codexhost-compact-permission-composer",
@@ -507,10 +521,12 @@ describe("Renderer Permission Mode picker presentation", () => {
 
       width = 620;
       resizeCallback?.();
+      flushFrame();
       expect([...attributes]).toEqual([]);
 
       width = 500;
       resizeCallback?.();
+      flushFrame();
       stop();
       expect(disconnect).toHaveBeenCalledTimes(1);
       expect([...attributes]).toEqual([]);

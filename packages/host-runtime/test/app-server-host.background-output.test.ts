@@ -1459,13 +1459,26 @@ describe("Host runtime idle background output on a completed Turn", () => {
       const projected = (live.params as { turn: JsonObject }).turn;
       expect(projected.items).toMatchObject([
         {
-          id: "wake-child",
-          type: "collabAgentToolCall",
-          senderThreadId: threadId,
-          receiverThreadIds: [expect.stringMatching(/^[\da-f-]{36}$/u)],
+          id: expect.stringMatching(/^wake-child-subagent-[\da-f-]{36}$/u),
+          type: "subAgentActivity",
+          kind: "started",
+          agentThreadId: expect.stringMatching(/^[\da-f-]{36}$/u),
+          agentPath: "Check timer",
+        },
+        {
+          id: expect.stringMatching(/^wake-child-subagent-[\da-f-]{36}-status$/u),
+          type: "subAgentActivity",
+          kind: "completed",
+          agentThreadId: expect.stringMatching(/^[\da-f-]{36}$/u),
+          agentPath: "Check timer",
         },
         { id: "wake-reply", type: "agentMessage", text: "Timer expired", phase: "final_answer" },
       ]);
+      const [started, completed] = projected.items as JsonObject[];
+      expect(completed).toMatchObject({
+        id: `${started?.id}-status`,
+        agentThreadId: started?.agentThreadId,
+      });
       // A read before a duplicate notification already knows this native Turn.
       expect(await readHistoryTurns(fixture, threadId, 4)).toEqual([before, projected]);
       session.emitEvent({ type: "turn.autonomous.completed", snapshot: wake });
