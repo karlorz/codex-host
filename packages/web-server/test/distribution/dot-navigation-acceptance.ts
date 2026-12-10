@@ -1,0 +1,325 @@
+/** Isolated Linux CI navigation acceptance; no live Dot or Harness turns. */
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { randomBytes, createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { mkdir, mkdtemp, readFile, readdir, readlink, writeFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { networkInterfaces, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { chromium, devices, type Page, type BrowserContext, type Locator } from "playwright";
+
+const distribution = resolve(process.argv[2] ?? "packages/web-server/dist/codexhost-web");
+const output = resolve(process.argv[3] ?? ".codexhost/dot-navigation-evidence");
+assert.equal(process.platform, "linux");
+const interfaces = networkInterfaces();
+assert.deepEqual(Object.keys(interfaces), ["lo"], "Loopback-only namespace required");
+assert.ok(Object.values(interfaces).flat().every((entry) => entry?.internal));
+const networkNamespace = await readlink("/proc/self/ns/net");
+const root = await mkdtemp(join(tmpdir(), "dot87-"));
+const home = join(root, "home");
+await mkdir(home);
+await mkdir(join(root, "workspace"));
+await mkdir(output, { recursive: true });
+const token = randomBytes(24).toString("hex");
+const synthetic = "https://chatgpt.com/dots/item87-navigation-fixture";
+const storageKey = "codexhost.dot.url";
+const cleanEnvironment = {
+  PATH: process.env.PATH,
+  HOME: home,
+  USERPROFILE: home,
+  LOCALAPPDATA: home,
+  XDG_CONFIG_HOME: join(home, "config"),
+  XDG_CACHE_HOME: join(home, "cache"),
+  XDG_DATA_HOME: join(home, "data"),
+  XDG_RUNTIME_DIR: join(home, "runtime"),
+  TMPDIR: root,
+  CODEX_HOME: join(home, "codex"),
+  CI: "true",
+  DO_NOT_TRACK: "1",
+  CODEXHOST_TELEMETRY: "0",
+};
+await mkdir(cleanEnvironment.XDG_RUNTIME_DIR);
+const exec = promisify(execFile);
+const child = spawn(process.execPath, [
+  join(distribution, "app/server.mjs"), "--host", "127.0.0.1", "--port", "0",
+  "--token", token, "--data", join(root, "web"), "--workspace", join(root, "workspace"),
+  "--adapters", join(distribution, "adapters"), "--harness", "codex",
+  "--ch-launcher", join(distribution, "native/codexhost"),
+  "--ch-node", process.execPath, "--ch-host-runtime", join(distribution, "app/host-runtime.mjs"),
+  "--ch-data", join(root, "host"), "--ch-codex-home", cleanEnvironment.CODEX_HOME,
+], { cwd: root, env: cleanEnvironment, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+let startup = "";
+let startupError = false;
+child.stdout.on("data", (chunk: Buffer) => { startup = (startup + chunk.toString()).slice(-65536); });
+child.stderr.on("data", () => { /* Raw startup output can contain authentication links. */ });
+child.on("error", () => { startupError = true; });
+const checks: Array<{ view: string; result: string }> = [];
+const captures: Array<Record<string, unknown>> = [];
+const browserErrors: string[] = [];
+const blocked: string[] = [];
+const require = createRequire(import.meta.url);
+const packageVersion = (require("playwright/package.json") as { version: string }).version;
+const report: Record<string, unknown> = {
+  source: process.env.GITHUB_SHA, run: process.env.GITHUB_RUN_ID,
+  automation: { package: "playwright", version: packageVersion },
+  authentication: "random isolated local token; redacted",
+  network: { isolation: "separate Linux network namespace; loopback only", interfaces: Object.keys(interfaces), namespace: networkNamespace },
+  repository: "karlorz/codex-host", ref: "refs/heads/feat/dot-entry-handoff-item87-ci",
+  frozenProduct: "7b8a96ec7af7c4160b3286a4436c1af2f2cda9d6",
+  sourceTree: process.env.SOURCE_TREE, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
+  coverage: "Chromium desktop and mobile emulation; native Safari and macOS unverified",
+  omitted: ["live Dot", "performance", "loading/reconnecting states and unexpected-failure screenshots", "visual clipping/overlap acceptance requires human image review"],
+  checks, captures, browserErrors, blocked,
+};
+const scrub = (value: string) => value.replaceAll(token, "[REDACTED]").replace(/https?:\/\/[^\s)]+\?[^\s)]*/gu, "[URL query redacted]");
+const escape = (value: string) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
+let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+let failure = false;
+
+async function activate(page: Page, target: Locator): Promise<void> {
+  if (await page.evaluate(() => navigator.maxTouchPoints > 0)) await target.tap();
+  else await target.click();
+}
+
+async function sidebar(page: Page): Promise<void> {
+  const drawer = page.locator("[data-phone-drawer]");
+  const phoneClosed = await drawer.count() > 0 && await drawer.getAttribute("data-open") === null;
+  if (!phoneClosed && await page.locator('[data-cx-region="sidebar"]').isVisible()) return;
+  await activate(page, page.getByRole("button", { name: /^(Open sidebar|打开侧边栏)$/u }).filter({ visible: true }).first());
+  if (await drawer.count()) await page.waitForFunction(() => document.querySelector("[data-phone-drawer]")?.hasAttribute("data-open"));
+  await page.waitForFunction(() => {
+    const sidebar = document.querySelector('[data-cx-region="sidebar"]');
+    return sidebar && sidebar.closest("[inert]") === null;
+  });
+  await page.locator('[data-cx-region="sidebar"]').waitFor({ state: "visible" });
+}
+
+async function settings(page: Page): Promise<void> {
+  if (await page.locator("[data-dot-settings]").isVisible()) return;
+  await sidebar(page);
+  await activate(page, page.locator('[data-cx-region="sidebar"] button[aria-haspopup="dialog"]'));
+  await page.locator("[data-shortcut-modal=settings]").waitFor({ state: "visible" });
+  const section = page.getByRole("button", { name: /^(General|通用设置)$/u });
+  await activate(page, section);
+  await page.locator("[data-dot-settings]").waitFor({ state: "visible", timeout: 30000 });
+  await page.evaluate(() => Promise.race([document.fonts.ready, new Promise((_, reject) => setTimeout(() => reject(new Error("Font readiness timeout")), 30000))]));
+}
+
+async function capture(page: Page, name: string, selector: string): Promise<void> {
+  await page.locator(selector).first().scrollIntoViewIfNeeded();
+  const metadata = await page.evaluate(() => ({
+    epoch: Date.now(), timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    innerWidth, innerHeight, dpr: devicePixelRatio, userAgent: navigator.userAgent,
+    language: document.documentElement.lang,
+    visualViewport: visualViewport ? { width: visualViewport.width, height: visualViewport.height, scale: visualViewport.scale } : null,
+    document: { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight },
+    theme: document.body.hasAttribute("data-ds-dark-theme"),
+  }));
+  assert.ok(metadata.document.width <= metadata.innerWidth + 1, "Horizontal overflow");
+  const images: string[] = [];
+  const pngDimensions: Array<{ name: string; width: number; height: number }> = [];
+  for (const fullPage of [false, true]) {
+    const stem = `${name}-${fullPage ? "full" : "viewport"}`;
+    await page.screenshot({ path: join(output, `${stem}.png`), fullPage, scale: "css" });
+    await page.locator(selector).first().evaluate((element) => {
+      const box = element.getBoundingClientRect();
+      const mark = document.createElement("div");
+      mark.id = "dot87-mark";
+      Object.assign(mark.style, { position: "absolute", left: `${box.left + scrollX}px`, top: `${box.top + scrollY}px`, width: `${box.width}px`, height: `${box.height}px`, border: "5px solid cyan", boxSizing: "border-box", zIndex: "2147483647", pointerEvents: "none" });
+      document.body.append(mark);
+    });
+    await page.screenshot({ path: join(output, `${stem}-marked.png`), fullPage, scale: "css" });
+    await page.locator("#dot87-mark").evaluate((element) => element.remove());
+    images.push(`${stem}.png`, `${stem}-marked.png`);
+    for (const file of [`${stem}.png`, `${stem}-marked.png`]) {
+      const png = await readFile(join(output, file));
+      const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+      assert.ok(width > 0 && height > 0);
+      if (!fullPage) { assert.equal(width, metadata.innerWidth); assert.equal(height, metadata.innerHeight); }
+      pngDimensions.push({ name: file, width, height });
+    }
+  }
+  captures.push({ name, route: new URL(page.url()).pathname, screenshotScale: "css", utc: new Date(metadata.epoch).toISOString(), ...metadata, images, pngDimensions });
+}
+
+async function openSynthetic(page: Page, target: Locator): Promise<void> {
+  const popup = page.context().waitForEvent("page", { timeout: 30000 });
+  await activate(page, target);
+  const external = await popup;
+  try {
+    await external.waitForURL(synthetic, { waitUntil: "domcontentloaded", timeout: 30000 });
+    assert.equal(await external.evaluate(() => window.opener === null), true);
+    assert.equal(await external.title(), "Intercepted synthetic Dot");
+  } finally { await external.close(); }
+}
+
+async function network(context: BrowserContext, origin: string): Promise<void> {
+  await context.route("**/*", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.origin === origin) { await route.continue(); return; }
+    if (url.href === synthetic) { blocked.push("synthetic Dot navigation intercepted"); await route.fulfill({ status: 200, contentType: "text/html", body: "<!doctype html><title>Intercepted synthetic Dot</title><p>Local navigation fixture</p>" }); return; }
+    blocked.push(`unexpected ${url.protocol}//${url.hostname}`);
+    await route.abort();
+    failure = true;
+  });
+  await context.routeWebSocket(/.*/u, (socket) => {
+    const url = new URL(socket.url());
+    if (url.hostname === "127.0.0.1" && url.port === new URL(origin).port) socket.connectToServer();
+    else { failure = true; blocked.push("unexpected WebSocket blocked"); socket.close(); }
+  });
+  context.on("page", (page) => {
+    page.on("pageerror", (error) => browserErrors.push(scrub(error.message)));
+    page.on("console", (message) => { if (message.type() === "error") browserErrors.push(scrub(message.text())); });
+  });
+}
+
+try {
+  let address: string | undefined;
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    address = startup.match(/codexhost web: (http:\/\/127\.0\.0\.1:\d+)/u)?.[1];
+    if (address) break;
+    assert.ok(!startupError && child.exitCode === null && child.signalCode === null, "Isolated Web startup failed");
+    await sleep(100);
+  }
+  assert.ok(address, "Isolated Web readiness exceeded 30 seconds");
+  report.readiness = { timeoutMs: 30000, observedAt: new Date().toISOString(), state: "Web address and populated Dot settings required" };
+  report.files = await Promise.all([
+    ".github/workflows/ci.yml", "packages/web-server/test/distribution/dot-navigation-acceptance.ts",
+  ].map(async (file) => ({ file, sha256: createHash("sha256").update(await readFile(file)).digest("hex") })));
+  const origin = new URL(address).origin;
+  browser = await chromium.launch({ env: { ...cleanEnvironment, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } });
+  report.browser = browser.version();
+  for (const mobile of [false, true]) for (const theme of ["light", "dark"] as const) for (const locale of ["en", "zh"] as const) {
+    const descriptor = devices["iPhone 15 Pro"];
+    assert.ok(descriptor, "Pinned mobile descriptor missing");
+    const context = await browser.newContext({
+      ...(mobile ? descriptor : {}), viewport: mobile ? { width: 393, height: 852 } : { width: 1920, height: 1080 },
+      deviceScaleFactor: mobile ? 3 : 1, locale: locale === "zh" ? "zh-CN" : "en-US", colorScheme: theme, serviceWorkers: "block",
+    });
+    try {
+      await network(context, origin);
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await page.goto(`${origin}/?token=${token}`, { waitUntil: "domcontentloaded" });
+      await page.evaluate(({ theme, locale }) => {
+        localStorage.setItem("codexhost.web.preferences.v1:ui-theme", JSON.stringify({ user: { preference: theme }, revision: 1 }));
+        localStorage.setItem("codexhost.web.preferences.v1:locale", JSON.stringify({ user: { preference: locale }, revision: 1 }));
+      }, { theme, locale });
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await settings(page);
+      for (const [namespace, preference] of [["ui-theme", theme], ["locale", locale]]) {
+        assert.equal(await page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? "null")?.user?.preference, `codexhost.web.preferences.v1:${namespace}`), preference);
+      }
+      const view = `${mobile ? "mobile" : "desktop"}-${theme}-${locale}`;
+      report.mobileDescriptor = { name: "iPhone 15 Pro", ...descriptor, overrideViewport: { width: 393, height: 852 }, overrideDpr: 3 };
+      const row = page.locator("[data-dot-settings]");
+      assert.equal(await page.locator('[data-sidebar-entry="codexhost-dot"]').count(), 0);
+      const input = row.locator("input");
+      await input.fill("https://invalid.example/dots/fixture");
+      await activate(page, row.locator('button[type="submit"]'));
+      await row.getByRole("alert").waitFor();
+      await capture(page, `${view}-invalid`, "[data-dot-settings]");
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
+      await input.fill(synthetic);
+      await input.press("Enter");
+      await row.locator("[data-dot-open-link]").waitFor();
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), synthetic);
+      assert.match(await row.locator("[data-dot-open-link]").getAttribute("rel") ?? "", /noopener/u);
+      assert.match(await row.locator("[data-dot-open-link]").getAttribute("rel") ?? "", /noreferrer/u);
+      await page.reload({ waitUntil: "domcontentloaded" });
+      await settings(page);
+      assert.equal(await input.inputValue(), synthetic);
+      assert.equal(await input.getAttribute("type"), "url");
+      await input.focus();
+      await page.keyboard.press("Tab");
+      assert.equal(await row.locator('button[type="submit"]').evaluate((element) => element === document.activeElement), true);
+      assert.equal(await page.locator("html").getAttribute("lang"), locale === "zh" ? "zh-CN" : "en");
+      assert.equal(await page.locator("body").evaluate((element) => element.hasAttribute("data-ds-dark-theme")), theme === "dark");
+      await capture(page, `${view}-settings`, "[data-dot-settings]");
+      const previousBlocked = blocked.length;
+      await openSynthetic(page, row.locator("[data-dot-open-link]"));
+      assert.ok(blocked.length > previousBlocked, "Synthetic destination was not intercepted");
+      await page.keyboard.press("Escape");
+      await page.locator("[data-shortcut-modal=settings]").waitFor({ state: "hidden" });
+      const action = page.locator('[data-sidebar-entry="codexhost-dot"]');
+      await sidebar(page);
+      await action.waitFor({ state: "visible" });
+      await capture(page, `${view}-sidebar`, '[data-sidebar-entry="codexhost-dot"]');
+      await openSynthetic(page, action);
+      await settings(page);
+      const peer = await context.newPage();
+      await peer.goto(origin, { waitUntil: "domcontentloaded" });
+      await peer.evaluate((key) => localStorage.removeItem(key), storageKey);
+      await input.waitFor();
+      await page.waitForFunction(() => (document.querySelector("[data-dot-settings] input") as HTMLInputElement | null)?.value === "");
+      await peer.close();
+      await input.fill(synthetic);
+      await input.press("Enter");
+      await row.locator("[data-dot-open-link]").waitFor();
+      await activate(page, row.locator('button[type="button"]'));
+      await page.waitForFunction(() => document.querySelector('[data-sidebar-entry="codexhost-dot"]') === null);
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
+      await page.evaluate((key) => {
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (name, value) {
+          if (name === key) throw new DOMException("Synthetic denied storage", "SecurityError");
+          return setItem.call(this, name, value);
+        };
+      }, storageKey);
+      await input.fill(synthetic);
+      await activate(page, row.locator('button[type="submit"]'));
+      await row.getByRole("alert").waitFor();
+      assert.equal(await page.evaluate((key) => localStorage.getItem(key), storageKey), null);
+      assert.equal(await row.locator("[data-dot-open-link]").count(), 0);
+      await capture(page, `${view}-storage-denied`, "[data-dot-settings]");
+      if (mobile) {
+        await page.setViewportSize({ width: 320, height: 852 });
+        await capture(page, `${view}-reflow320`, "[data-dot-settings]");
+      }
+      checks.push({ view, result: "unset, invalid, save, persistence, keyboard, settings and sidebar intercepted navigation, touch on mobile, cross-tab clear, clear, synthetic storage-denied save and layout passed" });
+    } finally { await context.close(); }
+  }
+  assert.ok(blocked.includes("synthetic Dot navigation intercepted"));
+  assert.deepEqual(browserErrors, []);
+  assert.equal(failure, false);
+} catch (error) {
+  failure = true;
+  report.failure = scrub(error instanceof Error ? error.message : "Acceptance failed");
+} finally {
+  try { await browser?.close(); }
+  catch { failure = true; report.browserCleanup = "Browser close failed"; }
+  if (child.pid) {
+    try { process.kill(-child.pid, "SIGTERM"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = true; }
+    await sleep(1500);
+    try { process.kill(-child.pid, 0); process.kill(-child.pid, "SIGKILL"); failure = true; report.cleanup = "owned process group required SIGKILL"; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") failure = true; }
+  }
+  try {
+    await exec(join(distribution, "native/codexhost"), [
+      "host", "stop", "--node", process.execPath,
+      "--host-runtime", join(distribution, "app/host-runtime.mjs"),
+      "--data", join(root, "host"),
+    ], { cwd: root, env: cleanEnvironment, timeout: 60000, maxBuffer: 65536 });
+    report.hostCleanup = "Scoped native Host stop confirmed";
+  } catch { failure = true; report.hostCleanup = "Scoped native Host stop failed"; }
+  let evidenceBytes = 0;
+  for (const name of await readdir(output)) evidenceBytes += (await readFile(join(output, name))).length;
+  if (evidenceBytes > 95 * 1024 ** 2) { failure = true; report.evidenceLimit = "Evidence exceeds 95 MiB pre-report budget"; }
+  report.status = failure ? "failed" : "passed";
+  await writeFile(join(output, "report.json"), JSON.stringify(report, null, 2) + "\n");
+  const figures = captures.flatMap((capture) => (capture.images as string[]).map((image) => `<figure><img src="${escape(image)}"><figcaption>${escape(image)}</figcaption></figure>`)).join("\n");
+  await writeFile(join(output, "report.html"), `<!doctype html><meta charset="utf-8"><title>Dot navigation acceptance</title><style>body{font-family:system-ui}img{max-width:100%}pre{white-space:pre-wrap}</style><h1>Dot navigation acceptance</h1><pre>${escape(JSON.stringify(report, null, 2))}</pre>${figures}`);
+  const hashes: string[] = [];
+  let bytes = 0;
+  for (const name of await readdir(output)) {
+    const data = await readFile(join(output, name));
+    bytes += data.length;
+    hashes.push(`${createHash("sha256").update(data).digest("hex")}  ${name}`);
+  }
+  await writeFile(join(output, "SHA256SUMS"), hashes.join("\n") + "\n");
+  if (bytes > 100 * 1024 ** 2) { failure = true; throw new Error("Evidence exceeds 100 MiB upload cap"); }
+}
+process.exitCode = failure ? 1 : 0;
