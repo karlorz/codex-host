@@ -135,7 +135,9 @@ describe("delegation Skill installation", () => {
     expect(CODEXHOST_DELEGATION_SKILL).toContain("short task name that tells it apart");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("account, workspace,\nThread, and read state");
     expect(CODEXHOST_DELEGATION_SKILL).toContain("own supplied caller identity");
-    expect(CODEXHOST_DELEGATION_SKILL).toContain("Never copy another process's CODEXHOST_THREAD_ID");
+    expect(CODEXHOST_DELEGATION_SKILL).toContain(
+      "Never copy another process's CODEXHOST_THREAD_ID",
+    );
     expect(CODEXHOST_DELEGATION_SKILL).toContain("report the missing caller context");
   });
 
