@@ -22,7 +22,7 @@ import {
 
 describe("watch delivery on Host idle events", () => {
   it.each(["Thread", "Subagent"])("nudges watch before polling on %s idle", async (target) => {
-    const registry = new DelegationControlRegistry();
+    const registry = new DelegationControlRegistry({ quietMs: 0 });
     const adapter = Object.assign(new FakeHarnessAdapter(harnessIdSchema.parse("pi")), {
       subagents: { readSnapshot: async () => ({ ok: true as const, value: { turns: [] } }) },
     });
@@ -360,7 +360,7 @@ describe("watch delivery through native Codex resume", () => {
         }),
         send: (input) => send(input),
       },
-      { pollIntervalMs: 15 },
+      { pollIntervalMs: 15, quietMs: 0 },
     );
     try {
       await service.watch({

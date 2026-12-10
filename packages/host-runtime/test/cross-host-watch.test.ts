@@ -179,6 +179,7 @@ describe("cross-host thread watch", () => {
     const eventLog = new ClientEventLog({ directory: path.join(dir, "events"), retentionDays: 7 });
     const registry = new DelegationControlRegistry({
       remotePeer,
+      quietMs: 0,
       clientEvents: eventLog,
       watchOptions: { pollIntervalMs: 30, remotePollIntervalMs: 60_000 },
     });
@@ -502,6 +503,7 @@ describe("cross-host thread watch", () => {
 
     const registry = new DelegationControlRegistry({
       remotePeer,
+      quietMs: 0,
       watchOptions: {
         pollIntervalMs: 20,
         remotePollIntervalMs: 30,
@@ -612,6 +614,7 @@ describe("cross-host thread watch", () => {
 
     const restarted = new DelegationControlRegistry({
       remotePeer,
+      quietMs: 0,
       watchStore: new FileDelegationWatchStore(watchDir),
       watchOptions: { pollIntervalMs: 20, remotePollIntervalMs: 60_000 },
     });
@@ -891,6 +894,7 @@ describe("cross-host thread watch", () => {
 
     const registry = new DelegationControlRegistry({
       remotePeer,
+      quietMs: 0,
       clientEvents: slowClientEvents,
       watchOptions: { pollIntervalMs: 15, remotePollIntervalMs: 60_000 },
     });
