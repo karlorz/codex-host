@@ -364,7 +364,6 @@ export function waitForExit(child: GrokShutdownChild, timeoutMs: number): Promis
   }
   return new Promise<boolean>((resolve) => {
     let settled = false;
-    let timeout: NodeJS.Timeout | undefined;
     const finish = (confirmed: boolean): void => {
       if (settled) return;
       settled = true;
@@ -377,7 +376,7 @@ export function waitForExit(child: GrokShutdownChild, timeoutMs: number): Promis
       if (stdioClosed(child)) finish(true);
     };
     const onClose = (): void => finish(true);
-    timeout = setTimeout(() => finish(false), timeoutMs);
+    const timeout = setTimeout(() => finish(false), timeoutMs);
     child.once("exit", onExit);
     child.once("close", onClose);
   });
