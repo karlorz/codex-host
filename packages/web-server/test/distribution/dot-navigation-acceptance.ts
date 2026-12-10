@@ -87,7 +87,7 @@ const report: Record<string, unknown> = {
   originalProduct: "91a57e466368b9d6f0938ff6092fde336cfe5790",
   revisionBase: "fc85b037b21c11720a5d7f379064b2fa5c088e03",
   revisedProduct: process.env.REVISED_PRODUCT,
-  trialBase: "62e3ac389ce66e7384964be2c26d2b17454b2a20",
+  trialBase: "d81281d9daf76797c6cf6cf198358e0b6eda8e4c",
   acceptance: "revised desktop-only launch, mobile guidance and strict URL/storage rules",
   managedSkill: "Separate focused unit test log; screenshots provide no skill or migration acceptance",
   committedSourceTree: process.env.SOURCE_TREE, executedSource: "Committed source plus captured remote Prettier-only normalization; report.files hashes executed bytes", runAttempt: process.env.GITHUB_RUN_ATTEMPT,
@@ -212,14 +212,16 @@ async function verifyContainment(browser: import("playwright").Browser, origin: 
   });
   const context = await browser.newContext({ serviceWorkers: "block" });
   try {
-    const page = await context.newPage();
+    const negativePage = await context.newPage();
     let requestFailure = "";
-    page.on("requestfailed", (request) => { requestFailure = request.failure()?.errorText ?? ""; });
-    await page.goto(destination, { timeout: 5000, waitUntil: "domcontentloaded" }).then(() => assert.fail("External browser navigation succeeded"), (error: Error) => {
+    negativePage.on("requestfailed", (request) => { requestFailure = request.failure()?.errorText ?? ""; });
+    await negativePage.goto(destination, { timeout: 5000, waitUntil: "domcontentloaded" }).then(() => assert.fail("External browser navigation succeeded"), (error: Error) => {
       containment.push({ probe: "browser_navigation", destination, error: scrub(error.message), requestFailure });
       assert.match(error.message, externalNavigationFailure);
     });
     assert.match(requestFailure, externalNavigationFailure);
+    await negativePage.close();
+    const page = await context.newPage();
     await context.addCookies([{ name: "codexhost_token", value: token, url: origin, httpOnly: true }]);
     const response = await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30000 });
     containment.push({ probe: "loopback_http", status: response?.status() });
