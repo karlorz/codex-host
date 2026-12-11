@@ -1,5 +1,9 @@
 import { z } from "zod";
 
+/** Keep the displayed destination, browser fallback, and Host action on the same repository. */
+export const CODEXHOST_GITHUB_REPOSITORY_SLUG = "karlorz/codex-host";
+export const CODEXHOST_GITHUB_REPOSITORY_URL = `https://github.com/${CODEXHOST_GITHUB_REPOSITORY_SLUG}`;
+
 export const GITHUB_STAR_STATUS_METHOD = "codexhost/githubStar/status";
 export const GITHUB_STAR_ADD_METHOD = "codexhost/githubStar/star";
 export const GITHUB_STAR_PROMPT_GET_METHOD = "codexhost/githubStar/prompt/get";

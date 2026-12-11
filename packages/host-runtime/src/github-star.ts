@@ -1,7 +1,10 @@
 import { execFile } from "node:child_process";
-import type { GitHubStarState } from "@codexhost/shared-contracts";
+import {
+  CODEXHOST_GITHUB_REPOSITORY_SLUG,
+  type GitHubStarState,
+} from "@codexhost/shared-contracts";
 
-export const CODEXHOST_GITHUB_REPO = "karlorz/codex-host";
+export const CODEXHOST_GITHUB_REPO = CODEXHOST_GITHUB_REPOSITORY_SLUG;
 const AVAILABLE_TTL_MS = 300_000;
 const UNAVAILABLE_TTL_MS = 60_000;
 const UNAVAILABLE = Object.freeze({ ghAvailable: false, starred: false });

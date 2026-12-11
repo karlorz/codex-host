@@ -3,11 +3,13 @@ import type { ConnectionHandle } from "@deepseek-ai/dsh-client-connection/client
 import type {} from "@deepseek-ai/dsh-client-ui-sidebar/client";
 import type { PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
 import { Tooltip } from "@deepseek-ai/dsh-client-ui-primitives";
+import {
+  CODEXHOST_GITHUB_REPOSITORY_SLUG as REPOSITORY_SLUG,
+  CODEXHOST_GITHUB_REPOSITORY_URL as REPOSITORY_URL,
+} from "@codexhost/shared-contracts";
 import { githubStarApi } from "./api.ts";
 import css from "./SidebarStarCard.module.css";
 
-const REPOSITORY_SLUG = "BytePioneer-AI/codex-host";
-const REPOSITORY_URL = "https://github.com/BytePioneer-AI/codex-host";
 const REQUEST_TIMEOUT_MS = 12_000;
 const RECHECK_INTERVAL_MS = 120_000;
 const VISIBILITY_RECHECK_MIN_GAP_MS = 30_000;
@@ -55,6 +57,9 @@ export function SidebarStarCard({
 }: PropsRuntime<"sidebar.footer.action"> & PropsLocale<"codexhostImport"> & SidebarStarCardFace) {
   const compact = useIsCompactViewport();
   const [visible, setVisible] = useState(false);
+  const [documentVisible, setDocumentVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState === "visible",
+  );
   const [leaving, setLeaving] = useState(false);
   const [ghAvailable, setGhAvailable] = useState(false);
   const [phase, setPhase] = useState<CardPhase>("idle");
@@ -117,9 +122,15 @@ export function SidebarStarCard({
         });
     };
 
-    const onConnectionChange = () => checkPrompt(0);
-    const onVisibilityChange = () => {
+    const onConnectionChange = () => {
       if (document.visibilityState === "visible") {
+        checkPrompt(0);
+      }
+    };
+    const onVisibilityChange = () => {
+      const isForeground = document.visibilityState === "visible";
+      setDocumentVisible(isForeground);
+      if (isForeground) {
         checkPrompt(VISIBILITY_RECHECK_MIN_GAP_MS);
       }
     };
@@ -131,7 +142,9 @@ export function SidebarStarCard({
         checkPrompt(RECHECK_INTERVAL_MS);
       }
     }, RECHECK_INTERVAL_MS);
-    checkPrompt(0);
+    if (document.visibilityState === "visible") {
+      checkPrompt(0);
+    }
 
     return () => {
       active = false;
@@ -146,12 +159,12 @@ export function SidebarStarCard({
     wide && !compact && visible && window.__codexhostAndroidHostSwitcher === undefined;
 
   useEffect(() => {
-    if (!rendered || shownReportedRef.current) return;
+    if (!rendered || !documentVisible || shownReportedRef.current) return;
     shownReportedRef.current = true;
     void githubStarApi
       .sendPromptAction("shown", AbortSignal.timeout(REQUEST_TIMEOUT_MS))
       .catch(() => undefined);
-  }, [rendered]);
+  }, [rendered, documentVisible]);
 
   if (!rendered) {
     return null;

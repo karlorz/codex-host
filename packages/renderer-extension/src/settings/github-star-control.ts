@@ -1,13 +1,20 @@
-import type { GitHubStarState } from "@codexhost/shared-contracts";
+import {
+  CODEXHOST_GITHUB_REPOSITORY_URL,
+  type GitHubStarPromptActionParams,
+  type GitHubStarPromptState,
+  type GitHubStarState,
+} from "@codexhost/shared-contracts";
 import { createRendererSettingsIcon } from "./icons.js";
 import type { RendererSettingsMessages } from "./localization.js";
 import { runBoundedRendererUpdateRequest } from "./update-request.js";
 
-export const CODEXHOST_GITHUB_REPOSITORY_URL = "https://github.com/karlorz/codex-host";
+export { CODEXHOST_GITHUB_REPOSITORY_URL };
 
 export interface GitHubStarClient {
   getGitHubStarStatus?(): Promise<GitHubStarState>;
   starGitHubRepository?(): Promise<GitHubStarState>;
+  getGitHubStarPrompt?(): Promise<GitHubStarPromptState>;
+  sendGitHubStarPromptAction?(params: GitHubStarPromptActionParams): Promise<GitHubStarPromptState>;
 }
 
 const SVG_NS = "http://www.w3.org/2000/svg";
