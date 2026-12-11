@@ -1696,7 +1696,6 @@ describe("AppServerHost HarnessAdapter projection", () => {
       environment: {
         VISIBLE_TO_OFFICIAL: "yes",
         CODEXHOST_DATA_DIR: "/synthetic/codexhost-data",
-        CODEXHOST_ENABLE_CLAUDE_CODE: "1",
         CODEXHOST_CLAUDE_COMMAND: "/synthetic/claude",
         CODEXHOST_PI_COMMAND: "/synthetic/pi",
       },

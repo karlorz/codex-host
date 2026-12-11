@@ -221,6 +221,8 @@ Mac、Linux、Windows 一键双向互通，不同机器上的不同 Agent 可直
 </tr>
 </table>
 
+通过 CodexHost 启动的 Windows 官方 Codex Desktop 可以[单独设置代理](../platforms/windows/desktop-proxy.md)。
+
 > [!NOTE]
 > **macOS 手动装 `.dmg` 提示「无法验证」**：执行 `xattr -dr com.apple.quarantine /Applications/codexhost.app`，或在「系统设置 → 隐私与安全性」点「仍要打开」。
 > **更新后不想重授系统权限**：在「设置 → 更新」开启「更新后保留系统权限」即可。

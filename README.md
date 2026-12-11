@@ -221,6 +221,8 @@ In addition to one-click peering, you can also reuse official Codex Desktop remo
 </tr>
 </table>
 
+You can [configure a separate proxy](docs/platforms/windows/desktop-proxy.md) for official Codex Desktop launched by CodexHost on Windows.
+
 > [!NOTE]
 > **macOS manual `.dmg` shows "App can't be verified"**: run `xattr -dr com.apple.quarantine /Applications/codexhost.app`, or click **Open Anyway** in **System Settings → Privacy & Security**.
 > **Keep macOS permissions across updates**: enable **Keep macOS permissions after updates** in **Settings → Updates**.

@@ -87,7 +87,7 @@ createInterface({input:process.stdin}).on('line', line => {
     });
   } catch (error) {
     await transport.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     throw error;
   }
   return {
@@ -100,7 +100,7 @@ createInterface({input:process.stdin}).on('line', line => {
         .map((line) => JSON.parse(line)),
     close: async () => {
       await transport.close();
-      await rm(root, { recursive: true, force: true });
+      await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     },
   };
 }

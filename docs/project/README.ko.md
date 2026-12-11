@@ -221,6 +221,8 @@ Mac·Linux·Windows를 원클릭 양방향으로 연결해 서로 다른 머신�
 </tr>
 </table>
 
+Windows에서 CodexHost로 실행하는 공식 Codex Desktop에 [별도의 프록시를 설정](../platforms/windows/desktop-proxy.md)할 수 있습니다.
+
 > [!NOTE]
 > **macOS `.dmg` 수동 설치 후 「확인할 수 없는 앱」 경고가 뜰 때**: `xattr -dr com.apple.quarantine /Applications/codexhost.app`를 실행하거나 **시스템 설정 → 개인정보 보호 및 보안**에서 **확인 없이 열기**를 클릭하세요.
 > **업데이트 후 시스템 권한 유지**: **설정 → 업데이트**에서 **업데이트 후 macOS 권한 유지**를 켜세요.
