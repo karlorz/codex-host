@@ -144,6 +144,14 @@ describe("isolated scratch Host", () => {
       hostRuntime,
       launcherPid: 77,
     });
+    const home = path.join(data, "native-home");
+    expect(() => findIsolatedHost(data, lines, () => launcher, home)).toThrow("found 0");
+    expect(
+      findIsolatedHost(data, [`${lines[0]} --codex-home ${home}`], () => launcher, home),
+    ).toMatchObject({ launcherPid: 77 });
+    expect(() =>
+      findIsolatedHost(data, [`${lines[0]} --codex-home /other/home`], () => launcher, home),
+    ).toThrow("found 0");
     expect(() => findIsolatedHost(data, lines, () => "/other/launcher")).toThrow("found 0");
     expect(() => findIsolatedHost(data, [], () => launcher)).toThrow("found 0");
     expect(() =>
