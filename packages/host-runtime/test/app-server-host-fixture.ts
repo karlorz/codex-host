@@ -278,6 +278,8 @@ export function createFixture(
     sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
     sharedDelegation?: DelegationControlRegistration;
     externalOnly?: boolean;
+    awaitNativeInitialize?: boolean;
+    nativeInitializeDeadlineMs?: number;
     sharedHarnessEnablement?: AppServerHostOptions["sharedHarnessEnablement"];
     desktopConnected?: AppServerHostOptions["desktopConnected"];
     environment?: NodeJS.ProcessEnv;
@@ -355,6 +357,12 @@ export function createFixture(
     stockCodexPath: "/synthetic/codex",
     arguments: ["app-server"],
     ...(options.externalOnly !== undefined ? { externalOnly: options.externalOnly } : {}),
+    ...(options.awaitNativeInitialize !== undefined
+      ? { awaitNativeInitialize: options.awaitNativeInitialize }
+      : {}),
+    ...(options.nativeInitializeDeadlineMs !== undefined
+      ? { nativeInitializeDeadlineMs: options.nativeInitializeDeadlineMs }
+      : {}),
     ...(options.sharedHarnessEnablement
       ? { sharedHarnessEnablement: options.sharedHarnessEnablement }
       : {}),

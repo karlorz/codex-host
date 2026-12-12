@@ -555,6 +555,7 @@ export async function runHostRuntime(input: {
             );
             try {
               const host = new AppServerHost({
+                awaitNativeInitialize: true,
                 harnessEnablementWritable: process.platform === "win32",
                 ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                 modelPrices,

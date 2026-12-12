@@ -664,6 +664,14 @@ export interface AppServerHostOptions {
   hostExtensions?: HostExtensionManager | undefined;
   /** Private external-session owner: never forwards requests to native Codex. */
   externalOnly?: boolean;
+  /**
+   * Local CodexHost-shim stdio Desktop only. Wait for a genuine native
+   * InitializeResponse on the original request id. Default false preserves
+   * Host-only fallback for every other AppServerHost caller.
+   */
+  awaitNativeInitialize?: boolean;
+  /** Test override for the native initialize deadline. Production uses 13s. */
+  nativeInitializeDeadlineMs?: number;
   /** Shared service's live Desktop connection count, not native client subscriptions. */
   desktopConnected?(): boolean;
   /** GUI connection to the single external-session owner. */
@@ -3321,6 +3329,31 @@ export class AppServerHost {
       }
       const request = requestResult.data;
       if (request.method === "initialize") {
+        if (this.#options.awaitNativeInitialize === true) {
+          try {
+            // Native exclusions are immutable after initialization. Wait for the statistics
+            // phase to settle (including loader failures/timeouts), not an arbitrary race and
+            // not the much larger Session plugin registry.
+            void this.#waitForPlugins();
+            await this.#usagePluginsReady;
+            const params = requestObject(request);
+            const options = this.#observedSessionUsage.requestOptions("initialize", params);
+            const nativeParams = options ? { ...params, ...options } : params;
+            await this.#replyNativeInitialize(request, nativeParams);
+          } catch (error) {
+            if (this.#closeRequested || this.#desktopInputEnded) continue;
+            await this.#writer.json(
+              rpcError(
+                request,
+                -32087,
+                error instanceof Error && error.message === "Native initialize timed out"
+                  ? "Native initialize timed out"
+                  : errorMessage(error),
+              ),
+            );
+          }
+          continue;
+        }
         try {
           const nativeGeneration =
             this.#officialRuntimeScope.gate.phase === "ready"
@@ -3382,6 +3415,57 @@ export class AppServerHost {
     this.#externalSteering.close();
     if (this.#drainActiveWorkOnInputEnd) await this.#waitForActiveWorkToDrain();
     await this.#closeOfficialRuntime();
+  }
+
+  #desktopStreamOpen(): boolean {
+    return !this.#closeRequested && !this.#desktopInputEnded;
+  }
+
+  async #replyNativeInitialize(request: JsonRpcRequest, nativeParams: JsonObject): Promise<void> {
+    const deadlineAt = Date.now() + (this.#options.nativeInitializeDeadlineMs ?? 13_000);
+    const remainingMs = () => Math.max(0, deadlineAt - Date.now());
+    const timedOut = () => new Error("Native initialize timed out");
+    if (!this.#desktopStreamOpen()) return;
+    if (this.#officialRuntimeScope.gate.phase !== "ready") {
+      const waitMs = remainingMs();
+      if (waitMs === 0) throw timedOut();
+      try {
+        await this.#officialRuntimeScope.awaitReady(waitMs);
+      } catch {
+        if (!this.#desktopStreamOpen()) return;
+        throw timedOut();
+      }
+    }
+    if (!this.#desktopStreamOpen()) return;
+    if (this.#officialRuntimeScope.gate.phase !== "ready") throw timedOut();
+    const generation = this.#officialRuntimeScope.owner.generation;
+    const initializeMs = remainingMs();
+    if (initializeMs === 0) throw timedOut();
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        this.#officialRuntime.initializeProtocol(nativeParams),
+        new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => reject(timedOut()), initializeMs);
+        }),
+      ]);
+      if (!this.#desktopStreamOpen()) return;
+      if (
+        this.#officialRuntimeScope.gate.phase !== "ready" ||
+        this.#officialRuntimeScope.owner.generation !== generation
+      ) {
+        throw new Error("Native generation changed before initialize reply");
+      }
+      if (isRecord(response.result) && response.result.userAgent === "codexhost") {
+        throw new Error("Native initialize returned Host-only fallback");
+      }
+      if (!isRecord(response.error)) this.#observedSessionUsage.initialized(nativeParams);
+      await this.#writer.json({ ...response, id: request.id });
+      this.#nativeAccountObserver?.initialized(generation);
+      this.#scheduleSectionReconciliation();
+    } finally {
+      if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    }
   }
 
   /**

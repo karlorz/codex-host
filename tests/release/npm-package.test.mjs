@@ -15,7 +15,9 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+import * as macosShell from "../../scripts/release/macos-shell-bundle.mjs";
 
 import {
   NPM_MINIMUM_NODE_VERSION,
@@ -37,6 +39,7 @@ import {
   npmTarballFileName,
   minimumNodeVersionFromEngines,
   parseNpmReleaseArguments,
+  prepareNpmPackage,
   validateNpmPackage,
 } from "../../scripts/release/prepare-npm.mjs";
 import {
@@ -54,6 +57,31 @@ const launcherStdout =
 async function temporaryDirectory() {
   return mkdtemp(path.join(os.tmpdir(), "codexhost-npm-package-"));
 }
+
+it.runIf(process.platform === "darwin")(
+  "stages the numeric macOS shell version from package.json when --version is omitted",
+  async () => {
+    const root = await temporaryDirectory();
+    const target = releaseTarget("macos-arm64");
+    const stopAfterStaging = new Error("test: stop before building Host");
+    const stage = vi.spyOn(macosShell, "stageMacosShellBundle").mockRejectedValue(stopAfterStaging);
+    try {
+      await writeFile(path.join(root, "package.json"), JSON.stringify({ version: "0.43.1-0" }));
+      const nativeDir = path.join(root, "target", target.rustTarget, "release");
+      await mkdir(nativeDir, { recursive: true });
+      for (const name of ["codexhost", "codexhost-shim", "codexhost-updater"]) {
+        await writeFile(path.join(nativeDir, name), "fixture");
+      }
+      await expect(prepareNpmPackage({ root, target, skipBuild: true })).rejects.toBe(
+        stopAfterStaging,
+      );
+      expect(stage).toHaveBeenCalledWith(expect.objectContaining({ version: "0.43.1" }));
+    } finally {
+      stage.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
 
 async function createNpmPackageFixture(root, target) {
   for (const relative of expectedNpmPackagePaths(target)) {

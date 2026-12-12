@@ -1,6 +1,6 @@
 import { rmSync } from "node:fs";
 import { PassThrough } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { JsonObject } from "@codexhost/protocol-core";
 
 import {
@@ -239,6 +239,234 @@ describe("official Runtime Scope recovery", () => {
     } finally {
       await first.close();
       await f.scope.close();
+    }
+  });
+});
+
+describe("local Desktop initialize on the stdio shim", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function stopDesktop(
+    desktop: ReturnType<typeof createFixture>,
+    scope: OfficialRuntimeScope,
+  ) {
+    desktop.host.close();
+    await desktop.running;
+    rmSync(desktop.mappingStoreDirectory, { recursive: true, force: true });
+    await scope.close();
+  }
+
+  it("delivers one native initialize result to Desktop after pending admission", async () => {
+    const f = scopeWith({ delaysMs: [60_000] });
+    f.failNextStarts(1);
+    const desktop = createFixture({
+      officialRuntimeScope: f.scope,
+      awaitNativeInitialize: true,
+    });
+    const waiting = Promise.withResolvers<void>();
+    const awaitReady = OfficialRuntimeScope.prototype.awaitReady;
+    const waiter = vi
+      .spyOn(OfficialRuntimeScope.prototype, "awaitReady")
+      .mockImplementation(function (this: OfficialRuntimeScope, timeoutMs: number) {
+        waiting.resolve();
+        return awaitReady.call(this, timeoutMs);
+      });
+    try {
+      await vi.waitFor(() => expect(f.scope.gate.phase).toBe("unavailable"));
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await waiting.promise;
+      expect(f.scope.gate.phase).toBe("unavailable");
+      await f.scope.start();
+      await desktop.collector.waitFor((message) => message.id === 901);
+      writeRequest(desktop.desktopInput, { method: "initialized" });
+      writeRequest(desktop.desktopInput, { id: 903, method: "model/list", params: {} });
+      await desktop.collector.waitFor((message) => message.id === 903);
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toEqual([
+        { id: 901, result: { userAgent: "synthetic-native" } },
+      ]);
+    } finally {
+      waiter.mockRestore();
+      await stopDesktop(desktop, f.scope);
+    }
+  });
+
+  it("keeps Host-only fallback when the local-shim wait is not enabled", async () => {
+    const f = scopeWith({ delaysMs: [60_000] });
+    f.failNextStarts(1);
+    const desktop = createFixture({ officialRuntimeScope: f.scope });
+    try {
+      await vi.waitFor(() => expect(f.scope.gate.phase).toBe("unavailable"));
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await expect(
+        desktop.collector.waitFor((message) => message.id === 901),
+      ).resolves.toMatchObject({
+        id: 901,
+        result: { userAgent: "codexhost" },
+      });
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toHaveLength(1);
+    } finally {
+      await stopDesktop(desktop, f.scope);
+    }
+  });
+
+  it("writes one timeout error when native admission never becomes ready", async () => {
+    const f = scopeWith({ delaysMs: [60_000] });
+    f.failNextStarts(1);
+    const desktop = createFixture({
+      officialRuntimeScope: f.scope,
+      awaitNativeInitialize: true,
+      nativeInitializeDeadlineMs: 40,
+    });
+    try {
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await expect(desktop.collector.waitFor((message) => message.id === 901)).resolves.toEqual({
+        id: 901,
+        error: { code: -32087, message: "Native initialize timed out" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toHaveLength(1);
+    } finally {
+      await stopDesktop(desktop, f.scope);
+    }
+  });
+
+  it("does not write an initialize reply after the Desktop stream closes", async () => {
+    const f = scopeWith({ delaysMs: [60_000] });
+    f.failNextStarts(1);
+    const desktop = createFixture({
+      officialRuntimeScope: f.scope,
+      awaitNativeInitialize: true,
+      nativeInitializeDeadlineMs: 5_000,
+    });
+    const waiting = Promise.withResolvers<void>();
+    const awaitReady = OfficialRuntimeScope.prototype.awaitReady;
+    const waiter = vi
+      .spyOn(OfficialRuntimeScope.prototype, "awaitReady")
+      .mockImplementation(function (this: OfficialRuntimeScope, timeoutMs: number) {
+        waiting.resolve();
+        return awaitReady.call(this, timeoutMs);
+      });
+    try {
+      await vi.waitFor(() => expect(f.scope.gate.phase).toBe("unavailable"));
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await waiting.promise;
+      desktop.host.close();
+      await f.scope.start().catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toEqual([]);
+      await desktop.running;
+    } finally {
+      waiter.mockRestore();
+      rmSync(desktop.mappingStoreDirectory, { recursive: true, force: true });
+      await f.scope.close();
+    }
+  });
+
+  it("shares one deadline across admission wait and native initialize", async () => {
+    const f = scopeWith({ delaysMs: [60_000] });
+    f.failNextStarts(1);
+    const desktop = createFixture({
+      officialRuntimeScope: f.scope,
+      awaitNativeInitialize: true,
+      nativeInitializeDeadlineMs: 2_000,
+    });
+    const waiting = Promise.withResolvers<void>();
+    const awaitReady = OfficialRuntimeScope.prototype.awaitReady;
+    const waiter = vi
+      .spyOn(OfficialRuntimeScope.prototype, "awaitReady")
+      .mockImplementation(function (this: OfficialRuntimeScope, timeoutMs: number) {
+        waiting.resolve();
+        return awaitReady.call(this, timeoutMs);
+      });
+    const initialize = OfficialRuntimeClient.prototype.initializeProtocol;
+    const delayed = vi
+      .spyOn(OfficialRuntimeClient.prototype, "initializeProtocol")
+      .mockImplementation(async function (this: OfficialRuntimeClient, input) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        return initialize.call(this, input);
+      });
+    try {
+      await vi.waitFor(() => expect(f.scope.gate.phase).toBe("unavailable"));
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await waiting.promise;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await f.scope.start();
+      await expect(desktop.collector.waitFor((message) => message.id === 901)).resolves.toEqual({
+        id: 901,
+        result: { userAgent: "synthetic-native" },
+      });
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toHaveLength(1);
+    } finally {
+      waiter.mockRestore();
+      delayed.mockRestore();
+      await stopDesktop(desktop, f.scope);
+    }
+  });
+
+  it("times out while native initialize is in flight and ignores late completion", async () => {
+    const f = scopeWith({ delaysMs: [60_000] });
+    const desktop = createFixture({
+      officialRuntimeScope: f.scope,
+      awaitNativeInitialize: true,
+      nativeInitializeDeadlineMs: 50,
+    });
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<JsonObject>();
+    const delayed = vi
+      .spyOn(OfficialRuntimeClient.prototype, "initializeProtocol")
+      .mockImplementation(async () => {
+        started.resolve();
+        return finish.promise;
+      });
+    try {
+      await f.scope.start();
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await started.promise;
+      await expect(desktop.collector.waitFor((message) => message.id === 901)).resolves.toEqual({
+        id: 901,
+        error: { code: -32087, message: "Native initialize timed out" },
+      });
+      finish.resolve({ result: { userAgent: "synthetic-native" } });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toEqual([
+        { id: 901, error: { code: -32087, message: "Native initialize timed out" } },
+      ]);
+    } finally {
+      delayed.mockRestore();
+      await stopDesktop(desktop, f.scope);
+    }
+  });
+
+  it("rejects a stale generation instead of writing a second initialize", async () => {
+    const f = scopeWith({ delaysMs: [5] });
+    const desktop = createFixture({
+      officialRuntimeScope: f.scope,
+      awaitNativeInitialize: true,
+    });
+    const initialize = OfficialRuntimeClient.prototype.initializeProtocol;
+    const observer = vi
+      .spyOn(OfficialRuntimeClient.prototype, "initializeProtocol")
+      .mockImplementation(async function (this: OfficialRuntimeClient, input) {
+        const generation = f.scope.owner.generation;
+        f.generation(0).exit.resolve({ code: 1, signal: null });
+        await vi.waitFor(() => expect(f.scope.owner.generation).not.toBe(generation));
+        return initialize.call(this, input);
+      });
+    try {
+      await f.scope.start();
+      writeRequest(desktop.desktopInput, { id: 901, method: "initialize", params });
+      await expect(
+        desktop.collector.waitFor((message) => message.id === 901),
+      ).resolves.toMatchObject({
+        id: 901,
+        error: { code: -32087 },
+      });
+      expect(desktop.collector.messages.filter((message) => message.id === 901)).toHaveLength(1);
+    } finally {
+      observer.mockRestore();
+      await stopDesktop(desktop, f.scope);
     }
   });
 });

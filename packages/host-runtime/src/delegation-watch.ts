@@ -36,7 +36,6 @@ import {
   type ThreadWatchResult,
 } from "./delegation-types.js";
 import {
-  persistedWatch as persisted,
   watchEntry,
   type DelegationWatchStore,
   type PersistedWatch,

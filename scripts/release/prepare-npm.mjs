@@ -26,6 +26,7 @@ import {
 } from "./voice-release-artifacts.mjs";
 import { linuxGlibcCargoArguments, stripLinuxDebugInfo } from "./linux-glibc.mjs";
 import { MACOS_SHELL_BUNDLE_PATHS, stageMacosShellBundle } from "./macos-shell-bundle.mjs";
+import { numericPackageVersion } from "./prepare-payload.mjs";
 import { hostReleaseTarget, npmReleaseUsage, releaseTargetForHost } from "./targets.mjs";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
@@ -1308,7 +1309,7 @@ export async function prepareNpmPackage({
         sourceExecutable: path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
         iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
         destinationRoot: packageRoot,
-        version,
+        version: numericPackageVersion(packageVersion),
       });
     } else {
       await copyReleaseFile(
