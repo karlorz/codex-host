@@ -5,6 +5,7 @@
  *     app/server.mjs          bundled server (ws, web-push, qrcode-terminal inlined)
  *     preview.mjs             environment-isolated launcher
  *     app/host-runtime.mjs    the same independent Host implementation
+ *     app/console-server.mjs, app/console-web.js  local Host settings
  *     native/codexhost[.exe]   current-platform service lifecycle Launcher
  *     web/                    Vite shell + composed client plugins + plugins.json
  *     adapters/<id>/          prebuilt Harness plugins, including Codex CLI
@@ -243,6 +244,19 @@ execFileSync(
     join(out, "app/host-runtime.mjs"),
   ],
   { cwd: repoRoot, stdio: "inherit" },
+);
+execFileSync(
+  process.execPath,
+  [
+    join(repoRoot, "packages/console-server/scripts/build-release.mjs"),
+    "--output",
+    join(out, "app/console-server.mjs"),
+  ],
+  { cwd: repoRoot, stdio: "inherit" },
+);
+cpSync(
+  join(repoRoot, "packages/renderer-extension/dist/console.js"),
+  join(out, "app/console-web.js"),
 );
 
 // 3. Already bundled plugins retain their assets and runtime files when moved to another machine.
