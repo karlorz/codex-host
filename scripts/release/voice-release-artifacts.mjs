@@ -52,7 +52,9 @@ export function parseVoiceProfilePins(text) {
     typeof parsed !== "object" ||
     !isNonEmptyString(parsed.hashedVersion) ||
     !Array.isArray(parsed.overlayHookDesktopVersions) ||
-    parsed.overlayHookDesktopVersions.some((version) => !isNonEmptyString(version))
+    parsed.overlayHookDesktopVersions.some((version) => !isNonEmptyString(version)) ||
+    (parsed.hashedOverlayWrapVersion !== undefined &&
+      !isNonEmptyString(parsed.hashedOverlayWrapVersion))
   ) {
     throw new Error("voice profile pins are missing required identity fields");
   }

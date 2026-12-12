@@ -6,11 +6,13 @@ import {
   HASHED_26_1106_VOICE_EVALUATOR,
   HASHED_26_1106_VOICE_NATIVE_BYTES,
   HASHED_OVERLAY_VOICE_ROLES,
+  HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
   VOICE_CAPABILITY_REASONS,
   HASHED_WEBPACK_VOICE_VERSION,
   HISTORICAL_CPA_LIVE_VOICE_DESKTOP_VERSION,
   NATIVE_CHAT_VOICE_ASSETS,
   digestJson,
+  hashedOverlayWrapDesktopSupported,
   hashedVoiceCandidateOwner,
   hashedVoiceProfileSupported,
   nativeChatVoiceKind,
@@ -67,6 +69,37 @@ describe("audited voice profile owner", () => {
     expect(selectVoiceAssets(NATIVE_CHAT_VOICE_ASSETS, [], "26.1021.31345")).toBeUndefined();
     expect(selectVoiceAssets(NATIVE_CHAT_VOICE_ASSETS, [], "26.1099.1", "darwin")).toBeUndefined();
     expect(supportsVoiceVersion(NATIVE_CHAT_VOICE_ASSETS, "26.1099.1")).toBe(false);
+  });
+
+  it("wraps 26.1204 overlay without treating Chat Instant Connect as hashed", () => {
+    expect(
+      hashedOverlayWrapDesktopSupported({
+        desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+        desktopPlatform: "darwin",
+      }),
+    ).toBe(true);
+    expect(
+      hashedVoiceProfileSupported({
+        desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+        desktopPlatform: "darwin",
+      }),
+    ).toBe(false);
+    expect(
+      nativeChatVoiceKind({
+        desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+        desktopPlatform: "darwin",
+      }),
+    ).toBeUndefined();
+    expect(
+      hashedOverlayWrapDesktopSupported({
+        desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+        desktopPlatform: "win32",
+      }),
+    ).toBe(false);
+    expect(voiceProfilePins.hashedVersion).toBe(HASHED_WEBPACK_VOICE_VERSION);
+    expect(voiceProfilePins.hashedOverlayWrapVersion).toBe(HASHED_OVERLAY_WRAP_DESKTOP_VERSION);
+    expect(reviewedOverlayHookDesktopVersions()).toContain(HASHED_OVERLAY_WRAP_DESKTOP_VERSION);
+    expect(reviewedOverlayHookDesktopVersions()).toContain(HASHED_WEBPACK_VOICE_VERSION);
   });
 
   it("does not treat hashed macOS Chat as a Windows profile", () => {

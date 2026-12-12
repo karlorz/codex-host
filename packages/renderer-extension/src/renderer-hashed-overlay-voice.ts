@@ -21,13 +21,21 @@ import {
 } from "./renderer-voice-evidence.js";
 import {
   HASHED_OVERLAY_VOICE_ROLES,
+  HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+  HASHED_OVERLAY_WRAP_FETCH_FACTORY_ID,
+  HASHED_OVERLAY_WRAP_RUNTIME_ASSET,
   HASHED_WEBPACK_VOICE_RUNTIME_ASSET,
   HASHED_WEBPACK_VOICE_VERSION,
+  hashedOverlayWrapDesktopSupported,
   hashedVoiceCandidateOwner,
   hashedVoiceProfileSupported,
 } from "./renderer-voice-profiles.js";
 
-export { HASHED_WEBPACK_VOICE_RUNTIME_ASSET, HASHED_WEBPACK_VOICE_VERSION };
+export {
+  HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+  HASHED_WEBPACK_VOICE_RUNTIME_ASSET,
+  HASHED_WEBPACK_VOICE_VERSION,
+};
 
 const HOOK_GLOBAL = "__codexhostClientOwnedVoiceV1";
 const SHARED_VOICE_CACHE = "codexhost.voice-routes-cache.v1";
@@ -107,6 +115,7 @@ interface VoiceHook {
 
 export function hashedOverlayVoiceSupported(config: CpaLiveVoiceHookConfig): boolean {
   if (hashedVoiceProfileSupported(config)) return true;
+  if (hashedOverlayWrapDesktopSupported(config)) return true;
   if (!hashedVoiceCandidateOwner(config)) return false;
   return (
     isolatedVoicePathEnabled(config, "work-codex") || isolatedVoicePathEnabled(config, "work-grok")
@@ -251,28 +260,32 @@ function safeWebpackRequire(req: WebpackRequire, id: string): unknown {
   }
 }
 
-function readGdntExports(req: WebpackRequire): unknown {
-  const factoryId = HASHED_OVERLAY_VOICE_ROLES.fetchFactoryId;
-  const fetchExport = HASHED_OVERLAY_VOICE_ROLES.fetchExport;
+function overlayFetchFromExports(exports: unknown): NativeVoiceFetch | undefined {
+  return object(exports)
+    ? nativeVoiceFetch(exports[HASHED_OVERLAY_VOICE_ROLES.fetchExport])
+    : undefined;
+}
+
+function readFetchExports(req: WebpackRequire, factoryId: string): unknown {
   const peeked = peekWebpackExport(req, factoryId);
-  if (nativeVoiceFetch(object(peeked) ? peeked[fetchExport] : undefined)) return peeked;
+  if (overlayFetchFromExports(peeked)) return peeked;
   unpoisonIncompleteWebpackModule(req, factoryId, (value) =>
-    Boolean(nativeVoiceFetch(object(value) ? value[fetchExport] : undefined)),
+    Boolean(overlayFetchFromExports(value)),
   );
   if (typeof req.m?.[factoryId] !== "function") return safeWebpackRequire(req, factoryId);
   return undefined;
 }
 
-/** Subscribe to GDNt factory exports without nesting wrappers. A later install
+/** Subscribe to the pinned WebFetch factory exports without nesting wrappers. A later install
  * replaces the previous subscriber, and dispose restores the exact factory this
  * subscription replaced, so a disposed hook never serves a later client.
  */
 function hookWebpackVoiceFactory(
   req: WebpackRequire,
+  factoryId: string,
   onExports: (exports: unknown) => void,
 ): (() => void) | undefined {
   const modules = req.m;
-  const factoryId = HASHED_OVERLAY_VOICE_ROLES.fetchFactoryId;
   const installed = modules?.[factoryId];
   if (!modules || typeof installed !== "function") return undefined;
   const owned =
@@ -316,18 +329,19 @@ export async function resolveHashedVoiceHostBridge(
 
 async function resolveHashedWebpackVoice(
   importModule: (url: string) => Promise<RecordValue>,
+  runtimeAsset: string = HASHED_WEBPACK_VOICE_RUNTIME_ASSET,
+  fetchFactoryId: string = HASHED_OVERLAY_VOICE_ROLES.fetchFactoryId,
 ): Promise<{
   client?: NativeVoiceFetch;
   bridge: NativeVoiceBridge;
   responseError: (response: Response, url: string) => Promise<unknown>;
   require?: WebpackRequire;
 } | null> {
-  const runtime = await importModule(`app://-/assets/${HASHED_WEBPACK_VOICE_RUNTIME_ASSET}`);
+  const runtime = await importModule(`app://-/assets/${runtimeAsset}`);
   const req = runtime?.__webpack_require__;
   if (!isWebpackRequire(req)) return null;
   const roles = HASHED_OVERLAY_VOICE_ROLES;
-  const gdnt = readGdntExports(req);
-  const client = nativeVoiceFetch(object(gdnt) ? gdnt[roles.fetchExport] : undefined);
+  const client = overlayFetchFromExports(readFetchExports(req, fetchFactoryId));
   const hostBridge = safeWebpackRequire(req, roles.bridgeModuleId);
   const bridged = nativeVoiceBridge(
     object(hostBridge) ? hostBridge[roles.bridgeExport] : undefined,
@@ -342,7 +356,7 @@ async function resolveHashedWebpackVoice(
       responseError: responseError as (response: Response, url: string) => Promise<unknown>,
       require: req,
     };
-  if (typeof req.m?.[HASHED_OVERLAY_VOICE_ROLES.fetchFactoryId] !== "function") return null;
+  if (typeof req.m?.[fetchFactoryId] !== "function") return null;
   return {
     bridge: bridged,
     responseError: responseError as (response: Response, url: string) => Promise<unknown>,
@@ -351,8 +365,8 @@ async function resolveHashedWebpackVoice(
 }
 
 /** Overlay-only hashed webpack wrap. Does not import named voice assets, preference
- * schemas, or the full overlay hook. Wait until Desktop has loaded 348410 before
- * importing it, then wrap GDNt._n.getInstance().fetch without blocking native start.
+ * schemas, or the full overlay hook. Wait until a webpack runtime chunk is loaded,
+ * then wrap the overlay WebFetch without blocking native start.
  */
 export function installHashedOverlayVoiceHook(
   options: {
@@ -366,6 +380,13 @@ export function installHashedOverlayVoiceHook(
   const config = readCpaLiveVoiceHookConfig(target);
   if (!config) return { status: "disabled", dispose() {} };
   if (!hashedWebpackVoiceSupported(config)) return { status: "unsupported", dispose() {} };
+  const wrapDesktop = hashedOverlayWrapDesktopSupported(config);
+  const runtimeAsset = wrapDesktop
+    ? HASHED_OVERLAY_WRAP_RUNTIME_ASSET
+    : HASHED_WEBPACK_VOICE_RUNTIME_ASSET;
+  const fetchFactoryId = wrapDesktop
+    ? HASHED_OVERLAY_WRAP_FETCH_FACTORY_ID
+    : HASHED_OVERLAY_VOICE_ROLES.fetchFactoryId;
   const importModule = options.importModule ?? ((url: string) => import(url));
   let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -426,7 +447,10 @@ export function installHashedOverlayVoiceHook(
       () => false,
       () => overlayCompactVoiceDocument(target),
       () => workVoiceLaneEnabled(target, "work-grok"),
-      () => workVoiceLaneEnabled(target, "work-codex"),
+      () =>
+        wrapDesktop && overlayCompactVoiceDocument(target)
+          ? isolatedVoicePathEnabled(config, "work-codex")
+          : workVoiceLaneEnabled(target, "work-codex"),
       (kind) =>
         kind === "chat"
           ? chatVoiceUserFacingUnavailable(target)
@@ -450,31 +474,26 @@ export function installHashedOverlayVoiceHook(
     if (disposed || (activation.wrapperActive && activation.factoryHooked)) return;
     publishComposerLaunchExperience(target);
     const names = loadedAssetNames(target.document, target.performance);
-    const hashedAssetSeen = names.some((name) => name.includes(HASHED_WEBPACK_VOICE_RUNTIME_ASSET));
+    const hashedAssetSeen = names.some((name) => name.split("/").pop() === runtimeAsset);
     if (hashedAssetSeen) activation.assetSeen = true;
     if (hashedAssetSeen) {
       activation.importStarted = true;
       try {
-        const resolved = await resolveHashedWebpackVoice(importModule);
+        const resolved = await resolveHashedWebpackVoice(
+          importModule,
+          runtimeAsset,
+          fetchFactoryId,
+        );
         if (disposed || !resolved) {
           if (!disposed) activation.importFailed = "hashed-exports-missing";
         } else {
           const wrapExports = (exports: unknown): void => {
             if (disposed) return;
-            const client = nativeVoiceFetch(
-              object(exports) ? exports[HASHED_OVERLAY_VOICE_ROLES.fetchExport] : undefined,
-            );
+            const client = overlayFetchFromExports(exports);
             if (!client) {
               if (resolved.require)
-                unpoisonIncompleteWebpackModule(
-                  resolved.require,
-                  HASHED_OVERLAY_VOICE_ROLES.fetchFactoryId,
-                  (value) =>
-                    Boolean(
-                      nativeVoiceFetch(
-                        object(value) ? value[HASHED_OVERLAY_VOICE_ROLES.fetchExport] : undefined,
-                      ),
-                    ),
+                unpoisonIncompleteWebpackModule(resolved.require, fetchFactoryId, (value) =>
+                  Boolean(overlayFetchFromExports(value)),
                 );
               return;
             }
@@ -486,7 +505,7 @@ export function installHashedOverlayVoiceHook(
             activate(resolved.client, resolved.bridge, resolved.responseError);
           }
           const disposeFactory = resolved.require
-            ? hookWebpackVoiceFactory(resolved.require, wrapExports)
+            ? hookWebpackVoiceFactory(resolved.require, fetchFactoryId, wrapExports)
             : undefined;
           if (disposeFactory) {
             restoreFactory = disposeFactory;

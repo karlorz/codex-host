@@ -21,6 +21,7 @@ import {
   DESKTOP_ASAR_DIGEST_ENV,
   DESKTOP_BUILD_ENV,
   DESKTOP_VERSION_ENV,
+  HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION,
   OVERLAY_VOICE_HOOK_DESKTOP_VERSIONS,
   cpaLiveVoiceHookBootstrap,
   cpaLiveVoiceHookEnabled,
@@ -206,25 +207,35 @@ describe("CPA live-voice controller bootstrap", () => {
     expect(cpaLiveVoiceOverlayHookAllowed(environment)).toBe(true);
   });
 
-  it.each(["26.1027.61615", "26.1027.30824", "26.1021.31345", "26.1007.30912", "26.1106.51428"])(
-    "keeps overlay CDP injection on allowed Desktop %s",
-    (version) => {
-      expect(
-        cpaLiveVoiceOverlayHookAllowed({ ...environment, [DESKTOP_VERSION_ENV]: version }),
-      ).toBe(true);
-    },
-  );
+  it.each([
+    "26.1027.61615",
+    "26.1027.30824",
+    "26.1021.31345",
+    "26.1007.30912",
+    "26.1106.51428",
+    "26.1204.51411",
+  ])("keeps overlay CDP injection on allowed Desktop %s", (version) => {
+    expect(cpaLiveVoiceOverlayHookAllowed({ ...environment, [DESKTOP_VERSION_ENV]: version })).toBe(
+      true,
+    );
+  });
 
   it("skips overlay CDP injection when voice injection is off", () => {
     expect(cpaLiveVoiceOverlayHookAllowed({ [CPA_LIVE_VOICE_ENV]: "0" })).toBe(false);
   });
 
-  it("prefers the small overlay voice bootstrap only on macOS 26.1106.51428", () => {
+  it("prefers the small overlay voice bootstrap on hashed 26.1106 and wrap 26.1204", () => {
     expect(overlayVoiceBootstrapPreferred(environment)).toBe(false);
     expect(
       overlayVoiceBootstrapPreferred({
         ...environment,
         [DESKTOP_VERSION_ENV]: "26.1106.51428",
+      }),
+    ).toBe(true);
+    expect(
+      overlayVoiceBootstrapPreferred({
+        ...environment,
+        [DESKTOP_VERSION_ENV]: HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION,
       }),
     ).toBe(true);
     expect(
@@ -257,6 +268,44 @@ describe("CPA live-voice controller bootstrap", () => {
         directory,
       ),
     ).toBe(false);
+    await writeFile(
+      path.join(directory, "voice-profile-pins.json"),
+      JSON.stringify({
+        hashedVersion: "26.1106.51428",
+        hashedOverlayWrapVersion: HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION,
+        overlayHookDesktopVersions: ["26.1106.51428", HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION],
+      }),
+    );
+    expect(
+      overlayVoiceBootstrapPreferred(
+        { ...environment, [DESKTOP_VERSION_ENV]: HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION },
+        directory,
+      ),
+    ).toBe(true);
+    expect(
+      overlayVoiceBootstrapPreferred(
+        { ...environment, [DESKTOP_VERSION_ENV]: "26.1106.51428" },
+        directory,
+      ),
+    ).toBe(true);
+    expect(
+      overlayVoiceBootstrapPreferred(
+        { ...environment, [DESKTOP_VERSION_ENV]: "26.1027.61615" },
+        directory,
+      ),
+    ).toBe(false);
+    expect(
+      cpaLiveVoiceOverlayHookAllowed(
+        { ...environment, [DESKTOP_VERSION_ENV]: HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION },
+        directory,
+      ),
+    ).toBe(true);
+    expect(
+      cpaLiveVoiceOverlayHookAllowed(
+        { ...environment, [DESKTOP_VERSION_ENV]: "26.1027.61615" },
+        directory,
+      ),
+    ).toBe(false);
   });
 
   it("does not fall back to in-process pins when overlay artifacts are missing or corrupt", async () => {
@@ -269,6 +318,16 @@ describe("CPA live-voice controller bootstrap", () => {
     await writeFile(
       path.join(directory, "voice-profile-pins.json"),
       JSON.stringify({ hashedVersion: 26, overlayHookDesktopVersions: ["26.1027.61615"] }),
+    );
+    expect(readVoiceProfilePins(directory)).toBeUndefined();
+    expect(cpaLiveVoiceOverlayHookAllowed(versioned, directory)).toBe(false);
+    await writeFile(
+      path.join(directory, "voice-profile-pins.json"),
+      JSON.stringify({
+        hashedVersion: "26.1106.51428",
+        hashedOverlayWrapVersion: 26,
+        overlayHookDesktopVersions: ["26.1106.51428"],
+      }),
     );
     expect(readVoiceProfilePins(directory)).toBeUndefined();
     expect(cpaLiveVoiceOverlayHookAllowed(versioned, directory)).toBe(false);
