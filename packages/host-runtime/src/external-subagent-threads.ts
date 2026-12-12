@@ -392,10 +392,14 @@ async function projectSnapshotTurns(
   for (const [index, turn] of snapshot.turns.entries()) {
     const mapping = record.turnMappings[index];
     if (!mapping) throw new Error("External Snapshot mapping is incomplete");
+    const resolved =
+      turn.outcome.status === "unknown" && mapping.liveOutcome
+        ? { ...turn, outcome: { status: mapping.liveOutcome } }
+        : turn;
     const projected = await projectExternalTurn(
       record,
       mapping.hostTurnId,
-      turn,
+      resolved,
       materialize,
       historicalPlans,
       record.turnTimes?.[mapping.hostTurnId],

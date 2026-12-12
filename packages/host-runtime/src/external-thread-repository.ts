@@ -160,6 +160,7 @@ export interface ExternalThreadStore extends GroupRoomStore {
   close(): Promise<void>;
 }
 
+/** A live Turn that succeeded before its native identity became available. */
 export interface PendingTurnIdentityHint {
   hostTurnId: HostTurnId;
   afterHostTurnId?: HostTurnId;
@@ -582,6 +583,7 @@ export class ExternalThreadRepository {
     realtimeDelegation?: true,
     timing?: { startedAtMs: number; completedAtMs: number },
     options?: {
+      liveOutcome?: StoredTurnMappingV1["liveOutcome"];
       usageMeasurements?: UsageMeasurementsSnapshot;
       metadataPatch?: ThreadMetadataPatch;
     },
@@ -627,6 +629,7 @@ export class ExternalThreadRepository {
           ...(nativeCheckpointRef ? { nativeCheckpointRef } : {}),
           ...(realtimeInline ? { realtimeInline } : {}),
           ...(realtimeDelegation ? { realtimeDelegation } : {}),
+          ...(options?.liveOutcome ? { liveOutcome: options.liveOutcome } : {}),
         },
       ],
       batch,
@@ -723,6 +726,7 @@ export class ExternalThreadRepository {
         hostTurnId: previous.hostTurnId,
         ...(previous.realtimeInline ? { realtimeInline: true as const } : {}),
         ...(previous.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
+        ...(previous.liveOutcome ? { liveOutcome: previous.liveOutcome } : {}),
         nativeTurnRef: turn.nativeTurnRef,
         ...(turn.checkpoint ? { nativeCheckpointRef: turn.checkpoint } : {}),
       };
@@ -784,6 +788,7 @@ export class ExternalThreadRepository {
         hostTurnId: previous.hostTurnId,
         ...(previous.realtimeInline ? { realtimeInline: true as const } : {}),
         ...(previous.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
+        ...(previous.liveOutcome ? { liveOutcome: previous.liveOutcome } : {}),
         nativeTurnRef: turn.nativeTurnRef,
         ...(turn.checkpoint ? { nativeCheckpointRef: turn.checkpoint } : {}),
       };
@@ -949,7 +954,7 @@ export class ExternalThreadRepository {
     const resolvedHostTurnIds: (HostTurnId | undefined)[] = snapshot.turns.map((turn) =>
       mappingsByNative.get(nativeTurnKey(turn.nativeTurnRef)),
     );
-    const pendingTimings = new Map<HostTurnId, { startedAtMs: number; completedAtMs: number }>();
+    const matchedPending = new Map<HostTurnId, PendingTurnIdentityHint>();
     if (options?.pendingIdentityTurns?.length) {
       for (const pending of options.pendingIdentityTurns) {
         if (mappedHostTurns.has(pending.hostTurnId)) continue;
@@ -965,19 +970,24 @@ export class ExternalThreadRepository {
           if (resolvedHostTurnIds[index] !== undefined) break;
           resolvedHostTurnIds[index] = pending.hostTurnId;
           mappedHostTurns.add(pending.hostTurnId);
-          if (pending.timing) pendingTimings.set(pending.hostTurnId, pending.timing);
+          matchedPending.set(pending.hostTurnId, pending);
           break;
         }
       }
     }
-    const orderedMappings = snapshot.turns.map((turn, index) => {
+    const orderedMappings = snapshot.turns.map((turn, index): StoredTurnMappingV1 => {
       const existing = previousMappings.get(nativeTurnKey(turn.nativeTurnRef));
+      const hostTurnId =
+        resolvedHostTurnIds[index] ?? newSnapshotTurnId(record, turn.nativeTurnRef);
+      const liveOutcome =
+        existing?.liveOutcome ?? (matchedPending.has(hostTurnId) ? "succeeded" : undefined);
       return {
-        hostTurnId: resolvedHostTurnIds[index] ?? newSnapshotTurnId(record, turn.nativeTurnRef),
+        hostTurnId,
         ...(existing?.realtimeInline ? { realtimeInline: true as const } : {}),
         ...(existing?.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
         nativeTurnRef: turn.nativeTurnRef,
         ...(turn.checkpoint ? { nativeCheckpointRef: turn.checkpoint } : {}),
+        ...(liveOutcome ? { liveOutcome } : {}),
       };
     });
 
@@ -994,14 +1004,14 @@ export class ExternalThreadRepository {
           })
         : await this.store.reconcileTurnMappings(record.hostThreadId, orderedMappings)
       : record;
-    const nextRecord = await this.#syncTurnTimes(reconciled, snapshot, pendingTimings);
+    const nextRecord = await this.#syncTurnTimes(reconciled, snapshot, matchedPending);
     return this.#projectSnapshot(nextRecord, snapshot, undefined, failures);
   }
 
   async #syncTurnTimes(
     record: StoredThreadRecordV1,
     snapshot: HostThreadSnapshot,
-    fallbackTimings?: ReadonlyMap<HostTurnId, { startedAtMs: number; completedAtMs: number }>,
+    matchedPending?: ReadonlyMap<HostTurnId, PendingTurnIdentityHint>,
   ): Promise<StoredThreadRecordV1> {
     if (!this.store.saveTurnTimes) return record;
     const updates: Record<HostTurnId, StoredTurnTimingV1> = {};
@@ -1011,7 +1021,9 @@ export class ExternalThreadRepository {
       const existing = record.turnTimes?.[mapping.hostTurnId];
       const timing =
         normalizeTurnTiming(turn) ??
-        (!existing ? normalizeTurnTiming(fallbackTimings?.get(mapping.hostTurnId)) : undefined);
+        (!existing
+          ? normalizeTurnTiming(matchedPending?.get(mapping.hostTurnId)?.timing)
+          : undefined);
       if (
         timing &&
         (timing.startedAtMs !== existing?.startedAtMs ||

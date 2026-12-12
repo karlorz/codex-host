@@ -34,6 +34,8 @@ export const storedTurnMappingV1Schema = z.object({
   realtimeInline: z.literal(true).optional(),
   /** Voice-originated input uses Desktop's native delegation presentation. */
   realtimeDelegation: z.literal(true).optional(),
+  /** Terminal result observed live. Execution failures are recorded in failedTurns. */
+  liveOutcome: z.enum(["succeeded", "cancelled"]).optional().catch(undefined),
 });
 
 export type StoredTurnMappingV1 = z.infer<typeof storedTurnMappingV1Schema>;

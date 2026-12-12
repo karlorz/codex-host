@@ -8,6 +8,7 @@ import {
   SingleNativeCodexAccount,
   type CodexAccountControl,
 } from "./account/codex-account-control.js";
+import { OfficialStartupError } from "./official-process-lifecycle.js";
 import { officialEnvironment } from "./app-server-host.js";
 import {
   OfficialRuntimeScope,
@@ -172,7 +173,8 @@ export async function prepareLocalCodex(input: {
           input.remoteControl && next !== startup
             ? withDesktopContext(startup, next.environment)
             : next;
-        if (!configuration.stockCodexPath) throw new Error("Official Codex is unavailable");
+        if (!configuration.stockCodexPath)
+          throw new OfficialStartupError("no compatible Codex executable found");
         backendFiles = captureCodexRuntimeFiles(configuration.stockCodexPath);
         running = configuration;
         const backend = createOwnedLoopbackBackend({
