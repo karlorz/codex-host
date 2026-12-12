@@ -178,6 +178,7 @@ export async function runSharedHostService(
         // One Account snapshot cache: the forced refresh of any connection notifies every other.
         const accountInspections = new HarnessAccountInspectionCache();
         const host = new AppServerHost({
+          watchRebindRegistry: registry,
           stockCodexPath: values["stock-codex"] ?? "",
           arguments: [],
           environment: hostEnvironment,
@@ -201,7 +202,17 @@ export async function runSharedHostService(
           ...(updateCoordinator ? { updateCoordinator } : {}),
           ...installed,
           ...(values.plugins
-            ? { pluginRoots: [values.plugins, ...installed.pluginRoots.slice(1)] }
+            ? (() => {
+                const resolvedPlugins = path.resolve(values.plugins);
+                const knownSharedRoots = new Set([
+                  path.resolve(installed.pluginRoots[0] ?? ""),
+                  path.resolve(path.dirname(fileURLToPath(runtimeUrl)), "..", "adapters"),
+                ]);
+                return {
+                  pluginRoots: [values.plugins, ...installed.pluginRoots.slice(1)],
+                  sharedPluginRoots: knownSharedRoots.has(resolvedPlugins) ? [values.plugins] : [],
+                };
+              })()
             : {}),
           ...(consoleEntry
             ? {
@@ -285,7 +296,11 @@ export async function runSharedHostService(
               respondClient: (input) => host.respondClient(input),
             },
             peerDelegation: (params) => registry.handlePeerDelegationChannelRequest(params),
-            peerWatchNudge: (params) => registry.handlePeerWatchNudgeChannelRequest(params),
+            peerWatchNudge: (params) => {
+              const result = registry.handlePeerWatchNudgeChannelRequest(params);
+              host.observeRemotePeerEvent(params);
+              return result;
+            },
           });
           console = await startConsoleControlServer({
             environment: env,

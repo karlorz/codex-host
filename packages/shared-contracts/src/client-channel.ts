@@ -32,6 +32,7 @@ import {
   GROUPS_GET_METHOD,
   GROUPS_INSPECT_CWD_METHOD,
   GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
+  GROUPS_CREATE_MEMBER_THREAD_METHOD,
   GROUPS_LIST_METHOD,
   GROUPS_POST_MESSAGE_METHOD,
   GROUPS_READ_MEMORY_METHOD,
@@ -47,7 +48,11 @@ import {
   GROUPS_UPDATE_METHOD,
 } from "./group-chat.js";
 import { THREAD_ARCHIVE_CONFIRM_METHOD } from "./thread-archive-confirm.js";
-import { THREAD_HANDOFF_METHOD, threadHandoffMetadataSchema } from "./thread-handoff.js";
+import {
+  THREAD_HANDOFF_CAPABILITIES_METHOD,
+  THREAD_HANDOFF_METHOD,
+  threadHandoffMetadataSchema,
+} from "./thread-handoff.js";
 import {
   PRODUCT_TELEMETRY_GET_METHOD,
   PRODUCT_TELEMETRY_SET_METHOD,
@@ -163,6 +168,7 @@ export const CLIENT_CHANNEL_METHODS = [
   GROUPS_INSPECT_CWD_METHOD,
   GROUPS_INSPECT_MEMBER_CONFIG_METHOD,
   GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
+  GROUPS_CREATE_MEMBER_THREAD_METHOD,
   "codexhost/voice/status",
   "codexhost/voice/transcribe",
   VOICE_SETTINGS_METHOD,
@@ -233,6 +239,7 @@ export const CLIENT_CHANNEL_METHODS = [
   "codexhost/harness/commands/inspect",
   "codexhost/thread/command/execute",
   "codexhost/thread/fork",
+  THREAD_HANDOFF_CAPABILITIES_METHOD,
   THREAD_HANDOFF_METHOD,
   "codexhost/harness/session-import/sources",
   "codexhost/harness/session-import/list",
@@ -326,6 +333,10 @@ export const clientProjectlessWorkspaceSchema = z
   })
   .strict();
 
+export const clientWorkspaceReadCapabilitiesSchema = z.object({
+  allowEmptyNativeFallback: z.boolean().optional(),
+});
+
 export const clientWorkspaceSnapshotSchema = z.object({
   projects: z.array(
     z.object({
@@ -336,6 +347,8 @@ export const clientWorkspaceSnapshotSchema = z.object({
     }),
   ),
   nativeProjects: z.literal(true).optional(),
+  /** The native catalog was confirmed empty and projects contains Desktop's legacy definitions. */
+  nativeProjectsEmpty: z.literal(true).optional(),
   assignments: z.record(z.string(), z.string()),
   projectless: z.array(z.string()),
   /** Canonical external pin membership; pins/list provides the native merged order. */
@@ -349,6 +362,9 @@ export const clientWorkspaceSnapshotSchema = z.object({
 });
 export type ClientWorkspaceSnapshot = z.infer<typeof clientWorkspaceSnapshotSchema>;
 const record = z.record(z.string(), z.unknown());
+/** Notification-only changed event for a completedTurn whose watch could not be delivered. */
+export const TURN_NOTIFICATION_METHOD = "codexhost/turn/notification";
+
 export const clientChannelCursorSchema = z.object({
   epoch: z.string().uuid(),
   sequence: z.number().int().nonnegative(),
@@ -420,8 +436,10 @@ export const clientChannelEventSchema = z.discriminatedUnion("type", [
     cursor: clientChannelCursorSchema,
     threadId: z.string().min(1),
     method: z.string().min(1),
+    completedTurn: z.object({ id: z.string().min(1), status: z.string().min(1) }).optional(),
     groupNotificationPending: z.boolean().optional(),
     groupNotificationSuppressed: z.boolean().optional(),
+    delegationNotificationSuppressed: z.boolean().optional(),
   }),
   z.object({
     type: z.literal("related-threads-changed"),

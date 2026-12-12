@@ -279,6 +279,7 @@ export class V2Adapter implements HarnessAdapter {
           this.#sessions.delete(session);
           this.#connections.delete(connection);
         },
+        () => this.#catalog(client!, input.cwd),
       );
       this.#sessions.add(session);
       try {

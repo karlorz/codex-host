@@ -23,7 +23,9 @@ export interface ProjectedTurn {
   startedAtMs?: number;
 }
 
-export type ExternalThreadStatus = { type: "active"; activeFlags: [] } | { type: "idle" };
+export type ExternalThreadActiveFlag = "waitingOnApproval" | "waitingOnUserInput";
+export type ExternalThreadStatus =
+  { type: "active"; activeFlags: ExternalThreadActiveFlag[] } | { type: "idle" };
 export type LiveFailedTurn = { failure: FailedTurn; items: JsonObject[]; error?: JsonObject };
 
 function isJsonObject(value: unknown): value is JsonObject {
@@ -224,7 +226,8 @@ export interface ExternalTurnProjectionHost {
     thread: ExternalThread,
     turnId: HostTurnId,
     preserveDetached: boolean,
-  ): void;
+    syncStatus?: boolean,
+  ): Promise<void>;
   closeTurnQuestions(
     thread: ExternalThread,
     turnId: HostTurnId,
@@ -358,7 +361,7 @@ export class ExternalTurnProjection {
     if (event.type === "turn.completed") {
       // Both Question kinds follow the final outcome, after the identity rewrite above.
       const preserveDetached = event.outcome.status === "succeeded";
-      this.#host.retireSharedQuestions(thread, event.turnId, preserveDetached);
+      await this.#host.retireSharedQuestions(thread, event.turnId, preserveDetached);
       await this.#host.closeTurnQuestions(thread, event.turnId, preserveDetached);
     }
     // Desktop drops Turn events for unknown Threads. Submitted prewarms may still
@@ -477,6 +480,7 @@ export class ExternalTurnProjection {
         event.turnId !== thread.projectedTerminalTurnId
       )
         thread.projectedTurns.delete(event.turnId);
+      await this.#host.retireSharedQuestions(thread, event.turnId, true, true);
     }
     if (
       event.type === "interaction.closed" &&

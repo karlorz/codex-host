@@ -7,6 +7,8 @@ import {
 } from "./ids.js";
 
 export const THREAD_QUESTIONS_LIST_METHOD = "codexhost/thread/questions/list";
+export const THREAD_QUESTIONS_PENDING_METHOD = "codexhost/thread/questions/pending";
+export const THREAD_QUESTIONS_UPDATED_METHOD = "codexhost/thread/questions/updated";
 export const THREAD_QUESTION_RESPOND_METHOD = "codexhost/thread/question/respond";
 export const THREAD_QUESTION_ACTIVITY_METHOD = "codexhost/thread/question/activity";
 export const THREAD_QUESTION_RECORDS_LIST_METHOD = "codexhost/thread/question-records/list";
@@ -104,3 +106,25 @@ export const threadQuestionActivityResultSchema = z.strictObject({
 });
 export type ThreadQuestion = z.infer<typeof threadQuestionSchema>;
 export type ThreadQuestionRespondParams = z.infer<typeof threadQuestionRespondParamsSchema>;
+
+export const threadQuestionSummarySchema = z.object({
+  interactionId: z.string().min(1),
+  turnId: z.string().min(1),
+  title: z.string().optional(),
+  questionCount: z.number().int().nonnegative(),
+  firstQuestion: z.string().optional(),
+});
+export type ThreadQuestionSummary = z.infer<typeof threadQuestionSummarySchema>;
+
+export const threadQuestionsUpdatedParamsSchema = z.object({
+  threadId: z.string().min(1),
+  threadTitle: z.string().optional(),
+  questions: z.array(threadQuestionSummarySchema),
+});
+export type ThreadQuestionsUpdatedParams = z.infer<typeof threadQuestionsUpdatedParamsSchema>;
+
+export const threadQuestionsPendingParamsSchema = z.strictObject({});
+export const threadQuestionsPendingResultSchema = z.object({
+  threads: z.array(threadQuestionsUpdatedParamsSchema),
+});
+export type ThreadQuestionsPendingResult = z.infer<typeof threadQuestionsPendingResultSchema>;

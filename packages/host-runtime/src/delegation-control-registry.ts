@@ -211,6 +211,10 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     });
   }
 
+  beginWatchRebind(sourceThreadId: string) {
+    return this.#watchService.beginWatchRebind(sourceThreadId);
+  }
+
   /** Record the inbound remote-delegation hop depth for a locally executing Thread. */
   markRemoteOriginThread(threadId: string, hopCount = 1): void {
     this.#remoteOriginHops.set(threadId, hopCount);
@@ -593,11 +597,20 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     }
     this.#registrationGeneration += 1;
     if (options.harnessCatalog) this.#harnessCatalog = registration;
+    registration.setTurnNotificationFilter?.((threadId, turnId, status) =>
+      this.#watchService.suppressesTurnNotification(
+        threadId,
+        turnId,
+        status,
+        registration.notifyTurn,
+      ),
+    );
     const unsubscribeIdle = registration.onThreadIdle?.((threadId) => {
       this.#watchService.nudge(threadId);
     });
     return () => {
       unsubscribeIdle?.();
+      registration.setTurnNotificationFilter?.(undefined);
       if (this.#registrations.delete(registration)) this.#registrationGeneration += 1;
       this.#enrollmentThreads.delete(registration);
       if (this.#harnessCatalog === registration) this.#harnessCatalog = undefined;
