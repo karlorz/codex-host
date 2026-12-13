@@ -655,6 +655,7 @@ if (userArguments.length === 0) {
   userArguments[0] === "harness" ||
   userArguments[0] === "host" ||
   userArguments[0] === "project" ||
+  userArguments[0] === "dot" ||
   userArguments[0] === "delegate" ||
   userArguments[0] === "thread" ||
   userArguments[0] === "enroll" ||
@@ -688,6 +689,7 @@ if (userArguments.length === 0) {
       "  codexhost host ensure|stop [--data directory]",
       "  codexhost host info [--refresh true|false]",
       "  codexhost project list [--query text] [--refresh true|false]",
+      "  codexhost dot status|inspect-receipt ... (offline only)",
       "  codexhost delegate --help",
       "  codexhost harness inspect ...",
       "  codexhost delegate start ...",

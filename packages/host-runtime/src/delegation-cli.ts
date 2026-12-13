@@ -28,6 +28,8 @@ import {
 } from "./delegation-cli-enrollment.js";
 import { resolveRuntimeConnection, usesExternalClient } from "./delegation-runtime-connection.js";
 import { runClientCommand } from "./external-client-cli.js";
+import { dotReceiptCli } from "./dot-receipt-cli.js";
+import { dotOwnerSendCli, type DotCliOwnerSendClient } from "./dot-owner-send-cli.js";
 import { runGroupCli } from "./group-cli.js";
 import { runRoleCli } from "./role-cli.js";
 import { originClientName } from "./external-client-origin.js";
@@ -293,14 +295,36 @@ export async function runDelegationCli(input: {
   output?: Writable;
   diagnosticOutput?: Writable;
   stdin?: Readable & { isTTY?: boolean };
+  dotOwnerSendClient?: DotCliOwnerSendClient;
   fetchImpl?: typeof fetch;
   now?: () => number;
 }): Promise<number> {
   const output = input.output ?? process.stdout;
   const diagnosticOutput = input.diagnosticOutput ?? process.stderr;
-  const environment = prefixedDelegationEnvironment(input.environment ?? process.env);
-  const nowMs = (input.now ?? Date.now)();
   try {
+    if (input.arguments[0] === "dot") {
+      if (input.arguments[1] === "send") {
+        output.write(
+          await dotOwnerSendCli(
+            input.arguments.slice(2),
+            input.stdin ?? process.stdin,
+            input.dotOwnerSendClient,
+            (message) => new DelegationControlError("INVALID_ARGUMENT", message),
+          ),
+        );
+        return 0;
+      }
+      output.write(
+        await dotReceiptCli(
+          input.arguments.slice(1),
+          input.stdin ?? process.stdin,
+          input.now ?? Date.now,
+        ),
+      );
+      return 0;
+    }
+    const environment = prefixedDelegationEnvironment(input.environment ?? process.env);
+    const nowMs = (input.now ?? Date.now)();
     const [group, command, ...rest] = input.arguments;
     const help = delegationCliHelp(input.arguments);
     if (help !== undefined) {

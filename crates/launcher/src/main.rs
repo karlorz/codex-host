@@ -361,6 +361,7 @@ const USAGE: &str = "usage:
   codexhost launch [--windows-direct] [--shim <absolute-file>] [--node <absolute-file>] [--host-runtime <absolute-file>] [--desktop-controller <absolute-file>] [--renderer <absolute-file>] [--pi <absolute-file>] [--custom-install <absolute-directory>]
   codexhost desktop-screenshot [--list-displays | --display <id>]
   codexhost broker install|status|stop|uninstall
+  codexhost dot status|inspect-receipt ... (offline only)
   codexhost delegate --help
   codexhost host info|list ...
   codexhost project list ...
@@ -2383,6 +2384,7 @@ fn is_delegation_cli_command(command: &str) -> bool {
         "project"
             | "harness"
             | "delegate"
+            | "dot"
             | "thread"
             | "enroll"
             | "client"
