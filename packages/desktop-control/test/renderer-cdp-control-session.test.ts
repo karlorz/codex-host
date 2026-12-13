@@ -79,7 +79,10 @@ function overlayLiveSnapshot(input: {
   };
 }
 
-async function overlayControlSession(overlay: ReturnType<typeof rendererClient>, source: string) {
+async function overlayControlSession(
+  overlay: ReturnType<typeof rendererClient>,
+  source: string | (() => string),
+) {
   const primary = rendererClient();
   const session = await createRendererCdpControlSession({
     rendererCdpEndpoint: "http://127.0.0.1:43123",
@@ -563,6 +566,111 @@ describe("Renderer CDP Control Session", () => {
     overlay.commands.length = 0;
     await session.ensureInstalled();
     expect(overlay.commands).toEqual([]);
+    session.close();
+  });
+
+  it("rotates a later isolated marker onto idle future-document and current-document sources", async () => {
+    const overlay = rendererClient();
+    const first = overlayFreezeSource({
+      revision: "rev-a",
+      path: "work-codex",
+      run: "run-1",
+      expiresAt: "2026-12-13T05:00:00.000Z",
+      wrapper: "first-wrap",
+    });
+    const rotated = overlayFreezeSource({
+      revision: "rev-a",
+      path: "work-codex",
+      run: "run-2",
+      expiresAt: "2026-12-13T09:00:00.000Z",
+      wrapper: "rotated-wrap",
+    });
+    let source = first;
+    overlay.evaluateSpy.mockResolvedValue(
+      overlayLiveSnapshot({
+        revision: "rev-a",
+        path: "work-codex",
+        run: "run-1",
+        expiresAt: "2026-12-13T05:00:00.000Z",
+        call: "idle",
+      }),
+    );
+    const { session } = await overlayControlSession(overlay, () => source);
+    expect(overlay.commands).toEqual([
+      { method: "Runtime.enable" },
+      { method: "Page.enable" },
+      { method: "Page.addScriptToEvaluateOnNewDocument", params: { source: first } },
+      {
+        method: "Runtime.evaluate",
+        params: { expression: first, awaitPromise: true },
+      },
+    ]);
+    source = rotated;
+    overlay.commands.length = 0;
+    await session.ensureInstalled();
+    expect(overlay.commands).toContainEqual({
+      method: "Page.removeScriptToEvaluateOnNewDocument",
+      params: { identifier: "script-3" },
+    });
+    expect(overlay.commands).toContainEqual({
+      method: "Page.addScriptToEvaluateOnNewDocument",
+      params: { source: rotated },
+    });
+    expect(overlay.commands).toContainEqual({
+      method: "Runtime.evaluate",
+      params: { expression: rotated, awaitPromise: true },
+    });
+    expect(overlay.commands.some(({ params }) => params?.source === first)).toBe(false);
+    expect(overlay.commands.some(({ params }) => params?.expression === first)).toBe(false);
+    session.close();
+  });
+
+  it("stages a rotated marker for later documents and defers current-document eval while the call is active", async () => {
+    const overlay = rendererClient();
+    const first = overlayFreezeSource({
+      revision: "rev-a",
+      path: "work-codex",
+      run: "run-1",
+      expiresAt: "2026-12-13T05:00:00.000Z",
+    });
+    const rotated = overlayFreezeSource({
+      revision: "rev-a",
+      path: "work-codex",
+      run: "run-2",
+      expiresAt: "2026-12-13T09:00:00.000Z",
+    });
+    let source = first;
+    overlay.evaluateSpy.mockResolvedValue(
+      overlayLiveSnapshot({
+        revision: "rev-a",
+        path: "work-codex",
+        run: "run-1",
+        expiresAt: "2026-12-13T05:00:00.000Z",
+        call: "idle",
+      }),
+    );
+    const { session } = await overlayControlSession(overlay, () => source);
+    source = rotated;
+    overlay.evaluateSpy.mockResolvedValue(
+      overlayLiveSnapshot({
+        revision: "rev-a",
+        path: "work-codex",
+        run: "run-1",
+        expiresAt: "2026-12-13T05:00:00.000Z",
+        call: "active",
+      }),
+    );
+    overlay.commands.length = 0;
+    await session.ensureInstalled();
+    expect(overlay.commands).toContainEqual({
+      method: "Page.addScriptToEvaluateOnNewDocument",
+      params: { source: rotated },
+    });
+    expect(
+      overlay.commands.some(
+        ({ method, params }) => method === "Runtime.evaluate" && params?.expression === rotated,
+      ),
+    ).toBe(false);
     session.close();
   });
 

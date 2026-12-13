@@ -72,13 +72,17 @@ export interface RendererCdpControlSession {
   close(): void;
 }
 
+/** Rebuilt per overlay install so a refreshed isolated marker can take effect
+ * without restarting the Controller. The Renderer still revalidates expiry. */
+export type OverlayVoiceBootstrapSource = string | (() => string);
+
 export interface InstallRendererCdpControlOptions {
   rendererCdpEndpoint: string;
   rendererSource: string;
   overlayHookSource?: string;
   /** Small overlay voice wrap. When set, current-document evaluate and
    * new-document registration use this instead of the full overlay hook IIFE. */
-  overlayVoiceBootstrapSource?: string;
+  overlayVoiceBootstrapSource?: OverlayVoiceBootstrapSource;
   enabledAgents?: readonly string[];
   pollIntervalMs?: number;
   timeoutMs?: number;
@@ -679,12 +683,15 @@ async function installOverlayHook(
   overlayClients: Map<string, RendererCdpClient>,
   operations: RendererCdpControlOperations,
   signal: AbortSignal,
-  overlayVoiceBootstrapSource?: string,
+  overlayVoiceBootstrapSource?: OverlayVoiceBootstrapSource,
   voiceHost?: RendererVoiceHostOwner,
   voiceHostDisposals?: VoiceHostDisposals,
 ): Promise<void> {
   const timeoutMessage = "Overlay hook installation timed out";
-  const currentDocumentSource = overlayVoiceBootstrapSource ?? overlayHookSource;
+  const currentDocumentSource =
+    typeof overlayVoiceBootstrapSource === "function"
+      ? overlayVoiceBootstrapSource()
+      : (overlayVoiceBootstrapSource ?? overlayHookSource);
   const desiredDigest = overlaySourceDigest(currentDocumentSource);
   const desiredIdentity = overlayIdentityFromSource(currentDocumentSource);
   const run = <T>(operation: () => Promise<T>): Promise<T> =>
@@ -862,7 +869,7 @@ async function installAuxiliaryRenderers(
   rendererSource: string,
   enabledAgents: readonly string[] | undefined,
   overlayHookSource: string | undefined,
-  overlayVoiceBootstrapSource: string | undefined,
+  overlayVoiceBootstrapSource: OverlayVoiceBootstrapSource | undefined,
   browserStyleClients: Map<string, RendererCdpClient>,
   overlayClients: Map<string, RendererCdpClient>,
   operations: RendererCdpControlOperations,
@@ -1029,7 +1036,7 @@ class InstalledRendererCdpControlSession implements RendererCdpControlSession {
     private readonly rendererCdpEndpoint: string,
     private readonly rendererSource: string,
     private readonly overlayHookSource: string | undefined,
-    private readonly overlayVoiceBootstrapSource: string | undefined,
+    private readonly overlayVoiceBootstrapSource: OverlayVoiceBootstrapSource | undefined,
     private readonly browserStyleClients: Map<string, RendererCdpClient>,
     private readonly overlayClients: Map<string, RendererCdpClient>,
     private readonly enabledAgents: readonly string[] | undefined,

@@ -28,6 +28,10 @@ vi.mock("../src/controller-voice-host.js", async (importOriginal) => {
 
 const attachmentNonce = "0123456789abcdef0123456789abcdef";
 
+function overlayBootstrapSource(value: string | (() => string) | undefined) {
+  return typeof value === "function" ? value() : value;
+}
+
 function controllerOptions() {
   return {
     rendererCdpEndpoint: "http://127.0.0.1:43123",
@@ -806,9 +810,9 @@ describe("production Desktop Controller", () => {
     expect(install).toHaveBeenCalledOnce();
     expect(session.ensureInstalled).toHaveBeenCalledOnce();
     expect(install.mock.calls[0]?.[0].overlayHookSource).toContain("overlay hook");
-    expect(install.mock.calls[0]?.[0].overlayVoiceBootstrapSource).toContain(
-      "overlay voice bootstrap",
-    );
+    expect(
+      overlayBootstrapSource(install.mock.calls[0]?.[0].overlayVoiceBootstrapSource),
+    ).toContain("overlay voice bootstrap");
     expect(publishStatus.mock.calls.map(([document]) => document.renderer.state)).toEqual([
       "installing",
       "installed",
@@ -890,10 +894,11 @@ describe("production Desktop Controller", () => {
           ),
       );
       const incomplete = install.mock.calls[0]?.[0];
+      const incompleteBootstrap = overlayBootstrapSource(incomplete?.overlayVoiceBootstrapSource);
       expect(incomplete?.overlayHookSource).toContain("overlay hook");
       expect(incomplete?.overlayHookSource).not.toContain("isolatedQualification");
-      expect(incomplete?.overlayVoiceBootstrapSource).toContain("overlay voice bootstrap");
-      expect(incomplete?.overlayVoiceBootstrapSource).not.toContain("isolatedQualification");
+      expect(incompleteBootstrap).toContain("overlay voice bootstrap");
+      expect(incompleteBootstrap).not.toContain("isolatedQualification");
 
       abort.abort();
       const matchedAbort = new AbortController();
@@ -940,13 +945,122 @@ describe("production Desktop Controller", () => {
           ),
       );
       const matched = matchedInstall.mock.calls[0]?.[0];
+      const matchedBootstrap = overlayBootstrapSource(matched?.overlayVoiceBootstrapSource);
       expect(matched?.overlayHookSource).toContain('"isolatedQualification"');
       expect(matched?.overlayHookSource).toContain('"path":"work-codex"');
       expect(matched?.overlayHookSource).toContain('"label":"unqualified-isolated"');
       expect(matched?.overlayHookSource).toContain('"voiceEvidence":[]');
       expect(matched?.overlayHookSource).not.toContain("/Applications/ChatGPT.app");
-      expect(matched?.overlayVoiceBootstrapSource).toContain('"isolatedQualification"');
-      expect(matched?.overlayVoiceBootstrapSource).toContain(JSON.stringify(scratchApp));
+      expect(matchedBootstrap).toContain('"isolatedQualification"');
+      expect(matchedBootstrap).toContain(JSON.stringify(scratchApp));
+    } finally {
+      Object.defineProperty(process, "platform", platformDescriptor);
+      await rm(overlayDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rebuilds overlay bootstrap from a rotated isolated marker without changing launched identity", async () => {
+    const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+    if (!platformDescriptor) throw new Error("process.platform descriptor is unavailable");
+    Object.defineProperty(process, "platform", { ...platformDescriptor, value: "darwin" });
+    const overlayDir = await mkdtemp(path.join(os.tmpdir(), "codexhost-overlay-rotate-"));
+    const scratchApp = path.join(overlayDir, "scratch", "ChatGPT.app");
+    const markerPath = path.join(overlayDir, "voice-isolated-qualification.json");
+    const identity = {
+      path: "work-codex",
+      run: "run-1",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      desktopVersion: "26.1106.51428",
+      desktopBuild: "26605",
+      desktopPlatform: "darwin",
+      asarDigest: `sha256:${"ab".repeat(32)}`,
+      appPath: scratchApp,
+      implementationRevision: "packaged-revision",
+      label: "unqualified-isolated",
+    };
+    await writeFile(
+      path.join(overlayDir, "voice-profile-pins.json"),
+      JSON.stringify({
+        hashedVersion: "26.1106.51428",
+        overlayHookDesktopVersions: ["26.1106.51428"],
+      }),
+    );
+    await writeFile(
+      path.join(overlayDir, "voice-qualification.json"),
+      JSON.stringify({ implementationRevision: "packaged-revision", reviewedEvidence: [] }),
+    );
+    await writeFile(markerPath, JSON.stringify(identity));
+    const abort = new AbortController();
+    const snapshot = controllerSnapshot();
+    const session: RendererCdpControlSession = {
+      snapshot,
+      ensureInstalled: vi.fn(async () => {
+        abort.abort();
+        return snapshot;
+      }),
+      activateDesktop: vi.fn(async () => 1),
+      attachVoiceHost: vi.fn(async () => {}),
+      executeRenderer: vi.fn(),
+      close: vi.fn(),
+    };
+    const install = vi.fn<DesktopControllerDependencies["install"]>(async () => session);
+    try {
+      await withDesktopIdentityEnv(
+        {
+          CODEXHOST_CPA_LIVE_VOICE: "1",
+          CODEXHOST_DESKTOP_VERSION: identity.desktopVersion,
+          CODEXHOST_DESKTOP_BUILD: identity.desktopBuild,
+          CODEXHOST_DESKTOP_ASAR_DIGEST: identity.asarDigest,
+          CODEXHOST_DESKTOP_APP_PATH: identity.appPath,
+        },
+        () =>
+          runDesktopController(
+            { ...controllerOptions(), rendererPath: path.join(overlayDir, "renderer.js") },
+            abort.signal,
+            {
+              readRenderer: vi.fn(async (filePath: string) =>
+                filePath.endsWith("overlay-voice-bootstrap.js")
+                  ? "overlay voice bootstrap"
+                  : filePath.endsWith("cpa-live-voice-hook.js")
+                    ? "overlay hook"
+                    : "production renderer",
+              ),
+              install,
+              startAttachmentServer: vi.fn(async () => attachmentServer()),
+              ready: vi.fn(),
+              sleep: vi.fn(async () => {}),
+              monitorIntervalMs: 1,
+            },
+          ),
+      );
+      const builder = install.mock.calls[0]?.[0].overlayVoiceBootstrapSource;
+      const first = overlayBootstrapSource(builder);
+      expect(first).toContain('"run":"run-1"');
+      expect(first).toContain(JSON.stringify(identity.expiresAt));
+      expect(first).toContain(JSON.stringify(scratchApp));
+      const rotatedIdentity = {
+        ...identity,
+        run: "run-2",
+        expiresAt: new Date(Date.now() + 120_000).toISOString(),
+      };
+      await writeFile(markerPath, JSON.stringify(rotatedIdentity));
+      const rotated = overlayBootstrapSource(builder);
+      expect(rotated).toContain('"run":"run-2"');
+      expect(rotated).toContain(JSON.stringify(rotatedIdentity.expiresAt));
+      expect(rotated).toContain(JSON.stringify(scratchApp));
+      expect(rotated).not.toContain('"run":"run-1"');
+      expect(rotated).not.toContain("/Applications/ChatGPT.app");
+      expect(first).not.toContain('"run":"run-2"');
+      await writeFile(
+        markerPath,
+        JSON.stringify({
+          ...rotatedIdentity,
+          expiresAt: new Date(Date.now() - 1_000).toISOString(),
+        }),
+      );
+      const expired = overlayBootstrapSource(builder);
+      expect(expired).toContain("overlay voice bootstrap");
+      expect(expired).not.toContain("isolatedQualification");
     } finally {
       Object.defineProperty(process, "platform", platformDescriptor);
       await rm(overlayDir, { recursive: true, force: true });

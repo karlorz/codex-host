@@ -59,7 +59,7 @@ export interface DesktopControllerDependencies {
     rendererCdpEndpoint: string;
     rendererSource: string;
     overlayHookSource?: string;
-    overlayVoiceBootstrapSource?: string;
+    overlayVoiceBootstrapSource?: string | (() => string);
     enabledAgents?: readonly string[];
     timeoutMs: number;
     signal?: AbortSignal;
@@ -337,6 +337,10 @@ export async function runDesktopController(
     },
   );
   const bootstrap = cpaLiveVoiceHookBootstrap(process.env, undefined, overlayDir);
+  // The launched identity is fixed for this Controller. Rebuild only the marker
+  // portion per overlay so a refreshed isolated marker can take effect without
+  // restarting the Controller; the Renderer still revalidates expiry.
+  const bootstrapEnvironment = { ...process.env };
   const status = createRendererStatusReporter(
     (document) =>
       dependencies.publishStatus?.({
@@ -388,7 +392,14 @@ export async function runDesktopController(
         : undefined;
     const overlayVoiceBootstrapSource =
       overlayHookSource && overlayBootstrapBundle.trim().length > 0
-        ? `${RENDERER_CSP_BOOTSTRAP}\n${bootstrap}${overlayBootstrapBundle}`
+        ? () => {
+            const currentBootstrap = cpaLiveVoiceHookBootstrap(
+              bootstrapEnvironment,
+              undefined,
+              overlayDir,
+            );
+            return `${RENDERER_CSP_BOOTSTRAP}\n${currentBootstrap}${overlayBootstrapBundle}`;
+          }
         : undefined;
     startupTrace("installing Renderer Session");
     const waitForDocumentLoad = hashedRendererWaitsForDocumentLoad(desktopVersion);
