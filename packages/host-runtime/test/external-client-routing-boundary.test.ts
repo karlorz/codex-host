@@ -9,7 +9,9 @@ import { EnrollmentAuthority } from "../src/client-enrollment-authority.js";
 import { createStubEnrollmentConsent } from "../src/client-enrollment-consent.js";
 import { handleRelayLinkRequest } from "../src/client-enrollment-relay-link.js";
 import { delegationControlHandler } from "../src/delegation-control-server.js";
-import type { DelegationControlApi } from "../src/delegation-types.js";
+import type { DelegationControlApi, DelegationWatchApi } from "../src/delegation-types.js";
+import { DelegationWatchService } from "../src/delegation-watch.js";
+import type { PersistedWatch } from "../src/delegation-watch-store.js";
 import { ExternalClientRegistry } from "../src/external-clients.js";
 
 const cleanup: string[] = [];
@@ -17,7 +19,7 @@ afterEach(async () => {
   await Promise.all(cleanup.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function fixture() {
+async function fixture(watchApi?: DelegationWatchApi) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "control-boundary-fixture-"));
   const allowed = await mkdtemp(path.join(os.tmpdir(), "control-boundary-allowed-"));
   const other = await mkdtemp(path.join(os.tmpdir(), "control-boundary-other-"));
@@ -25,13 +27,15 @@ async function fixture() {
   const clients = new ExternalClientRegistry(path.join(directory, "clients.json"));
   await clients.create("muse", { access: "selected-workspaces", workspaces: [allowed] });
   await clients.create("other-client", { access: "all-threads", dispatchGrant: "full-dispatch" });
+  let serial = 0;
   const authority = new EnrollmentAuthority({
     hostToken: "fixture-host",
     dataDirectory: directory,
     consent: createStubEnrollmentConsent("approve"),
-    createThread: async () => "enrolled-fixture",
-    createId: () => "enrollment-fixture",
-    createToken: () => "fixture-enrollment-token",
+    createThread: async (clientId) =>
+      clientId === "muse" ? "enrolled-fixture" : `enrolled-${clientId}`,
+    createId: () => `enrollment-fixture-${++serial}`,
+    createToken: () => `fixture-enrollment-token-${serial}`,
   });
   await authority.publishBootstrap("http://127.0.0.1:9");
   const record = await authority.enroll({
@@ -39,8 +43,9 @@ async function fixture() {
     executablePath: "/fixture",
     pairing: "machine",
     allowlist: [
-      { threadId: "inside", verbs: ["read", "send"] },
-      { threadId: "outside", verbs: ["read", "send"] },
+      { threadId: "inside", verbs: ["read", "send", "watch"] },
+      { threadId: "outside", verbs: ["read", "send", "watch"] },
+      { threadId: "read-only", verbs: ["read"] },
     ],
   });
   const read = vi.fn(async (input: { threadId: string }) => ({
@@ -54,6 +59,7 @@ async function fixture() {
     token: "fixture-host",
     api,
     enrollment: authority,
+    ...(watchApi ? { watchApi } : {}),
     externalClients: clients,
     externalDispatch: dispatch,
     externalWorkspaceOf: async (threadId: string) =>
@@ -179,4 +185,165 @@ it("enforces the legacy and workspace policies through a synthetic in-process re
   expect((await relay("outside")).status).toBe(403);
   expect((await relay("unlisted")).status).toBe(403);
   await authority.close();
+});
+
+/** Persisted ordinary watches, including unrelated receivers and a remote homonym. */
+async function enrolledWatches(queuedMail?: PersistedWatch) {
+  const now = Date.now();
+  const rows = [
+    ["own", "inside", "enrolled-fixture"],
+    ["peer", "inside", "enrolled-other-client"],
+    ["different-thread", "another", "enrolled-fixture"],
+    ["different-host", "inside", "enrolled-fixture", "remote-peer:fixture"],
+  ] as const;
+  const records = new Map<string, PersistedWatch>(
+    rows.map(([id, threadId, notifyThreadId, hostId]) => [
+      id,
+      {
+        id,
+        threadId,
+        notifyThreadId,
+        ...(hostId ? { hostId } : {}),
+        registeredAt: new Date(now).toISOString(),
+        state: "watching",
+        timeoutMs: 60_000,
+        deadline: now + 60_000,
+      },
+    ]),
+  );
+  if (queuedMail) records.set(queuedMail.id, queuedMail);
+  const initial = structuredClone(records);
+  const mutation = vi.fn();
+  const service = new DelegationWatchService(
+    {
+      read: async ({ threadId }) => ({
+        threadId,
+        harnessId: "codex",
+        status: "running",
+        turn: { turnId: "running-turn", status: "running" },
+        progress: [],
+        result: { availability: "pending" },
+      }),
+      send: mutation,
+    },
+    {
+      store: {
+        adopt: async () => structuredClone([...records.values()]),
+        save: async (row) => {
+          records.set(row.id, structuredClone(row));
+        },
+        remove: async (id) => {
+          records.delete(id);
+        },
+      },
+    },
+  );
+  const { authority, clients, record, request } = await fixture({
+    unwatch: (input) => service.unwatch(input),
+  } as DelegationWatchApi);
+  return { authority, clients, record, request, records, initial, mutation, service };
+}
+
+it("removes only the enrolled dispatch receiver's exact local watch from storage", async () => {
+  const f = await enrolledWatches();
+  try {
+    // HTTP omission means authenticated self; the user-facing CLI still requires --notify.
+    const own = await f.request(f.record.token, "/v1/thread/unwatch", { threadId: "inside" });
+    expect(own).toEqual({
+      status: 200,
+      body: {
+        notifyThreadId: f.record.threadId,
+        threadId: "inside",
+        removed: [{ threadId: "inside", state: "watching" }],
+        inFlight: [],
+      },
+    });
+    const expected = new Map(f.initial);
+    expected.delete("own");
+    expect(f.records).toEqual(expected);
+    const retry = await f.request(f.record.token, "/v1/thread/unwatch", {
+      threadId: "inside",
+      notifyThreadId: f.record.threadId,
+    });
+    expect(retry).toMatchObject({ status: 200, body: { removed: [], inFlight: [] } });
+    expect(f.records).toEqual(expected);
+    expect(f.mutation).not.toHaveBeenCalled();
+  } finally {
+    f.service.close();
+    await f.authority.close();
+  }
+});
+
+it("preserves a queued mailbox follow-up when enrolled Unwatch removes the ordinary watch", async () => {
+  // Exercise only the Unwatch request, not the background delivery timer.
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let f: Awaited<ReturnType<typeof enrolledWatches>> | undefined;
+  try {
+    const now = Date.now();
+    f = await enrolledWatches({
+      id: "queued-mail",
+      threadId: "inside",
+      notifyThreadId: "inside",
+      from: "enrolled-fixture",
+      message: "synthetic queued message",
+      registeredAt: new Date(now).toISOString(),
+      state: "pendingDelivery",
+      timeoutMs: 60_000,
+      deadline: now + 60_000,
+      deliveryDeadline: now + 60_000,
+      watchAfterDelivery: { notifyThreadId: "enrolled-fixture", timeoutMs: 60_000 },
+    });
+    const result = await f.request(f.record.token, "/v1/thread/unwatch", { threadId: "inside" });
+    expect(result).toMatchObject({
+      status: 200,
+      body: { removed: [{ threadId: "inside", state: "watching" }], inFlight: [] },
+    });
+    const expected = new Map(f.initial);
+    expected.delete("own");
+    expect(f.records).toStrictEqual(expected);
+    expect(f.mutation).not.toHaveBeenCalled();
+  } finally {
+    f?.service.close();
+    vi.useRealTimers();
+    await f?.authority.close();
+  }
+});
+
+it("leaves all watches intact when watch authority, receiver, target or named scope do not match", async () => {
+  const f = await enrolledWatches();
+  try {
+    const second = await f.authority.enroll({
+      clientId: "other-client",
+      executablePath: "/fixture",
+      pairing: "session",
+      allowlist: [{ threadId: "inside", verbs: ["watch"] }],
+    });
+    const unwatch = (token: string, body: object) => f.request(token, "/v1/thread/unwatch", body);
+    expect(
+      (await unwatch(second.token, { threadId: "inside", notifyThreadId: f.record.threadId }))
+        .status,
+    ).toBe(403);
+    expect((await unwatch(f.record.token, { threadId: "unlisted" })).status).toBe(403);
+    expect((await unwatch(f.record.token, { threadId: "read-only" })).status).toBe(403);
+    expect((await unwatch(f.record.token, { threadId: "outside" })).status).toBe(403);
+    expect((await unwatch(f.record.token, { notifyThreadId: f.record.threadId })).status).toBe(400);
+    expect(
+      await unwatch(f.record.token, { threadId: "inside", hostId: "remote-peer:fixture" }),
+    ).toMatchObject({ body: { error: { code: "UNSUPPORTED" } } });
+    expect(
+      (await f.request(f.record.token, "/v1/thread/unwatch-all", { watchSetId: "sample" })).status,
+    ).toBe(403);
+    await f.clients.update("muse", { scope: "read", access: "all-threads" });
+    expect(await unwatch(f.record.token, { threadId: "inside" })).toMatchObject({
+      status: 403,
+      body: { error: { code: "FORBIDDEN" } },
+    });
+    await f.clients.remove("muse");
+    expect((await unwatch(f.record.token, { threadId: "inside" })).status).toBe(403);
+    expect(f.records).toEqual(f.initial);
+    expect(f.mutation).not.toHaveBeenCalled();
+  } finally {
+    f.service.close();
+    await f.authority.close();
+  }
 });

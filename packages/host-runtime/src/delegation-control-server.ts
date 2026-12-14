@@ -3,7 +3,11 @@ import type { AddressInfo } from "node:net";
 import { sessionsRecycleParamsSchema } from "@codexhost/shared-contracts";
 
 import type { EnrollmentAuthority, EnrollmentPrincipal } from "./client-enrollment-authority.js";
-import { assertFullDispatchClient, type ExternalClientRegistry } from "./external-clients.js";
+import {
+  assertFullDispatchClient,
+  type ExternalClientRecord,
+  type ExternalClientRegistry,
+} from "./external-clients.js";
 import {
   parseEnrollmentPairing,
   type EnrollmentAllowlistEntry,
@@ -11,6 +15,7 @@ import {
 } from "./client-enrollment.js";
 import {
   attachCallerAuthContext,
+  ENROLLED_UNWATCH_RECEIVER,
   DelegationControlError,
   type DelegationCallerAuthContext,
   type DelegationControlApi,
@@ -99,9 +104,14 @@ export function writeJson(response: ServerResponse, status: number, value: unkno
   response.end(`${JSON.stringify(value)}\n`);
 }
 
-function enrollmentHttpStatus(error: unknown): number {
+function enrollmentHttpStatus(error: unknown, enrolledRoute?: string): number {
   if (!(error instanceof DelegationControlError)) return 500;
-  if (error.code === "UNAUTHORIZED_TARGET" || error.code === "ENROLLMENT_DENIED") return 403;
+  if (
+    error.code === "UNAUTHORIZED_TARGET" ||
+    error.code === "ENROLLMENT_DENIED" ||
+    (enrolledRoute === "/v1/thread/unwatch" && error.code === "FORBIDDEN")
+  )
+    return 403;
   if (error.code === "ENROLLMENT_INVALID") return 401;
   return 400;
 }
@@ -126,6 +136,12 @@ function enrollmentActionForRoute(
         type: "watch",
         threadId: String(body.threadId ?? ""),
         notifyThreadId: String(body.notifyThreadId ?? ""),
+      };
+    case "/v1/thread/unwatch":
+      return {
+        type: "unwatch",
+        threadId: typeof body.threadId === "string" ? body.threadId : "",
+        notifyThreadId: typeof body.notifyThreadId === "string" ? body.notifyThreadId : "",
       };
     case "/v1/thread/watches":
       return { type: "watches" };
@@ -703,9 +719,30 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
         return;
       }
       let effectiveBody = body;
+      let unwatchClient: ExternalClientRecord | undefined;
       if (principal.kind === "enrollment") {
         if (!input.enrollment) {
           throw new DelegationControlError("INVALID_ARGUMENT", "Unknown Runtime control route");
+        }
+        if (request.url === "/v1/thread/unwatch") {
+          // Never admit a bulk removal, a remote reference, or the identity of an unregistered client.
+          const target = parseThreadReferenceInput(body.threadId, body.hostId);
+          if (isRemoteHostId(target.hostId)) {
+            throw new DelegationControlError("UNSUPPORTED", "Enrolled Unwatch is local only");
+          }
+          unwatchClient = await input.externalClients?.record(principal.record.clientId);
+          if (unwatchClient?.scope !== "dispatch") {
+            throw new DelegationControlError(
+              "FORBIDDEN",
+              "Enrolled Unwatch requires a named dispatch client",
+            );
+          }
+          effectiveBody = {
+            threadId: target.threadId,
+            notifyThreadId:
+              body.notifyThreadId === undefined ? principal.record.threadId : body.notifyThreadId,
+            [ENROLLED_UNWATCH_RECEIVER]: principal.record.threadId,
+          };
         }
         if (body.hostId !== undefined) {
           throw new DelegationControlError(
@@ -716,12 +753,16 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
         if (["/v1/thread/read", "/v1/thread/wait", "/v1/thread/send"].includes(request.url ?? "")) {
           effectiveBody = { ...body, callerThreadId: principal.record.threadId };
         }
-        input.enrollment.authorize(principal.record, enrollmentActionForRoute(request.url, body));
+        input.enrollment.authorize(
+          principal.record,
+          enrollmentActionForRoute(request.url, effectiveBody),
+        );
       }
       const named =
-        principal.kind === "enrollment" && input.externalClients
+        unwatchClient ??
+        (principal.kind === "enrollment" && input.externalClients
           ? await input.externalClients.record(principal.record.clientId)
-          : undefined;
+          : undefined);
       if (principal.kind === "enrollment" && input.externalClients && !named) {
         throw new DelegationControlError(
           "UNAUTHORIZED_TARGET",
@@ -766,7 +807,11 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
       writeJson(response, 200, result);
     })().catch((error) => {
       const annotated = annotateEnrollmentBusy(error, principal);
-      writeJson(response, enrollmentHttpStatus(annotated), errorBody(annotated));
+      writeJson(
+        response,
+        enrollmentHttpStatus(annotated, principal?.kind === "enrollment" ? request.url : undefined),
+        errorBody(annotated),
+      );
     });
   };
 }

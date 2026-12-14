@@ -315,7 +315,43 @@ describe("enrollment CLI identity", () => {
     }
   });
 
-  it("does not fall back to Host credentials when the selected enrollment store is missing", async () => {
+  it.each([
+    { selector: "muse", expectedPort: "9", expectedToken: "muse-token" },
+    { selector: undefined, expectedPort: "4321", expectedToken: HOST_TOKEN },
+  ])("routes thread unwatch with environment selector $selector", async (row) => {
+    const dataDir = await tempDataDir();
+    await writeEnrollmentStore(
+      enrollmentStorePath({ CODEXHOST_DATA_DIR: dataDir }, "muse"),
+      record(),
+    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({ accepted: true }));
+    const exit = await runDelegationCli({
+      arguments: ["thread", "unwatch", "target-thread", "--notify", "muse-thread"],
+      environment: {
+        CODEXHOST_DATA_DIR: dataDir,
+        [DELEGATION_ENROLL_CLIENT_ENV]: row.selector,
+        [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:4321",
+        [DELEGATION_RUNTIME_TOKEN_ENV]: HOST_TOKEN,
+      },
+      output: new PassThrough(),
+      fetchImpl,
+      now: () => NOW,
+    });
+    expect(exit).toBe(0);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchImpl.mock.calls[0] ?? [];
+    expect(String(url)).toBe(`http://127.0.0.1:${row.expectedPort}/v1/thread/unwatch`);
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${row.expectedToken}`);
+    expect(JSON.parse(String(init?.body))).toEqual({
+      threadId: "target-thread",
+      notifyThreadId: "muse-thread",
+    });
+  });
+
+  it.each([
+    { cmd: "send", options: ["--message", "connectivity"] },
+    { cmd: "unwatch", options: ["--notify", "muse-thread"] },
+  ])("rejects missing enrollment before fetching for $cmd", async ({ cmd, options }) => {
     const dataDir = await tempDataDir();
     const diagnosticOutput = new PassThrough();
     const fetchImpl = vi.fn<typeof fetch>(async () => Response.json({}));
@@ -323,10 +359,9 @@ describe("enrollment CLI identity", () => {
       await runDelegationCli({
         arguments: [
           "thread",
-          "send",
+          cmd,
           "63aadb58-8773-4a97-b72c-dcc2a1e38b5c",
-          "--message",
-          "connectivity",
+          ...options,
           "--enrolled-client",
           "muse",
         ],

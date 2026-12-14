@@ -1154,7 +1154,11 @@ export async function runDelegationCli(input: {
           : ["--notify"],
       );
       const caller = callerThreadId(environment);
-      const external = await usesExternalClient(environment);
+      const enrolledUnwatch =
+        command === "unwatch" &&
+        (parsed.options.has(ENROLLED_CLIENT_OPTION) ||
+          Boolean(environment[DELEGATION_ENROLL_CLIENT_ENV]));
+      const external = !enrolledUnwatch && (await usesExternalClient(environment));
       const notify =
         value(parsed, "--notify") ??
         (command === "unwatch" || (batch && external) ? undefined : caller);
@@ -1238,7 +1242,7 @@ export async function runDelegationCli(input: {
       writeResult(
         `thread ${command}`,
         await requestRuntime({
-          environment,
+          ...(enrolledUnwatch ? { connection: await connection() } : { environment }),
           path: "/v1/thread/" + command,
           body,
           ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),

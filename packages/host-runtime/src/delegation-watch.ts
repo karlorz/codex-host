@@ -16,6 +16,7 @@ import { formatThreadWatchNotice } from "@codexhost/shared-contracts";
 
 import {
   AUTOMATIC_THREAD_DELIVERY,
+  ENROLLED_UNWATCH_RECEIVER,
   DEFAULT_WATCH_QUIET_MS,
   DEFAULT_WATCH_TIMEOUT_MS,
   DelegationControlError,
@@ -801,12 +802,26 @@ export class DelegationWatchService {
   async unwatch(input: ThreadUnwatchInput): Promise<ThreadUnwatchResult> {
     await this.#ready;
     const { notifyThreadId, threadId } = input;
+    const enrolledReceiver = input[ENROLLED_UNWATCH_RECEIVER];
+    if (enrolledReceiver !== undefined && (!threadId || notifyThreadId !== enrolledReceiver)) {
+      throw new DelegationControlError(
+        "UNAUTHORIZED_TARGET",
+        "Enrolled Unwatch requires its exact receiver and target",
+      );
+    }
     if (typeof notifyThreadId !== "string" || !notifyThreadId.trim())
       throw new DelegationControlError("INVALID_ARGUMENT", "Notified Thread is required");
     const removed: ThreadUnwatchResult["removed"] = [];
     const inFlight: ThreadUnwatchResult["inFlight"] = [];
     for (const watch of [...this.#watches]) {
       if (watch.barrier || !this.#watches.includes(watch)) continue;
+      // Enrolled removal covers only ordinary local watches, not another Host's
+      // same-named Thread or the follow-up promised by a queued mailbox message.
+      if (
+        enrolledReceiver !== undefined &&
+        (normalizeHostId(watch.hostId) || watch.message !== undefined)
+      )
+        continue;
       if (threadId !== undefined && watch.threadId !== threadId) continue;
       const mail = watch.message !== undefined;
       const notifies = mail

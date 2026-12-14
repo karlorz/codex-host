@@ -67,6 +67,7 @@ export type EnrollmentRequestAction =
   | { type: "read"; threadId: string }
   | { type: "wait"; threadId: string }
   | { type: "watch"; threadId: string; notifyThreadId: string }
+  | { type: "unwatch"; threadId: string; notifyThreadId: string }
   | { type: "watches" }
   | { type: "send"; threadId: string }
   | { type: "answer"; threadId: string }
@@ -346,6 +347,18 @@ export function authorizeEnrollment(
         "denied",
         { action: action.type },
       );
+    case "unwatch":
+      if (
+        action.notifyThreadId !== record.threadId ||
+        !entryAllows(record, action.threadId, "watch")
+      ) {
+        throw enrollmentError(
+          "UNAUTHORIZED_TARGET",
+          "Unwatch requires the enrolled receiver and a watch grant on the target",
+          "denied",
+        );
+      }
+      return;
     case "watch":
       if (action.notifyThreadId !== record.threadId) {
         throw enrollmentError(

@@ -1,4 +1,4 @@
-import { DelegationControlError } from "./delegation-types.js";
+import { DelegationControlError, ENROLLED_UNWATCH_RECEIVER } from "./delegation-types.js";
 import type { ExternalClientCall, ExternalClientRouter } from "./external-client-server.js";
 import type { ExternalClientRecord, ExternalClientRegistry } from "./external-clients.js";
 import { canonicalizeWorkspace, workspaceAllowed } from "./external-client-workspace.js";
@@ -61,6 +61,22 @@ async function enforceRequest(
   body: Record<string, unknown>,
   workspaceOf: (threadId: string) => Promise<string | undefined>,
 ): Promise<void> {
+  // This marker is set only after Host authentication; general external routes keep their old policy.
+  if (route === "/v1/thread/unwatch" && ENROLLED_UNWATCH_RECEIVER in body) {
+    if (record.scope !== "dispatch") {
+      throw new DelegationControlError("FORBIDDEN", "A read-only client cannot remove a watch");
+    }
+    if (body.notifyThreadId !== body[ENROLLED_UNWATCH_RECEIVER])
+      denied("Unwatch receiver does not match enrollment");
+    if (record.access !== "all-threads") {
+      await assertWorkspace(
+        record,
+        await threadWorkspace(body.threadId, workspaceOf),
+        "This client cannot use that Thread",
+      );
+    }
+    return;
+  }
   if (record.access === "all-threads") return;
   if (route === "/v1/harness/list" || route === "/v1/thread/watches" || route === "/v1/events/poll")
     return;

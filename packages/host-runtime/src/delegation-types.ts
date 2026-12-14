@@ -501,8 +501,12 @@ export interface ThreadWatchListResult {
   watchSets?: WatchSetSnapshot[];
 }
 
+/** Trusted local admission marker. HTTP/MCP JSON cannot mint this key. */
+export const ENROLLED_UNWATCH_RECEIVER = Symbol("enrolledUnwatchReceiver");
+
 /** `thread unwatch`: stop notifying a Thread, for example when a successor takes over its work. */
 export interface ThreadUnwatchInput {
+  [ENROLLED_UNWATCH_RECEIVER]?: string;
   /** Thread whose notifications are removed. */
   notifyThreadId: string;
   /** Only the watch on this Thread; otherwise every watch notifying `notifyThreadId`. */

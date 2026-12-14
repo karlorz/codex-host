@@ -119,6 +119,7 @@ EOF
 - 已开始发送的通知撤不回，列在 `inFlight` 中，按原规则送达后清理。
 - 摘除在落盘前先从内存去掉该 watch（信箱消息则先去掉送达后登记），等待落盘期间的观察、投递和重复摘除都不会再保存或发送它；落盘失败时恢复原状并报错。
 - `--notify` 必须写明，CLI 不用调用方补全，防止接任者误删自己的 watch。外部客户端通过 HTTP 省略 `notifyThreadId` 时删除通知自己的 watch，MCP `thread_unwatch` 只删除通知调用客户端的 watch。
+- 使用 enrolled 凭据访问本机 Runtime 时，只能摘除通知**本次 enrollment 分配的 Thread**、且目标具有 `watch` 授权的单路监听。必须指定被观察的本机 Thread；HTTP 可省略接收者，不能省略目标来批量删除。具名客户端还须有 `dispatch` 范围及目标工作区权限；不会更改其他接收者、远端同名 Thread、待送信箱的后续通知或监听集合。
 
 交接时先 `thread unwatch --notify <前任>`，再按需取消前任，最后对接手的每个子会话 `thread watch <子会话> --notify <接任者>` 并检查每次返回值：`alreadyTerminal` 先读取并处理结果，`alreadyNeedsInput` 先处理待回答问题（这两种情况都不会注册 watch，也不会再发通知）。
 
