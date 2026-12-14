@@ -1052,6 +1052,8 @@ export class DelegationWatchService {
     const candidates = new Set(this.#watches);
     for (const watch of candidates) {
       if (watch.barrier) continue;
+      // Thread IDs from a remote Host can coincide with a local target.
+      if (enrolledReceiver !== undefined && normalizeHostId(watch.hostId)) continue;
       if (threadId !== undefined && watch.threadId !== threadId) continue;
       while (this.#rebindHolds.has(notifyThreadId)) {
         await this.#rebindHolds.get(notifyThreadId)!.promise;
