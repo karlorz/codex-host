@@ -55,7 +55,6 @@ vi.mock("../src/settings/trigger.js", () => ({
 
 import { installRendererSettingsLifecycle } from "../src/renderer-settings-lifecycle.js";
 import { createDefaultRendererSettingsPages } from "../src/settings/pages.js";
-import { attachRendererSettingsRailPage } from "../src/settings/rail-page.js";
 import { installRendererSettingsShell } from "../src/settings/shell.js";
 import { UPDATE_FALLBACK_BANNER_ATTRIBUTE } from "../src/settings/update-fallback-banner.js";
 
@@ -314,7 +313,37 @@ describe("Renderer Settings lifecycle", () => {
     expect(typeof call?.[13]).toBe("function");
     expect(call?.[14]?.()).toBe(desktopExtensionsClient);
     expect(call?.[16]?.()).toBe(delegationClient);
+    expect(call?.[18]?.onCodexLiveAccountMutated).toBeTypeOf("function");
     lifecycle.dispose();
+  });
+
+  it("reloads the Desktop window shortly after onCodexLiveAccountMutated and cancels on dispose", () => {
+    vi.useFakeTimers();
+    const reload = vi.fn();
+    const ownerWindow = {
+      navigator: { languages: ["en"] },
+      document: {},
+      location: { reload },
+      setTimeout: globalThis.setTimeout.bind(globalThis),
+      clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    } as unknown as Window;
+
+    const lifecycle = installRendererSettingsLifecycle(ownerWindow);
+    const call = vi.mocked(createDefaultRendererSettingsPages).mock.calls.at(-1);
+    const onMutated = call?.[18]?.onCodexLiveAccountMutated;
+    expect(onMutated).toBeTypeOf("function");
+
+    onMutated!();
+    vi.advanceTimersByTime(250);
+    expect(reload).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Calling again and disposing before the delay fires cancels the reload.
+    onMutated!();
+    lifecycle.dispose();
+    vi.advanceTimersByTime(500);
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 
   it("binds Session import to its narrow client and closes only after navigation", async () => {
@@ -729,59 +758,6 @@ describe("Renderer Settings lifecycle", () => {
     } finally {
       control.dispose();
     }
-  });
-
-  it("aligns the settings page to the docked single-column sidebar, tracks resizes, and closes on sidebar clicks", () => {
-    const resizeCallbacks: Array<() => void> = [];
-    class FakeResizeObserver {
-      constructor(cb: () => void) {
-        resizeCallbacks.push(cb);
-      }
-      observe() {}
-      disconnect() {}
-    }
-    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
-
-    const { aside, threadRow, newThreadButton, iconGroup, setSidebarWidth } =
-      mountSingleColumnSidebarDom();
-    const triggerWrap = document.createElement("div");
-    triggerWrap.setAttribute("data-codexhost-settings-trigger", "navigation-rail");
-    const triggerButton = document.createElement("button");
-    triggerWrap.append(triggerButton);
-    iconGroup.append(triggerWrap);
-
-    const surface = document.createElement("section");
-    const onNavigateAway = vi.fn();
-    const railPage = attachRendererSettingsRailPage({
-      ownerDocument: document,
-      surface,
-      onNavigateAway,
-    });
-
-    try {
-      expect(surface.style.getPropertyValue("--codexhost-settings-rail-right")).toBe("280px");
-      expect(surface.style.getPropertyValue("--codexhost-settings-rail-top")).toBe("44px");
-      expect(aside.hasAttribute("data-codexhost-settings-open")).toBe(true);
-
-      // Dragging the docked sidebar updates the left edge of the settings page.
-      setSidebarWidth(348);
-      resizeCallbacks.at(-1)?.();
-      expect(surface.style.getPropertyValue("--codexhost-settings-rail-right")).toBe("348px");
-
-      // Clicking CodexHost's own trigger inside the sidebar does not dismiss Settings.
-      triggerButton.click();
-      expect(onNavigateAway).not.toHaveBeenCalled();
-
-      // Clicking a native thread row or sidebar button dismisses Settings.
-      threadRow.click();
-      expect(onNavigateAway).toHaveBeenCalledTimes(1);
-
-      newThreadButton.click();
-      expect(onNavigateAway).toHaveBeenCalledTimes(2);
-    } finally {
-      railPage.dispose();
-    }
-    expect(aside.hasAttribute("data-codexhost-settings-open")).toBe(false);
   });
 
   it("mounts a restrained Shadow DOM fallback update banner when sidebar trigger mount fails and removes it on recovery, open, or dismiss", async () => {

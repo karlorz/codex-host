@@ -47,6 +47,7 @@ function subagentMaterializer(
   store: ExternalThreadStore,
   parent: StoredThreadRecordV1,
   previousParent?: StoredThreadRecordV1,
+  onChanged?: (record: StoredThreadRecordV1) => void,
 ) {
   if (
     previousParent &&
@@ -161,16 +162,23 @@ function subagentMaterializer(
         !isGenericSubagentToolTitle(child.description) &&
         child.description.trim().length > 0
           ? await store
-              .setTitle(existing.hostThreadId, child.description.trim())
+              .setTitle(existing.hostThreadId, child.description.trim(), {
+                expectedTitle: existing.title,
+              })
               .catch(() => existing)
           : existing;
-      if (upgraded.nativeSessionRef?.nativeSessionId === nativeRef.nativeSessionId)
-        return { record: await configured(upgraded), created: false };
+      if (upgraded.nativeSessionRef?.nativeSessionId === nativeRef.nativeSessionId) {
+        const record = await configured(upgraded);
+        if (record.title !== existing.title) onChanged?.(record);
+        return { record, created: false };
+      }
       if (!previousRef) throw new Error("Subagent belongs to a different Native Session");
       // Only children retained in a validated rollback Snapshot are rebound. Native
       // Session IDs remain part of ordinary lookup, so later reused IDs cannot
       // accidentally select children removed by a previous rollback.
-      return { record: await configured(await rebind(upgraded, parent)), created: false };
+      const record = await configured(await rebind(upgraded, parent));
+      onChanged?.(record);
+      return { record, created: false };
     }
 
     // MappingStore atomically deduplicates overlapping live/history creation.
@@ -193,17 +201,15 @@ function subagentMaterializer(
           ...(child.origin ? { origin: child.origin } : {}),
         },
       }));
-    return {
-      record: await configured(
-        provisional.state === "ready"
-          ? provisional
-          : await store.commitReady({
-              hostThreadId: provisional.hostThreadId,
-              nativeSessionRef: nativeRef,
-            }),
-      ),
-      created,
-    };
+    const committed = provisional.state === "ready"
+      ? provisional
+      : await store.commitReady({
+          hostThreadId: provisional.hostThreadId,
+          nativeSessionRef: nativeRef,
+        });
+    const record = await configured(committed);
+    if (provisional.state !== "ready") onChanged?.(record);
+    return { record, created };
   };
 }
 
@@ -241,8 +247,9 @@ export async function materializeExternalSubagent(
   store: ExternalThreadStore,
   parent: StoredThreadRecordV1,
   child: HostSubagentState,
+  onChanged?: (record: StoredThreadRecordV1) => void,
 ): Promise<StoredThreadRecordV1 | null> {
-  const result = await materializeExternalSubagentResult(store, parent, child);
+  const result = await subagentMaterializer(store, parent, undefined, onChanged)(child);
   return result?.record ?? null;
 }
 
@@ -298,12 +305,10 @@ export function projectExternalSnapshot(
   record: StoredThreadRecordV1,
   snapshot: HostThreadSnapshot,
   previousParent?: StoredThreadRecordV1,
+  onChanged?: (record: StoredThreadRecordV1) => void,
 ): Promise<{ turns: JsonObject[]; historicalPlans: ReadonlyMap<string, TodoPlan> }> {
-  const materialize = subagentMaterializer(store, record, previousParent);
-  return projectSnapshotTurns(record, snapshot, async (child) => {
-    const stored = await materialize(child);
-    return stored ? stored.record : null;
-  });
+  const materialize = subagentMaterializer(store, record, previousParent, onChanged);
+  return projectSnapshotTurns(record, snapshot, async (child) => (await materialize(child))?.record ?? null);
 }
 
 /** Render existing child identities only. A native child may never be created or rebound by the viewer. */
@@ -390,10 +395,14 @@ async function projectSnapshotTurns(
   for (const [index, turn] of snapshot.turns.entries()) {
     const mapping = record.turnMappings[index];
     if (!mapping) throw new Error("External Snapshot mapping is incomplete");
+    const resolved =
+      turn.outcome.status === "unknown" && mapping.liveOutcome
+        ? { ...turn, outcome: { status: mapping.liveOutcome } }
+        : turn;
     const projected = await projectExternalTurn(
       record,
       mapping.hostTurnId,
-      turn,
+      resolved,
       materialize,
       historicalPlans,
       record.turnTimes?.[mapping.hostTurnId],

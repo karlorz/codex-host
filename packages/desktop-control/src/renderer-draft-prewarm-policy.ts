@@ -3,6 +3,7 @@ import { committedReactAncestors } from "./renderer-react-ownership.js";
 import { retainRendererHostResponses } from "./renderer-host-response-ownership.js";
 import { createDraftPrewarmPolicyBridge } from "./renderer-draft-prewarm-runtime.js";
 import { isolateRendererPrewarmConsumption } from "./renderer-prewarm-consumption.js";
+import { applyRendererDraftRole } from "./renderer-draft-role.js";
 import {
   discoverRendererHosts,
   requestManagerFromHookState,
@@ -42,7 +43,9 @@ function directRendererInstaller(): string {
     const resolveRendererHostManager = ${resolveRendererHostManager.toString()};
     const retainRendererHostResponses = ${retainRendererHostResponses.toString()};
     const createDraftPrewarmPolicyBridge = ${createDraftPrewarmPolicyBridge.toString()};
-    const isolateRendererPrewarmConsumption = ${isolateRendererPrewarmConsumption.toString()};
+    const applyRendererDraftRole = ${applyRendererDraftRole.toString()};
+    const isolateRendererPrewarmConsumption = (manager, discard) =>
+      (${isolateRendererPrewarmConsumption.toString()})(manager, discard, applyRendererDraftRole);
     const findRendererAppScopeStore = ${findRendererAppScopeStore.toString()};
     const readRendererConnectionGeneration = ${readRendererConnectionGeneration.toString()};
     const discover = (root) =>
@@ -58,6 +61,7 @@ function directRendererInstaller(): string {
       publishRouting,
     );
     const installRpc = () => typeof MessagePort !== 'function' ? null : (${installRendererHostRpcRouting.toString()})(document, window, {
+      applyDraftRole: applyRendererDraftRole,
       findStore: ${findRendererAppScopeStore.toString()},
       findFamily: ${findRendererHostRpcFamily.toString()},
       resolve: ${resolveRendererHostRpc.toString()},

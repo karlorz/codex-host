@@ -60,7 +60,11 @@ import {
   openReleaseAnnouncementDialog,
   type ReleaseAnnouncementDialogHandle,
 } from "./release-announcement-dialog.js";
-import { createAccountsSettingsPage, type RendererCodexAccountClient } from "./accounts-page.js";
+import {
+  createAccountsSettingsPage,
+  type AccountsSettingsPageOptions,
+  type RendererCodexAccountClient,
+} from "./accounts-page.js";
 import { createDelegationSettingsPage, type RendererDelegationClient } from "./delegation-page.js";
 import {
   createHarnessSchedulesPage,
@@ -1190,6 +1194,7 @@ export function createDefaultRendererSettingsPages(
   pluginPages?: RendererSettingsPluginPagesSource,
   getDelegationClient: () => RendererDelegationClient | null = () => null,
   getMobileWebClient: () => RendererMobileWebClient | null = getUpdateClient,
+  accountsOptions?: AccountsSettingsPageOptions,
 ): readonly RendererSettingsPageDefinition[] {
   return Object.freeze([
     createConnectionsSettingsPage(messages, getDiagnostics, undefined, getRemoteConnections),
@@ -1198,7 +1203,7 @@ export function createDefaultRendererSettingsPages(
     createRemoteConnectionsPage(messages, getRemoteConnections),
     createEnrollmentSettingsPage(messages, getEnrollmentClient),
     createMcpClientsSettingsPage(messages, getExternalClientsClient),
-    createAccountsSettingsPage(messages, getAccountClient),
+    createAccountsSettingsPage(messages, getAccountClient, getDiagnostics, accountsOptions),
     createDelegationSettingsPage(messages, getDiagnostics, getDelegationClient),
     ...(harnessSchedules ? [createHarnessSchedulesPage(messages, harnessSchedules)] : []),
     createSessionImportSettingsPage(
@@ -1258,7 +1263,7 @@ export function createDefaultRendererSettingsRegistry(
   );
 }
 
-export type { RendererCodexAccountClient } from "./accounts-page.js";
+export type { AccountsSettingsPageOptions, RendererCodexAccountClient } from "./accounts-page.js";
 export type { RendererEnrollmentClient } from "./enrollment-page.js";
 export type { RendererExternalClientsClient } from "./mcp-clients-page.js";
 export type { RendererDelegationClient } from "./delegation-page.js";

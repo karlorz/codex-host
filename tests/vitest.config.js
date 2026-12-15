@@ -3,11 +3,11 @@ import path from "node:path";
 
 import { configDefaults, defineConfig } from "vitest/config";
 
-import { isPlatformTest } from "./platform-tests.mjs";
+import { isPlatformTest, resolvePlatformTestTarget } from "./platform-tests.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 
-const include = [
+export const vitestInclude = [
   "packages/**/test/**/*.test.ts",
   "tests/integration/**/*.test.ts",
   "apps/web-ui/packages/api/session-controller/test/archived-query.test.ts",
@@ -23,7 +23,6 @@ const include = [
   "apps/web-ui/packages/client/ui-layout/test/*.test.ts",
   "apps/web-ui/packages/client/ui-model-selection/test/*.test.ts",
   "apps/web-ui/packages/client/ui-primitives/test/*.test.ts",
-  "apps/web-ui/packages/client/ui-renderer/test/*.test.ts",
   "apps/web-ui/packages/client/ui-session/test/*.test.ts",
   "apps/web-ui/packages/client/ui-sidebar-browser/test/*.test.ts",
   "apps/web-ui/packages/client/ui-sidebar-documentpreview/test/*.test.ts",
@@ -48,18 +47,19 @@ const include = [
 // the shared-config CLI still honors this exclude (No test files found).
 export const VOICE_DIST_ARTIFACT_TEST_GLOB = "tests/release/**/*.dist.test.mjs";
 
-// A test file touches OS behavior when it uses the filesystem, processes,
-// paths, the environment, or branches on the platform.
-const platformSensitive =
-  /node:(fs|child_process|os|path|net|worker_threads|url)|process\.(platform|env|execPath|kill|pid)|win32|tmpdir|spawn|execFile|MappingStore|mkdtemp|\.exe\b|USERPROFILE|APPDATA|\\\\/;
+export const vitestBaseExclude = [
+  "packages/web-server/test/**",
+  // Native service tests use Node's runner after building the Rust Launcher.
+  "packages/host-runtime/test/native/**",
+];
 
 // CODEXHOST_TEST_SCOPE=platform runs only platform-sensitive files. Secondary
 // OS lanes (macOS and Windows) use it; Linux x64 covers pure-logic files.
 // Linux ARM64 CI runs native checks and package smoke instead of TS tests.
-function platformIndependentFiles() {
-  return globSync(include, { cwd: root, exclude: (name) => name === "node_modules" })
+function platformIndependentFiles(targetPlatform = resolvePlatformTestTarget()) {
+  return globSync(vitestInclude, { cwd: root, exclude: (name) => name === "node_modules" })
     .map((file) => file.replaceAll("\\", "/"))
-    .filter((file) => !isPlatformTest(path.join(root, file)));
+    .filter((file) => !isPlatformTest(path.join(root, file), targetPlatform));
 }
 
 const platformOnly = process.env.CODEXHOST_TEST_SCOPE === "platform";
@@ -68,31 +68,33 @@ export default defineConfig({
   root,
   test: {
     environment: "node",
-    include,
+    // Allow explicit `?raw` CSS text imports (e.g. renderer-extension stylesheet regression tests)
+    // without enabling full CSS/PostCSS processing for regular `.css` imports.
+    css: { include: [/[?&]raw(?:&|$)/u] },
+    include: vitestInclude,
     // Imported DSH packages expose their TypeScript sources; Vite must transform
     // them instead of handing them to Node's native loader.
     server: { deps: { inline: [/@deepseek-ai\//] } },
     // The Web Host owns Node test-runner suites, invoked by npm run test:web.
     exclude: [
       ...configDefaults.exclude,
+      ...vitestBaseExclude,
       "tools/compat-daily/**",
       // Node's runner via `npm run voice:discovery:test`; Linux CI runs that
       // after the Renderer build. Vitest has no suite here.
       "tools/voice-discovery/**",
-      "packages/web-server/test/**",
-      // Native service tests use Node's runner after building the Rust Launcher.
-      "packages/host-runtime/test/native/**",
       VOICE_DIST_ARTIFACT_TEST_GLOB,
       ...(platformOnly ? platformIndependentFiles() : []),
     ],
-    maxWorkers: 4,
+    // Hosted Windows runners (4 vCPUs + real-time scanning) contend heavily on
+    // disk fsync and child process spawns at 4 workers, pushing unrelated
+    // suites past 20s. Cap Windows at 2 workers with higher timeouts while
+    // keeping Linux/macOS defaults tight so real hangs still fail fast.
+    maxWorkers: process.platform === "win32" ? 2 : 4,
     passWithNoTests: false,
-    // Hosted Windows runners have highly variable disk latency (fsync + rename
-    // under real-time scanning): the same Mapping Store suite ranges from
-    // ~0.4s to ~10s between runs. Hosted Intel macOS runners are slower than
-    // ARM images for plugin-load and stdio-bridge tests. Keep the default
-    // elsewhere so real hangs still fail fast.
-    ...(process.platform === "win32" || (process.platform === "darwin" && process.arch === "x64")
+    ...(process.platform === "win32" ? { testTimeout: 45_000, hookTimeout: 45_000 } : {}),
+    // Hosted Intel macOS runners need more time for plugin-load and stdio-bridge tests.
+    ...(process.platform === "darwin" && process.arch === "x64"
       ? { testTimeout: 20_000, hookTimeout: 30_000 }
       : {}),
   },

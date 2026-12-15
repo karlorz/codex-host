@@ -21,9 +21,25 @@ import type { ExternalTurnSteering } from "./external-turn-steering.js";
 export interface ProjectedTurn {
   projector: CodexTurnProjector;
   startedAtMs?: number;
+  pendingPreview?: string;
+  realtimeInline?: true;
+  realtimeDelegation?: true;
 }
 
-export type ExternalThreadStatus = { type: "active"; activeFlags: [] } | { type: "idle" };
+/** A live Thread can display a preview before a successful Turn supplies the durable one. */
+export function activePreviewFields(thread: ExternalThread): { preview?: string } {
+  if (thread.record.preview !== undefined) return {};
+  const preview =
+    thread.retainedPreview ??
+    (thread.activeTurnId
+      ? thread.projectedTurns.get(thread.activeTurnId)?.pendingPreview
+      : undefined);
+  return preview ? { preview } : {};
+}
+
+export type ExternalThreadActiveFlag = "waitingOnApproval" | "waitingOnUserInput";
+export type ExternalThreadStatus =
+  { type: "active"; activeFlags: ExternalThreadActiveFlag[] } | { type: "idle" };
 export type LiveFailedTurn = { failure: FailedTurn; items: JsonObject[]; error?: JsonObject };
 
 function isJsonObject(value: unknown): value is JsonObject {
@@ -224,7 +240,8 @@ export interface ExternalTurnProjectionHost {
     thread: ExternalThread,
     turnId: HostTurnId,
     preserveDetached: boolean,
-  ): void;
+    syncStatus?: boolean,
+  ): Promise<void>;
   closeTurnQuestions(
     thread: ExternalThread,
     turnId: HostTurnId,
@@ -358,7 +375,7 @@ export class ExternalTurnProjection {
     if (event.type === "turn.completed") {
       // Both Question kinds follow the final outcome, after the identity rewrite above.
       const preserveDetached = event.outcome.status === "succeeded";
-      this.#host.retireSharedQuestions(thread, event.turnId, preserveDetached);
+      await this.#host.retireSharedQuestions(thread, event.turnId, preserveDetached);
       await this.#host.closeTurnQuestions(thread, event.turnId, preserveDetached);
     }
     // Desktop drops Turn events for unknown Threads. Submitted prewarms may still
@@ -403,6 +420,11 @@ export class ExternalTurnProjection {
         }
         if (event.outcome.status === "succeeded" && thread.record.preview === undefined)
           await this.#host.captureCompletedPreview(thread, turn);
+        if (thread.record.preview !== undefined) {
+          delete thread.retainedPreview;
+        } else if (projection.pendingPreview && event.outcome.status !== "succeeded") {
+          thread.retainedPreview ??= projection.pendingPreview;
+        }
         if (event.identityPending && !event.nativeTurnRef && event.outcome.status === "succeeded") {
           const pending = thread.pendingIdentityTurns.find(
             (entry) => entry.hostTurnId === event.turnId,
@@ -477,6 +499,7 @@ export class ExternalTurnProjection {
         event.turnId !== thread.projectedTerminalTurnId
       )
         thread.projectedTurns.delete(event.turnId);
+      await this.#host.retireSharedQuestions(thread, event.turnId, true, true);
     }
     if (
       event.type === "interaction.closed" &&
