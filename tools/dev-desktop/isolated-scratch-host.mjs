@@ -44,7 +44,7 @@ const DEFAULT_BUNDLE = path.join(
   "Desktop/code/codex-host/.codexhost/update-impact/26.1106.51428/bundle/ChatGPT.app",
 );
 const USAGE =
-  "usage: npm run scratch:host -- [--print|--attach|--stop] [--data dir] [--bundle ChatGPT.app]";
+  "usage: npm run scratch:host -- [--print|--attach|--stop] [--data dir] [--bundle ChatGPT.app] [--codex-home dir]";
 
 function canonical(value) {
   const resolved = path.resolve(value);
@@ -93,7 +93,7 @@ export function parseArguments(args) {
       if (mode) throw new Error("choose one of --print, --attach, or --stop");
       mode = arg.slice(2);
       options.mode = mode;
-    } else if (arg === "--data" || arg === "--bundle") {
+    } else if (arg === "--data" || arg === "--bundle" || arg === "--codex-home") {
       if (seen.has(arg)) throw new Error(`${arg} may only be provided once`);
       const value = args[++index];
       if (!value || value.startsWith("--")) throw new Error(`${arg} requires a path`);
@@ -136,10 +136,11 @@ export function parseHostServeLine(line) {
     launcher: match[2].replace(/^(["'])(.*)\1$/u, "$2"),
     data,
     hostRuntime: optionValue(match[3], "host-runtime"),
+    codexHome: optionValue(match[3], "codex-home"),
   };
 }
 
-export function findIsolatedHost(data, lines, executableFor = processExecutablePath) {
+export function findIsolatedHost(data, lines, executableFor = processExecutablePath, codexHome) {
   assertIsolatedPaths({ data });
   const builds = path.join(data, "host-builds");
   const candidates = existsSync(builds)
@@ -156,6 +157,7 @@ export function findIsolatedHost(data, lines, executableFor = processExecutableP
   for (const line of lines) {
     const host = parseHostServeLine(line);
     if (!host || canonical(host.data) !== canonical(data)) continue;
+    if (codexHome && (!host.codexHome || canonical(host.codexHome) !== codexHome)) continue;
     assertIsolatedPaths({ data, launcher: host.launcher });
     const build = candidates.find(
       (candidate) =>
@@ -381,6 +383,16 @@ export async function main(args = process.argv.slice(2)) {
   const runtimeDescriptor = path.join(options.data, "scratch-desktop-runtime-v1.json");
   assertIsolatedPaths({ ...options, runtimeDescriptor });
   const bundle = resolveBundle(options.bundle ? canonical(options.bundle) : undefined);
+  const codexHome = options["codex-home"] && canonical(options["codex-home"]);
+  if (
+    codexHome &&
+    (codexHome === options.data ||
+      !within(codexHome, options.data) ||
+      !existsSync(codexHome) ||
+      !statSync(codexHome).isDirectory())
+  ) {
+    throw new Error("scratch Codex home must be a directory inside the isolated Host data");
+  }
   if (options.mode === "stop") {
     await stopScratch(options, bundle);
     console.log(
@@ -390,7 +402,7 @@ export async function main(args = process.argv.slice(2)) {
   }
   let host;
   try {
-    host = findIsolatedHost(options.data, processList());
+    host = findIsolatedHost(options.data, processList(), processExecutablePath, codexHome);
   } catch (error) {
     const quoted = `'${options.data.replaceAll("'", "'\\''")}'`;
     const detail = error instanceof Error ? error.message : String(error);
@@ -468,7 +480,12 @@ export async function main(args = process.argv.slice(2)) {
     };
     isolatedScratchHostChainEnvironment(chain);
     writeFileSync(plan.hostChainFile, JSON.stringify(chain, null, 2), { mode: 0o600 });
-    const result = await launchScratch({ bundle: bundle.app, hostChain: chain, cdpPort });
+    const result = await launchScratch({
+      bundle: bundle.app,
+      hostChain: chain,
+      cdpPort,
+      codexHome,
+    });
     verifyProduction(before);
     console.log(
       JSON.stringify(

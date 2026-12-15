@@ -222,7 +222,7 @@ export function sanitizedScratchLaunchEnvironment(source = process.env) {
   );
 }
 
-export function launchPlan(bundle, port, hostChain) {
+export function launchPlan(bundle, port, hostChain, codexHome) {
   const layout = layoutForBundle(bundle.app);
   let chainEnvironment = {};
   if (hostChain) {
@@ -247,6 +247,7 @@ export function launchPlan(bundle, port, hostChain) {
       CODEXHOST_INSTALL_ROOT: layout.app,
       CODEX_ELECTRON_USER_DATA_PATH: layout.userData,
       ...chainEnvironment,
+      ...(codexHome ? { CODEX_HOME: codexHome } : {}),
     },
   };
 }
@@ -378,7 +379,7 @@ export async function describeScratch(options, listProcesses = defaultProcessLis
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error("scratch remote debugging port must be an integer 1–65535");
   }
-  const plan = launchPlan(bundle, port, options.hostChain);
+  const plan = launchPlan(bundle, port, options.hostChain, options.codexHome);
   return {
     productionApp: PRODUCTION_APP,
     productionPids: productionDesktopPids(listProcesses),
