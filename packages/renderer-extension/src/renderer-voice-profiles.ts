@@ -399,7 +399,11 @@ export const HISTORICAL_CPA_LIVE_VOICE_APP_INITIAL_ASSET = "app-initial-6350d046
 
 /** macOS 26.1106.51428 entry exports live `__webpack_require__`. */
 export const HASHED_WEBPACK_VOICE_VERSION = "26.1106.51428";
+/** Overlay wrap only. Does not qualify Chat Instant Connect or change the 26.1106 pin. */
+export const HASHED_OVERLAY_WRAP_DESKTOP_VERSION = "26.1204.51411";
 export const HASHED_WEBPACK_VOICE_RUNTIME_ASSET = "348410.1a97dde15f.js";
+export const HASHED_OVERLAY_WRAP_RUNTIME_ASSET = "348410.9d4100e689.js";
+export const HASHED_OVERLAY_WRAP_FETCH_FACTORY_ID = "VDGE";
 /** Hashed Instant Connect START / VoiceRoom. */
 export const HASHED_NATIVE_CHAT_START_ASSET = "530142.1e51e7f4b2.js";
 /** Hashed VoiceInstantConnectCacheController. */
@@ -565,10 +569,21 @@ export function hashedVoiceProfileSupported(config: {
   );
 }
 
+export function hashedOverlayWrapDesktopSupported(config: {
+  desktopVersion?: string;
+  desktopPlatform?: string;
+}): boolean {
+  return (
+    config.desktopVersion === HASHED_OVERLAY_WRAP_DESKTOP_VERSION &&
+    config.desktopPlatform === "darwin"
+  );
+}
+
 export function reviewedOverlayHookDesktopVersions(): readonly string[] {
   const versions = new Set<string>([
     HISTORICAL_CPA_LIVE_VOICE_DESKTOP_VERSION,
     HASHED_WEBPACK_VOICE_VERSION,
+    HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
   ]);
   for (const profile of NATIVE_CHAT_VOICE_ASSETS) versions.add(profile.version);
   for (const profile of CLIENT_OWNED_VOICE_ASSETS) versions.add(profile.version);
@@ -584,6 +599,7 @@ export const VOICE_PROFILE_PINS = {
   chatInitial: NATIVE_CHAT_INITIAL_ASSET,
   chatStart: START_ASSET,
   hashedVersion: HASHED_WEBPACK_VOICE_VERSION,
+  hashedOverlayWrapVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
   hashedRuntimeAsset: HASHED_WEBPACK_VOICE_RUNTIME_ASSET,
   hashedStartAsset: HASHED_NATIVE_CHAT_START_ASSET,
   hashedPrewarmAsset: HASHED_NATIVE_CHAT_PREWARM_ASSET,
