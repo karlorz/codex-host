@@ -363,6 +363,7 @@ const USAGE: &str = "usage:
   codexhost broker install|status|stop|uninstall
   codexhost delegate --help
   codexhost host info|list ...
+  codexhost dot status|inspect-receipt ... (offline only)
   codexhost project list ...
   codexhost harness list|inspect ...
   codexhost delegate start ...
@@ -2387,6 +2388,7 @@ fn is_delegation_cli_command(command: &str) -> bool {
             | "enroll"
             | "client"
             | "events"
+            | "dot"
             | "group"
             | "role"
     )
@@ -2457,6 +2459,29 @@ mod tests {
         assert!(super::is_delegation_cli_command("group"));
         assert!(!super::is_delegation_cli_command("broker"));
         assert!(super::USAGE.contains("codexhost group list|read|post|member ..."));
+    }
+
+    #[test]
+    fn dot_dispatches_to_offline_delegation_cli() {
+        let args = ["dot", "inspect-receipt", "binding", "request", "event"].map(str::to_owned);
+        assert!(super::is_delegation_cli_command(&args[0]));
+        assert!(crate::cli_help::subcommand_usage(&args).is_none());
+        assert!(super::USAGE.contains("codexhost dot status|inspect-receipt ... (offline only)"));
+        let command = super::delegation_cli_command(
+            std::path::Path::new("/bin/node"),
+            std::path::Path::new("/opt/codexhost/host-runtime.js"),
+            std::path::Path::new("/opt/codexhost/codexhost"),
+            &args,
+        );
+        assert!(
+            command.get_args().eq([
+                "/opt/codexhost/host-runtime.js",
+                "--codexhost-delegation-cli"
+            ]
+            .into_iter()
+            .chain(args.iter().map(String::as_str))
+            .map(std::ffi::OsStr::new))
+        );
     }
 
     #[test]

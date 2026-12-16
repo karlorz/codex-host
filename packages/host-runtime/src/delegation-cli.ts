@@ -16,6 +16,7 @@ import { compactDelegationOutput, jsonDelegationOutput } from "./delegation-cli-
 import { resolveCliTextInput } from "./delegation-cli-text-input.js";
 import { startWithDelegationWorktree } from "./delegation-worktree.js";
 import { assertDelegationTextCommand, textDelegationOutput } from "./delegation-cli-text.js";
+import { dotReceiptCli } from "./dot-receipt-cli.js";
 import { runEnrollmentRelayLink } from "./client-enrollment-relay-link.js";
 import { runEnrollmentTailnetServe } from "./client-enrollment-tailnet.js";
 import {
@@ -298,9 +299,19 @@ export async function runDelegationCli(input: {
 }): Promise<number> {
   const output = input.output ?? process.stdout;
   const diagnosticOutput = input.diagnosticOutput ?? process.stderr;
-  const environment = prefixedDelegationEnvironment(input.environment ?? process.env);
-  const nowMs = (input.now ?? Date.now)();
   try {
+    if (input.arguments[0] === "dot") {
+      output.write(
+        await dotReceiptCli(
+          input.arguments.slice(1),
+          input.stdin ?? process.stdin,
+          input.now ?? Date.now,
+        ),
+      );
+      return 0;
+    }
+    const environment = prefixedDelegationEnvironment(input.environment ?? process.env);
+    const nowMs = (input.now ?? Date.now)();
     const [group, command, ...rest] = input.arguments;
     const help = delegationCliHelp(input.arguments);
     if (help !== undefined) {

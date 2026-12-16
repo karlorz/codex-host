@@ -737,6 +737,8 @@ describe("npm package release", () => {
 
   it.each([
     ["host", "info", "--refresh", "true"],
+    ["dot", "status"],
+    ["dot", "inspect-receipt", "binding", "request", "event"],
     ["host", "--help"],
     ["host", "-h"],
     ["host", "help"],

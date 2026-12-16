@@ -667,6 +667,7 @@ if (userArguments.length === 0) {
   userArguments[0] === "delegate" ||
   userArguments[0] === "thread" ||
   userArguments[0] === "enroll" ||
+  userArguments[0] === "dot" ||
   userArguments[0] === "role" ||
   userArguments[0] === "client" ||
   userArguments[0] === "events"
@@ -696,6 +697,7 @@ if (userArguments.length === 0) {
       "  codexhost broker install|status|stop|uninstall",
       "  codexhost host ensure|stop [--data directory]",
       "  codexhost host info [--refresh true|false]",
+      "  codexhost dot status|inspect-receipt ... (offline only)",
       "  codexhost project list [--query text] [--refresh true|false]",
       "  codexhost delegate --help",
       "  codexhost harness inspect ...",
