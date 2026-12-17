@@ -22,6 +22,7 @@ import { runEnrollmentTailnetServe } from "./client-enrollment-tailnet.js";
 import {
   ENROLLED_CLIENT_OPTION,
   resolveCliRuntimeConnection,
+  runEnrollAppend,
   runEnrollRequest,
   runEnrollRevoke,
   runEnrollStatus,
@@ -352,7 +353,8 @@ export async function runDelegationCli(input: {
         });
         return 0;
       }
-      const subcommand = command === "status" || command === "revoke" ? command : undefined;
+      const subcommand =
+        command === "status" || command === "revoke" || command === "append" ? command : undefined;
       const enrollRest = subcommand ? rest : [...(command ? [command] : []), ...rest];
       const parsed = parseDelegationArguments(enrollRest);
       const enrollFormat = value(parsed, "--format") ?? "json";
@@ -373,7 +375,9 @@ export async function runDelegationCli(input: {
               "--from-env-file",
               "--as-thread",
             ]
-          : ["--client", ENROLLED_CLIENT_OPTION, "--from-pid", "--from-env-file", "--as-thread"];
+          : subcommand === "append"
+            ? ["--client", "--enrollment-id", "--thread", "--verbs"]
+            : ["--client", ENROLLED_CLIENT_OPTION, "--from-pid", "--from-env-file", "--as-thread"];
       rejectUnknown(parsed, enrollOptions);
       if (parsed.positionals.length > 0) {
         throw new DelegationControlError(
@@ -400,6 +404,19 @@ export async function runDelegationCli(input: {
         writeEnroll(
           "enroll revoke",
           await runEnrollRevoke({ environment, parsed, nowMs, request }),
+        );
+        return 0;
+      }
+      if (subcommand === "append") {
+        writeEnroll(
+          "enroll append",
+          await runEnrollAppend({
+            environment,
+            parsed,
+            stdin: input.stdin ?? process.stdin,
+            diagnosticOutput,
+            request,
+          }),
         );
         return 0;
       }

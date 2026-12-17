@@ -6,6 +6,8 @@ Attended product scope covers this outbound shape: Mac `enroll relay-link` conne
 
 The relay lets a Muse custom connector call Codex Host as enrolled collaborator `muse` without putting the enrollment token on a public hop and without opening an inbound route to Mac Runtime. Fail-closed enrolled send is unchanged: idle new-Turn start, or `THREAD_BUSY` (`authorized: true`, `notStarted: true`). No queue, steer, or cancel-to-clear-busy.
 
+The Host can [append a Thread grant](client-enrollment.md#add-one-thread-to-a-machine-pairing) to an active machine enrollment. The connected link keeps its original token and caller Thread. Runtime checks the current allowlist on each request, so no link reload or OAuth reconnect is required. The relay exposes the current grants through `enroll_status` and cannot approve changes.
+
 ## Placement
 
 | Piece | Home | Why |

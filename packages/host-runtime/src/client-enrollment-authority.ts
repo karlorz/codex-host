@@ -24,6 +24,11 @@ import {
   createUnavailableEnrollmentConsent,
   type EnrollmentConsent,
 } from "./client-enrollment-consent.js";
+import type {
+  EnrollmentGrant,
+  EnrollmentGrantReceipt,
+  EnrollmentScopeChange,
+} from "./client-enrollment-append.js";
 import {
   deleteEnrollmentStore,
   enrollmentBootstrapPath,
@@ -60,8 +65,10 @@ export class EnrollmentAuthority {
   readonly #createToken: () => string;
   readonly #createThread: ((clientId: string) => Promise<string>) | undefined;
   #issuing: Promise<unknown> = Promise.resolve();
+  #writing: Promise<unknown> = Promise.resolve();
   readonly #pid: number;
   readonly #byToken = new Map<string, EnrollmentRecord>();
+  #scopeChanges: EnrollmentScopeChange[] = [];
   #endpoint: string | undefined;
   #bootstrapPath: string | undefined;
 
@@ -104,19 +111,22 @@ export class EnrollmentAuthority {
     };
   }
 
-  async publishBootstrap(endpoint: string): Promise<string> {
-    this.#endpoint = endpoint;
-    this.#bootstrapPath = enrollmentBootstrapPath({ CODEXHOST_DATA_DIR: this.#dataDirectory });
-    await this.#restoreRecords();
-    await this.#saveRecords();
-    await writeEnrollmentBootstrap(this.#bootstrapPath, this.bootstrapDescriptor());
-    return this.#bootstrapPath;
+  publishBootstrap(endpoint: string): Promise<string> {
+    return this.#write(async () => {
+      this.#endpoint = endpoint;
+      this.#bootstrapPath = enrollmentBootstrapPath({ CODEXHOST_DATA_DIR: this.#dataDirectory });
+      await this.#restoreRecords();
+      await this.#saveRecords();
+      await writeEnrollmentBootstrap(this.#bootstrapPath, this.bootstrapDescriptor());
+      return this.#bootstrapPath;
+    });
   }
 
   async #restoreRecords(): Promise<void> {
-    const records = await readRuntimeEnrollmentRecords(
+    const { records, scopeChanges } = await readRuntimeEnrollmentRecords(
       enrollmentRuntimeRecordsPath({ CODEXHOST_DATA_DIR: this.#dataDirectory }),
     );
+    this.#scopeChanges = scopeChanges;
     this.#byToken.clear();
     for (const record of records) {
       const next = this.#verified({ ...record, endpoint: this.#endpoint ?? record.endpoint });
@@ -134,18 +144,32 @@ export class EnrollmentAuthority {
     }
   }
 
-  async #saveRecords(): Promise<void> {
+  async #saveRecords(
+    records = [...this.#byToken.values()],
+    scopeChanges = this.#scopeChanges,
+  ): Promise<void> {
     await writeRuntimeEnrollmentRecords(
       enrollmentRuntimeRecordsPath({ CODEXHOST_DATA_DIR: this.#dataDirectory }),
-      [...this.#byToken.values()],
+      records,
+      scopeChanges,
     );
   }
 
-  async close(): Promise<void> {
+  // One authority per shared Host. Keep native Thread creation and consent outside the
+  // write queue so revocation can proceed while an enrollment request is waiting.
+  #write<T>(operation: () => Promise<T>): Promise<T> {
+    const written = this.#writing.then(operation);
+    this.#writing = written.catch(() => undefined);
+    return written;
+  }
+
+  close(): Promise<void> {
     // The next Runtime replaces discovery atomically. Removing the shared path here
     // could delete a newer Runtime's descriptor during overlapping shutdown/startup.
-    this.#endpoint = undefined;
-    this.#byToken.clear();
+    return this.#write(async () => {
+      this.#endpoint = undefined;
+      this.#byToken.clear();
+    });
   }
 
   #publicView(record: EnrollmentRecord): ReturnType<typeof publicEnrollmentView> {
@@ -200,20 +224,25 @@ export class EnrollmentAuthority {
       throw new DelegationControlError("INTERNAL_ERROR", "Enrollment bootstrap is not published");
     }
     if (pairing === "machine" && request.attendedHostApprove) {
-      const existing = this.#activeMachineRecord(clientId);
-      if (
-        existing &&
-        allowlistDigest(issuedAllowlist(existing.threadId, requested)) === existing.allowlistDigest
-      ) {
+      const reused = await this.#write(async () => {
+        const existing = this.#activeMachineRecord(clientId);
+        if (
+          !existing ||
+          allowlistDigest(issuedAllowlist(existing.threadId, requested)) !==
+            existing.allowlistDigest
+        ) {
+          return undefined;
+        }
         const refreshed: EnrollmentRecord = {
           ...existing,
-          endpoint: this.#endpoint,
+          endpoint: this.#endpoint ?? existing.endpoint,
           executablePath,
         };
         this.#byToken.set(refreshed.token, refreshed);
         await this.#saveRecords();
         return refreshed;
-      }
+      });
+      if (reused) return reused;
     }
     const decision = request.attendedHostApprove
       ? "approve"
@@ -272,13 +301,73 @@ export class EnrollmentAuthority {
       allowlistDigest: allowlistDigest(allowlist),
       pairing,
     };
-    if (pairing === "machine") this.#revokeActiveForClient(clientId);
-    this.#byToken.set(token, record);
-    await this.#saveRecords();
-    return record;
+    return this.#write(async () => {
+      if (!this.#endpoint) {
+        throw new DelegationControlError("RUNTIME_UNREACHABLE", "Enrollment authority closed");
+      }
+      if (pairing === "machine") this.#revokeActiveForClient(clientId);
+      this.#byToken.set(token, record);
+      await this.#saveRecords();
+      return record;
+    });
   }
 
-  async revoke(header: string | undefined): Promise<EnrollmentRecord> {
+  appendGrant(grant: EnrollmentGrant): Promise<EnrollmentGrantReceipt | EnrollmentScopeChange> {
+    return this.#write(async () => {
+      const { clientId, enrollmentId, threadId, verbs } = grant;
+      const target = [...this.#byToken.values()].find(
+        (record) => record.enrollmentId === enrollmentId,
+      );
+      if (!target) {
+        throw enrollmentError("ENROLLMENT_INVALID", "Enrollment is not active", "revoked");
+      }
+      verifyEnrollmentRecord(target, this.#now());
+      if (target.clientId !== clientId) {
+        throw enrollmentError(
+          "ENROLLMENT_INVALID",
+          "Enrollment is for a different client",
+          "client_mismatch",
+        );
+      }
+      if (target.pairing !== "machine") {
+        throw enrollmentError(
+          "ENROLLMENT_INVALID",
+          "Only machine enrollments can be extended",
+          "pairing_mismatch",
+        );
+      }
+      const existing = target.allowlist.find((entry) => entry.threadId === threadId);
+      const addedVerbs = verbs.filter((verb) => !existing?.verbs.includes(verb));
+      const receipt = { enrollmentId, clientId, threadId, addedVerbs };
+      if (addedVerbs.length === 0) return receipt;
+
+      const allowlist = canonicalizeAllowlist([
+        ...target.allowlist,
+        { threadId, verbs: addedVerbs },
+      ]);
+      const updated = { ...target, allowlist, allowlistDigest: allowlistDigest(allowlist) };
+      const change: EnrollmentScopeChange = {
+        ...receipt,
+        changedAt: new Date(this.#now()).toISOString(),
+        approvedBy: "host-session",
+      };
+      const scopeChanges = [...this.#scopeChanges, change];
+      // Publish the grant only after the same file contains both the new scope and its audit entry.
+      await this.#saveRecords(
+        [...this.#byToken.values()].map((record) => (record === target ? updated : record)),
+        scopeChanges,
+      );
+      this.#scopeChanges = scopeChanges;
+      this.#byToken.set(updated.token, updated);
+      return change;
+    });
+  }
+
+  revoke(header: string | undefined): Promise<EnrollmentRecord> {
+    return this.#write(() => this.#revoke(header));
+  }
+
+  async #revoke(header: string | undefined): Promise<EnrollmentRecord> {
     const principal = this.authenticate(header);
     if (principal?.kind !== "enrollment") {
       throw enrollmentError("ENROLLMENT_INVALID", "Enrollment has been revoked", "revoked");
@@ -311,7 +400,11 @@ export class EnrollmentAuthority {
       });
   }
 
-  async revokeEnrollment(enrollmentId: string): Promise<{ enrollmentId: string; revoked: true }> {
+  revokeEnrollment(enrollmentId: string): Promise<{ enrollmentId: string; revoked: true }> {
+    return this.#write(() => this.#revokeEnrollment(enrollmentId));
+  }
+
+  async #revokeEnrollment(enrollmentId: string): Promise<{ enrollmentId: string; revoked: true }> {
     const id = enrollmentId.trim();
     let target: EnrollmentRecord | undefined;
     for (const record of this.#byToken.values()) {
@@ -340,7 +433,11 @@ export class EnrollmentAuthority {
   }
 
   authorize(record: EnrollmentRecord, action: EnrollmentRequestAction): void {
-    authorizeEnrollment(record, action, this.#now());
+    const current = this.#byToken.get(record.token);
+    if (!current) {
+      throw enrollmentError("ENROLLMENT_INVALID", "Enrollment is not active", "revoked");
+    }
+    authorizeEnrollment(current, action, this.#now());
   }
 
   filterList(

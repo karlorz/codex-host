@@ -85,7 +85,7 @@ describe("enroll relay-link Mac side", () => {
     expect(fetchImpl).toHaveBeenCalledOnce();
   });
 
-  it("does not contact Runtime for revoke", async () => {
+  it.each(["revoke", "append"])("does not contact Runtime for %s", async (action) => {
     const fetchImpl = vi.fn<typeof fetch>();
     const issued = record();
     issued.allowlistDigest = allowlistDigest(issued.allowlist);
@@ -94,7 +94,7 @@ describe("enroll relay-link Mac side", () => {
       request: {
         requestId: "r3",
         deadlineMs: Date.now() + 5_000,
-        route: "/v1/enroll/revoke",
+        route: `/v1/enroll/${action}`,
         body: {},
       },
       resolveUpstream: async () => "http://127.0.0.1:9/",

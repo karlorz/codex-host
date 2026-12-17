@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -21,10 +21,12 @@ import {
 } from "../src/client-enrollment.js";
 import { createStubEnrollmentConsent } from "../src/client-enrollment-consent.js";
 import { EnrollmentAuthority } from "../src/client-enrollment-authority.js";
+import { boundDelegationToken } from "../src/bearer-token.js";
 import {
   ENROLL_FROM_ENV_FILE_ENV,
   ENROLL_FROM_PID_ENV,
   enrollmentBootstrapPath,
+  enrollmentRuntimeRecordsPath,
   enrollmentStorePath,
   loadEnrollmentCredentialsFromEnvFile,
   readEnrollmentBootstrap,
@@ -707,6 +709,238 @@ describe("client enrollment store and Runtime", () => {
     }
   });
 
+  it("refuses a piped approval, missing Host credentials and explicit enrollment identities", async () => {
+    const host = {
+      CODEXHOST_DATA_DIR: await tempDataDir(),
+      [DELEGATION_RUNTIME_ENDPOINT_ENV]: "http://127.0.0.1:9",
+      [DELEGATION_RUNTIME_TOKEN_ENV]: PARENT_TOKEN,
+    };
+    const args = [
+      "enroll",
+      "append",
+      "--client",
+      "muse",
+      "--enrollment-id",
+      "pair",
+      "--thread",
+      "one",
+      "--verbs",
+      "read",
+    ];
+    for (const [environment, extra, code] of [
+      [host, [], "ENROLLMENT_DENIED"],
+      [{ CODEXHOST_DATA_DIR: host.CODEXHOST_DATA_DIR }, [], "RUNTIME_UNREACHABLE"],
+      [host, ["--enrolled-client", "muse"], "UNAUTHORIZED_TARGET"],
+      [{ ...host, [DELEGATION_ENROLL_CLIENT_ENV]: "muse" }, [], "UNAUTHORIZED_TARGET"],
+      [host, ["--thread", "two"], "INVALID_ARGUMENT"],
+    ] as const) {
+      const diagnosticOutput = new PassThrough();
+      const stdin = new PassThrough();
+      stdin.end("y\n");
+      expect(
+        await runDelegationCli({
+          arguments: [...args, ...extra],
+          environment,
+          stdin,
+          diagnosticOutput,
+        }),
+      ).toBe(1);
+      expect(JSON.parse(outputText(diagnosticOutput)).error.code).toBe(code);
+    }
+  });
+
+  it("requires confirmed Host authority, an active matching machine pairing and one local target", async () => {
+    const dataDirectory = await tempDataDir();
+    let now = Date.now();
+    const enrollment = new EnrollmentAuthority({
+      hostToken: PARENT_TOKEN,
+      dataDirectory,
+      now: () => now,
+      createThread: async (client) => client + "-own",
+    });
+    const server = await startDelegationControlServer({
+      token: PARENT_TOKEN,
+      api: controlApi(),
+      enrollment,
+      externalWorkspaceOf: async (id) => (id === "new-target" ? dataDirectory : undefined),
+    });
+    try {
+      await enrollment.publishBootstrap(server.endpoint);
+      const request = {
+        clientId: "muse",
+        executablePath: "/synthetic/client",
+        attendedHostApprove: true,
+      };
+      const issued = await enrollment.enroll(request);
+      const session = await enrollment.enroll({
+        ...request,
+        clientId: "session",
+        pairing: "session",
+      });
+      const grant = {
+        clientId: "muse",
+        enrollmentId: issued.enrollmentId,
+        threadId: "new-target",
+        verbs: ["send"],
+        approved: true,
+      };
+      const post = async (token: string, body: object, route = "/v1/enroll/append") =>
+        fetch(server.endpoint + route, {
+          method: "POST",
+          headers: { authorization: "Bearer " + token },
+          body: JSON.stringify(body),
+        });
+      for (const token of [
+        issued.token,
+        enrollment.bootstrapToken,
+        boundDelegationToken(PARENT_TOKEN, "agent"),
+        "unknown",
+      ]) {
+        expect((await post(token, grant)).ok).toBe(false);
+      }
+      for (const change of [
+        { approved: false },
+        { approved: undefined },
+        { verbs: [] },
+        { verbs: ["wait"] },
+        { verbs: ["read", "cancel"] },
+        { verbs: ["watch"] },
+        { verbs: ["*"] },
+        { threadId: "*" },
+        { threadId: "thread://remote/id" },
+        { hostId: "remote" },
+        { threadId: "unknown" },
+        { threadId: ["new-target"] },
+        { allowlist: [] },
+        { clientId: "other" },
+        { enrollmentId: "stale" },
+        { clientId: session.clientId, enrollmentId: session.enrollmentId },
+      ]) {
+        expect((await post(PARENT_TOKEN, { ...grant, ...change })).ok, JSON.stringify(change)).toBe(
+          false,
+        );
+      }
+      expect(enrollment.status("Bearer " + issued.token).allowlist).toEqual(issued.allowlist);
+      expect((await post(PARENT_TOKEN, grant)).status).toBe(200);
+      const body = {
+        threadId: grant.threadId,
+        message: "fixture",
+        notifyThreadId: issued.threadId,
+      };
+      for (const route of ["read", "wait", "cancel", "watch"]) {
+        expect((await post(issued.token, body, "/v1/thread/" + route)).status).toBe(403);
+      }
+      for (const extra of [
+        { interrupt: true },
+        { watchTimeoutMs: 1000 },
+        { mailbox: true, watchTimeoutMs: 1000 },
+      ]) {
+        expect((await post(issued.token, { ...body, ...extra }, "/v1/thread/send")).status).toBe(
+          403,
+        );
+      }
+      now += MACHINE_ENROLLMENT_TTL_MS + 1;
+      expect((await post(PARENT_TOKEN, { ...grant, verbs: ["read"] })).status).toBe(401);
+    } finally {
+      await server.close();
+      await enrollment.close();
+    }
+  });
+
+  it("serializes scope additions and revocation, preserving the exact grant and audit across reload", async () => {
+    const dataDirectory = await tempDataDir();
+    const file = enrollmentRuntimeRecordsPath({ CODEXHOST_DATA_DIR: dataDirectory });
+    const options = { hostToken: PARENT_TOKEN, dataDirectory, createThread: async () => "own" };
+    const authority = new EnrollmentAuthority(options);
+    await authority.publishBootstrap("http://127.0.0.1:50001");
+    const issued = await authority.enroll({
+      clientId: "muse",
+      executablePath: "/synthetic/client",
+      attendedHostApprove: true,
+      allowlist: [{ threadId: "prior", verbs: ["watch", "cancel"] }],
+    });
+    const grant = { clientId: issued.clientId, enrollmentId: issued.enrollmentId, threadId: "new" };
+    const receipts = await Promise.all([
+      authority.appendGrant({ ...grant, verbs: ["read"] }),
+      authority.appendGrant({ ...grant, verbs: ["send", "read"] }),
+      authority.appendGrant({ ...grant, threadId: "prior", verbs: ["send"] }),
+      authority.appendGrant({ ...grant, verbs: ["read"] }),
+    ]);
+    expect(receipts.map((receipt) => receipt.addedVerbs)).toEqual([
+      ["read"],
+      ["send"],
+      ["send"],
+      [],
+    ]);
+    const allowlist = issuedAllowlist("own", [
+      { threadId: "prior", verbs: ["watch", "send", "cancel"] },
+      { threadId: "new", verbs: ["read", "send"] },
+    ]);
+    const state = JSON.parse(await readFile(file, "utf8"));
+    expect(state.records).toEqual([
+      { ...issued, allowlist, allowlistDigest: allowlistDigest(allowlist) },
+    ]);
+    expect(state.scopeChanges).toEqual(receipts.slice(0, 3));
+    expect(state.scopeChanges[0]).toMatchObject({
+      ...grant,
+      approvedBy: "host-session",
+      changedAt: expect.any(String),
+    });
+    expect(JSON.stringify(state.scopeChanges)).not.toContain(issued.token);
+    await authority.close();
+
+    const restored = new EnrollmentAuthority(options);
+    await restored.publishBootstrap("http://127.0.0.1:50002");
+    expect(restored.status("Bearer " + issued.token).allowlist).toEqual(allowlist);
+    const revoke = restored.revokeEnrollment(issued.enrollmentId);
+    await expect(
+      restored.appendGrant({ ...grant, threadId: "after", verbs: ["read"] }),
+    ).rejects.toThrow(/revoked/u);
+    await revoke;
+    expect(() => restored.authorize(issued, { type: "read", threadId: "new" })).toThrow(/revoked/u);
+    expect(JSON.parse(await readFile(file, "utf8")).scopeChanges).toEqual(state.scopeChanges);
+    await restored.close();
+  });
+
+  it("keeps the old scope on a failed write and rejects stale approval after replacement", async () => {
+    const dataDirectory = await tempDataDir();
+    const file = enrollmentRuntimeRecordsPath({ CODEXHOST_DATA_DIR: dataDirectory });
+    const authority = new EnrollmentAuthority({
+      hostToken: PARENT_TOKEN,
+      dataDirectory,
+      createThread: async () => "own",
+    });
+    await authority.publishBootstrap("http://127.0.0.1:50001");
+    const request = {
+      clientId: "muse",
+      executablePath: "/synthetic/client",
+      attendedHostApprove: true,
+    };
+    const original = await authority.enroll(request);
+    const grant = {
+      enrollmentId: original.enrollmentId,
+      clientId: request.clientId,
+      threadId: "new",
+      verbs: ["read"] as "read"[],
+    };
+    await rename(file, file + ".saved");
+    await mkdir(file);
+    await expect(authority.appendGrant(grant)).rejects.toThrow();
+    expect(authority.status("Bearer " + original.token).allowlist).toEqual(original.allowlist);
+    await rm(file, { recursive: true });
+    await rename(file + ".saved", file);
+    const replacement = await authority.enroll({
+      ...request,
+      allowlist: [{ threadId: "other", verbs: ["read"] }],
+    });
+    await expect(authority.appendGrant(grant)).rejects.toThrow(/revoked/u);
+    expect(authority.status("Bearer " + replacement.token).allowlist).toEqual(
+      replacement.allowlist,
+    );
+    expect(JSON.parse(await readFile(file, "utf8")).scopeChanges).toBeUndefined();
+    await authority.close();
+  });
+
   it("does not reuse a machine pairing for a bootstrap caller", async () => {
     const dataDir = await tempDataDir();
     const enrollment = new EnrollmentAuthority({
@@ -1275,6 +1509,7 @@ describe("client enrollment store and Runtime", () => {
     const enrollHelp = new PassThrough();
     expect(await runDelegationCli({ arguments: ["enroll", "--help"], output: enrollHelp })).toBe(0);
     const enrollHelpText = outputText(enrollHelp);
+    expect(enrollHelpText).toContain("enroll append");
     expect(enrollHelpText).toContain("--machine");
     expect(enrollHelpText).toContain("--session");
     expect(enrollHelpText).toContain("consent_ui_unavailable");

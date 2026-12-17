@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { sessionsRecycleParamsSchema } from "@codexhost/shared-contracts";
 
 import type { EnrollmentAuthority, EnrollmentPrincipal } from "./client-enrollment-authority.js";
+import { ENROLLMENT_APPEND_ROUTE, parseEnrollmentGrant } from "./client-enrollment-append.js";
 import {
   assertFullDispatchClient,
   type ExternalClientRecord,
@@ -53,6 +54,7 @@ import { readThreadResultFile } from "./thread-result-file.js";
 import { validateReadOptions } from "./delegation-snapshot.js";
 import { startWithDelegationWorktree } from "./delegation-worktree.js";
 import { withExternalClientAccess } from "./external-client-access.js";
+import { canonicalizeWorkspace, workspaceAllowed } from "./external-client-workspace.js";
 import { clientOrigin } from "./external-client-origin.js";
 import {
   isRemoteHostId,
@@ -681,6 +683,41 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
             ? { kind: "agent", boundThreadId: verified.threadId }
             : { kind: "agent" };
       const body = await jsonBody(request);
+      if (request.url === ENROLLMENT_APPEND_ROUTE) {
+        if (!input.enrollment || !input.externalWorkspaceOf) {
+          throw new DelegationControlError("UNSUPPORTED", "Enrollment append is unavailable");
+        }
+        if (verified?.kind !== "shared" || principal.kind !== "host") {
+          throw new DelegationControlError(
+            "UNAUTHORIZED_TARGET",
+            "Only an authorized Host session can extend an enrollment",
+          );
+        }
+        const { approved, ...requestGrant } = body;
+        if (approved !== true) {
+          throw new DelegationControlError("ENROLLMENT_DENIED", "Host confirmation is required");
+        }
+        const grant = parseEnrollmentGrant(requestGrant);
+        const workspace = await input.externalWorkspaceOf(grant.threadId);
+        if (!workspace) {
+          throw new DelegationControlError("THREAD_NOT_FOUND", "No matching local Thread");
+        }
+        if (input.externalClients) {
+          const client = await input.externalClients.record(grant.clientId);
+          if (
+            !client ||
+            (client.access === "selected-workspaces" &&
+              !workspaceAllowed(client.workspaces, await canonicalizeWorkspace(workspace)))
+          ) {
+            throw new DelegationControlError(
+              "UNAUTHORIZED_TARGET",
+              "Client cannot use this Thread",
+            );
+          }
+        }
+        writeJson(response, 200, await input.enrollment.appendGrant(grant));
+        return;
+      }
       if (request.url === "/v1/external/dispatch") {
         if (!input.externalDispatch || !input.externalClients) {
           throw new DelegationControlError("INVALID_ARGUMENT", "Unknown Runtime control route");
@@ -757,6 +794,19 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
           principal.record,
           enrollmentActionForRoute(request.url, effectiveBody),
         );
+        if (request.url === "/v1/thread/send") {
+          const threadId = String(body.threadId ?? "");
+          if (body.interrupt !== undefined && body.interrupt !== false) {
+            input.enrollment.authorize(principal.record, { type: "cancel", threadId });
+          }
+          if (body.watchTimeoutMs !== undefined) {
+            input.enrollment.authorize(principal.record, {
+              type: "watch",
+              threadId,
+              notifyThreadId: String(body.notifyThreadId ?? ""),
+            });
+          }
+        }
       }
       const named =
         unwatchClient ??

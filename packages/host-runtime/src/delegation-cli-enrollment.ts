@@ -1,7 +1,11 @@
 import path from "node:path";
+import { createInterface } from "node:readline/promises";
+import type { Readable, Writable } from "node:stream";
 
+import { ENROLLMENT_APPEND_ROUTE, parseEnrollmentGrant } from "./client-enrollment-append.js";
 import {
   DEFAULT_ENROLLMENT_CLIENT_ID,
+  assertLoopbackHttpUrl,
   enrollPairingFromOptions,
   enrollmentError,
   parseAllowlistOption,
@@ -440,6 +444,64 @@ export async function runEnrollStatus(input: {
     }
     throw error;
   }
+}
+
+export async function runEnrollAppend(input: {
+  environment: NodeJS.ProcessEnv;
+  parsed: DelegationCliArguments;
+  stdin: Readable & { isTTY?: boolean };
+  diagnosticOutput: Writable;
+  request: (
+    path: string,
+    body: Record<string, unknown>,
+    connection: CliRuntimeConnection,
+  ) => Promise<unknown>;
+}): Promise<unknown> {
+  const { environment, parsed, stdin, diagnosticOutput } = input;
+  rejectEnrollmentAttackOptions(environment, parsed);
+  if (option(parsed, ENROLLED_CLIENT_OPTION) || environment[DELEGATION_ENROLL_CLIENT_ENV]) {
+    throw new DelegationControlError("UNAUTHORIZED_TARGET", "Use an authorized Host session");
+  }
+  const endpoint = environment[DELEGATION_RUNTIME_ENDPOINT_ENV];
+  const token = environment[DELEGATION_RUNTIME_TOKEN_ENV];
+  if (!endpoint || !token) throw missingRuntimeEnvironmentError(endpoint, token);
+  assertLoopbackHttpUrl(endpoint);
+  const grant = parseEnrollmentGrant({
+    clientId: option(parsed, "--client"),
+    enrollmentId: option(parsed, "--enrollment-id"),
+    threadId: option(parsed, "--thread"),
+    verbs: option(parsed, "--verbs")
+      ?.split(",")
+      .map((verb) => verb.trim()),
+  });
+  if (!stdin.isTTY) {
+    throw new DelegationControlError(
+      "ENROLLMENT_DENIED",
+      "Enrollment append requires interactive Host confirmation",
+    );
+  }
+  const prompt = createInterface({ input: stdin, output: diagnosticOutput });
+  const verbs = grant.verbs.map((verb) =>
+    verb === "read" ? "read (includes wait)" : "send (includes local answers)",
+  );
+  try {
+    const answer = await prompt
+      .question(
+        `Add ${verbs.join(" and ")} on local Thread ${grant.threadId} to ${grant.clientId} enrollment ${grant.enrollmentId}? [y/N] `,
+        { signal: AbortSignal.timeout(60_000) },
+      )
+      .catch(() => "");
+    if (answer.trim().toLowerCase() !== "y") {
+      throw new DelegationControlError("ENROLLMENT_DENIED", "Enrollment change was not approved");
+    }
+  } finally {
+    prompt.close();
+  }
+  return input.request(
+    ENROLLMENT_APPEND_ROUTE,
+    { ...grant, approved: true },
+    { endpoint, token, source: "env" },
+  );
 }
 
 export async function runEnrollRevoke(input: {

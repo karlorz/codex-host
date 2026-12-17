@@ -372,6 +372,7 @@ export function compactDelegationOutput(
       };
     }
     case "enroll":
+    case "enroll append":
     case "enroll status":
     case "enroll revoke":
     case "enroll serve":
