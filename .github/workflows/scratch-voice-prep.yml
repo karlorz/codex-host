@@ -25,9 +25,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.number == 68 &&
       github.event.pull_request.head.ref == 'karlorz/release-0.46.0-1-20261218'
-    # Supplemental GitHub-hosted ARM64 image (ci.yml workflow_dispatch macos-15).
-    # Check macos-26 in ci.yml remains the required PR qualification gate.
-    runs-on: macos-15
+    # GitHub-hosted ARM64 macos-26. Check macos-26 in ci.yml remains the required PR qualification gate.
+    runs-on: macos-26
     timeout-minutes: 45
     permissions:
       contents: read
@@ -58,7 +57,7 @@ jobs:
             exit 1
           fi
           if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
-            echo "macos-15 label is not darwin arm64: $(uname -s) $(uname -m)" >&2
+            echo "macos-26 label is not darwin arm64: $(uname -s) $(uname -m)" >&2
             exit 1
           fi
           node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") { console.error(process.platform, process.arch); process.exit(1) }'
