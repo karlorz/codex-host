@@ -14,7 +14,7 @@ import {
 import path from "node:path";
 import { createGunzip } from "node:zlib";
 
-import { preinstalledHarnessPluginPaths } from "./harness-plugins.mjs";
+import { scratchHarnessPluginInventoryPaths } from "./harness-plugin-paths.mjs";
 import { sha256File } from "./node-runtime.mjs";
 import {
   VOICE_PROFILE_PINS_RELATIVE,
@@ -54,7 +54,7 @@ export const SCRATCH_REQUIRED_FILES = Object.freeze([
   "app/desktop-mcp-client.mjs",
   "app/codexhost-distribution.json",
   ...VOICE_RELEASE_ARTIFACT_PATHS,
-  ...preinstalledHarnessPluginPaths(),
+  ...scratchHarnessPluginInventoryPaths(),
   "licenses/Node.js-LICENSE.txt",
   "PREPARATION_ONLY.txt",
 ]);
@@ -819,4 +819,21 @@ export async function archiveScratchPayload(stagingRoot, archivePath) {
     requirePayloadFiles: true,
   });
   return { archiveBytes, sha256: await sha256File(archivePath), compression: "gzip" };
+}
+
+export function requireCliArgument(arguments_, name) {
+  const index = arguments_.indexOf(name);
+  if (index === -1 || index + 1 >= arguments_.length) throw new Error(`${name} is required`);
+  return arguments_[index + 1];
+}
+
+export function assertVerifyCliArgs(arguments_) {
+  if (!arguments_.includes("--archive") || !arguments_.includes("--shafile")) {
+    throw new Error("--verify requires --archive and --shafile");
+  }
+  requireCliArgument(arguments_, "--archive");
+  requireCliArgument(arguments_, "--shafile");
+  requireCliArgument(arguments_, "--receipt");
+  requireCliArgument(arguments_, "--source-sha");
+  requireCliArgument(arguments_, "--source-tree");
 }

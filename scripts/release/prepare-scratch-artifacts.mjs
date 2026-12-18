@@ -5,7 +5,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ensureNodeArchive, extractNodeRuntime } from "./node-runtime.mjs";
-import { prepareNpmPackage } from "./prepare-npm.mjs";
 import {
   MAX_ARCHIVE_BYTES,
   MAX_UNPACKED_BYTES,
@@ -16,6 +15,7 @@ import {
   archiveScratchPayload,
   assertPayloadBundledNode,
   assertScratchInventory,
+  assertVerifyCliArgs,
   bundledNodeVersion,
   copyDirectoryFiles,
   copyRegularFile,
@@ -23,6 +23,7 @@ import {
   inventoryStagedFiles,
   readPackedVoiceAdmission,
   readScratchReceipt,
+  requireCliArgument,
   scratchHostMatchesTarget,
   verifyScratchArchive,
   verifyScratchPayload,
@@ -177,6 +178,7 @@ export async function prepareScratchArtifacts({
   }
   const sourceSha = gitOutput(["rev-parse", "HEAD"], root);
   const sourceTree = gitOutput(["rev-parse", "HEAD^{tree}"], root);
+  const { prepareNpmPackage } = await import("./prepare-npm.mjs");
   const packed = await prepareNpmPackage({ root, target, skipBuild: false, skipJsBuild: false });
   const stagingRoot = path.join(outputDirectory, "payload");
   const manifest = await stageScratchPayload({
@@ -234,34 +236,19 @@ export async function prepareScratchArtifacts({
   return { ...manifest, archivePath, archive, receipt, bundledNodeVersion: bundled };
 }
 
-function requireArgument(arguments_, name) {
-  const index = arguments_.indexOf(name);
-  if (index === -1 || index + 1 >= arguments_.length) throw new Error(`${name} is required`);
-  return arguments_[index + 1];
-}
-
-export function assertVerifyCliArgs(arguments_) {
-  if (!arguments_.includes("--archive") || !arguments_.includes("--shafile")) {
-    throw new Error("--verify requires --archive and --shafile");
-  }
-  requireArgument(arguments_, "--archive");
-  requireArgument(arguments_, "--shafile");
-  requireArgument(arguments_, "--receipt");
-  requireArgument(arguments_, "--source-sha");
-  requireArgument(arguments_, "--source-tree");
-}
+export { assertVerifyCliArgs };
 
 export async function main(arguments_ = process.argv.slice(2)) {
   if (arguments_.includes("--verify")) {
     assertVerifyCliArgs(arguments_);
-    const admittedSourceSha = requireArgument(arguments_, "--source-sha");
-    const admittedSourceTree = requireArgument(arguments_, "--source-tree");
+    const admittedSourceSha = requireCliArgument(arguments_, "--source-sha");
+    const admittedSourceTree = requireCliArgument(arguments_, "--source-tree");
     const receipt = await readScratchReceipt(
-      path.resolve(requireArgument(arguments_, "--receipt")),
+      path.resolve(requireCliArgument(arguments_, "--receipt")),
     );
     const archive = await verifyScratchArchive({
-      archivePath: path.resolve(requireArgument(arguments_, "--archive")),
-      shafilePath: path.resolve(requireArgument(arguments_, "--shafile")),
+      archivePath: path.resolve(requireCliArgument(arguments_, "--archive")),
+      shafilePath: path.resolve(requireCliArgument(arguments_, "--shafile")),
       receipt,
       admittedSourceSha,
       admittedSourceTree,
@@ -270,7 +257,7 @@ export async function main(arguments_ = process.argv.slice(2)) {
     let payload;
     if (arguments_.includes("--payload")) {
       payload = await verifyScratchReceiptBinding({
-        payloadRoot: path.resolve(requireArgument(arguments_, "--payload")),
+        payloadRoot: path.resolve(requireCliArgument(arguments_, "--payload")),
         receipt,
         admittedSourceSha,
         admittedSourceTree,
@@ -305,8 +292,8 @@ export async function main(arguments_ = process.argv.slice(2)) {
     return;
   }
   const prepared = await prepareScratchArtifacts({
-    targetName: requireArgument(arguments_, "--target"),
-    outputDirectory: path.resolve(requireArgument(arguments_, "--output-dir")),
+    targetName: requireCliArgument(arguments_, "--target"),
+    outputDirectory: path.resolve(requireCliArgument(arguments_, "--output-dir")),
   });
   console.log(
     JSON.stringify(

@@ -2,12 +2,12 @@ import { spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 
 import { afterEach, describe, expect, it } from "vitest";
 
 import { sha256File } from "../../scripts/release/node-runtime.mjs";
-import { assertVerifyCliArgs } from "../../scripts/release/prepare-scratch-artifacts.mjs";
 import {
   MAX_ARCHIVE_BYTES,
   MAX_UNPACKED_BYTES,
@@ -20,6 +20,7 @@ import {
   assertSafeGzipTarEntries,
   assertScratchReceipt,
   assertScratchRelativeAllowed,
+  assertVerifyCliArgs,
   canonicalizeScratchRelative,
   parseSha256File,
   copyDirectoryFiles,
@@ -34,6 +35,7 @@ import {
   writeScratchManifest,
 } from "../../scripts/release/scratch-payload.mjs";
 import { releaseTarget } from "../../scripts/release/targets.mjs";
+import { scratchHarnessPluginInventoryPaths } from "../../scripts/release/harness-plugin-paths.mjs";
 import { VOICE_PROFILE_PINS_RELATIVE } from "../../scripts/release/voice-release-artifacts.mjs";
 
 const temporary = [];
@@ -116,6 +118,110 @@ async function writeManifestFromInventory(root, overrides = {}) {
 }
 
 describe("scratch payload staging", () => {
+  it("loads plugin inventory without shared-contracts dist or prepare-npm", async () => {
+    expect(SCRATCH_REQUIRED_FILES).toContain("app/plugins/enabled.json");
+    expect(SCRATCH_REQUIRED_FILES).toContain("app/plugins/pi/plugin.mjs");
+    const root = await fixture();
+    const hooksPath = path.join(root, "block-shared-contracts-hooks.mjs");
+    const blockerPath = path.join(root, "block-shared-contracts.mjs");
+    await writeFile(
+      hooksPath,
+      `export async function resolve(specifier, context, nextResolve) {
+  if (
+    specifier === "@codexhost/shared-contracts" ||
+    specifier.startsWith("@codexhost/shared-contracts/")
+  ) {
+    const error = new Error("shared-contracts dist is not built");
+    error.code = "ERR_MODULE_NOT_FOUND";
+    throw error;
+  }
+  return nextResolve(specifier, context);
+}
+`,
+    );
+    await writeFile(
+      blockerPath,
+      `import { register } from "node:module";
+register(${JSON.stringify(pathToFileURL(hooksPath).href)});
+`,
+    );
+    const blocker = pathToFileURL(blockerPath).href;
+    const release = new URL("../../scripts/release/", import.meta.url);
+    const spawnModule = (specifier) =>
+      spawnSync(
+        process.execPath,
+        [
+          "--import",
+          blocker,
+          "--input-type=module",
+          "-e",
+          `await import(${JSON.stringify(specifier)});`,
+        ],
+        { encoding: "utf8", timeout: 15_000, env: { ...process.env, NO_COLOR: "1" } },
+      );
+    const payload = spawnModule(new URL("scratch-payload.mjs", release).href);
+    expect(payload.status).toBe(0);
+    expect(`${payload.stderr}${payload.stdout}`).not.toMatch(/shared-contracts/);
+    const harness = spawnModule(new URL("harness-plugins.mjs", release).href);
+    expect(harness.status).not.toBe(0);
+    expect(`${harness.stderr}${harness.stdout}`).toMatch(
+      /shared-contracts dist is not built|ERR_MODULE_NOT_FOUND/,
+    );
+    const missing = path.join(root, "nonexistent-build-outputs");
+    const verify = spawnSync(
+      process.execPath,
+      [
+        "--import",
+        blocker,
+        fileURLToPath(new URL("prepare-scratch-artifacts.mjs", release)),
+        "--verify",
+        "--archive",
+        path.join(missing, "archive.tgz"),
+        "--shafile",
+        path.join(missing, "archive.sha256"),
+        "--receipt",
+        path.join(missing, "receipt.json"),
+        "--source-sha",
+        SOURCE_SHA,
+        "--source-tree",
+        SOURCE_TREE,
+      ],
+      { encoding: "utf8", timeout: 15_000, env: { ...process.env, NO_COLOR: "1" } },
+    );
+    expect(verify.status).not.toBe(0);
+    const verifyOutput = `${verify.stderr}${verify.stdout}`;
+    expect(verifyOutput).not.toMatch(/shared-contracts/);
+    expect(verifyOutput).toMatch(/scratch receipt is unavailable/);
+  });
+
+  it("refuses scratch inventory IDs and path segments that escape the plugin", async () => {
+    const root = await fixture();
+    async function writeInventory(id, icon) {
+      await mkdir(path.join(root, "scripts/release"), { recursive: true });
+      await mkdir(path.join(root, "packages/adapters/sample"), { recursive: true });
+      await writeFile(
+        path.join(root, "scripts/release/harness-plugins.json"),
+        `${JSON.stringify({ plugins: ["packages/adapters/sample"], runtimePackages: [] })}\n`,
+      );
+      await writeFile(
+        path.join(root, "packages/adapters/sample/manifest.json"),
+        `${JSON.stringify({ id, entry: "./plugin.mjs", icon })}\n`,
+      );
+    }
+    await writeInventory("sample", "../escape.svg");
+    expect(() => scratchHarnessPluginInventoryPaths("app/plugins", root)).toThrow(
+      /stay inside|escaped/,
+    );
+    await writeInventory("codex", "./icon.svg");
+    expect(() => scratchHarnessPluginInventoryPaths("app/plugins", root)).toThrow(
+      /official Codex identity is reserved/,
+    );
+    await writeInventory("../x", "./icon.svg");
+    expect(() => scratchHarnessPluginInventoryPaths("app/plugins", root)).toThrow(
+      /Invalid scratch plugin id/,
+    );
+  });
+
   it("copies nested plugin files onto an immutable staging root", async () => {
     const source = await fixture();
     const staging = await fixture();

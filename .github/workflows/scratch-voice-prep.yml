@@ -87,6 +87,10 @@ jobs:
         # vitestInclude covers tests/release and tools; scoped paths keep this lane.
         run: npx vitest run --config tests/vitest.config.js tests/release/scratch-payload.test.mjs tools/dev-desktop/isolated-scratch-host.test.mjs
 
+      - name: Build TypeScript dist for prepare-npm
+        # prepare-npm statically imports harness-plugins, which needs shared-contracts dist.
+        run: npm run build:typescript
+
       - name: Prepare scratch payload
         env:
           SCRATCH_OUTPUT: ${{ runner.temp }}/scratch-voice-prep
