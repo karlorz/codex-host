@@ -111,6 +111,7 @@ describe("delegation watch handoff", () => {
       store,
       clientEvents: events,
       pollIntervalMs: 100,
+      quietMs: 0,
     });
     const sending = Promise.withResolvers<void>();
     const completeSend = Promise.withResolvers<void>();
@@ -215,7 +216,7 @@ describe("delegation watch handoff", () => {
   it("migrates a notification while the pre-send checkpoint is pending", async () => {
     const store = memoryStore([pending("child", { turnId: "child-turn" })]);
     const api = runtime();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100, quietMs: 0 });
     const gate = Promise.withResolvers<void>();
     try {
       await service.watches();
@@ -246,7 +247,7 @@ describe("delegation watch handoff", () => {
     const api = runtime();
     const read = api.read.getMockImplementation()!;
     const releaseRead = Promise.withResolvers<void>();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100, quietMs: 0 });
     try {
       await service.watches();
       api.read.mockImplementationOnce(async (input) => {
@@ -274,7 +275,7 @@ describe("delegation watch handoff", () => {
       pending("waiting", { deliveryDeadline: deadline }),
     ]);
     const api = runtime();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100, quietMs: 0 });
     const unblock = Promise.withResolvers<void>();
     const send = api.send.getMockImplementation()!;
     api.send.mockImplementationOnce(async (input) => {
@@ -305,7 +306,7 @@ describe("delegation watch handoff", () => {
     async (kind) => {
       const recordToMove = kind === "watch" ? record("child") : mailbox("mail", "child", true);
       const store = memoryStore([recordToMove]);
-      const service = new DelegationWatchService(runtime(), { store });
+      const service = new DelegationWatchService(runtime(), { store, quietMs: 0 });
       const saving = Promise.withResolvers<void>();
       const finish = Promise.withResolvers<void>();
       try {
@@ -349,7 +350,7 @@ describe("delegation watch handoff", () => {
     mail.watchAfterDelivery!.deadline = Date.now() + mail.watchAfterDelivery!.timeoutMs;
     const store = memoryStore([mail]);
     const api = runtime();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100, quietMs: 0 });
     const writing = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
     try {
@@ -387,7 +388,7 @@ describe("delegation watch handoff", () => {
     const mail = mailbox("mail", "recipient", true);
     const store = memoryStore([mail]);
     const api = runtime();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100, quietMs: 0 });
     const notify = vi.fn();
     const ack = Promise.withResolvers<void>();
     const send = api.send.getMockImplementation()!;
@@ -429,7 +430,7 @@ describe("delegation watch handoff", () => {
   it("unwatches the promised watch materialized when a mailbox handoff aborts", async () => {
     const store = memoryStore([mailbox("mail", "recipient", true)]);
     const api = runtime();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 100, quietMs: 0 });
     try {
       await service.watches();
       const hold = await service.beginWatchRebind("old");
@@ -452,7 +453,7 @@ describe("delegation watch handoff", () => {
   it("triggers an immediate tick on release when a watch was registered during an initially empty hold", async () => {
     const store = memoryStore([]);
     const api = runtime();
-    const service = new DelegationWatchService(api, { store, pollIntervalMs: 10_000 });
+    const service = new DelegationWatchService(api, { store, pollIntervalMs: 10_000, quietMs: 0 });
     try {
       const hold = await service.beginWatchRebind("old");
       expect(hold.items).toEqual([]);
@@ -480,7 +481,7 @@ describe("delegation watch handoff", () => {
   it.each(["retry", "new"])(
     "rebinds a %s watch-all request made during target creation",
     async (request) => {
-      const service = new DelegationWatchService(runtime());
+      const service = new DelegationWatchService(runtime(), { quietMs: 0 });
       const input = { notifyThreadId: "old", requestId: "review", members: [{ threadId: "a" }] };
       try {
         const existing =
@@ -506,7 +507,7 @@ describe("delegation watch handoff", () => {
     "delivers one multi-member aggregate to the successor for %s",
     async (state) => {
       const api = runtime();
-      const service = new DelegationWatchService(api, { pollIntervalMs: 1000 });
+      const service = new DelegationWatchService(api, { pollIntervalMs: 1000, quietMs: 0 });
       const record = watchSetRecord({
         notifyThreadId: "old",
         members: [{ threadId: "a" }, { threadId: "b" }],
@@ -565,7 +566,7 @@ describe("delegation watch handoff", () => {
   it("reports a set already sending and preserves its receiver", async () => {
     const api = runtime(),
       ack = Promise.withResolvers<void>();
-    const service = new DelegationWatchService(api, { pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { pollIntervalMs: 100, quietMs: 0 });
     const send = api.send.getMockImplementation()!;
     api.send.mockImplementationOnce(async (input) => {
       await ack.promise;
@@ -612,6 +613,7 @@ describe("delegation watch handoff", () => {
       publishRebind = Promise.withResolvers<void>();
     let savedOwner: string | undefined;
     const service = new DelegationWatchService(runtime(), {
+      quietMs: 0,
       setStore: {
         adopt: async () => [],
         remove: async () => {},
@@ -662,6 +664,7 @@ describe("delegation watch handoff", () => {
     const record = watchSetRecord({ notifyThreadId: "old", members: [{ threadId: "a" }] });
     const deadline = Date.now() + 1000;
     const service = new DelegationWatchService(runtime(), {
+      quietMs: 0,
       setStore: {
         adopt: async () => [
           {
@@ -709,7 +712,7 @@ describe("delegation watch handoff", () => {
       },
       remove: (id: string) => files.remove(id),
     };
-    let service = new DelegationWatchService(api, { store, setStore });
+    let service = new DelegationWatchService(api, { store, setStore, quietMs: 0 });
     try {
       await service.watchAll(first);
       await service.watchAll(second);
@@ -737,6 +740,7 @@ describe("delegation watch handoff", () => {
       service = new DelegationWatchService(api, {
         store,
         setStore: new FileDelegationWatchSetStore(directory),
+        quietMs: 0,
       });
       for (const [owner, set] of [
         ["old", first],
@@ -783,7 +787,7 @@ describe("delegation watch handoff", () => {
         records.delete(id);
       },
     };
-    const service = new DelegationWatchService(api, { setStore, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { setStore, pollIntervalMs: 100, quietMs: 0 });
     const notify = vi.fn();
     const send = api.send.getMockImplementation()!;
     api.send.mockImplementationOnce(async (input) => {
@@ -856,7 +860,7 @@ describe("delegation watch handoff", () => {
         records.delete(id);
       },
     };
-    const service = new DelegationWatchService(api, { setStore, pollIntervalMs: 100 });
+    const service = new DelegationWatchService(api, { setStore, pollIntervalMs: 100, quietMs: 0 });
     const set = watchSetRecord({ notifyThreadId: "old", members: [{ threadId: "a" }] });
     try {
       await service.watchAll(set);

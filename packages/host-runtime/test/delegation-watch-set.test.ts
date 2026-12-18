@@ -35,7 +35,7 @@ function setup(options: ConstructorParameters<typeof DelegationWatchService>[1] 
   const send = vi.fn(async (_input: { message: string }) => ({ turnId: "delivery-turn" }));
   const service = new DelegationWatchService(
     { read, send } as Pick<DelegationControlApi, "read" | "send">,
-    { pollIntervalMs: 20, ...options },
+    { pollIntervalMs: 20, quietMs: 0, ...options },
   );
   const register = (input: ThreadWatchAllInput) => service.watchAll(watchSetRecord(input));
   return { pages, read, send, register, service };

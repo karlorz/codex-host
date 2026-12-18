@@ -83,7 +83,7 @@ describe("installed Harness composition", () => {
 
   it("provides every built-in command catalog before inspection or Session creation", async () => {
     const expected = {
-      copilot: [],
+      copilot: ["/compact"],
       codebuddy: ["/compact", "/cost"],
       workbuddy: ["/compact", "/init"],
       "cursor-cli": ["/copy-request-id", "/goal"],

@@ -37,6 +37,7 @@ const windowsOnly = Object.freeze([
   "packages/adapters/claude-code/test/windows-close.test.ts",
   "packages/adapters/codebuddy/test/windows-close.test.ts",
   "packages/mapping-store/test/windows-lock.test.ts",
+  "packages/mapping-store/test/windows-lock-native.test.ts",
   "packages/host-runtime/test/harness-display-settings.windows.test.ts",
   "packages/host-runtime/test/remote-control-app-server.test.ts",
 ]);

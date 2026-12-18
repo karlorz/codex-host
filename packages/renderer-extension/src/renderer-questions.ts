@@ -96,8 +96,9 @@ function createJumpPill(document: Document, onJump: () => void): HTMLButtonEleme
 export function installRendererQuestions(
   window: Window,
   readContext: () => QuestionContext | null,
-  readAlertSurface: (context: QuestionContext) => "pending" | "legacy" | "renderer" | "upstream" = () =>
-    "legacy",
+  readAlertSurface: (
+    context: QuestionContext,
+  ) => "pending" | "legacy" | "renderer" | "upstream" = () => "legacy",
 ) {
   let disposed = false;
   let inFlight = false;
@@ -121,7 +122,11 @@ export function installRendererQuestions(
   const unsupportedRecords = new WeakSet<object>();
   const listUnobserved = (current: QuestionContext) => {
     const alertSurface = readAlertSurface(current);
-    if (alertSurface === "upstream" || alertSurface === "pending" || unsupported.has(current.route)) {
+    if (
+      alertSurface === "upstream" ||
+      alertSurface === "pending" ||
+      unsupported.has(current.route)
+    ) {
       return;
     }
     void Promise.resolve(

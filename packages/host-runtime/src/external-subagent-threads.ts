@@ -201,12 +201,13 @@ function subagentMaterializer(
           ...(child.origin ? { origin: child.origin } : {}),
         },
       }));
-    const committed = provisional.state === "ready"
-      ? provisional
-      : await store.commitReady({
-          hostThreadId: provisional.hostThreadId,
-          nativeSessionRef: nativeRef,
-        });
+    const committed =
+      provisional.state === "ready"
+        ? provisional
+        : await store.commitReady({
+            hostThreadId: provisional.hostThreadId,
+            nativeSessionRef: nativeRef,
+          });
     const record = await configured(committed);
     if (provisional.state !== "ready") onChanged?.(record);
     return { record, created };
@@ -308,7 +309,11 @@ export function projectExternalSnapshot(
   onChanged?: (record: StoredThreadRecordV1) => void,
 ): Promise<{ turns: JsonObject[]; historicalPlans: ReadonlyMap<string, TodoPlan> }> {
   const materialize = subagentMaterializer(store, record, previousParent, onChanged);
-  return projectSnapshotTurns(record, snapshot, async (child) => (await materialize(child))?.record ?? null);
+  return projectSnapshotTurns(
+    record,
+    snapshot,
+    async (child) => (await materialize(child))?.record ?? null,
+  );
 }
 
 /** Render existing child identities only. A native child may never be created or rebound by the viewer. */

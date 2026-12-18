@@ -1105,7 +1105,8 @@ export class ExternalThreadRepository {
       const hostTurnId =
         resolvedHostTurnIds[index] ?? newSnapshotTurnId(record, turn.nativeTurnRef);
       const existing = previousMappings.get(nativeTurnKey(turn.nativeTurnRef));
-      const liveOutcome = existing?.liveOutcome ?? (matchedPending.has(hostTurnId) ? "succeeded" : undefined);
+      const liveOutcome =
+        existing?.liveOutcome ?? (matchedPending.has(hostTurnId) ? "succeeded" : undefined);
       return {
         hostTurnId,
         ...(existing?.realtimeInline ? { realtimeInline: true as const } : {}),

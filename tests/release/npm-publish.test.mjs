@@ -378,7 +378,10 @@ describe("npm registry publishing", () => {
         }
 
         // Delay tarball availability for darwin-arm64 and meta package.
-        if ((pkg === "@karlorz/codexhost-cli-darwin-arm64" || pkg === "@karlorz/codexhost-cli") && count === 1) {
+        if (
+          (pkg === "@karlorz/codexhost-cli-darwin-arm64" || pkg === "@karlorz/codexhost-cli") &&
+          count === 1
+        ) {
           res.writeHead(404).end();
           return;
         }
@@ -473,9 +476,9 @@ describe("npm registry publishing", () => {
       expect(verifiedIndex).toBeGreaterThan(-1);
       expect(verifiedIndex).toBeLessThan(metaPublishIndex);
     }
-    expect(events.indexOf(`verified @karlorz/codexhost-cli@${version} is installable`)).toBeGreaterThan(
-      metaPublishIndex,
-    );
+    expect(
+      events.indexOf(`verified @karlorz/codexhost-cli@${version} is installable`),
+    ).toBeGreaterThan(metaPublishIndex);
   });
 
   it("fails immediately without publishing meta when a platform package integrity mismatches", async () => {
@@ -590,7 +593,7 @@ describe("npm registry publishing", () => {
         },
       }),
     ).rejects.toThrow(
-      /timed out waiting for npm platform packages.*@codexhost\/cli-darwin-x64@0\.44\.0.*@codexhost\/cli-linux-arm64@0\.44\.0/u,
+      /timed out waiting for npm platform packages.*@karlorz\/codexhost-cli-darwin-x64@0\.44\.0.*@karlorz\/codexhost-cli-linux-arm64@0\.44\.0/u,
     );
 
     expect(published).not.toContain("@karlorz/codexhost-cli");
@@ -1265,14 +1268,16 @@ describe("npm registry publishing", () => {
       })),
     );
     expect(results).toHaveLength(expectedPackages.length);
-    expect(results.find((item) => item.packageName === "@karlorz/codexhost-cli-darwin-arm64")).toEqual({
+    expect(
+      results.find((item) => item.packageName === "@karlorz/codexhost-cli-darwin-arm64"),
+    ).toEqual({
       packageName: "@karlorz/codexhost-cli-darwin-arm64",
       ok: true,
       status: 201,
     });
-    expect(results.find((item) => item.packageName === "@karlorz/codexhost-cli-darwin-x64")?.ok).toBe(
-      false,
-    );
+    expect(
+      results.find((item) => item.packageName === "@karlorz/codexhost-cli-darwin-x64")?.ok,
+    ).toBe(false);
     expect(results.at(-1)).toEqual({
       packageName: "@karlorz/codexhost-cli",
       ok: true,

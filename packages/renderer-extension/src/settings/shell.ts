@@ -474,7 +474,11 @@ export function mountRendererSettingsShell(
     const macBack =
       event.metaKey && !event.shiftKey && !event.ctrlKey && !event.altKey && event.key === "[";
     const altBack =
-      event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey && event.key === "ArrowLeft";
+      event.altKey &&
+      !event.shiftKey &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      event.key === "ArrowLeft";
     if (event.key !== "Escape" && !macBack && !altBack) return;
     // A page-owned modal/menu (including React overlays inside nested ShadowRoots) closes first.
     if (hasOpenNestedOverlay()) return;

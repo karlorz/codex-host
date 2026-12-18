@@ -347,7 +347,9 @@ describe("Host update coordinator", () => {
       expect(npmRegistry.latest).not.toHaveBeenCalled();
 
       // When GitHub discovery fails, npm fallback still resolves the release.
-      discovery.http.mockRejectedValueOnce(new Error("GitHub latest Release request failed with HTTP 403"));
+      discovery.http.mockRejectedValueOnce(
+        new Error("GitHub latest Release request failed with HTTP 403"),
+      );
       const fallbackResult = await coordinator.check();
       expect(updateCheckResultSchema.parse(fallbackResult)).toMatchObject({
         currentVersion: "1.2.2",

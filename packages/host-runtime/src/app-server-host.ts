@@ -14626,7 +14626,9 @@ export class AppServerHost {
       }
     }
     await this.#writer.json(
-      rpcEnvelope(request, { result: jsonValueSchema.parse({ threads, alertSurface: "renderer" }) }),
+      rpcEnvelope(request, {
+        result: jsonValueSchema.parse({ threads, alertSurface: "renderer" }),
+      }),
     );
   }
 
@@ -14682,21 +14684,27 @@ export class AppServerHost {
         return;
       }
       const { claimAlert, settleAlert, threadId, alertSurface, unobserved } = parsed.data;
-      const questions = claimAlert || settleAlert
-        ? []
-        : [...this.#pendingDesktopQuestions.values()]
-            .filter(
-              (pending) =>
-                pending.extended && pending.thread.id === threadId && this.#isCurrentSharedQuestion(pending),
-            )
-            .map(({ interaction }) => sharedQuestion(interaction));
+      const questions =
+        claimAlert || settleAlert
+          ? []
+          : [...this.#pendingDesktopQuestions.values()]
+              .filter(
+                (pending) =>
+                  pending.extended &&
+                  pending.thread.id === threadId &&
+                  this.#isCurrentSharedQuestion(pending),
+              )
+              .map(({ interaction }) => sharedQuestion(interaction));
       let alertClaimed: boolean | undefined;
       let alertLease: string | undefined;
       if (claimAlert) {
         const pending = this.#findSharedQuestion({ threadId, ...claimAlert });
         alertClaimed = false;
         if (
-          pending && this.#isCurrentSharedQuestion(pending) && !pending.alertOwner && !pending.alertLease
+          pending &&
+          this.#isCurrentSharedQuestion(pending) &&
+          !pending.alertOwner &&
+          !pending.alertLease
         ) {
           if (claimAlert.lease) {
             alertLease = this.#leaseQuestionAlert(pending);

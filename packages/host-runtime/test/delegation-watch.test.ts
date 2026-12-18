@@ -797,7 +797,7 @@ describe("DelegationWatchService", () => {
 
   it("keeps the original notification visible when fallback capacity is exhausted", async () => {
     const fake = runtime({ child: { status: "running" }, parent: { status: "completed" } });
-    const service = new DelegationWatchService(fake, { pollIntervalMs: POLL_MS });
+    const service = new DelegationWatchService(fake, { pollIntervalMs: POLL_MS, quietMs: 0 });
     const notify = vi.fn();
     await service.watch({ threadId: "child", notifyThreadId: "parent", timeoutMs: 60_000 });
     const turns = Array.from({ length: 1024 }, (_, index) => `turn-${index}`);
@@ -938,6 +938,33 @@ describe("DelegationWatchService", () => {
     ]);
   });
 
+  it("fires the completed quiet deadline before a longer fallback poll", async () => {
+    const fake = runtime({ child: { status: "running" }, parent: { status: "completed" } });
+    const service = new DelegationWatchService(fake, {
+      pollIntervalMs: 15_000,
+      quietMs: DEFAULT_WATCH_QUIET_MS,
+    });
+    try {
+      await service.watch({ threadId: "child", notifyThreadId: "parent", timeoutMs: 60_000 });
+      fake.update("child", { status: "completed" });
+      service.nudge("child");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(DEFAULT_WATCH_QUIET_MS - 1);
+      expect(fake.sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fake.sent).toHaveLength(1);
+      expect(parseThreadWatchNotice(fake.sent[0]?.message ?? "")).toEqual([
+        { threadId: "child", label: "child", outcome: "completed" },
+      ]);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(fake.sent).toHaveLength(1);
+    } finally {
+      service.close();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  });
+
   it("cancels a completed quiet period when a new Turn starts", async () => {
     const fake = runtime({ child: { status: "running" }, parent: { status: "completed" } });
     const service = new DelegationWatchService(fake, { pollIntervalMs: POLL_MS, quietMs: 2_000 });
@@ -1001,7 +1028,7 @@ describe("DelegationWatchService", () => {
       childB: { status: "running" },
       parent: { status: "completed" },
     });
-    const service = new DelegationWatchService(fake, { pollIntervalMs: 30_000 });
+    const service = new DelegationWatchService(fake, { pollIntervalMs: 30_000, quietMs: 0 });
     await service.watch({ threadId: "childA", notifyThreadId: "parent", timeoutMs: 60_000 });
     await service.watch({ threadId: "childB", notifyThreadId: "parent", timeoutMs: 60_000 });
     fake.read.mockClear();

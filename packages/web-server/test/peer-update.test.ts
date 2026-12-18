@@ -34,6 +34,21 @@ it("strictly compares remote peer semver versions and handles prerelease, dev, a
   assert.equal(c.isRemotePeerVersionOutdated("0.39.0-10", "0.39.0-10"), false);
   assert.equal(c.isRemotePeerVersionOutdated("0.39.0-11", "0.39.0-10"), false);
   assert.equal(c.isRemotePeerVersionOutdated("0.38.0-14", "0.39.0-0"), true);
+  assert.equal(c.isRemotePeerVersionOutdated("0.46.0-0", "0.46.0-1"), true);
+  assert.equal(c.isRemotePeerVersionOutdated("0.46.0-0", "0.46.0-1.2"), false);
+
+  // Formal SemVer vs numeric fork counters: same-core stable is not behind that core's counter.
+  assert.equal(c.isRemotePeerVersionOutdated("0.38.0", "0.39.0-10"), true);
+  assert.equal(c.isRemotePeerVersionOutdated("0.39.0", "0.39.0-10"), false);
+
+  // Named latest prereleases are not stable-channel candidates.
+  assert.equal(c.isRemotePeerVersionOutdated("0.38.0", "0.38.0-beta.1"), false);
+  assert.equal(c.isRemotePeerVersionOutdated("0.38.0", "0.38.0-dev"), false);
+  assert.equal(c.isRemotePeerVersionOutdated("0.38.0", "0.38.0-rc.1"), false);
+
+  // Missing / placeholder latest never flags; missing / placeholder peer already covered below.
+  assert.equal(c.isRemotePeerVersionOutdated("0.38.0", undefined), false);
+  assert.equal(c.isRemotePeerVersionOutdated("0.38.0", "0.0.0"), false);
 
   // Up-to-date or ahead versions
   assert.equal(c.isRemotePeerVersionOutdated("0.38.0", "0.38.0"), false);

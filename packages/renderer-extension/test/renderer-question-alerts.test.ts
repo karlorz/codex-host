@@ -746,35 +746,45 @@ describe("renderer-question-alerts", () => {
   });
 
   it.each([
-    "no-service", "older-host", "denied", "shown", "rejected", "callback-rejected", "throw",
-    "lost-reply", "dispose",
-  ] as const)(
-    "uses the negotiated alert path for %s",
-    async (outcome) => {
-      const env = createTestEnv("en-US");
-      const token = "12345678-1234-4234-8234-123456789abc";
-      const requestGate = Promise.withResolvers<unknown>();
-      const sendRequest = vi.fn(async (method: string, params?: { claimAlert?: unknown }) => {
-        if (method === THREAD_QUESTIONS_PENDING_METHOD) return { threads: [], alertSurface: "renderer" };
-        if (!params?.claimAlert) return { questions: [] };
-        if (outcome === "lost-reply" || outcome === "dispose") return requestGate.promise;
-        if (outcome === "denied") return { questions: [], alertClaimed: false };
-        return { questions: [], alertClaimed: true, alertLease: token };
-      });
-      const local = createMockRoute("local", sendRequest);
-      const show = vi.fn<NativeDesktopNotificationService["show"]>((payload, action, shown, rejected) => {
+    "no-service",
+    "older-host",
+    "denied",
+    "shown",
+    "rejected",
+    "callback-rejected",
+    "throw",
+    "lost-reply",
+    "dispose",
+  ] as const)("uses the negotiated alert path for %s", async (outcome) => {
+    const env = createTestEnv("en-US");
+    const token = "12345678-1234-4234-8234-123456789abc";
+    const requestGate = Promise.withResolvers<unknown>();
+    const sendRequest = vi.fn(async (method: string, params?: { claimAlert?: unknown }) => {
+      if (method === THREAD_QUESTIONS_PENDING_METHOD)
+        return { threads: [], alertSurface: "renderer" };
+      if (!params?.claimAlert) return { questions: [] };
+      if (outcome === "lost-reply" || outcome === "dispose") return requestGate.promise;
+      if (outcome === "denied") return { questions: [], alertClaimed: false };
+      return { questions: [], alertClaimed: true, alertLease: token };
+    });
+    const local = createMockRoute("local", sendRequest);
+    const show = vi.fn<NativeDesktopNotificationService["show"]>(
+      (payload, action, shown, rejected) => {
         if (outcome === "callback-rejected") return rejected?.("unavailable");
         if (outcome === "rejected") return Promise.reject(new Error("notification channel closed"));
         if (outcome === "throw") throw new Error("notification channel closed");
         return env.notifications.show(payload, action, shown, rejected);
-      });
-      const control = installRendererQuestionAlerts({
-        ownerWindow: env.win,
-        readRouting: () => createRouting({ local: local.route }),
-        resolveNotifications: async () => outcome === "no-service" ? null : { ...env.notifications, show },
-      });
-      const target = { turnId: "turn-1", interactionId: "question-1" };
-      const emit = () => local.emit({
+      },
+    );
+    const control = installRendererQuestionAlerts({
+      ownerWindow: env.win,
+      readRouting: () => createRouting({ local: local.route }),
+      resolveNotifications: async () =>
+        outcome === "no-service" ? null : { ...env.notifications, show },
+    });
+    const target = { turnId: "turn-1", interactionId: "question-1" };
+    const emit = () =>
+      local.emit({
         method: THREAD_QUESTIONS_UPDATED_METHOD,
         params: {
           threadId: "thread-1",
@@ -783,33 +793,39 @@ describe("renderer-question-alerts", () => {
           questions: [sampleSummary(target)],
         },
       });
-      const listParams = () => sendRequest.mock.calls.flatMap(([method, params]) =>
+    const listParams = () =>
+      sendRequest.mock.calls.flatMap(([method, params]) =>
         method === THREAD_QUESTIONS_LIST_METHOD ? [params] : [],
       );
-      emit();
-      const fallback = outcome === "no-service" || outcome === "older-host";
-      await vi.waitFor(() => expect(listParams()).toContainEqual(fallback
-        ? { threadId: "thread-1", unobserved: true, alertSurface: "renderer" }
-        : { threadId: "thread-1", claimAlert: { ...target, lease: true } },
-      ));
-      if (outcome === "lost-reply") requestGate.reject(new Error("response lost"));
-      if (outcome === "dispose") {
-        control.dispose();
-        requestGate.resolve({ questions: [], alertClaimed: true, alertLease: token });
-      }
-      if (["shown", "rejected", "callback-rejected", "throw", "dispose"].includes(outcome)) {
-        await vi.waitFor(() => expect(listParams()).toContainEqual({
-          threadId: "thread-1", settleAlert: { ...target, token, shown: outcome === "shown" },
-        }));
-      }
-      emit();
-      expect(env.showCalls).toHaveLength(outcome === "shown" ? 1 : 0);
-      if (fallback || outcome === "denied" || outcome === "lost-reply" || outcome === "dispose") {
-        expect(show).not.toHaveBeenCalled();
-      }
+    emit();
+    const fallback = outcome === "no-service" || outcome === "older-host";
+    await vi.waitFor(() =>
+      expect(listParams()).toContainEqual(
+        fallback
+          ? { threadId: "thread-1", unobserved: true, alertSurface: "renderer" }
+          : { threadId: "thread-1", claimAlert: { ...target, lease: true } },
+      ),
+    );
+    if (outcome === "lost-reply") requestGate.reject(new Error("response lost"));
+    if (outcome === "dispose") {
       control.dispose();
-    },
-  );
+      requestGate.resolve({ questions: [], alertClaimed: true, alertLease: token });
+    }
+    if (["shown", "rejected", "callback-rejected", "throw", "dispose"].includes(outcome)) {
+      await vi.waitFor(() =>
+        expect(listParams()).toContainEqual({
+          threadId: "thread-1",
+          settleAlert: { ...target, token, shown: outcome === "shown" },
+        }),
+      );
+    }
+    emit();
+    expect(env.showCalls).toHaveLength(outcome === "shown" ? 1 : 0);
+    if (fallback || outcome === "denied" || outcome === "lost-reply" || outcome === "dispose") {
+      expect(show).not.toHaveBeenCalled();
+    }
+    control.dispose();
+  });
 
   it("does not show stale notification when async service resolution finishes after clear", async () => {
     const env = createTestEnv("en-US");

@@ -1505,8 +1505,9 @@ export class DelegationWatchService {
           const epoch = row.nudgeEpoch;
           const changed = await this.#observeRow(row, read, this.#closeAbort.signal, !probeStatus);
           if (epoch === row.nudgeEpoch) {
-            row.nextObserveAt =
+            const normalNextPoll =
               now + (row.hostId ? this.#remotePollIntervalMs : this.#pollIntervalMs);
+            row.nextObserveAt = Math.min(normalNextPoll, row.quietUntil ?? normalNextPoll);
           }
           if (background && (changed || row.nudgeEpoch !== epoch)) this.#schedule(0);
         }),

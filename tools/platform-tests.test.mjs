@@ -41,18 +41,21 @@ function discoverWebFiles() {
     .sort();
 }
 
-function extractCrossPlatformCiExcludes() {
+const WINDOWS_NATIVE_LOCK_TEST = "packages/mapping-store/test/windows-lock-native.test.ts";
+
+function extractNamedCiStep(name) {
   const workflow = readFileSync(path.join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const stepMatch = workflow.match(
-    /- name:\s*Test TypeScript \(cross-platform\)[\s\S]*?(?=\n\s*- name:|\n  [a-z0-9-]+:|$)/,
+    new RegExp(`- name:\\s*${escaped}[\\s\\S]*?(?=\\n\\s*- name:|\\n  [a-z0-9-]+:|$)`),
   );
-  expect(
-    stepMatch,
-    "Expected cross-platform TS test step in .github/workflows/ci.yml",
-  ).toBeTruthy();
-  const excludes = [...stepMatch[0].matchAll(/--exclude\s+['"]([^'"]+)['"]/g)].map(
-    (match) => match[1],
-  );
+  expect(stepMatch, `Expected CI step ${name} in .github/workflows/ci.yml`).toBeTruthy();
+  return stepMatch[0];
+}
+
+function extractCrossPlatformCiExcludes() {
+  const step = extractNamedCiStep("Test TypeScript (cross-platform)");
+  const excludes = [...step.matchAll(/--exclude\s+['"]([^'"]+)['"]/g)].map((match) => match[1]);
   expect(excludes.length).toBeGreaterThan(0);
   return excludes;
 }
@@ -130,15 +133,26 @@ describe("platform-tests manifest guards", () => {
     const { shared, windowsOnly, macosOnly } = PLATFORM_TEST_MANIFEST;
     const explicitSecondary = [...shared, ...windowsOnly, ...macosOnly];
 
-    const explicitConflicts = explicitSecondary.filter((entry) =>
-      ciExcludes.some((pattern) => matchGlobPattern(entry, pattern)),
+    const dedicatedStep = extractNamedCiStep("Test Windows native lock ownership");
+    expect(dedicatedStep).toMatch(/if:\s*runner\.os == 'Windows'/);
+    expect(dedicatedStep).toContain(WINDOWS_NATIVE_LOCK_TEST);
+    expect(ciExcludes.some((pattern) => matchGlobPattern(WINDOWS_NATIVE_LOCK_TEST, pattern))).toBe(
+      true,
+    );
+
+    const explicitConflicts = explicitSecondary.filter(
+      (entry) =>
+        entry !== WINDOWS_NATIVE_LOCK_TEST &&
+        ciExcludes.some((pattern) => matchGlobPattern(entry, pattern)),
     );
     expect(explicitConflicts).toEqual([]);
 
     for (const platform of ["darwin", "win32"]) {
       const selectedVitest = vitestFiles.filter((file) => isPlatformTest(file, platform));
-      const selectedConflicts = selectedVitest.filter((file) =>
-        ciExcludes.some((pattern) => matchGlobPattern(file, pattern)),
+      const selectedConflicts = selectedVitest.filter(
+        (file) =>
+          file !== WINDOWS_NATIVE_LOCK_TEST &&
+          ciExcludes.some((pattern) => matchGlobPattern(file, pattern)),
       );
       expect(selectedConflicts, `CI --exclude conflicts on ${platform}`).toEqual([]);
     }
@@ -178,6 +192,7 @@ describe("platform-tests manifest guards", () => {
     const windowsOnlyAnchors = [
       "packages/harness-discovery/test/resolve.test.ts",
       "packages/mapping-store/test/windows-lock.test.ts",
+      WINDOWS_NATIVE_LOCK_TEST,
       "packages/host-runtime/test/remote-control-app-server.test.ts",
       "packages/host-runtime/test/harness-display-settings.windows.test.ts",
     ];
@@ -250,7 +265,9 @@ describe("platform-tests manifest guards", () => {
     expect(summary.darwin.web).toBeGreaterThan(0);
     expect(summary.win32.web).toBe(summary.darwin.web);
     expect(summary.darwin.vitest - summary.win32.vitest).toBe(
-      PLATFORM_TEST_MANIFEST.macosOnly.length - PLATFORM_TEST_MANIFEST.windowsOnly.length,
+      PLATFORM_TEST_MANIFEST.macosOnly.length -
+        PLATFORM_TEST_MANIFEST.windowsOnly.filter((file) => file !== WINDOWS_NATIVE_LOCK_TEST)
+          .length,
     );
   });
 });

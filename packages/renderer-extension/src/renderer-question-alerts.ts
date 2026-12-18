@@ -482,27 +482,34 @@ export function installRendererQuestionAlerts(
           const token = parsed.data.alertLease;
           settle = (shown) => {
             void Promise.resolve()
-              .then(() => route.manager.sendRequest(
-                THREAD_QUESTIONS_LIST_METHOD,
-                { threadId, settleAlert: { ...target, token, shown } },
-                { priority: "background", timeoutMs: 5000 },
-              ))
+              .then(() =>
+                route.manager.sendRequest(
+                  THREAD_QUESTIONS_LIST_METHOD,
+                  { threadId, settleAlert: { ...target, token, shown } },
+                  { priority: "background", timeoutMs: 5000 },
+                ),
+              )
               .catch(() => undefined);
           };
         }
         if (!service) return;
         if (
-          disposed || hostStates.get(hostId)?.route !== route ||
+          disposed ||
+          hostStates.get(hostId)?.route !== route ||
           (settle && ownerWindow.performance.now() - started >= QUESTION_ALERT_START_BUDGET_MS)
         ) {
           settle?.(false);
           return;
         }
         if (
-          !pendingByThreadKey.get(threadKey(hostId, threadId))?.questions.some(
-            (entry) => entry.turnId === question.turnId && entry.interactionId === question.interactionId,
-          )
-        ) return;
+          !pendingByThreadKey
+            .get(threadKey(hostId, threadId))
+            ?.questions.some(
+              (entry) =>
+                entry.turnId === question.turnId && entry.interactionId === question.interactionId,
+            )
+        )
+          return;
         const copy = questionAlertCopy(doc);
         const title =
           threadTitle?.trim() ||

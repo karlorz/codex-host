@@ -14,17 +14,19 @@ export const THREAD_QUESTION_ACTIVITY_METHOD = "codexhost/thread/question/activi
 export const THREAD_QUESTION_RECORDS_LIST_METHOD = "codexhost/thread/question-records/list";
 
 const questionAlertTarget = { turnId: hostTurnIdSchema, interactionId: hostInteractionIdSchema };
-export const threadQuestionsParamsSchema = z.strictObject({
-  threadId: hostThreadIdSchema,
-  unobserved: z.literal(true).optional(),
-  alertSurface: z.literal("renderer").optional(),
-  claimAlert: z
-    .strictObject({ ...questionAlertTarget, lease: z.literal(true).optional() })
-    .optional(),
-  settleAlert: z
-    .strictObject({ ...questionAlertTarget, token: z.uuid(), shown: z.boolean() })
-    .optional(),
-}).refine(({ claimAlert, settleAlert }) => !(claimAlert && settleAlert));
+export const threadQuestionsParamsSchema = z
+  .strictObject({
+    threadId: hostThreadIdSchema,
+    unobserved: z.literal(true).optional(),
+    alertSurface: z.literal("renderer").optional(),
+    claimAlert: z
+      .strictObject({ ...questionAlertTarget, lease: z.literal(true).optional() })
+      .optional(),
+    settleAlert: z
+      .strictObject({ ...questionAlertTarget, token: z.uuid(), shown: z.boolean() })
+      .optional(),
+  })
+  .refine(({ claimAlert, settleAlert }) => !(claimAlert && settleAlert));
 const field = { id: z.string().min(1), prompt: z.string(), optional: z.boolean() };
 export const questionAutoResolutionSchema = z.strictObject({
   deadlineUnixMs: z.number().int().min(0).max(8_640_000_000_000_000),

@@ -495,10 +495,7 @@ export async function raceReleaseDiscovery<T>(options: RaceReleaseDiscoveryOptio
 export async function fetchLatestRelease(
   options: LatestReleaseFetchOptions = {},
 ): Promise<CodexhostLatestRelease> {
-  const githubRepo = validateRepoSlug(
-    options.githubRepo ?? GITHUB_REPOSITORY,
-    "GitHub repository",
-  );
+  const githubRepo = validateRepoSlug(options.githubRepo ?? GITHUB_REPOSITORY, "GitHub repository");
   const cnbEnabled =
     options.cnbMirror === false
       ? false

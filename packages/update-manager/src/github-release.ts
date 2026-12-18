@@ -135,10 +135,7 @@ export function parseLatestGitHubRelease(
   value: unknown,
   options: { githubRepo?: string } = {},
 ): CodexhostLatestRelease {
-  const githubRepo = validateRepoSlug(
-    options.githubRepo ?? GITHUB_REPOSITORY,
-    "GitHub repository",
-  );
+  const githubRepo = validateRepoSlug(options.githubRepo ?? GITHUB_REPOSITORY, "GitHub repository");
   const downloadUrlPrefix = `https://github.com/${githubRepo}/releases/download/`;
   const release = record(value, "GitHub latest Release");
   if (
@@ -175,10 +172,7 @@ export function parseLatestGitHubRelease(
 export async function fetchLatestGitHubReleaseConditional(
   options: GitHubReleaseFetchOptions = {},
 ): Promise<ConditionalGitHubReleaseResult> {
-  const githubRepo = validateRepoSlug(
-    options.githubRepo ?? GITHUB_REPOSITORY,
-    "GitHub repository",
-  );
+  const githubRepo = validateRepoSlug(options.githubRepo ?? GITHUB_REPOSITORY, "GitHub repository");
   const latestUrl = `https://api.github.com/repos/${githubRepo}/releases/latest`;
   const response = await requestGitHubRelease(latestUrl, options);
   const etag = response.headers.get("etag") ?? options.etag ?? null;
@@ -318,10 +312,7 @@ export function selectInstallerReleaseArtifact(
   target: ReleaseTarget,
   options: { githubRepo?: string; cnbRepo?: string | null } = {},
 ): SelectedReleaseArtifact {
-  const githubRepo = validateRepoSlug(
-    options.githubRepo ?? GITHUB_REPOSITORY,
-    "GitHub repository",
-  );
+  const githubRepo = validateRepoSlug(options.githubRepo ?? GITHUB_REPOSITORY, "GitHub repository");
   const cnbRepo =
     options.cnbRepo === null
       ? null

@@ -16,7 +16,11 @@ import type {
   ExternalClientRouter,
   ExternalClientStreamHandler,
 } from "./external-client-server.js";
-import { bearerToken, LOCAL_CLI_CLIENT_NAME, type ExternalClientRegistry } from "./external-clients.js";
+import {
+  bearerToken,
+  LOCAL_CLI_CLIENT_NAME,
+  type ExternalClientRegistry,
+} from "./external-clients.js";
 import type { HostInventory } from "./host-inventory.js";
 import { GROUP_CLI_LIST, GROUP_CLI_MEMORY_READ, GROUP_CLI_READ } from "./group-cli.js";
 

@@ -126,7 +126,7 @@ describe("public authenticated owner channel", () => {
     ).resolves.toEqual({ threads: [{ threadId: "native-test", owner: "codex" }] });
   });
 
-  it("reads an external Adapter's draft command catalog without inspecting or starting a Session", async () => {
+  it("denies client draft command inspection unless harnessId is Codex", async () => {
     const { fixture, a } = await setup();
     const inspect = vi.spyOn(fixture.adapter, "inspect");
     const catalog = {
@@ -138,12 +138,18 @@ describe("public authenticated owner channel", () => {
 
     await expect(
       a.request("codexhost/harness/commands/inspect", { harnessId: "pi", cwd: "/synthetic" }),
-    ).resolves.toEqual({ ...catalog, source: "static" });
+    ).rejects.toMatchObject({
+      code: -32602,
+      message: 'Client draft command inspection requires harnessId "codex"',
+    });
     expect(inspect).not.toHaveBeenCalled();
     expect(fixture.adapter.sessions).toHaveLength(0);
     await expect(
       a.request("codexhost/harness/commands/inspect", { harnessId: "pi", extra: true }),
     ).rejects.toMatchObject({ code: -32602 });
+    await expect(
+      a.request("codexhost/harness/commands/inspect", { harnessId: "codex", cwd: "/synthetic" }),
+    ).resolves.toMatchObject({ commands: expect.any(Array) });
   });
 
   it("broadcasts completed explicit inspection refreshes, including normalized failures", async () => {
