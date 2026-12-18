@@ -435,12 +435,7 @@ describe("External native child identity", () => {
       expect(JSON.stringify(verifiedItems)).not.toContain("unopened-grandchild");
       expect(JSON.stringify(verifiedItems)).not.toContain("call-only");
       grandchild.nativeSubagentId = "not-materialized";
-      const missingNative = await read();
-      expect(missingNative).not.toBeNull();
-      const missingItems = (missingNative?.turns[0]?.items as JsonObject[]) ?? [];
-      expect(missingItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
-      expect(activities(missingItems)).toEqual([]);
-      expect(JSON.stringify(missingItems)).not.toContain("not-materialized");
+      expect(await read()).toBeNull();
       delete grandchild.nativeSubagentId;
       const unlinked = await read();
       expect(unlinked).not.toBeNull();
