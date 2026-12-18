@@ -226,6 +226,60 @@ register(${JSON.stringify(pathToFileURL(hooksPath).href)});
     );
   });
 
+  it("binds scratch-voice-prep node -e source identity from extra argv", async () => {
+    const workflow = await readFile(
+      path.join(
+        fileURLToPath(import.meta.url),
+        "../../../.github/workflows/scratch-voice-prep.yml",
+      ),
+      "utf8",
+    );
+    const match = workflow.match(
+      /node -e '\n(?<script>[\s\S]*?)\n          ' "\$HEAD_SHA" "\$TREE"/,
+    );
+    expect(match?.groups?.script).toMatch(/const sourceSha = process\.argv\[1\];/);
+    expect(match?.groups?.script).toMatch(/const sourceTree = process\.argv\[2\];/);
+    const probe = spawnSync(
+      process.execPath,
+      [
+        "-e",
+        "process.stdout.write(JSON.stringify([process.argv[1], process.argv[2]]))",
+        SOURCE_SHA,
+        SOURCE_TREE,
+      ],
+      { encoding: "utf8", timeout: 15_000, env: { ...process.env, NO_COLOR: "1" } },
+    );
+    expect(probe.status).toBe(0);
+    expect(JSON.parse(probe.stdout)).toEqual([SOURCE_SHA, SOURCE_TREE]);
+    const root = await fixture();
+    await mkdir(path.join(root, "payload"), { recursive: true });
+    const identity = {
+      sourceSha: SOURCE_SHA,
+      sourceTree: SOURCE_TREE,
+      packedRendererVoicePin: FIXTURE_VOICE_PINS.hashedVersion,
+      reviewedDesktopVersions: [FIXTURE_VOICE_PINS.hashedVersion],
+      cryptographicSignature: false,
+    };
+    await writeFile(
+      path.join(root, "scratch-voice-prep-macos-arm64.receipt.json"),
+      `${JSON.stringify(identity)}\n`,
+    );
+    await writeFile(path.join(root, "payload/MANIFEST.json"), `${JSON.stringify(identity)}\n`);
+    const env = { ...process.env, NO_COLOR: "1", SCRATCH_OUTPUT: root };
+    const ok = spawnSync(process.execPath, ["-e", match.groups.script, SOURCE_SHA, SOURCE_TREE], {
+      encoding: "utf8",
+      timeout: 15_000,
+      env,
+    });
+    expect(ok.status).toBe(0);
+    const bad = spawnSync(
+      process.execPath,
+      ["-e", match.groups.script, "c".repeat(40), SOURCE_TREE],
+      { encoding: "utf8", timeout: 15_000, env },
+    );
+    expect(bad.status).not.toBe(0);
+  });
+
   it("copies nested plugin files onto an immutable staging root", async () => {
     const source = await fixture();
     const staging = await fixture();

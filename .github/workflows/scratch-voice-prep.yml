@@ -118,8 +118,8 @@ jobs:
             const fs = require("fs");
             const path = require("path");
             const root = process.env.SCRATCH_OUTPUT;
-            const sourceSha = process.argv[2];
-            const sourceTree = process.argv[3];
+            const sourceSha = process.argv[1];
+            const sourceTree = process.argv[2];
             const receipt = JSON.parse(fs.readFileSync(path.join(root, "scratch-voice-prep-macos-arm64.receipt.json"), "utf8"));
             const manifest = JSON.parse(fs.readFileSync(path.join(root, "payload/MANIFEST.json"), "utf8"));
             if (receipt.sourceSha !== sourceSha || receipt.sourceTree !== sourceTree) process.exit(1);
