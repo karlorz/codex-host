@@ -147,6 +147,25 @@ describe("public authenticated owner channel", () => {
     await expect(
       a.request("codexhost/harness/commands/inspect", { harnessId: "pi", extra: true }),
     ).rejects.toMatchObject({ code: -32602 });
+    let officialBuffer = "";
+    fixture.official.stdin.on("data", (chunk: Buffer) => {
+      officialBuffer += chunk.toString();
+      let end = officialBuffer.indexOf("\n");
+      while (end >= 0) {
+        const request = JSON.parse(officialBuffer.slice(0, end)) as {
+          id?: unknown;
+          method?: string;
+        };
+        officialBuffer = officialBuffer.slice(end + 1);
+        fixture.official.stdout.write(
+          `${JSON.stringify({
+            id: request.id,
+            result: request.method === "skills/list" ? { data: [] } : {},
+          })}\n`,
+        );
+        end = officialBuffer.indexOf("\n");
+      }
+    });
     await expect(
       a.request("codexhost/harness/commands/inspect", { harnessId: "codex", cwd: "/synthetic" }),
     ).resolves.toMatchObject({ commands: expect.any(Array) });

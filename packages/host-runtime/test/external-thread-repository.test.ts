@@ -529,6 +529,8 @@ describe("ExternalThreadRepository", () => {
       turnA.hostTurnId,
       turnA.nativeTurnRef,
       undefined,
+      undefined,
+      undefined,
       timing,
       { liveOutcome: "succeeded" },
     );
@@ -537,9 +539,19 @@ describe("ExternalThreadRepository", () => {
       turnD.hostTurnId,
       turnD.nativeTurnRef,
       undefined,
+      undefined,
+      undefined,
       timing,
       { liveOutcome: "cancelled" },
     );
+    expect(cancelled.turnMappings).toEqual([
+      { ...turnA, liveOutcome: "succeeded" },
+      { ...turnD, liveOutcome: "cancelled" },
+    ]);
+    expect(cancelled.turnMappings[0]).not.toHaveProperty("realtimeInline");
+    expect(cancelled.turnMappings[0]).not.toHaveProperty("realtimeDelegation");
+    expect(cancelled.turnMappings[1]).not.toHaveProperty("realtimeInline");
+    expect(cancelled.turnMappings[1]).not.toHaveProperty("realtimeDelegation");
     const snapshot: HostThreadSnapshot = {
       turns: ["native-a", "native-b", "native-c", "native-d"].map((key) => ({
         ...snapshotTurn(key),
@@ -560,6 +572,18 @@ describe("ExternalThreadRepository", () => {
     await secondRepository.initialize();
     const restored = await secondRepository.find(hostThreadId);
     if (!restored) throw new Error("Reconciled Thread was not restored");
+    expect(restored.turnMappings[0]).toMatchObject({
+      hostTurnId: turnA.hostTurnId,
+      liveOutcome: "succeeded",
+    });
+    expect(restored.turnMappings[0]).not.toHaveProperty("realtimeInline");
+    expect(restored.turnMappings[0]).not.toHaveProperty("realtimeDelegation");
+    expect(restored.turnMappings[3]).toMatchObject({
+      hostTurnId: turnD.hostTurnId,
+      liveOutcome: "cancelled",
+    });
+    expect(restored.turnMappings[3]).not.toHaveProperty("realtimeInline");
+    expect(restored.turnMappings[3]).not.toHaveProperty("realtimeDelegation");
 
     const repeated = await secondRepository.alignSnapshot(restored, snapshot);
     expect(repeated.record).toEqual(restored);

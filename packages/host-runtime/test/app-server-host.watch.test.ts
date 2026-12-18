@@ -145,6 +145,7 @@ describe("watch delivery on Host idle events", () => {
 
 it("reads native history once per observation of a missing pinned Turn", async () => {
   const registry = new DelegationControlRegistry({
+    quietMs: 0,
     watchOptions: { pollIntervalMs: 60000 },
     clientEvents: { append: async () => [] },
   });

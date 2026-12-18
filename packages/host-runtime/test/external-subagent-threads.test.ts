@@ -422,19 +422,31 @@ describe("External native child identity", () => {
       const id = (await repository.materializeSubagent(child, grandchild))!.hostThreadId;
       const original = await repository.find(child.hostThreadId);
       const read = () => repository.projectStoredSnapshot(child, snapshot);
-      const card = async () =>
-        ((await read())?.turns[0]?.items as JsonObject[] | undefined)?.find(
-          (item) => item.type === "collabAgentToolCall",
-        );
-      const verified = await card();
-      expect(verified?.receiverThreadIds).toEqual([id]);
-      expect(verified?.agentsStates).toEqual({ [id]: { status: "completed", message: null } });
+      const itemsOf = async () =>
+        ((await read())?.turns[0]?.items as JsonObject[] | undefined) ?? [];
+      const activities = (items: JsonObject[]) =>
+        items.filter((item) => item.type === "subAgentActivity");
+      const verifiedItems = await itemsOf();
+      expect(verifiedItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(activities(verifiedItems).map((item) => [item.agentThreadId, item.kind])).toEqual([
+        [id, "started"],
+        [id, "completed"],
+      ]);
+      expect(JSON.stringify(verifiedItems)).not.toContain("unopened-grandchild");
+      expect(JSON.stringify(verifiedItems)).not.toContain("call-only");
       grandchild.nativeSubagentId = "not-materialized";
-      expect(await read()).toBeNull();
+      const missingNative = await read();
+      expect(missingNative).not.toBeNull();
+      const missingItems = (missingNative?.turns[0]?.items as JsonObject[]) ?? [];
+      expect(missingItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(activities(missingItems)).toEqual([]);
+      expect(JSON.stringify(missingItems)).not.toContain("not-materialized");
       delete grandchild.nativeSubagentId;
-      const unlinked = await card();
-      expect(unlinked?.receiverThreadIds).toEqual([]);
-      expect(unlinked?.agentsStates).toEqual({});
+      const unlinked = await read();
+      expect(unlinked).not.toBeNull();
+      const unlinkedItems = (unlinked?.turns[0]?.items as JsonObject[]) ?? [];
+      expect(unlinkedItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(activities(unlinkedItems)).toEqual([]);
       expect(await repository.find(child.hostThreadId)).toEqual(original);
       expect((await repository.list()).filter(({ subagent }) => subagent)).toHaveLength(2);
     } finally {

@@ -93,7 +93,7 @@ describe("installed Harness composition", () => {
       opencode: ["/compact"],
       grok: ["/compact", "/goal", "/grok-goal", "/loop"],
       omp: ["/compact"],
-      "qwen-code": [],
+      "qwen-code": ["/compress"],
       antigravity: [
         "/plan",
         "/goal",
