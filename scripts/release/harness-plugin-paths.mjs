@@ -4,7 +4,7 @@ import path from "node:path";
 const defaultRoot = path.resolve(import.meta.dirname, "../..");
 const ADAPTER_PACKAGE = /^packages\/adapters\/[a-z0-9-]+$/u;
 const PLUGIN_ID = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/u;
-const FORBIDDEN_RESOURCE_CHARS = /[\\\u0000:#?]/u;
+const FORBIDDEN_RESOURCE_CHARS = /[\\:#?]/u;
 
 function assertScratchPluginId(id, directory) {
   if (typeof id !== "string" || id.length < 1 || id.length > 128 || !PLUGIN_ID.test(id)) {
@@ -20,6 +20,7 @@ function assertScratchPluginResource(value, label, pluginId, prefix) {
     throw new Error(`Invalid scratch plugin ${label} for ${pluginId}`);
   }
   if (
+    value.includes("\0") ||
     FORBIDDEN_RESOURCE_CHARS.test(value) ||
     value.startsWith("/") ||
     value.split("/").some((part) => part === ".." || part === "")

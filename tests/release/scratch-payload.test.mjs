@@ -212,6 +212,10 @@ register(${JSON.stringify(pathToFileURL(hooksPath).href)});
     expect(() => scratchHarnessPluginInventoryPaths("app/plugins", root)).toThrow(
       /stay inside|escaped/,
     );
+    await writeInventory("sample", "./icon\0.svg");
+    expect(() => scratchHarnessPluginInventoryPaths("app/plugins", root)).toThrow(
+      /stay inside|escaped/,
+    );
     await writeInventory("codex", "./icon.svg");
     expect(() => scratchHarnessPluginInventoryPaths("app/plugins", root)).toThrow(
       /official Codex identity is reserved/,
