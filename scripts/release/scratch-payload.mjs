@@ -299,7 +299,7 @@ export async function verifyScratchPayload({ payloadRoot, admittedSourceSha, adm
   try {
     manifest = JSON.parse(await readFile(manifestPath.absolute, "utf8"));
   } catch (error) {
-    throw new Error(`scratch MANIFEST.json is corrupt: ${error.message}`);
+    throw new Error(`scratch MANIFEST.json is corrupt: ${error.message}`, { cause: error });
   }
   if (manifest?.preparationOnly !== true || manifest?.neverVoiceAcceptance !== true) {
     throw new Error("scratch MANIFEST.json is not preparation-only");
@@ -431,13 +431,13 @@ export function assertSafeGzipTarEntries(entries, { requirePayloadFiles = false 
   let unpackedBytes = 0;
   for (const entry of entries) {
     const typeflag = entry.typeflag === "\0" ? "0" : entry.typeflag;
-    if (typeflag === "x" || typeflag === "g") continue;
     if (typeflag === "2" || typeflag === "1") {
       throw new Error(`scratch archive contains a link: ${entry.name}`);
     }
     if (typeflag === "5") {
       if (entry.name === "" || entry.name === "." || entry.name === "./") continue;
-      normalizeTarRelative(entry.name);
+      const directoryName = entry.name.endsWith("/") ? entry.name.slice(0, -1) : entry.name;
+      normalizeTarRelative(directoryName);
       continue;
     }
     if (typeflag !== "0") {
@@ -675,7 +675,7 @@ export async function readScratchReceipt(receiptPath) {
   try {
     receipt = JSON.parse(await readFile(receiptPath, "utf8"));
   } catch (error) {
-    throw new Error(`scratch receipt is corrupt: ${error.message}`);
+    throw new Error(`scratch receipt is corrupt: ${error.message}`, { cause: error });
   }
   return assertScratchReceipt(receipt);
 }

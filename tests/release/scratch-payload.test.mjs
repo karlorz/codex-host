@@ -157,7 +157,9 @@ describe("scratch payload staging", () => {
       assertScratchRelativeAllowed("libexec/CodexHost.app/Contents/MacOS/codexhost"),
     ).toThrow("excluded");
     expect(() => assertScratchRelativeAllowed("secret.pem")).toThrow("excluded path");
-    expect(() => assertScratchRelativeAllowed("../escape")).toThrow("unsafe");
+    expect(() => assertScratchRelativeAllowed("../escape")).toThrow(
+      "scratch payload relative path is invalid: ../escape",
+    );
     expect(() => canonicalizeScratchRelative(".")).toThrow("invalid");
     expect(() => canonicalizeScratchRelative("foo/")).toThrow("invalid");
     expect(() => canonicalizeScratchRelative("foo//bar")).toThrow("invalid");
@@ -297,7 +299,7 @@ describe("scratch payload verification", () => {
         admittedSourceSha: SOURCE_SHA,
         admittedSourceTree: SOURCE_TREE,
       }),
-    ).rejects.toThrow("unsafe");
+    ).rejects.toThrow("scratch payload relative path is invalid: ../escape");
 
     const linked = await fixture();
     await writeRequiredPayload(linked);
@@ -585,7 +587,7 @@ describe("scratch archive and receipt binding", () => {
         admittedSourceTree: SOURCE_TREE,
         requirePayloadFiles: false,
       }),
-    ).rejects.toThrow("unsafe");
+    ).rejects.toThrow("scratch payload relative path is invalid: ../escape");
 
     const good = makeGzipTar([{ name: "PREPARATION_ONLY.txt", content: "prep\n" }]);
     const goodPath = path.join(root, "scratch-voice-prep-macos-arm64.tar.gz");
@@ -705,6 +707,55 @@ describe("scratch archive and receipt binding", () => {
     const widePath = path.join(root, "wide.tar.gz");
     await writeFile(widePath, gzipSync(Buffer.concat([header, Buffer.alloc(1024)])));
     await expect(inspectGzipTarEntries(widePath)).rejects.toThrow("malformed");
+  });
+
+  it("accepts one trailing slash on ustar directories and rejects pax path overrides", async () => {
+    expect(
+      assertSafeGzipTarEntries([
+        { name: "./", typeflag: "5", size: 0 },
+        { name: "./libexec/", typeflag: "5", size: 0 },
+        { name: "libexec/", typeflag: "5", size: 0 },
+        { name: "PREPARATION_ONLY.txt", typeflag: "0", size: 5 },
+      ]).files,
+    ).toEqual([{ path: "PREPARATION_ONLY.txt", bytes: 5 }]);
+
+    expect(() =>
+      assertSafeGzipTarEntries([{ name: "../escape/", typeflag: "5", size: 0 }]),
+    ).toThrow("scratch payload relative path is invalid: ../escape");
+    expect(() => assertSafeGzipTarEntries([{ name: "../escape", typeflag: "5", size: 0 }])).toThrow(
+      "scratch payload relative path is invalid: ../escape",
+    );
+    expect(() => assertSafeGzipTarEntries([{ name: "foo//", typeflag: "5", size: 0 }])).toThrow(
+      "invalid",
+    );
+    expect(() => assertSafeGzipTarEntries([{ name: "foo\\bar/", typeflag: "5", size: 0 }])).toThrow(
+      "unsafe",
+    );
+    expect(() => assertSafeGzipTarEntries([{ name: "foo/", typeflag: "0", size: 1 }])).toThrow(
+      "invalid",
+    );
+
+    const root = await fixture();
+    const paxBytes = makeGzipTar([
+      { name: "safe.txt", typeflag: "x", content: "18 path=../escape\n" },
+      { name: "safe.txt", content: "ok\n" },
+    ]);
+    const paxPath = path.join(root, "pax.tar.gz");
+    await writeFile(paxPath, paxBytes);
+    const paxEntries = await inspectGzipTarEntries(paxPath);
+    expect(paxEntries.map((entry) => ({ name: entry.name, typeflag: entry.typeflag }))).toEqual(
+      expect.arrayContaining([
+        { name: "safe.txt", typeflag: "x" },
+        { name: "safe.txt", typeflag: "0" },
+      ]),
+    );
+    expect(() => assertSafeGzipTarEntries(paxEntries)).toThrow("unsupported tar type x");
+    expect(() =>
+      assertSafeGzipTarEntries([
+        { name: "./PaxHeaders.0/", typeflag: "g", size: 8 },
+        { name: "PREPARATION_ONLY.txt", typeflag: "0", size: 1 },
+      ]),
+    ).toThrow("unsupported tar type g");
   });
 
   it("binds receipt manifestSha256, inventory, target, pin, and source to the extracted payload", async () => {
