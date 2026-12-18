@@ -1,0 +1,138 @@
+# Developer voice-prep scratch payload. 3-day GitHub artifact retention.
+# Not voice acceptance. Does not replace Check macos-26, tag, npm pack, sign, or publish.
+# Packed renderer pin and reviewed Desktop list come from built app/voice-profile-pins.json.
+# Payload does not admit an unreviewed Desktop candidate.
+# prepareNpmPackage still builds desktop shell, updater, and web into the CI workspace.
+# No reviewed skip-shell/web seam exists.
+name: Scratch voice prep
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-voice-prep-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64-payload:
+    name: Scratch macos-arm64 payload
+    if: >-
+      github.repository == 'karlorz/codex-host' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.number == 68 &&
+      github.event.pull_request.head.ref == 'karlorz/release-0.46.0-1-20261218'
+    # Supplemental GitHub-hosted ARM64 image (ci.yml workflow_dispatch macos-15).
+    # Check macos-26 in ci.yml remains the required PR qualification gate.
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTUP_TOOLCHAIN: 1.97.1
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - name: Checkout pull_request.head.sha
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Guard exact head SHA, same-repo ref, and darwin arm64
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          EXPECTED="${{ github.event.pull_request.head.sha }}"
+          if [ "$HEAD_SHA" != "$EXPECTED" ]; then
+            echo "checkout HEAD $HEAD_SHA != pull_request.head.sha $EXPECTED" >&2
+            exit 1
+          fi
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            echo "refusing synthetic merge checkout" >&2
+            exit 1
+          fi
+          if [ "$(uname -s)" != Darwin ] || [ "$(uname -m)" != arm64 ]; then
+            echo "macos-15 label is not darwin arm64: $(uname -s) $(uname -m)" >&2
+            exit 1
+          fi
+          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64") { console.error(process.platform, process.arch); process.exit(1) }'
+          echo "source_sha=$HEAD_SHA"
+          echo "source_tree=$(git rev-parse 'HEAD^{tree}')"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Setup npm
+        run: npm install --global --prefer-offline npm@11.8.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: 1.97.1
+          targets: aarch64-apple-darwin
+
+      - name: Install dependencies
+        run: npm ci --prefer-offline
+
+      - name: Scratch prep unit tests
+        # vitestInclude covers tests/release and tools; scoped paths keep this lane.
+        run: npx vitest run --config tests/vitest.config.js tests/release/scratch-payload.test.mjs tools/dev-desktop/isolated-scratch-host.test.mjs
+
+      - name: Prepare scratch payload
+        env:
+          SCRATCH_OUTPUT: ${{ runner.temp }}/scratch-voice-prep
+        run: node scripts/release/prepare-scratch-artifacts.mjs --target macos-arm64 --output-dir "$SCRATCH_OUTPUT"
+
+      - name: Verify staged payload identity
+        env:
+          SCRATCH_OUTPUT: ${{ runner.temp }}/scratch-voice-prep
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          TREE="$(git rev-parse 'HEAD^{tree}')"
+          ARCHIVE="$SCRATCH_OUTPUT/scratch-voice-prep-macos-arm64.tar.gz"
+          SHAFILE="$SCRATCH_OUTPUT/scratch-voice-prep-macos-arm64.sha256"
+          RECEIPT="$SCRATCH_OUTPUT/scratch-voice-prep-macos-arm64.receipt.json"
+          node scripts/release/prepare-scratch-artifacts.mjs \
+            --verify \
+            --archive "$ARCHIVE" \
+            --shafile "$SHAFILE" \
+            --receipt "$RECEIPT" \
+            --payload "$SCRATCH_OUTPUT/payload" \
+            --source-sha "$HEAD_SHA" \
+            --source-tree "$TREE"
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const root = process.env.SCRATCH_OUTPUT;
+            const sourceSha = process.argv[2];
+            const sourceTree = process.argv[3];
+            const receipt = JSON.parse(fs.readFileSync(path.join(root, "scratch-voice-prep-macos-arm64.receipt.json"), "utf8"));
+            const manifest = JSON.parse(fs.readFileSync(path.join(root, "payload/MANIFEST.json"), "utf8"));
+            if (receipt.sourceSha !== sourceSha || receipt.sourceTree !== sourceTree) process.exit(1);
+            if (receipt.sourceSha !== manifest.sourceSha || receipt.sourceTree !== manifest.sourceTree) process.exit(1);
+            if (receipt.packedRendererVoicePin !== manifest.packedRendererVoicePin) process.exit(1);
+            if (JSON.stringify(receipt.reviewedDesktopVersions) !== JSON.stringify(manifest.reviewedDesktopVersions)) process.exit(1);
+            if (receipt.cryptographicSignature === true) process.exit(1);
+          ' "$HEAD_SHA" "$TREE"
+
+      - name: Upload scratch payload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: scratch-voice-prep-macos-arm64
+          path: |
+            ${{ runner.temp }}/scratch-voice-prep/scratch-voice-prep-macos-arm64.tar.gz
+            ${{ runner.temp }}/scratch-voice-prep/scratch-voice-prep-macos-arm64.sha256
+            ${{ runner.temp }}/scratch-voice-prep/scratch-voice-prep-macos-arm64.receipt.json
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

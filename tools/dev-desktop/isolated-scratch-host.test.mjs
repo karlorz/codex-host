@@ -16,10 +16,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   asarDigestFromInfo,
   assertIsolatedPaths,
+  assertPayloadConsumerGuards,
+  consoleAssetSource,
   ensureConsoleAssets,
   findIsolatedHost,
   parseArguments,
   parseHostServeLine,
+  payloadConsolePlan,
+  PRODUCTION_NATIVE_HOME,
+  requireVerifiedPayloadFiles,
 } from "./isolated-scratch-host.mjs";
 import {
   PRODUCTION_HOST_DATA,
@@ -51,6 +56,36 @@ describe("isolated scratch Host", () => {
     });
     expect(() => parseArguments(["--attach", "--stop"])).toThrow("choose one");
     expect(() => parseArguments(["--data"])).toThrow("requires a path");
+    expect(
+      parseArguments(["--payload", "/tmp/scratch-payload", "--data", "/tmp/unique-host"]),
+    ).toMatchObject({
+      mode: "print",
+      payload: path.resolve("/tmp/scratch-payload"),
+      data: path.resolve("/tmp/unique-host"),
+    });
+    expect(() => parseArguments(["--payload"])).toThrow("requires a path");
+    expect(
+      parseArguments([
+        "--payload",
+        "/tmp/scratch-payload",
+        "--data",
+        "/tmp/unique-host",
+        "--source-sha",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "--source-tree",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      ]),
+    ).toMatchObject({
+      "source-sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "source-tree": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    });
+    expect(() => parseArguments(["--source-sha", "short"])).toThrow("40-character");
+    expect(
+      parseArguments(["--payload", "/tmp/scratch-payload", "--receipt", "/tmp/receipt.json"]),
+    ).toMatchObject({
+      payload: path.resolve("/tmp/scratch-payload"),
+      receipt: path.resolve("/tmp/receipt.json"),
+    });
   });
 
   it("uses ElectronAsarIntegrity with a sha256 prefix", () => {
@@ -73,6 +108,7 @@ describe("isolated scratch Host", () => {
     [{ launcher: PRODUCTION_LAUNCHER }, "production launcher"],
     [{ runtimeDescriptor: PRODUCTION_RUNTIME_DESCRIPTOR }, "production runtime descriptor"],
     [{ bundle: "/Applications/ChatGPT.app" }, "production Desktop bundle"],
+    [{ payload: PRODUCTION_HOST_DATA }, "production Host data"],
   ])("refuses production identity %j", (overrides, reason) => {
     expect(() => assertIsolatedPaths({ data: "/tmp/codexhost-try", ...overrides })).toThrow(reason);
   });
@@ -164,6 +200,140 @@ describe("isolated scratch Host", () => {
     expect(() =>
       findIsolatedHost(data, [...lines, lines[0].replace(/^77/u, "88")], () => launcher),
     ).toThrow("found 2");
+  });
+
+  it("matches a packed npm launcher from --payload and ignores host-builds", () => {
+    const data = fixture();
+    const payload = fixture();
+    const home = path.join(data, "native-home");
+    mkdirSync(home);
+    const launcher = file(path.join(payload, "bin/codexhost"));
+    const hostRuntime = file(path.join(payload, "app/host-runtime.mjs"));
+    const build = path.join(data, "host-builds", "a".repeat(64));
+    file(path.join(build, "native/codexhost"));
+    file(path.join(build, "app/host-runtime.mjs"));
+    const lines = [
+      `77 ${launcher} host serve --node ${path.join(payload, "runtime/node")} --host-runtime ${hostRuntime} --data ${data} --codex-home ${home}`,
+    ];
+    const verifiedFiles = { launcher, hostRuntime };
+    expect(findIsolatedHost(data, lines, () => launcher, home, payload, verifiedFiles)).toEqual({
+      build: payload,
+      launcher,
+      hostRuntime,
+      launcherPid: 77,
+    });
+    expect(() =>
+      findIsolatedHost(data, lines, () => launcher, undefined, payload, verifiedFiles),
+    ).toThrow("found 0");
+    expect(() => findIsolatedHost(data, lines, () => launcher)).toThrow("found 0");
+    expect(() => findIsolatedHost(data, [], () => launcher, home, fixture())).toThrow(
+      "verified file mapping",
+    );
+    const emptyPayload = fixture();
+    expect(() =>
+      findIsolatedHost(data, [], () => launcher, home, emptyPayload, {
+        launcher: path.join(emptyPayload, "bin/codexhost"),
+        hostRuntime: path.join(emptyPayload, "app/host-runtime.mjs"),
+      }),
+    ).toThrow("missing packed launcher");
+    expect(() =>
+      findIsolatedHost(
+        data,
+        [...lines, lines[0].replace(/^77/u, "88")],
+        () => launcher,
+        home,
+        payload,
+        verifiedFiles,
+      ),
+    ).toThrow("found 2");
+    const nativeLines = [
+      `77 ${path.join(build, "native/codexhost")} host serve --node /node --host-runtime ${path.join(build, "app/host-runtime.mjs")} --data ${data} --codex-home ${home}`,
+    ];
+    expect(() =>
+      findIsolatedHost(data, nativeLines, () => launcher, home, payload, verifiedFiles),
+    ).toThrow("found 0");
+  });
+
+  it("fails closed for payload native-home and overlap mistakes", () => {
+    const data = fixture();
+    const payload = fixture();
+    const home = path.join(data, "native-home");
+    mkdirSync(home);
+    expect(() =>
+      assertPayloadConsumerGuards({
+        data,
+        payload,
+        bundle: path.join(payload, "ChatGPT.app"),
+        mode: "attach",
+      }),
+    ).toThrow("payload requires --codex-home");
+    expect(() =>
+      assertPayloadConsumerGuards({
+        data,
+        payload,
+        bundle: path.join(payload, "ChatGPT.app"),
+        codexHome: PRODUCTION_NATIVE_HOME,
+        sourceSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sourceTree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        mode: "attach",
+      }),
+    ).toThrow("production native");
+    expect(() =>
+      assertPayloadConsumerGuards({
+        data,
+        payload,
+        codexHome: home,
+        sourceSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sourceTree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        mode: "attach",
+      }),
+    ).toThrow("explicit --bundle");
+    expect(() => assertIsolatedPaths({ data: payload, payload })).toThrow("overlap");
+    expect(() =>
+      assertPayloadConsumerGuards({
+        data: "/tmp/codexhost-try",
+        payload,
+        bundle: path.join(payload, "ChatGPT.app"),
+        codexHome: home,
+        sourceSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sourceTree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        mode: "print",
+      }),
+    ).toThrow("generic /tmp/codexhost-try");
+    expect(() =>
+      assertPayloadConsumerGuards({
+        data,
+        payload,
+        bundle: path.join(payload, "ChatGPT.app"),
+        codexHome: home,
+        sourceSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        sourceTree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        mode: "attach",
+      }),
+    ).toThrow("receipt");
+  });
+
+  it("resolves console assets from a packed payload app directory", () => {
+    expect(consoleAssetSource("/unused-checkout", "/tmp/scratch-payload")).toBe(
+      path.join("/tmp/scratch-payload", "app"),
+    );
+  });
+
+  it("uses verified payload console files beside host-runtime without copying", () => {
+    const payload = fixture();
+    const hostRuntime = file(path.join(payload, "app/host-runtime.mjs"));
+    const consoleServer = file(path.join(payload, "app/console-server.mjs"), "server");
+    const consoleWeb = file(path.join(payload, "app/console-web.js"), "web");
+    const launcher = file(path.join(payload, "bin/codexhost"));
+    const verifiedFiles = { launcher, hostRuntime, consoleServer, consoleWeb };
+    expect(requireVerifiedPayloadFiles(payload, verifiedFiles)).toEqual(verifiedFiles);
+    const plan = payloadConsolePlan(verifiedFiles);
+    expect(plan.copies).toEqual([]);
+    expect(plan.consoleServer).toBe(consoleServer);
+    expect(plan.consoleWeb).toBe(consoleWeb);
+    expect(readFileSync(consoleServer, "utf8")).toBe("server");
+    expect(readFileSync(consoleWeb, "utf8")).toBe("web");
+    expect(path.dirname(consoleServer)).toBe(path.dirname(hostRuntime));
   });
 
   it("copies missing console assets beside the retained Host runtime without mutating a print plan", () => {
