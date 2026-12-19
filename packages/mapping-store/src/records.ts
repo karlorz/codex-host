@@ -1,4 +1,7 @@
-import { usageMeasurementsSchema } from "@codexhost/shared-contracts";
+import {
+  persistedThreadUsageValuesSchema,
+  usageMeasurementsSchema,
+} from "@codexhost/shared-contracts";
 import {
   HARNESS_TRANSPORT_MODEL_ID_MAX_LENGTH,
   harnessIdSchema,
@@ -34,6 +37,8 @@ export const storedTurnMappingV1Schema = z.object({
   realtimeInline: z.literal(true).optional(),
   /** Voice-originated input uses Desktop's native delegation presentation. */
   realtimeDelegation: z.literal(true).optional(),
+  /** Terminal result observed live. Execution failures are recorded in failedTurns. */
+  liveOutcome: z.enum(["succeeded", "cancelled"]).optional().catch(undefined),
 });
 
 export type StoredTurnMappingV1 = z.infer<typeof storedTurnMappingV1Schema>;
@@ -139,9 +144,21 @@ const storedThreadCoreV1Shape = {
     )
     .optional()
     .catch(undefined),
+  /** Exact pending identities, keyed by failed Host Turn ID. Kept outside strict failedTurns entries. */
+  failedTurnSubmissions: z.record(hostTurnIdSchema, z.string().min(1)).optional().catch(undefined),
   createdAt: isoDateSchema,
   updatedAt: isoDateSchema,
 };
+
+export const storedUsageSnapshotV1Schema = z.object({
+  nativeSessionRef: nativeSessionRefSchema,
+  lastHostTurnId: hostTurnIdSchema.optional(),
+  turnCount: z.number().int().nonnegative().optional(),
+  updatedAtMs: z.number().int().nonnegative().optional(),
+  values: persistedThreadUsageValuesSchema,
+});
+
+export type StoredUsageSnapshotV1 = z.infer<typeof storedUsageSnapshotV1Schema>;
 
 /** Thread presentation/organization metadata, stored separately from its identity and mappings. */
 const storedThreadMetadataFieldsShape = {
@@ -150,6 +167,8 @@ const storedThreadMetadataFieldsShape = {
     .strict()
     .optional()
     .catch(undefined),
+  /** Latest read-only usage snapshot for cold reads and reconnect continuity. */
+  usageSnapshot: storedUsageSnapshotV1Schema.optional().catch(undefined),
   /** Turn start/completion fallback timestamps keyed by Host Turn ID. */
   turnTimes: z.record(hostTurnIdSchema, storedTurnTimingV1Schema).optional().catch(undefined),
   /** Bounded first user message, independent of the official title. Empty means textless. */
@@ -175,6 +194,7 @@ const storedThreadMetadataFieldsShape = {
 
 export const THREAD_METADATA_FIELDS = [
   "usageMeasurements",
+  "usageSnapshot",
   "turnTimes",
   "preview",
   "projectId",

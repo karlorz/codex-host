@@ -96,6 +96,9 @@ function createJumpPill(document: Document, onJump: () => void): HTMLButtonEleme
 export function installRendererQuestions(
   window: Window,
   readContext: () => QuestionContext | null,
+  readAlertSurface: (
+    context: QuestionContext,
+  ) => "pending" | "legacy" | "renderer" | "upstream" = () => "legacy",
 ) {
   let disposed = false;
   let inFlight = false;
@@ -118,11 +121,22 @@ export function installRendererQuestions(
   const unsupported = new WeakSet<object>();
   const unsupportedRecords = new WeakSet<object>();
   const listUnobserved = (current: QuestionContext) => {
-    if (unsupported.has(current.route)) return;
+    const alertSurface = readAlertSurface(current);
+    if (
+      alertSurface === "upstream" ||
+      alertSurface === "pending" ||
+      unsupported.has(current.route)
+    ) {
+      return;
+    }
     void Promise.resolve(
       current.route.sendRequest(
         THREAD_QUESTIONS_LIST_METHOD,
-        { threadId: current.threadId, unobserved: true },
+        {
+          threadId: current.threadId,
+          unobserved: true,
+          ...(alertSurface === "renderer" ? { alertSurface } : {}),
+        },
         { priority: "background", timeoutMs: 4000 },
       ),
     ).catch((error: unknown) => {
@@ -340,7 +354,7 @@ export function installRendererQuestions(
   };
   const syncContext = (next: QuestionContext | null): boolean => {
     if (!same(context, next)) {
-      if (context && context.threadId !== next?.threadId) listUnobserved(context);
+      if (context && !sameOwner(context, next)) listUnobserved(context);
       if (!sameOwner(context, next)) {
         if (context) syncNativeCover(context, false);
         clear();
@@ -378,12 +392,21 @@ export function installRendererQuestions(
     inFlight = true;
     probeThreadRunning(current, startedRevision);
     try {
-      const listParams = { threadId: current.threadId };
+      const alertSurface = readAlertSurface(current);
+      if (alertSurface === "pending") return;
+      const listParams = {
+        threadId: current.threadId,
+        ...(alertSurface === "renderer" ? { alertSurface } : {}),
+      };
       const listOptions = { priority: "background" as const, timeoutMs: 5000 };
       const recordsPromise = unsupportedRecords.has(current.route)
         ? Promise.resolve(undefined)
         : Promise.resolve(
-            current.route.sendRequest(THREAD_QUESTION_RECORDS_LIST_METHOD, listParams, listOptions),
+            current.route.sendRequest(
+              THREAD_QUESTION_RECORDS_LIST_METHOD,
+              { threadId: current.threadId },
+              listOptions,
+            ),
           ).catch((error: unknown) => {
             if (isUnsupportedMethod(error, THREAD_QUESTION_RECORDS_LIST_METHOD)) {
               unsupportedRecords.add(current.route);

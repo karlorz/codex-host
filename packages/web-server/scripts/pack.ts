@@ -5,6 +5,7 @@
  *     app/server.mjs          bundled server (ws, web-push, qrcode-terminal inlined)
  *     preview.mjs             environment-isolated launcher
  *     app/host-runtime.mjs    the same independent Host implementation
+ *     app/console-server.mjs, app/console-web.js  local Host settings
  *     native/codexhost[.exe]   current-platform service lifecycle Launcher
  *     web/                    Vite shell + composed client plugins + plugins.json
  *     adapters/<id>/          prebuilt Harness plugins, including Codex CLI
@@ -17,9 +18,11 @@
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -71,6 +74,49 @@ const servicePlugins = [
     includeUsage: true,
   }).filter((plugin) => plugin.kind === "usage"),
 ];
+const sharedSource =
+  values.adapters === undefined ? undefined : join(resolve(values.adapters), "_shared");
+let hasSharedDirectory = false;
+const validatedSharedFiles: string[] = [];
+if (sharedSource !== undefined) {
+  let sharedStat;
+  try {
+    sharedStat = lstatSync(sharedSource);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
+  const isRegularPluginNamedShared =
+    sharedStat !== undefined &&
+    !sharedStat.isSymbolicLink() &&
+    sharedStat.isDirectory() &&
+    existsSync(join(sharedSource, "manifest.json"));
+  if (sharedStat !== undefined && !isRegularPluginNamedShared) {
+    hasSharedDirectory = true;
+    const resolvedAdapters = realpathSync(resolve(values.adapters as string));
+    if (sharedStat.isSymbolicLink() || !sharedStat.isDirectory()) {
+      throw new Error(`Invalid shared plugin chunk directory: ${sharedSource}`);
+    }
+    const resolvedShared = realpathSync(sharedSource);
+    if (resolvedShared !== join(resolvedAdapters, "_shared")) {
+      throw new Error(`Shared plugin chunk directory escapes adapters root: ${sharedSource}`);
+    }
+    for (const entry of readdirSync(sharedSource, { withFileTypes: true })) {
+      if (
+        entry.isSymbolicLink() ||
+        !entry.isFile() ||
+        !/^[A-Za-z0-9._-]+\.mjs$/u.test(entry.name)
+      ) {
+        throw new Error(`Invalid shared plugin chunk entry: ${join(sharedSource, entry.name)}`);
+      }
+      const entryPath = join(sharedSource, entry.name);
+      if (realpathSync(entryPath) !== join(resolvedShared, entry.name)) {
+        throw new Error(`Shared plugin chunk escapes _shared directory: ${entryPath}`);
+      }
+      validatedSharedFiles.push(entry.name);
+    }
+  }
+}
+
 const out = resolve(positionals[0] ?? join(serverRoot, "dist/codexhost-web"));
 const version = (
   JSON.parse(readFileSync(join(serverRoot, "package.json"), "utf8")) as { version: string }
@@ -81,6 +127,9 @@ const contains = (parent: string, child: string): boolean => {
 };
 if (
   contains(out, repoRoot) ||
+  (sharedSource !== undefined &&
+    hasSharedDirectory &&
+    (contains(out, sharedSource) || contains(sharedSource, out))) ||
   servicePlugins.some(
     (plugin) => contains(out, plugin.directory) || contains(plugin.directory, out),
   )
@@ -196,6 +245,19 @@ execFileSync(
   ],
   { cwd: repoRoot, stdio: "inherit" },
 );
+execFileSync(
+  process.execPath,
+  [
+    join(repoRoot, "packages/console-server/scripts/build-release.mjs"),
+    "--output",
+    join(out, "app/console-server.mjs"),
+  ],
+  { cwd: repoRoot, stdio: "inherit" },
+);
+cpSync(
+  join(repoRoot, "packages/renderer-extension/dist/console.js"),
+  join(out, "app/console-web.js"),
+);
 
 // 3. Already bundled plugins retain their assets and runtime files when moved to another machine.
 for (const plugin of servicePlugins) {
@@ -203,6 +265,15 @@ for (const plugin of servicePlugins) {
     recursive: true,
     dereference: true,
   });
+}
+if (sharedSource !== undefined && validatedSharedFiles.length > 0) {
+  const sharedDestination = join(out, "adapters", "_shared");
+  mkdirSync(sharedDestination, { recursive: true });
+  for (const filename of validatedSharedFiles) {
+    cpSync(join(sharedSource, filename), join(sharedDestination, filename), {
+      dereference: false,
+    });
+  }
 }
 
 // The Host's plugin loader requires explicit opt-in; the enabled list is data,
@@ -233,11 +304,16 @@ cpSync(
   join(repoRoot, "node_modules/werift/THIRD_PARTY_LICENSES_LIBWEBRTC.txt"),
   join(out, "licenses/werift-libwebrtc-NOTICES.txt"),
 );
-for (const [name, file] of [
-  ["js-yaml", "LICENSE"],
-  ["import-meta-resolve", "license"],
+for (const [name, file, license] of [
+  ["js-yaml", "LICENSE", "MIT"],
+  ["import-meta-resolve", "license", "MIT"],
+  ["entities", "LICENSE", "BSD-2-Clause"],
+  ["parse5", "LICENSE", "MIT"],
 ] as const) {
-  cpSync(join(repoRoot, "node_modules", name, file), join(out, "licenses", `${name}-MIT.txt`));
+  cpSync(
+    join(repoRoot, "node_modules", name, file),
+    join(out, "licenses", `${name}-${license}.txt`),
+  );
 }
 for (const [name, file] of [
   ["@deepseek-ai/libreoffice-kit", "LICENSE"],

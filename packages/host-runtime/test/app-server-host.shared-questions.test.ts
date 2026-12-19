@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HostChoiceQuestion } from "@codexhost/harness-adapter";
 import {
   THREAD_QUESTIONS_LIST_METHOD,
+  THREAD_QUESTIONS_PENDING_METHOD,
+  THREAD_QUESTIONS_UPDATED_METHOD,
   THREAD_QUESTION_RESPOND_METHOD,
   THREAD_QUESTION_RECORDS_LIST_METHOD,
   threadQuestionsResultSchema,
@@ -121,6 +123,79 @@ describe("shared multi-select Questions", () => {
     await rpc(THREAD_QUESTIONS_LIST_METHOD, { threadId, unobserved: true });
     expect(notified()).toHaveLength(2);
     expect(notified()[1]?.id).not.toBe(firstId);
+  });
+
+  it.each(["rejected", "unacknowledged", "shown", "resolved"] as const)(
+    "arbitrates an alert when the renderer claim is %s",
+    async (outcome) => {
+      const { fixture, rpc, threadId, turnId, interactionId, respond } = await setup();
+      const target = { turnId, interactionId };
+      const claim = () =>
+        rpc(THREAD_QUESTIONS_LIST_METHOD, {
+          threadId,
+          claimAlert: { ...target, lease: true },
+        });
+      const notified = () =>
+        fixture.collector.messages.filter((m) => method(m, "item/tool/requestUserInput"));
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const { alertClaimed, alertLease } = threadQuestionsResultSchema.parse(
+          (await claim()).result,
+        );
+        expect(alertClaimed).toBe(true);
+        if (!alertLease) throw new Error("Expected a renderer alert lease");
+        const settle = (shown: boolean, token = alertLease) =>
+          rpc(THREAD_QUESTIONS_LIST_METHOD, {
+            threadId,
+            settleAlert: { ...target, token, shown },
+          });
+        expect(await claim()).toMatchObject({ result: { alertClaimed: false } });
+        await rpc(THREAD_QUESTIONS_LIST_METHOD, { threadId, unobserved: true });
+        await settle(false, "00000000-0000-4000-8000-000000000000");
+        expect(notified()).toHaveLength(0);
+        if (outcome === "shown" || outcome === "rejected") await settle(outcome === "shown");
+        if (outcome === "resolved") {
+          expect(await respond()).toMatchObject({ result: { accepted: true } });
+        }
+        expect(notified()).toHaveLength(outcome === "rejected" ? 1 : 0);
+        await vi.advanceTimersByTimeAsync(10_000);
+        // Flush the Host writer after advancing the lease clock.
+        await rpc(THREAD_QUESTIONS_PENDING_METHOD, {});
+        await settle(false);
+        await rpc(THREAD_QUESTIONS_LIST_METHOD, { threadId, unobserved: true });
+        expect(notified()).toHaveLength(
+          outcome === "rejected" || outcome === "unacknowledged" ? 1 : 0,
+        );
+        expect(await claim()).toMatchObject({ result: { alertClaimed: false } });
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("answers an older renderer claim with one native fallback and a denied popup", async () => {
+    const { fixture, rpc, threadId, turnId, interactionId } = await setup();
+    const claim = () =>
+      rpc(THREAD_QUESTIONS_LIST_METHOD, {
+        threadId,
+        claimAlert: { turnId, interactionId },
+      });
+    expect((await claim()).result).toEqual({ questions: [], alertClaimed: false });
+    expect((await claim()).result).toEqual({ questions: [], alertClaimed: false });
+    expect(
+      fixture.collector.messages.filter((m) => method(m, "item/tool/requestUserInput")),
+    ).toHaveLength(1);
+  });
+
+  it("keeps a previously armed native alert from also opening a renderer popup", async () => {
+    const { rpc, threadId, turnId, interactionId } = await setup();
+    await rpc(THREAD_QUESTIONS_LIST_METHOD, { threadId, unobserved: true });
+    expect(
+      await rpc(THREAD_QUESTIONS_LIST_METHOD, {
+        threadId,
+        claimAlert: { turnId, interactionId, lease: true },
+      }),
+    ).toMatchObject({ result: { alertClaimed: false } });
   });
 
   it("rejects wrong owners, undeclared, missing and duplicate answers without consuming the card", async () => {

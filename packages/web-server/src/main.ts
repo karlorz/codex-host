@@ -116,6 +116,7 @@ import { PushNotifier, type PushMessage } from "./push.ts";
 import { ChPushNotifications } from "./ch-push-notifications.ts";
 import { CLIENT_GLOBALS, CLIENT_PLUGINS, HMR_CLIENT_PLUGIN } from "./plugins.ts";
 import { ChSessions } from "./ch-sessions.ts";
+import { registerWatchSets } from "./watch-sets.ts";
 import { RelatedThreadsService } from "./related-threads.ts";
 import { WebHarnessDisplaySettings } from "./harness-display-settings.ts";
 import { WebHarnessPreferences } from "./harness-preferences.ts";
@@ -197,6 +198,8 @@ const developmentOptions = {
   "ch-control-directory": { type: "string" },
   "no-auth": { type: "boolean", default: false },
   "dev-web-ui": { type: "string" },
+  "web-build-root": { type: "string" },
+  "tailscale-refresh-ms": { type: "string" },
 } as const;
 const { values } = parseArgs({
   options: {
@@ -481,6 +484,20 @@ const pushNotifications = chHost.realtime
     })
   : undefined;
 const devWebUi = resolveDevWebUi(values["dev-web-ui"], process.env[DEV_WEB_UI_ENV], RELEASE_WEB);
+const devBuildRoot =
+  !RELEASE_WEB && values["web-build-root"] !== undefined
+    ? resolve(values["web-build-root"])
+    : undefined;
+const tailscaleRefreshMs =
+  !RELEASE_WEB && values["tailscale-refresh-ms"] !== undefined
+    ? Number(values["tailscale-refresh-ms"])
+    : undefined;
+if (
+  tailscaleRefreshMs !== undefined &&
+  (!Number.isFinite(tailscaleRefreshMs) || tailscaleRefreshMs <= 0)
+) {
+  throw new Error("--tailscale-refresh-ms must be a positive number");
+}
 const assetOptions: WebAssetOptions =
   PACKED && devWebUi === undefined
     ? {
@@ -492,6 +509,9 @@ const assetOptions: WebAssetOptions =
       }
     : {
         repoRoot: devWebUi ?? resolve(REPO_ROOT, "apps/web-ui"),
+        ...(devBuildRoot !== undefined && devWebUi === undefined
+          ? { buildRoot: devBuildRoot }
+          : {}),
         plugins: CLIENT_PLUGINS,
         diskBackedBuiltins: devWebUi === undefined,
         globals: { ...CLIENT_GLOBALS, __CODEXHOST_DEV_WEB_UI__: devWebUi !== undefined },
@@ -545,6 +565,9 @@ if (!values["safe-mode"]) {
           "/favicon-dark.svg",
           "/manifest.webmanifest",
           "/apple-touch-icon.png",
+          "/apple-touch-icon-precomposed.png",
+          "/apple-touch-icon-180x180.png",
+          "/apple-touch-icon-180x180-precomposed.png",
           "/icon-192.png",
           "/icon-512.png",
           "/sw.js",
@@ -594,6 +617,7 @@ const relatedThreads = new RelatedThreadsService({
   webImages: images,
 });
 relatedThreads.register(rpc, streams);
+const stopWatchSets = registerWatchSets(rpc, chHost, relatedThreads, events);
 sessions.registerCommands(rpc);
 sessions.registerImport(rpc);
 let peerEpoch: string | undefined = chHost.realtime ? undefined : randomUUID();
@@ -687,6 +711,7 @@ const peerManager = new PeerHostManager(
       const peerWatchNudge = attachPeerWatchNudge({
         hostId,
         peerRealtime: realtime,
+        includeGroupEvents: true,
         sendNudge: (params) =>
           chHost.realtime?.request(PEER_WATCH_NUDGE_METHOD, params as Record<string, unknown>),
       });
@@ -724,6 +749,7 @@ peerManager.register(rpc, {
 });
 const peerDelegationBridge = await startPeerDelegationBridge({
   peerManager,
+  peerAttachments,
   dataDirectory: displayDirectory,
 }).catch((error: unknown) => {
   console.warn(
@@ -828,6 +854,7 @@ const remoteGroupAttachments: RemoteGroupAttachmentsProxy = {
 const groups = new WebGroups(chHost, events, {
   peers: () => peerManager.groupPeers(),
   peer: (hostId) => peerManager.groupPeer(hostId),
+  memberHost: (hostId) => peerManager.memberHostMeta(hostId),
   subscribe: (listener) => peerManager.onGroupChange(listener),
 });
 sessions.setHiddenGroupVisibilityProvider(() => groups.sidebarVisibility());
@@ -1444,7 +1471,13 @@ const server = createWebServer((request, response) => {
         response.setHeader("X-CodexHost-Icon-Stale", "1");
       }
       response.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
-      await send(request, response, asset, asset.stale ? "no-store" : HARNESS_ICON_CACHE);
+      await send(
+        request,
+        response,
+        asset,
+        asset.stale ? "no-store" : HARNESS_ICON_CACHE,
+        !asset.stale,
+      );
       return;
     }
     if (pathname === "/harness-icons/presentation.json") {
@@ -1457,6 +1490,7 @@ const server = createWebServer((request, response) => {
           body: Buffer.from(JSON.stringify(harnessIconStyles(plugins))),
         },
         HARNESS_ICON_CACHE,
+        true,
       );
       return;
     }
@@ -1467,6 +1501,7 @@ const server = createWebServer((request, response) => {
         response,
         id === "codex" ? assets.dist("/codex.png") : await sessions.catalog.icon(id),
         HARNESS_ICON_CACHE,
+        true,
       );
       return;
     }
@@ -1602,6 +1637,7 @@ server.listen(Number(values.port), values.host, async () => {
     accessTokens !== undefined && local
       ? startTailscaleTrustRefresh({
           port,
+          ...(tailscaleRefreshMs !== undefined ? { intervalMs: tailscaleRefreshMs } : {}),
           onTrustLoopback: (trusted) => {
             trust.trustLoopback = trusted;
           },
@@ -1661,6 +1697,7 @@ function shutdown(exitCode = 0): Promise<void> {
       await dsh?.close();
       await extensions.cleanup(true);
       pushNotifications?.close();
+      stopWatchSets?.();
       relatedThreads.close();
       await sessions.close();
       sharedWorkspaceSearchCache.close();

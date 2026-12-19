@@ -16,13 +16,15 @@ export const DESKTOP_APP_PATH_ENV = "CODEXHOST_DESKTOP_APP_PATH";
 export const VOICE_ISOLATED_QUALIFICATION_FILE = "voice-isolated-qualification.json";
 
 /** Overlay CDP injection is for Work/Chat pins plus macOS 26.1106.51428 hashed
- * webpack voice wrap. Unqualified Desktops keep native avatar-overlay voice.
+ * webpack voice wrap and 26.1204.51411 overlay wrap admission. Unqualified
+ * Desktops keep native avatar-overlay voice.
  * Overlay `Runtime.enable` runs once per overlay target; later ticks reuse
  * that CDP session so they do not race Desktop's compact Voice Chat starter.
  * 26.1106.51428 current-document injection uses overlay-voice-bootstrap.js,
  * not the full overlay hook IIFE.
  */
 export const HASHED_WEBPACK_OVERLAY_VOICE_DESKTOP_VERSION = "26.1106.51428";
+export const HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION = "26.1204.51411";
 export const OVERLAY_VOICE_HOOK_DESKTOP_VERSIONS = [
   AUDITED_CPA_LIVE_VOICE_DESKTOP_VERSION,
   "26.1016.61520",
@@ -32,10 +34,12 @@ export const OVERLAY_VOICE_HOOK_DESKTOP_VERSIONS = [
   "26.1027.30824",
   "26.1027.61615",
   HASHED_WEBPACK_OVERLAY_VOICE_DESKTOP_VERSION,
+  HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION,
 ] as const;
 
 export type VoiceProfilePinsFile = {
   hashedVersion: string;
+  hashedOverlayWrapVersion?: string;
   overlayHookDesktopVersions: readonly string[];
 };
 
@@ -161,7 +165,9 @@ export function readVoiceProfilePins(overlayDir: string): VoiceProfilePinsFile |
     if (
       !isNonEmptyString(parsed.hashedVersion) ||
       !Array.isArray(parsed.overlayHookDesktopVersions) ||
-      parsed.overlayHookDesktopVersions.some((version) => !isNonEmptyString(version))
+      parsed.overlayHookDesktopVersions.some((version) => !isNonEmptyString(version)) ||
+      (parsed.hashedOverlayWrapVersion !== undefined &&
+        !isNonEmptyString(parsed.hashedOverlayWrapVersion))
     ) {
       return undefined;
     }
@@ -247,9 +253,18 @@ function overlayHookDesktopVersions(overlayDir?: string): readonly string[] {
   return readVoiceProfilePins(overlayDir)?.overlayHookDesktopVersions ?? [];
 }
 
-function hashedOverlayDesktopVersion(overlayDir?: string): string {
-  if (!overlayDir) return HASHED_WEBPACK_OVERLAY_VOICE_DESKTOP_VERSION;
-  return readVoiceProfilePins(overlayDir)?.hashedVersion ?? "";
+function overlayVoiceBootstrapVersions(overlayDir?: string): readonly string[] {
+  if (!overlayDir) {
+    return [
+      HASHED_WEBPACK_OVERLAY_VOICE_DESKTOP_VERSION,
+      HASHED_OVERLAY_WRAP_VOICE_DESKTOP_VERSION,
+    ];
+  }
+  const pins = readVoiceProfilePins(overlayDir);
+  if (!pins) return [];
+  const versions = [pins.hashedVersion];
+  if (pins.hashedOverlayWrapVersion) versions.push(pins.hashedOverlayWrapVersion);
+  return versions;
 }
 
 /** Compact Voice Chat on this Desktop evaluates the small overlay bootstrap. */
@@ -257,7 +272,8 @@ export function overlayVoiceBootstrapPreferred(
   environment: NodeJS.ProcessEnv = process.env,
   overlayDir?: string,
 ): boolean {
-  return environment[DESKTOP_VERSION_ENV]?.trim() === hashedOverlayDesktopVersion(overlayDir);
+  const version = environment[DESKTOP_VERSION_ENV]?.trim();
+  return Boolean(version && overlayVoiceBootstrapVersions(overlayDir).includes(version));
 }
 
 /** Process env wins for one launch. Otherwise the ~/.codexhost inject file (default on). */

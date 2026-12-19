@@ -170,11 +170,18 @@ export function formatRemotePeerVersion(raw: string | null | undefined): string 
   return parsed.normalized;
 }
 
+function isNumericForkCounterPrerelease(prerelease: readonly string[]): boolean {
+  const id = prerelease[0];
+  return prerelease.length === 1 && id !== undefined && /^\d+$/u.test(id);
+}
+
 /**
  * Determine whether a remote peer's reported version is strictly behind the latest stable release.
  *
  * Returns `false` for missing/non-semver versions, placeholder `0.0.0`, local `-dev`/`-local`
  * prereleases, prereleases ahead of the latest stable release, or non-stable `latestVersion`.
+ * A single numeric latest prerelease counter (e.g. `0.46.0-1`) is a stable-channel candidate;
+ * named or multipart latest prereleases are not. Formal SemVer comparison is unchanged.
  */
 export function isRemotePeerVersionOutdated(
   peerVersion: string | null | undefined,
@@ -183,8 +190,9 @@ export function isRemotePeerVersionOutdated(
   const peer = parseStrictSemver(peerVersion);
   const latest = parseStrictSemver(latestVersion);
   if (!peer || !latest) return false;
-  // Latest formal release must be a non-zero stable version (no prerelease tag).
-  if (latest.prerelease.length > 0) return false;
+  // Latest must be a non-zero stable-channel version: no prerelease, or a single numeric fork counter.
+  if (latest.prerelease.length > 0 && !isNumericForkCounterPrerelease(latest.prerelease))
+    return false;
   if (latest.major === 0 && latest.minor === 0 && latest.patch === 0) return false;
   // Placeholder 0.0.0 or explicit dev/local builds are not prompted to auto-update.
   if (peer.major === 0 && peer.minor === 0 && peer.patch === 0) return false;

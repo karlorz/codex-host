@@ -400,6 +400,7 @@ describe("cross-host thread watch", () => {
     const read = vi.fn(async () => snapshot("child", "running"));
     const sent: Array<{ threadId: string; message: string }> = [];
     const registry = new DelegationControlRegistry({
+      quietMs: 0,
       remotePeer: { listHosts: async () => ({ hosts: [] }), call: async () => read() },
     });
     registry.register(
@@ -1235,7 +1236,7 @@ it("requires the authenticated receiver before joining a keyed registration or r
     }
     return read(input);
   };
-  const registry = new DelegationControlRegistry();
+  const registry = new DelegationControlRegistry({ quietMs: 0 });
   registry.register(runtime);
   const register = (boundThreadId: string) =>
     registry.watchAll(
@@ -1294,7 +1295,10 @@ it("polls only the history tail for unseen Turns and finds newly appended Turns"
       })),
     };
   };
-  const registry = new DelegationControlRegistry({ watchOptions: { pollIntervalMs: 20 } });
+  const registry = new DelegationControlRegistry({
+    quietMs: 0,
+    watchOptions: { pollIntervalMs: 20 },
+  });
   registry.register(runtime);
   try {
     const current = await registry.watchAll({

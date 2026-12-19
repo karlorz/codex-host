@@ -11,6 +11,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createConsoleUpdates, type ConsoleUpdateTarget } from "../src/updates.js";
 
+const discovery = vi.hoisted(() => ({
+  cli: vi.fn(async (): Promise<UpdateManager.CodexhostLatestRelease | null> => null),
+  http: vi.fn(async (): Promise<UpdateManager.CodexhostLatestRelease> => {
+    throw new Error("GitHub unavailable in default mock");
+  }),
+  cnb: vi.fn(async (): Promise<UpdateManager.CodexhostLatestRelease> => {
+    throw new Error("CNB unavailable in default mock");
+  }),
+}));
 // The user's npm and its registry are external: every npm release is installable by default.
 const npmRegistry = vi.hoisted(() => ({
   installable: vi.fn(async (): Promise<boolean> => true),
@@ -28,6 +37,9 @@ vi.mock("@codexhost/update-manager", async (importOriginal) => {
   npmRegistry.realLatest = original.fetchLatestNpmRelease;
   return {
     ...original,
+    fetchLatestGitHubReleaseWithGitHubCli: discovery.cli,
+    fetchLatestGitHubRelease: discovery.http,
+    fetchLatestCnbRelease: discovery.cnb,
     createNpmReleaseAvailability: () => ({ installable: npmRegistry.installable }),
     fetchLatestNpmRelease: npmRegistry.latest,
     createBackgroundUpdateManager: (
@@ -230,6 +242,86 @@ describe("console updates", () => {
       packageRoot: environment.CODEXHOST_NPM_PACKAGE_ROOT,
       version: "1.1.0",
     });
+  });
+
+  it("uses the fork GitHub HTTP release when the authenticated lookup is unavailable", async () => {
+    const { target, environment } = await npmLayout();
+    discovery.cli.mockResolvedValueOnce(null);
+    discovery.http.mockResolvedValueOnce({
+      version: "1.1.0",
+      tagName: "v1.1.0",
+      publishedAt: "2026-12-13T00:00:00.000Z",
+      releaseNotes: "Fork Fixes",
+      releaseNotesUrl: "https://github.com/karlorz/codex-host/releases/tag/v1.1.0",
+      assets: [],
+    });
+    const updates = createConsoleUpdates({
+      onHandedOff: vi.fn(),
+      environment,
+      stateDirectory: path.join(root, "state"),
+    });
+    const result = await updates.check(target);
+    expect(updateCheckResultSchema.parse(result)).toMatchObject({
+      currentVersion: "1.0.0",
+      installation: "npm",
+      latestVersion: "1.1.0",
+      updateAvailable: true,
+      installationAvailable: true,
+      releaseNotes: "Fork Fixes",
+      error: null,
+    });
+    expect(discovery.cnb).not.toHaveBeenCalled();
+  });
+
+  it("does not fall back to npm dist-tags.latest when fork GitHub returns a formal release equal to the installed version", async () => {
+    const { target, environment } = await npmLayout();
+    npmRegistry.latest.mockClear();
+    discovery.cli.mockResolvedValue(null);
+    discovery.http.mockResolvedValueOnce({
+      version: "1.0.0",
+      tagName: "v1.0.0",
+      publishedAt: "2026-12-13T00:00:00.000Z",
+      releaseNotes: "Formal fork release 1.0.0",
+      releaseNotesUrl: "https://github.com/karlorz/codex-host/releases/tag/v1.0.0",
+      assets: [],
+    });
+    npmRegistry.latest.mockImplementationOnce((nodePath, npmCliPath) =>
+      npmRegistry.realLatest!(nodePath, npmCliPath, async () => ({
+        code: 0,
+        stdout: "1.1.0\n",
+        stderr: "",
+      })),
+    );
+    const updates = createConsoleUpdates({
+      onHandedOff: vi.fn(),
+      environment,
+      stateDirectory: path.join(root, "state"),
+    });
+    const result = await updates.check(target);
+    expect(updateCheckResultSchema.parse(result)).toMatchObject({
+      currentVersion: "1.0.0",
+      installation: "npm",
+      latestVersion: "1.0.0",
+      updateAvailable: false,
+      installationAvailable: false,
+      error: null,
+    });
+    expect(npmRegistry.latest).not.toHaveBeenCalled();
+
+    // When GitHub discovery fails, npm fallback still resolves the release.
+    discovery.http.mockRejectedValueOnce(
+      new Error("GitHub latest Release request failed with HTTP 403"),
+    );
+    const fallbackResult = await updates.check(target);
+    expect(updateCheckResultSchema.parse(fallbackResult)).toMatchObject({
+      currentVersion: "1.0.0",
+      installation: "npm",
+      latestVersion: "1.1.0",
+      updateAvailable: true,
+      installationAvailable: true,
+      error: null,
+    });
+    expect(npmRegistry.latest).toHaveBeenCalledOnce();
   });
 
   it("falls back to the npm registry when GitHub Release discovery fails", async () => {

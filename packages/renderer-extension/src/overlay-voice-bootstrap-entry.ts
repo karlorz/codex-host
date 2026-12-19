@@ -4,7 +4,11 @@ import {
   wrapHashedOverlayRealtimeStarter,
 } from "./renderer-hashed-gateway-start.js";
 import { isAvatarOverlayHref } from "./renderer-overlay-thread-isolation.js";
-import { HASHED_WEBPACK_VOICE_RUNTIME_ASSET } from "./renderer-voice-profiles.js";
+import { readCpaLiveVoiceHookConfig } from "./renderer-cpa-live-voice-config.js";
+import {
+  HASHED_WEBPACK_VOICE_RUNTIME_ASSET,
+  hashedOverlayWrapDesktopSupported,
+} from "./renderer-voice-profiles.js";
 import type { HashedWebpackRequire } from "./renderer-hashed-native-chat-voice.js";
 
 type RecordValue = Record<string, unknown>;
@@ -174,13 +178,13 @@ export function installOverlayVoiceBootstrap(
   const handle: OverlayVoiceBootstrap = { version: BOOTSTRAP_VERSION, dispose };
   Reflect.set(target, BOOTSTRAP_GLOBAL, handle);
   const importRuntime = options.importRuntime ?? ((url: string) => import(url));
-  // Compact Voice Chat starts on an already-loaded overlay document. Evaluating
-  // the full overlay hook IIFE here stalls native /wham. This entry only waits
-  // for hashed 348410, then wraps WebFetch on a microtask.
+  // The full overlay bundle can stall native /wham on a loaded document.
   queueMicrotask(() => {
     if (disposed) return;
     const hook = installHashedOverlayVoiceHook({ target });
     disposers.push(() => hook.dispose());
+    // 26.1204 uses the native starter with the isolated WebFetch hook.
+    if (hashedOverlayWrapDesktopSupported(readCpaLiveVoiceHookConfig(target) ?? {})) return;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let capabilityTimer: ReturnType<typeof setTimeout> | undefined;
     disposers.push(() => {

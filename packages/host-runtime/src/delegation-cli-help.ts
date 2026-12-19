@@ -157,8 +157,11 @@ On Approve, Host issues a distinct enrollment_id, Thread id, and token, and the 
 The allowlist defaults to empty besides the new Thread (read/watch/send/cancel). Parent Thread access requires an explicit allowlist entry. send does not grant cancel; list cancel explicitly.
 Enrollment defaults to machine pairing with a recorded expiry (ten years unless revoked sooner), like an SSH authorized key: a Host-authenticated session reuses the same client and allowlist without a new consent. Changing the allowlist is a new trust step. enroll revoke removes the key. --session issues a 24-hour token.
 Does not copy another process's Runtime environment, a Runtime descriptor, or a parent env file.`,
+  "enroll append": `codexhost enroll append --client <id> --enrollment-id <id> --thread <local-thread-id> --verbs <read|send|read,send> [--format json|compact]
+Use the enrollment ID from enroll status --client <id> and a bare local Thread ID. Confirm in an interactive Host session.
+Read includes wait. Send includes answers on the local API. Neither adds cancel or watch. Existing grants, enrollment credentials and relay connections are retained.`,
   "enroll status": `codexhost enroll status [--client <id>] [--enrolled-client <id>] [--format json|compact]
-Show the local enrollment store for this login without printing the token.
+Show the local enrollment store for this login without printing the token. Its allowlist is a snapshot from issuance. Check Host Settings or Console for current grants after append.
 Selects the inspected store from --client, --enrolled-client, or CODEXHOST_ENROLL_CLIENT (default grok-bot). Reports authentication.source: host-session when both Host Runtime variables are set and enrollment was not selected, incomplete-host-session with missing variable names when only one is set and enrollment was not selected, enrollment when --enrolled-client or CODEXHOST_ENROLL_CLIENT is set or both Host Runtime variables are absent. Thread commands use enrollment when --enrolled-client or CODEXHOST_ENROLL_CLIENT is set; that selector wins over inherited Host credentials and stays fail-closed. Otherwise they use Host Runtime variables or local-cli credentials. A grok-bot store on disk is not an implicit default. Invalid selected stores fail closed with client, path, and reason (expired, insecure_store_mode, missing_store).`,
   "enroll revoke": `codexhost enroll revoke [--client <id>] [--enrolled-client <id>] [--format json|compact]
 Revoke the enrollment at the Host Runtime and delete the local store. Later commands fail closed.
@@ -212,6 +215,7 @@ export const DELEGATION_HELP = `usage:
   codexhost thread watches
   codexhost thread list
   codexhost enroll --client <id>
+  codexhost enroll append --client <id> --enrollment-id <id> --thread <local-thread-id> --verbs <verbs>
   codexhost enroll status
   codexhost enroll revoke
   codexhost enroll serve --client <id> --listen <tailscale-ipv4> --export-file <path>
@@ -274,6 +278,7 @@ export function delegationCliHelp(arguments_: readonly string[]): string | undef
   if (
     group === "enroll" &&
     command &&
+    command !== "append" &&
     command !== "status" &&
     command !== "revoke" &&
     command !== "serve" &&
@@ -315,6 +320,7 @@ export function delegationCliHelp(arguments_: readonly string[]): string | undef
   }
   if (hasHelpOption(rest)) {
     const name = `${group} ${command}`;
+    if (name === "enroll append") return `${COMMAND_HELP[name]}\n`;
     if (Object.hasOwn(COMMAND_HELP, name)) {
       if (group === "role") {
         return `${COMMAND_HELP[name as DelegationCliCommand]}\n\n${roleFormatReferenceHelp()}\n`;

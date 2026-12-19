@@ -1,4 +1,4 @@
-import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createConnection } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +17,8 @@ import {
   writeEnrollmentStore,
 } from "../../packages/host-runtime/src/client-enrollment-store.js";
 import { startDelegationControlServer } from "../../packages/host-runtime/src/delegation-control-server.js";
+import { runDelegationCli } from "../../packages/host-runtime/src/delegation-cli.js";
+import { ExternalClientRegistry } from "../../packages/host-runtime/src/external-clients.js";
 import {
   threadBusyError,
   type DelegationControlApi,
@@ -57,7 +59,18 @@ describe("enrolled MCP relay loop", () => {
       if (send.mock.calls.length > 1) throw new Error("relay retried send");
       return { status: "running", turnId: "turn-1" };
     });
-    const wait = vi.fn(async () => ({ threadId: "target", status: "completed", timedOut: false }));
+    const wait = async ({ threadId }: { threadId: string }) => ({
+      threadId,
+      status: "completed",
+      timedOut: false,
+    });
+    const clients = new ExternalClientRegistry(path.join(dataDirectory, "clients.json"));
+    await clients.create("muse", {
+      access: "selected-workspaces",
+      workspaces: [dataDirectory],
+      connectionMode: "public-relay",
+      dispatchGrant: "legacy-four",
+    });
     const authority = new EnrollmentAuthority({
       hostToken: "host-secret",
       dataDirectory,
@@ -68,19 +81,25 @@ describe("enrolled MCP relay loop", () => {
       token: "host-secret",
       enrollment: authority,
       api: { read, send, wait } as unknown as DelegationControlApi,
+      externalClients: clients,
+      externalWorkspaceOf: async (id) => (id === "outside" ? os.tmpdir() : dataDirectory),
     });
     cleanup.push(async () => runtime.close());
     await authority.publishBootstrap(runtime.endpoint);
     const issued = await authority.enroll({
       clientId: "muse",
       executablePath: "/test/codexhost",
-      allowlist: [{ threadId: "target", verbs: ["read", "send"] }],
+      allowlist: [
+        { threadId: "target", verbs: ["read", "send"] },
+        { threadId: "prior", verbs: ["watch"] },
+        { threadId: "outside", verbs: ["read"] },
+        { threadId: "another", verbs: ["send"] },
+      ],
     });
     expect(allowlistDigest(issued.allowlist)).toBe(issued.allowlistDigest);
-    await writeEnrollmentStore(
-      enrollmentStorePath({ CODEXHOST_DATA_DIR: dataDirectory }, "muse"),
-      issued,
-    );
+    const store = enrollmentStorePath({ CODEXHOST_DATA_DIR: dataDirectory }, "muse");
+    await writeEnrollmentStore(store, issued);
+    const initialStore = await readFile(store);
 
     const secret = "loop-secret";
     const secretFile = path.join(dataDirectory, "link.secret");
@@ -182,14 +201,103 @@ describe("enrolled MCP relay loop", () => {
     });
     expect(waited.result?.structuredContent).toMatchObject({ timedOut: false });
 
+    const call = async (name: string, args: Record<string, unknown> = {}) =>
+      (
+        await mcp(relay.mcpOrigin, "tools/call", {
+          name,
+          arguments: { threadId: "late-thread", ...args },
+        })
+      ).result?.structuredContent;
+    expect((await call("thread_read"))?.error?.code).toBe("UNAUTHORIZED_TARGET");
+    const append = async (verbs: string, answer: string, threadId = "late-thread") => {
+      const stdin = Object.assign(new PassThrough(), { isTTY: true });
+      const receipt = new PassThrough();
+      const prompt = new PassThrough();
+      const result = runDelegationCli({
+        arguments: [
+          "enroll",
+          "append",
+          "--client",
+          "muse",
+          "--enrollment-id",
+          issued.enrollmentId,
+          "--thread",
+          threadId,
+          "--verbs",
+          verbs,
+        ],
+        environment: {
+          CODEXHOST_DATA_DIR: dataDirectory,
+          CODEXHOST_RUNTIME_ENDPOINT: runtime.endpoint,
+          CODEXHOST_RUNTIME_TOKEN: "host-secret",
+        },
+        stdin,
+        diagnosticOutput: prompt,
+        output: receipt,
+      });
+      stdin.end(answer + "\n");
+      const code = await result;
+      const message = prompt.read().toString();
+      expect(message).toContain(threadId);
+      expect(message).toContain(issued.enrollmentId);
+      expect(message).toContain(verbs);
+      const text = receipt.read()?.toString() ?? "";
+      expect(text + message).not.toContain(issued.token);
+      expect(text + message).not.toContain("host-secret");
+      return { code, receipt: text ? JSON.parse(text) : undefined };
+    };
+    expect((await append("read", "n")).code).toBe(1);
+    expect((await append("send", "y", "outside")).code).toBe(1);
+    expect((await call("thread_read"))?.error?.code).toBe("UNAUTHORIZED_TARGET");
+    expect(await append("read", "y")).toMatchObject({
+      code: 0,
+      receipt: { enrollmentId: issued.enrollmentId, addedVerbs: ["read"] },
+    });
+    expect(await call("thread_read")).toMatchObject({ threadId: "late-thread" });
+    expect(await call("thread_wait", { timeoutMs: 1000 })).toMatchObject({
+      threadId: "late-thread",
+      timedOut: false,
+    });
+    expect((await call("thread_send", { message: "fixture" }))?.error?.code).toBe(
+      "UNAUTHORIZED_TARGET",
+    );
+    for (const threadId of ["outside", "unlisted"]) {
+      expect((await call("thread_read", { threadId }))?.error?.code).toBe("UNAUTHORIZED_TARGET");
+    }
+    expect(await readFile(store)).toEqual(initialStore);
+    const updatedStatus = await mcp(relay.mcpOrigin, "tools/call", {
+      name: "enroll_status",
+      arguments: {},
+    });
+    expect(updatedStatus.result?.structuredContent).toMatchObject({
+      clientId: issued.clientId,
+      threadId: issued.threadId,
+      expiresAt: issued.expiresAt,
+      link: "online",
+      runtime: "reachable",
+      allowlist: expect.arrayContaining([
+        ...issued.allowlist,
+        { threadId: "late-thread", verbs: ["read"] },
+      ]),
+    });
+    expect(await append("send", "y")).toMatchObject({ code: 0, receipt: { addedVerbs: ["send"] } });
+    send.mockImplementationOnce(async () => ({ status: "running", turnId: "late-turn" }));
+    expect(await call("thread_send", { message: "fixture" })).toMatchObject({
+      turnId: "late-turn",
+    });
+    expect(await call("thread_read")).toMatchObject({ threadId: "late-thread" });
+
     await authority.publishBootstrap("http://127.0.0.1:1");
     const laterRuntime = await startDelegationControlServer({
       token: "host-secret",
       enrollment: authority,
       api: { read, send, wait } as unknown as DelegationControlApi,
+      externalClients: clients,
+      externalWorkspaceOf: async () => dataDirectory,
     });
     cleanup.push(async () => laterRuntime.close());
     await authority.publishBootstrap(laterRuntime.endpoint);
+    expect(await call("thread_read")).toMatchObject({ threadId: "late-thread" });
     read.mockClear();
     const afterPortChange = await mcp(relay.mcpOrigin, "tools/call", {
       name: "thread_read",
@@ -197,6 +305,9 @@ describe("enrolled MCP relay loop", () => {
     });
     expect(afterPortChange.result?.structuredContent).toMatchObject({ threadId: "target" });
     expect(read).toHaveBeenCalled();
+
+    await authority.revokeEnrollment(issued.enrollmentId);
+    expect((await call("thread_read"))?.error?.details?.reason).toBe("revoked");
 
     await relay.close();
     await linked.catch(() => undefined);

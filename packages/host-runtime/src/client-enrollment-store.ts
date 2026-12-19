@@ -12,6 +12,7 @@ import {
   verifyEnrollmentRecord,
   type EnrollmentRecord,
 } from "./client-enrollment.js";
+import type { EnrollmentScopeChange } from "./client-enrollment-append.js";
 import { DelegationControlError } from "./delegation-types.js";
 
 export const ENROLL_FROM_PID_ENV = "CODEXHOST_ENROLL_FROM_PID";
@@ -60,9 +61,9 @@ export async function writePrivateJsonFile(filePath: string, value: unknown): Pr
     await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
     if (process.platform !== "win32") await chmod(temporary, 0o600);
     await rename(temporary, filePath);
-    if (process.platform !== "win32") await chmod(filePath, 0o600);
-  } finally {
+  } catch (error) {
     await rm(temporary, { force: true });
+    throw error;
   }
 }
 
@@ -134,12 +135,20 @@ function isEnrollmentRecord(value: unknown): value is EnrollmentRecord {
 export async function writeRuntimeEnrollmentRecords(
   filePath: string,
   records: readonly EnrollmentRecord[],
+  scopeChanges: readonly EnrollmentScopeChange[],
 ): Promise<void> {
   for (const record of records) assertEnrollmentBindings(record);
-  await writePrivateJsonFile(filePath, { schemaVersion: 1, records });
+  await writePrivateJsonFile(filePath, {
+    schemaVersion: 1,
+    records,
+    ...(scopeChanges.length ? { scopeChanges } : {}),
+  });
 }
 
-export async function readRuntimeEnrollmentRecords(filePath: string): Promise<EnrollmentRecord[]> {
+export async function readRuntimeEnrollmentRecords(filePath: string): Promise<{
+  records: EnrollmentRecord[];
+  scopeChanges: EnrollmentScopeChange[];
+}> {
   let text: string;
   let mode: number;
   try {
@@ -147,7 +156,7 @@ export async function readRuntimeEnrollmentRecords(filePath: string): Promise<En
     mode = info.mode;
     text = await readFile(filePath, "utf8");
   } catch (error) {
-    if (isErrno(error, "ENOENT")) return [];
+    if (isErrno(error, "ENOENT")) return { records: [], scopeChanges: [] };
     throw error;
   }
   if (!isPrivateFileMode(mode)) {
@@ -168,10 +177,19 @@ export async function readRuntimeEnrollmentRecords(filePath: string): Promise<En
       "allowlist_tamper",
     );
   }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return [];
-  const records = (parsed as { records?: unknown }).records;
-  if (!Array.isArray(records)) return [];
-  return records.filter(isEnrollmentRecord);
+  const state = parsed as { records?: unknown; scopeChanges?: EnrollmentScopeChange[] } | null;
+  const scopeChanges = state?.scopeChanges ?? [];
+  if (!Array.isArray(scopeChanges)) {
+    throw enrollmentError(
+      "ENROLLMENT_INVALID",
+      "Runtime scope history is invalid",
+      "allowlist_tamper",
+    );
+  }
+  return {
+    records: Array.isArray(state?.records) ? state.records.filter(isEnrollmentRecord) : [],
+    scopeChanges,
+  };
 }
 
 export async function writeEnrollmentStore(

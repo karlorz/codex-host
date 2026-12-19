@@ -1,7 +1,9 @@
 import {
+  persistedThreadUsageValuesSchema,
   usageMeasurementsSchema,
   mergeUsageOutputTimings,
   threadRoleSnapshotSchema,
+  type PersistedThreadUsageValues,
   type ThreadRoleSnapshot,
   type UsageMeasurementsSnapshot,
 } from "@codexhost/shared-contracts";
@@ -60,12 +62,20 @@ import {
   type StoredThreadSummaryV1,
   type StoredTurnMappingV1,
   type StoredTurnTimingV1,
+  type StoredUsageSnapshotV1,
   type ThreadMetadataPatch,
 } from "./records.js";
+import {
+  parseSectionDefinitions,
+  readSectionDefinitionsFile,
+  writeSectionDefinitionsFile,
+  type SectionDefinitionPatch,
+} from "./section-definitions.js";
 import {
   readSectionPlacementsFile,
   writeSectionPlacementsFile,
   type StoredSectionPlacementV1,
+  type StoredThreadSection,
 } from "./section-placements.js";
 import {
   readThreadHandoffsFile,
@@ -123,6 +133,10 @@ export interface UpsertTurnMappingsMetadataBatch {
   readonly usageMeasurements?: {
     readonly expectedNativeSessionRef: NativeSessionRef;
     readonly values: UsageMeasurementsSnapshot;
+  };
+  readonly usageSnapshot?: {
+    readonly expectedNativeSessionRef: NativeSessionRef;
+    readonly values: PersistedThreadUsageValues | null;
   };
   readonly metadataPatch?: ThreadMetadataPatch;
   readonly onMetadataError?: (error: unknown) => void;
@@ -299,6 +313,7 @@ function threadMetadataOf(
 function withoutThreadMetadata(record: StoredThreadRecordV1): StoredThreadRecordV1 {
   const {
     usageMeasurements,
+    usageSnapshot,
     turnTimes,
     preview,
     projectId,
@@ -310,6 +325,7 @@ function withoutThreadMetadata(record: StoredThreadRecordV1): StoredThreadRecord
   } = record;
   void [
     usageMeasurements,
+    usageSnapshot,
     turnTimes,
     preview,
     projectId,
@@ -319,6 +335,41 @@ function withoutThreadMetadata(record: StoredThreadRecordV1): StoredThreadRecord
     subagentConfiguration,
   ];
   return core;
+}
+
+function sameUsageSnapshotPayload(
+  left: StoredUsageSnapshotV1 | undefined,
+  right: StoredUsageSnapshotV1 | undefined,
+): boolean {
+  if (!left || !right) return left === right;
+  return (
+    sameJson(left.nativeSessionRef, right.nativeSessionRef) &&
+    left.lastHostTurnId === right.lastHostTurnId &&
+    left.turnCount === right.turnCount &&
+    sameJson(left.values, right.values)
+  );
+}
+
+function isUsageSnapshotConsistent(record: StoredThreadRecordV1): boolean {
+  const saved = record.usageSnapshot;
+  if (!saved) return true;
+  if (
+    record.state !== "ready" ||
+    !record.nativeSessionRef ||
+    !sameJson(saved.nativeSessionRef, record.nativeSessionRef)
+  ) {
+    return false;
+  }
+  if (saved.turnCount !== undefined && record.turnMappings.length < saved.turnCount) {
+    return false;
+  }
+  if (
+    saved.lastHostTurnId !== undefined &&
+    !record.turnMappings.some((mapping) => mapping.hostTurnId === saved.lastHostTurnId)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function withThreadMetadata(
@@ -406,6 +457,7 @@ export class MappingStore {
   #summariesSnapshot: StoredThreadSummaryV1[] | null = null;
   readonly #hasTurnMappings = new Set<HostThreadId>();
   readonly #turnMappingsCache = new Map<HostThreadId, StoredTurnMappingV1[]>();
+  readonly #pendingRoleInstructions = new Map<string, string>();
   readonly #officialRoleSnapshots = new Map<string, ThreadRoleSnapshot>();
   readonly #delegations = new Map<HostThreadId, StoredDelegationRecordV1>();
   #delegationsSnapshot: StoredDelegationRecordV1[] | null = null;
@@ -422,6 +474,7 @@ export class MappingStore {
   readonly #inflightHostTurns = new Map<HostTurnId, HostThreadId>();
   readonly #inflightNativeTurns = new Map<string, HostTurnId>();
   #sectionPlacements: StoredSectionPlacementV1[] = [];
+  #sectionDefinitions: StoredThreadSection[] = [];
   #threadHandoffs = new Map<HostThreadId, ThreadHandoffMetadata>();
   #supersededSessions: StoredSupersededSessionV1[] = [];
   readonly #threadWriteTails = new Map<HostThreadId, Promise<void>>();
@@ -576,6 +629,19 @@ export class MappingStore {
         this.#sectionPlacements = [];
       }
       try {
+        this.#sectionDefinitions = await readSectionDefinitionsFile(this.#sectionDefinitionsPath);
+      } catch {
+        // Local section definitions are presentation state; losing them must not block Thread access.
+        await rename(
+          this.#sectionDefinitionsPath,
+          path.join(
+            this.#quarantineDirectory,
+            `section-definitions.json.${this.#now().getTime()}.invalid`,
+          ),
+        ).catch(() => undefined);
+        this.#sectionDefinitions = [];
+      }
+      try {
         this.#threadHandoffs = await readThreadHandoffsFile(this.#threadHandoffsPath);
       } catch {
         // Handoff provenance is presentation metadata; losing it must not block Thread access.
@@ -602,6 +668,7 @@ export class MappingStore {
         this.#supersededSessions = [];
       }
       await this.#loadOfficialRoleSnapshots();
+      await this.#loadPendingRoleInstructions();
       this.#initialized = true;
     } catch (error) {
       // A retry on this instance must reload from disk, not reuse a partial load.
@@ -610,9 +677,11 @@ export class MappingStore {
       this.#hasTurnMappings.clear();
       this.#turnMappingsCache.clear();
       this.#officialRoleSnapshots.clear();
+      this.#pendingRoleInstructions.clear();
       this.#delegations.clear();
       this.#delegationsSnapshot = null;
       this.#sectionPlacements = [];
+      this.#sectionDefinitions = [];
       this.#threadHandoffs.clear();
       this.#supersededSessions = [];
       this.#clearIndexes();
@@ -905,7 +974,7 @@ export class MappingStore {
   // Keep native ref, Turn mappings and the indexed create request in one serialized
   // record mutation; separate setters could leave a child pointing at mixed Sessions.
   async rebindSubagentSession(input: RebindSubagentSessionInput): Promise<StoredThreadRecordV1> {
-    return this.#update(input.hostThreadId, (current) => {
+    const rebound = await this.#update(input.hostThreadId, (current) => {
       const parent = this.#records.get(input.parentHostThreadId);
       if (
         current.state !== "ready" ||
@@ -946,11 +1015,14 @@ export class MappingStore {
         })),
       };
     });
+    return this.#pruneMetadataAfterTurnChangeBestEffort(rebound, { clearUsageSnapshot: true });
   }
 
   async replaceReadySession(input: ReplaceReadySessionInput): Promise<StoredThreadRecordV1> {
     const replaced = await this.#replaceReadySession(input);
-    const synced = await this.#pruneTurnTimesBestEffort(replaced);
+    const synced = await this.#pruneMetadataAfterTurnChangeBestEffort(replaced, {
+      clearUsageSnapshot: true,
+    });
     await this.#recordSuperseded(input.expectedNativeSessionRef, synced);
     return synced;
   }
@@ -996,7 +1068,9 @@ export class MappingStore {
     input: ReplaceReadySessionAfterRollbackInput,
   ): Promise<StoredThreadRecordV1> {
     const replaced = await this.#replaceReadySessionAfterRollback(input);
-    const synced = await this.#pruneTurnTimesBestEffort(replaced);
+    const synced = await this.#pruneMetadataAfterTurnChangeBestEffort(replaced, {
+      clearUsageSnapshot: true,
+    });
     await this.#recordSuperseded(input.expectedNativeSessionRef, synced);
     return synced;
   }
@@ -1070,6 +1144,56 @@ export class MappingStore {
     return next;
   }
 
+  #applyUsageSnapshot(
+    current: StoredThreadRecordV1,
+    expectedNativeSessionRef: NativeSessionRef,
+    parsed: PersistedThreadUsageValues | null,
+    updatedAtMs: number,
+    expectedBoundary?: {
+      readonly turnCount?: number;
+      readonly lastHostTurnId?: HostTurnId;
+    },
+  ): StoredThreadRecordV1 {
+    if (
+      current.state !== "ready" ||
+      !sameJson(current.nativeSessionRef, expectedNativeSessionRef)
+    ) {
+      return current;
+    }
+    if (expectedBoundary !== undefined) {
+      if (
+        expectedBoundary.turnCount !== undefined &&
+        current.turnMappings.length !== expectedBoundary.turnCount
+      ) {
+        return current;
+      }
+      if (
+        expectedBoundary.lastHostTurnId !== undefined &&
+        current.turnMappings.at(-1)?.hostTurnId !== expectedBoundary.lastHostTurnId
+      ) {
+        return current;
+      }
+    }
+    if (parsed === null) {
+      if (!current.usageSnapshot) return current;
+      const next = { ...current };
+      delete next.usageSnapshot;
+      return next;
+    }
+    const lastHostTurnId = current.turnMappings.at(-1)?.hostTurnId;
+    const candidate: StoredUsageSnapshotV1 = {
+      nativeSessionRef: expectedNativeSessionRef,
+      ...(lastHostTurnId ? { lastHostTurnId } : {}),
+      turnCount: current.turnMappings.length,
+      updatedAtMs,
+      values: parsed,
+    };
+    if (sameUsageSnapshotPayload(current.usageSnapshot, candidate)) {
+      return current;
+    }
+    return { ...current, usageSnapshot: candidate };
+  }
+
   #applyTurnTimes(
     current: StoredThreadRecordV1,
     parsed: readonly (readonly [HostTurnId, StoredTurnTimingV1])[],
@@ -1111,6 +1235,41 @@ export class MappingStore {
     return cloneRecord(result);
   }
 
+  /** Optional read-only usage snapshot updates only the metadata sidecar, never activity or identity. */
+  async saveUsageSnapshot(
+    hostThreadId: HostThreadId,
+    expectedNativeSessionRef: NativeSessionRef,
+    values: PersistedThreadUsageValues | null,
+    expectedBoundary?: {
+      readonly turnCount?: number;
+      readonly lastHostTurnId?: HostTurnId;
+    },
+  ): Promise<StoredThreadRecordV1> {
+    this.#requireInitialized();
+    const parsed = values === null ? null : persistedThreadUsageValuesSchema.parse(values);
+    let result: StoredThreadRecordV1 | undefined;
+    await this.#enqueueThread(hostThreadId, async () => {
+      const current = await this.#loadRecord(hostThreadId);
+      if (!current)
+        throw new MappingStoreError("THREAD_NOT_FOUND", "External Thread was not found");
+      result = current;
+      const next = this.#applyUsageSnapshot(
+        current,
+        expectedNativeSessionRef,
+        parsed,
+        this.#now().getTime(),
+        expectedBoundary,
+      );
+      if (sameJson(current.usageSnapshot, next.usageSnapshot)) return;
+      await this.#writeMetadataFile(hostThreadId, threadMetadataOf(next));
+      this.#setSummary(hostThreadId, next);
+      result = next;
+    });
+    if (!result)
+      throw new MappingStoreError("IO_ERROR", "Usage snapshot update produced no record");
+    return cloneRecord(result);
+  }
+
   /** Optional turn timestamps update only the metadata sidecar, never core activity or mappings. */
   async saveTurnTimes(
     hostThreadId: HostThreadId,
@@ -1139,15 +1298,42 @@ export class MappingStore {
     return cloneRecord(result);
   }
 
-  async #pruneTurnTimesBestEffort(record: StoredThreadRecordV1): Promise<StoredThreadRecordV1> {
-    const pruned = retainedTurnTimes(record.turnTimes, record.turnMappings);
-    if (sameJson(record.turnTimes, pruned)) return record;
+  async #pruneMetadataAfterTurnChangeBestEffort(
+    record: StoredThreadRecordV1,
+    options?: { clearUsageSnapshot?: boolean },
+  ): Promise<StoredThreadRecordV1> {
+    const prunedTimes = retainedTurnTimes(record.turnTimes, record.turnMappings);
+    const shouldDropSnapshot =
+      record.usageSnapshot !== undefined &&
+      (options?.clearUsageSnapshot === true || !isUsageSnapshotConsistent(record));
+    if (sameJson(record.turnTimes, prunedTimes) && !shouldDropSnapshot) return record;
     try {
-      return await this.saveTurnTimes(record.hostThreadId, {});
+      let result: StoredThreadRecordV1 = record;
+      await this.#enqueueThread(record.hostThreadId, async () => {
+        const current = await this.#loadRecord(record.hostThreadId);
+        if (!current) return;
+        const nextTimes = retainedTurnTimes(current.turnTimes, current.turnMappings);
+        const dropCurrentSnapshot =
+          current.usageSnapshot !== undefined &&
+          (options?.clearUsageSnapshot === true || !isUsageSnapshotConsistent(current));
+        if (sameJson(current.turnTimes, nextTimes) && !dropCurrentSnapshot) {
+          result = current;
+          return;
+        }
+        const next = { ...current };
+        if (nextTimes) next.turnTimes = nextTimes;
+        else delete next.turnTimes;
+        if (dropCurrentSnapshot) delete next.usageSnapshot;
+        await this.#writeMetadataFile(record.hostThreadId, threadMetadataOf(next));
+        this.#setSummary(record.hostThreadId, next);
+        result = next;
+      });
+      return cloneRecord(result);
     } catch {
       const next = cloneRecord(record);
-      if (pruned) next.turnTimes = pruned;
+      if (prunedTimes) next.turnTimes = prunedTimes;
       else delete next.turnTimes;
+      if (shouldDropSnapshot) delete next.usageSnapshot;
       return next;
     }
   }
@@ -1174,6 +1360,15 @@ export class MappingStore {
       ? {
           expectedNativeSessionRef: batch.usageMeasurements.expectedNativeSessionRef,
           values: usageMeasurementsSchema.parse(batch.usageMeasurements.values),
+        }
+      : undefined;
+    const parsedUsageSnapshot = batch.usageSnapshot
+      ? {
+          expectedNativeSessionRef: batch.usageSnapshot.expectedNativeSessionRef,
+          values:
+            batch.usageSnapshot.values === null
+              ? null
+              : persistedThreadUsageValuesSchema.parse(batch.usageSnapshot.values),
         }
       : undefined;
     let result: StoredThreadRecordV1 | null = null;
@@ -1218,6 +1413,14 @@ export class MappingStore {
           parsedUsage.values,
         );
       }
+      if (parsedUsageSnapshot) {
+        withMetadata = this.#applyUsageSnapshot(
+          withMetadata,
+          parsedUsageSnapshot.expectedNativeSessionRef,
+          parsedUsageSnapshot.values,
+          this.#now().getTime(),
+        );
+      }
       if (batch.metadataPatch) {
         withMetadata = applyThreadMetadataPatch(withMetadata, batch.metadataPatch);
       }
@@ -1247,6 +1450,7 @@ export class MappingStore {
   async saveFailedTurn(
     hostThreadId: HostThreadId,
     failure: NonNullable<StoredThreadRecordV1["failedTurns"]>[number],
+    submissionId?: string,
   ): Promise<StoredThreadRecordV1> {
     return this.#update(hostThreadId, (record) => {
       const ref = failure.nativeTurnRef;
@@ -1261,7 +1465,18 @@ export class MappingStore {
         );
       }
       if (record.failedTurns?.some((turn) => turn.hostTurnId === failure.hostTurnId)) return null;
-      return { ...record, failedTurns: [...(record.failedTurns ?? []), failure] };
+      return {
+        ...record,
+        failedTurns: [...(record.failedTurns ?? []), failure],
+        ...(submissionId
+          ? {
+              failedTurnSubmissions: {
+                ...record.failedTurnSubmissions,
+                [failure.hostTurnId]: submissionId,
+              },
+            }
+          : {}),
+      };
     });
   }
 
@@ -1336,7 +1551,12 @@ export class MappingStore {
         }
         seenHost.add(update.hostTurnId);
         seenNative.add(nativeTurnKey(update));
-        return { ...update };
+        return {
+          ...update,
+          ...(hostMatch?.realtimeInline ? { realtimeInline: true as const } : {}),
+          ...(hostMatch?.realtimeDelegation ? { realtimeDelegation: true as const } : {}),
+          ...(hostMatch?.liveOutcome ? { liveOutcome: hostMatch.liveOutcome } : {}),
+        };
       });
 
       return sameJson(current.turnMappings, ordered) ? null : { ...current, turnMappings: ordered };
@@ -1351,17 +1571,23 @@ export class MappingStore {
         ? true
         : (current, next) => sameTurns(current.turnMappings, next.turnMappings),
     );
-    return this.#pruneTurnTimesBestEffort(updated);
+    return this.#pruneMetadataAfterTurnChangeBestEffort(updated);
   }
 
   async setTitle(
     hostThreadId: HostThreadId,
     title: string,
-    options?: { ifUnnamed?: boolean; source?: "prompt-fallback" | "native" },
+    options?: {
+      ifUnnamed?: boolean;
+      expectedTitle?: string | undefined;
+      source?: "prompt-fallback" | "native";
+    },
   ): Promise<StoredThreadRecordV1> {
     return this.#update(
       hostThreadId,
       (current) => {
+        if (options && "expectedTitle" in options && current.title !== options.expectedTitle)
+          return null;
         if (
           options?.ifUnnamed &&
           current.title &&
@@ -1533,7 +1759,216 @@ export class MappingStore {
     return result;
   }
 
-  // Official Codex owns its Thread records, so only their Role identity lives here.
+  /** Local custom Thread section definitions owned by the Host, in creation order. */
+  async listSectionDefinitions(): Promise<StoredThreadSection[]> {
+    this.#requireInitialized();
+    return this.#sectionDefinitions.map((section) => cloneRecord(section));
+  }
+
+  /** Atomically appends a local custom Thread section definition. */
+  async createSectionDefinition(section: StoredThreadSection): Promise<StoredThreadSection> {
+    this.#requireInitialized();
+    let created!: StoredThreadSection;
+    await this.#enqueue(async () => {
+      const next = [...this.#sectionDefinitions, cloneRecord(section)];
+      try {
+        this.#sectionDefinitions = await writeSectionDefinitionsFile(
+          this.#sectionDefinitionsPath,
+          next,
+        );
+      } catch (error) {
+        throw new MappingStoreError("IO_ERROR", "Section definition could not be persisted", {
+          cause: error,
+        });
+      }
+      const saved = this.#sectionDefinitions.find((entry) => entry.id === section.id);
+      if (!saved) {
+        throw new MappingStoreError("IO_ERROR", "Section definition could not be persisted");
+      }
+      created = cloneRecord(saved);
+    });
+    return created;
+  }
+
+  /** Atomically updates a local custom Thread section definition and any placements referencing it. */
+  async updateSectionDefinition(
+    sectionId: string,
+    patch: SectionDefinitionPatch,
+  ): Promise<StoredThreadSection | null> {
+    this.#requireInitialized();
+    let updated: StoredThreadSection | null = null;
+    await this.#enqueue(async () => {
+      const index = this.#sectionDefinitions.findIndex((entry) => entry.id === sectionId);
+      if (index < 0) return;
+      const existing = this.#sectionDefinitions[index]!;
+      const replacement: StoredThreadSection = {
+        id: existing.id,
+        name: patch.name,
+        appearance: patch.appearance !== undefined ? patch.appearance : existing.appearance,
+      };
+      const nextDefinitions = this.#sectionDefinitions.map((entry, entryIndex) =>
+        entryIndex === index ? replacement : entry,
+      );
+      let validatedDefinitions: StoredThreadSection[];
+      try {
+        validatedDefinitions = parseSectionDefinitions({
+          formatVersion: 1,
+          sections: nextDefinitions,
+        });
+      } catch (error) {
+        throw new MappingStoreError("IO_ERROR", "Section definition could not be persisted", {
+          cause: error,
+        });
+      }
+      const savedDefinition = validatedDefinitions[index]!;
+      const previousPlacements = this.#sectionPlacements;
+      const touchesPlacements = previousPlacements.some(
+        (placement) => placement.section.id === sectionId,
+      );
+      let savedPlacements: StoredSectionPlacementV1[] | undefined;
+      if (touchesPlacements) {
+        const nextPlacements = previousPlacements
+          .filter((placement) => this.#records.has(placement.hostThreadId))
+          .map((placement) =>
+            placement.section.id === sectionId
+              ? { ...placement, section: savedDefinition }
+              : placement,
+          );
+        try {
+          savedPlacements = await writeSectionPlacementsFile(
+            this.#sectionPlacementsPath,
+            nextPlacements,
+          );
+        } catch (error) {
+          throw new MappingStoreError("IO_ERROR", "Section placements could not be persisted", {
+            cause: error,
+          });
+        }
+      }
+      try {
+        this.#sectionDefinitions = await writeSectionDefinitionsFile(
+          this.#sectionDefinitionsPath,
+          validatedDefinitions,
+        );
+      } catch (error) {
+        if (savedPlacements !== undefined) {
+          try {
+            this.#sectionPlacements = await writeSectionPlacementsFile(
+              this.#sectionPlacementsPath,
+              previousPlacements,
+            );
+          } catch {
+            this.#sectionPlacements = savedPlacements;
+          }
+        }
+        throw new MappingStoreError("IO_ERROR", "Section definition could not be persisted", {
+          cause: error,
+        });
+      }
+      if (savedPlacements !== undefined) this.#sectionPlacements = savedPlacements;
+      updated = cloneRecord(this.#sectionDefinitions[index]!);
+    });
+    return updated;
+  }
+
+  /** Atomically deletes a local custom Thread section definition and prunes placements in it. */
+  async deleteSectionDefinition(sectionId: string): Promise<boolean> {
+    this.#requireInitialized();
+    let deleted = false;
+    await this.#enqueue(async () => {
+      if (!this.#sectionDefinitions.some((entry) => entry.id === sectionId)) return;
+      const nextDefinitions = this.#sectionDefinitions.filter((entry) => entry.id !== sectionId);
+      const previousPlacements = this.#sectionPlacements;
+      const touchesPlacements = previousPlacements.some(
+        (placement) => placement.section.id === sectionId,
+      );
+      let savedPlacements: StoredSectionPlacementV1[] | undefined;
+      if (touchesPlacements) {
+        const nextPlacements = previousPlacements.filter(
+          (placement) =>
+            placement.section.id !== sectionId && this.#records.has(placement.hostThreadId),
+        );
+        try {
+          savedPlacements = await writeSectionPlacementsFile(
+            this.#sectionPlacementsPath,
+            nextPlacements,
+          );
+        } catch (error) {
+          throw new MappingStoreError("IO_ERROR", "Section placements could not be persisted", {
+            cause: error,
+          });
+        }
+      }
+      try {
+        this.#sectionDefinitions = await writeSectionDefinitionsFile(
+          this.#sectionDefinitionsPath,
+          nextDefinitions,
+        );
+      } catch (error) {
+        if (savedPlacements !== undefined) {
+          try {
+            this.#sectionPlacements = await writeSectionPlacementsFile(
+              this.#sectionPlacementsPath,
+              previousPlacements,
+            );
+          } catch {
+            this.#sectionPlacements = savedPlacements;
+          }
+        }
+        throw new MappingStoreError("IO_ERROR", "Section definition could not be persisted", {
+          cause: error,
+        });
+      }
+      if (savedPlacements !== undefined) this.#sectionPlacements = savedPlacements;
+      deleted = true;
+    });
+    return deleted;
+  }
+
+  // Private, short-lived text. Never include it in the public Role identity or room records.
+  #pendingRoleDirectory(): string {
+    return path.join(this.#directory, "pending-official-role-instructions");
+  }
+
+  async #loadPendingRoleInstructions(): Promise<void> {
+    const directory = this.#pendingRoleDirectory();
+    const entries = await readdir(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const reads = readStartupBatches(
+      entries.filter((entry) => entry.endsWith(".txt")),
+      async (entry) => {
+        const instructions = await readFile(path.join(directory, entry), "utf8");
+        return { entry, instructions };
+      },
+    );
+    for await (const { entry, instructions } of reads)
+      this.#pendingRoleInstructions.set(entry, instructions);
+  }
+
+  getPendingRoleInstructions(threadId: string): string | undefined {
+    this.#requireInitialized();
+    return this.#pendingRoleInstructions.get(`${encodeURIComponent(threadId)}.txt`);
+  }
+
+  async savePendingRoleInstructions(threadId: string, text: string): Promise<void> {
+    this.#requireInitialized();
+    const entry = `${encodeURIComponent(threadId)}.txt`;
+    const directory = this.#pendingRoleDirectory();
+    await mkdir(directory, { recursive: true });
+    await createLockFile(path.join(directory, entry), text);
+    this.#pendingRoleInstructions.set(entry, text);
+  }
+
+  async removePendingRoleInstructions(threadId: string): Promise<void> {
+    this.#requireInitialized();
+    const entry = `${encodeURIComponent(threadId)}.txt`;
+    if (!this.#pendingRoleInstructions.has(entry)) return;
+    await rm(path.join(this.#pendingRoleDirectory(), entry), { force: true });
+    this.#pendingRoleInstructions.delete(entry);
+  }
+
   #officialRoleSnapshotPath(threadId: string): string {
     return path.join(
       this.#directory,
@@ -1589,6 +2024,7 @@ export class MappingStore {
 
   async removeOfficialRoleSnapshot(threadId: string): Promise<void> {
     this.#requireInitialized();
+    await this.removePendingRoleInstructions(threadId);
     this.#officialRoleSnapshots.delete(threadId);
     await rm(this.#officialRoleSnapshotPath(threadId), { force: true });
   }
@@ -1605,6 +2041,11 @@ export class MappingStore {
   async listGroupRooms(): Promise<GroupRoom[]> {
     this.#requireInitialized();
     return this.#groupRooms.list();
+  }
+
+  async listGroupRoomIds(): Promise<string[]> {
+    this.#requireInitialized();
+    return this.#groupRooms.listIds();
   }
 
   async getGroupRoom(roomId: string): Promise<GroupRoom | null> {
@@ -1635,6 +2076,14 @@ export class MappingStore {
   ): Promise<{ messages: GroupMessage[]; hasMore: boolean }> {
     this.#requireInitialized();
     return this.#groupRooms.readMessages(roomId, options);
+  }
+
+  async readFormerGroupSeatThreads(
+    room: GroupRoom,
+    signal: AbortSignal,
+  ): Promise<ReadonlyMap<string, readonly HostThreadId[]>> {
+    this.#requireInitialized();
+    return this.#groupRooms.readFormerSeatThreads(room, signal);
   }
 
   async readGroupMemory(roomId: string): Promise<string> {
@@ -1902,6 +2351,7 @@ export class MappingStore {
         }
         if (update.realtimeInline) hostMatch.realtimeInline = true;
         if (update.realtimeDelegation) hostMatch.realtimeDelegation = true;
+        if (update.liveOutcome) hostMatch.liveOutcome ??= update.liveOutcome;
         continue;
       }
       const added = { ...update };
@@ -2521,6 +2971,10 @@ export class MappingStore {
 
   get #sectionPlacementsPath(): string {
     return path.join(this.#sectionsDirectory, "placements.json");
+  }
+
+  get #sectionDefinitionsPath(): string {
+    return path.join(this.#sectionsDirectory, "definitions.json");
   }
 
   get #threadHandoffsPath(): string {

@@ -118,6 +118,10 @@ describe("scratch candidate Desktop", () => {
     expect(argsIndex).toBeGreaterThan(-1);
     expect(invocation.arguments.slice(argsIndex + 1)).toEqual(plan.arguments);
     expect(invocation.arguments[argsIndex - 1]).toBe(app);
+
+    const home = path.join(impact, "native-home");
+    const isolated = launchPlan(resolved, 57321, undefined, home);
+    expect(launchServicesInvocation(isolated).arguments).toContain(`CODEX_HOME=${home}`);
   });
 
   it("attributes TCC responsibility to the scratch bundle, not the host launcher", () => {

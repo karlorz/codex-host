@@ -5,6 +5,7 @@ import {
 } from "@codexhost/harness-adapter";
 import path from "node:path";
 import { fetchCursorAccount } from "./account-usage.js";
+import { CursorAuthController, type CursorAuthDependencies } from "./auth.js";
 import { CursorSessionImport } from "./session-import.js";
 import {
   unsupportedSteer,
@@ -100,6 +101,8 @@ export interface CursorAdapterOptions {
   environment?: NodeJS.ProcessEnv;
   command?: string;
   timeoutMs?: number;
+  authSlotsDir?: string;
+  authDependencies?: CursorAuthDependencies;
 }
 export function cursorError(error: unknown): HarnessError {
   const message = sanitizeDiagnosticTail(
@@ -145,6 +148,7 @@ export class CursorAdapter implements HarnessAdapter {
         const active = session?.subagentSnapshot(nativeSubagentId);
         if (active) return { ok: true, value: active };
         if (availableOnly) return rejected("unsupported", "Cursor Subagent requires replay");
+        if (this.options.authSlotsDir) await this.auth.ensureEnvironmentLoaded();
         const options = session?.transport.options ?? this.transportOptions(cwd);
         const before = readCursorNativeTurns(parent.nativeSessionId, cwd, options.environment);
         replay = new CursorTransport({
@@ -202,17 +206,30 @@ export class CursorAdapter implements HarnessAdapter {
     };
   }
   readonly sessionImport: CursorSessionImport;
+  readonly auth: CursorAuthController;
   constructor(readonly options: CursorAdapterOptions = {}) {
     this.sessionImport = new CursorSessionImport(options.environment ?? process.env);
+    this.auth = new CursorAuthController({
+      baseEnvironment: options.environment ?? process.env,
+      command: options.command,
+      authSlotsDir: options.authSlotsDir,
+      dependencies: options.authDependencies,
+      onAuthChanged: () => {
+        this.#inspections.clear();
+      },
+    });
   }
   async inspectAccount() {
     if (this.#closed) return null;
-    return fetchCursorAccount({ environment: this.options.environment ?? process.env });
+    const environment = this.options.authSlotsDir
+      ? await this.auth.ensureEnvironmentLoaded()
+      : (this.options.environment ?? process.env);
+    return fetchCursorAccount({ environment });
   }
   transportOptions(cwd: string, environment?: NodeJS.ProcessEnv): CursorTransportOptions {
     return {
       cwd: path.resolve(cwd),
-      environment: { ...(this.options.environment ?? process.env), ...environment },
+      environment: { ...this.auth.effectiveEnvironment(), ...environment },
       ...(this.options.command ? { command: this.options.command } : {}),
       ...(this.options.timeoutMs ? { timeoutMs: this.options.timeoutMs } : {}),
     };
@@ -265,6 +282,7 @@ export class CursorAdapter implements HarnessAdapter {
         return this.#busyInspection();
       }
       try {
+        if (this.options.authSlotsDir) await this.auth.ensureEnvironmentLoaded();
         const transport = new CursorTransport(this.transportOptions(cwd));
         try {
           const info = await transport.open();
@@ -340,6 +358,7 @@ export class CursorAdapter implements HarnessAdapter {
     } catch {
       return rejected("invalidRequest", "Invalid Cursor Native Session locator");
     }
+    if (this.options.authSlotsDir) await this.auth.ensureEnvironmentLoaded();
     const options = {
       ...this.transportOptions(input.cwd, input.environment),
       executionPolicy,
@@ -500,6 +519,7 @@ export class CursorAdapter implements HarnessAdapter {
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
+      if (this.options.authSlotsDir) await this.auth.ensureEnvironmentLoaded();
       const options = source
         ? {
             ...source.transport.options,
@@ -613,8 +633,9 @@ export class CursorAdapter implements HarnessAdapter {
   async close() {
     this.#closed = true;
     const importing = this.sessionImport.close();
+    const disposingAuth = this.auth.dispose();
     for (const controller of this.#forks.keys()) controller.abort();
-    await Promise.allSettled([importing, ...this.#forks.values()]);
+    await Promise.allSettled([importing, disposingAuth, ...this.#forks.values()]);
     await Promise.allSettled([...this.#sessions].map((session) => session.close()));
     this.#acpOnlySessions.clear();
     this.#stdioBusy = false;

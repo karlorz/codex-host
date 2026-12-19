@@ -458,6 +458,17 @@ pub(super) fn publish_runtime_descriptor(
     )?)
 }
 
+fn controller_peer_close_is_transient(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+    )
+}
+
 fn send_controlled_attachment_with_timeout(
     mut stream: TcpStream,
     descriptor: &RuntimeDescriptor,
@@ -465,7 +476,12 @@ fn send_controlled_attachment_with_timeout(
 ) -> Result<bool, Box<dyn Error>> {
     let started = Instant::now();
     stream.set_write_timeout(Some(read_timeout.min(Duration::from_secs(2))))?;
-    writeln!(stream, "ATTACH {}", descriptor.nonce)?;
+    // Transient transport errors during ATTACH mean the Desktop is not attachable yet.
+    match writeln!(stream, "ATTACH {}", descriptor.nonce) {
+        Ok(()) => {}
+        Err(error) if controller_peer_close_is_transient(&error) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
     let remaining = read_timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Ok(false);
@@ -476,17 +492,7 @@ fn send_controlled_attachment_with_timeout(
         Ok(_) => {}
         // An orderly Controller close is an empty response, but Winsock may surface the same
         // close as WSAECONNRESET. Both mean the controlled Desktop is not attachable yet.
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionAborted
-                    | io::ErrorKind::ConnectionReset
-                    | io::ErrorKind::TimedOut
-                    | io::ErrorKind::WouldBlock
-            ) =>
-        {
-            return Ok(false);
-        }
+        Err(error) if controller_peer_close_is_transient(&error) => return Ok(false),
         Err(error) => return Err(error.into()),
     }
     match response.trim_end() {
@@ -1487,6 +1493,89 @@ mod tests {
             if let Some(server) = server {
                 server.join().unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn controller_peer_close_kinds_are_transient_and_unexpected_io_stays_an_error() {
+        for (kind, transient) in [
+            (io::ErrorKind::BrokenPipe, true),
+            (io::ErrorKind::ConnectionReset, true),
+            (io::ErrorKind::ConnectionAborted, true),
+            (io::ErrorKind::TimedOut, true),
+            (io::ErrorKind::WouldBlock, true),
+            (io::ErrorKind::PermissionDenied, false),
+            (io::ErrorKind::Other, false),
+        ] {
+            assert_eq!(
+                controller_peer_close_is_transient(&io::Error::from(kind)),
+                transient,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn controlled_attachment_treats_transport_close_as_transient() {
+        // Peer close after accept may surface on write or read. This is
+        // transport-close coverage, not a proof of the ATTACH write branch.
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let descriptor = descriptor(listener.local_addr().unwrap().port());
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+        assert!(!try_activate_until(&descriptor, Instant::now() + Duration::from_secs(2)).unwrap());
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    fn tcp_stream_with_local_write_shutdown() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        (stream, peer)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn controlled_attachment_treats_unix_local_write_shutdown_as_broken_pipe() {
+        let descriptor = descriptor(1);
+        let (mut probe, _probe_peer) = tcp_stream_with_local_write_shutdown();
+        let error = writeln!(probe, "ATTACH {}", descriptor.nonce).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+
+        let (stream, _peer) = tcp_stream_with_local_write_shutdown();
+        assert!(
+            !send_controlled_attachment_with_timeout(stream, &descriptor, Duration::from_secs(1))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn controlled_attachment_preserves_rejected_and_failed_replies() {
+        for (reply, needle) in [
+            ("rejected\n", "rejected the attachment nonce"),
+            ("failed\n", "could not restore the running Desktop"),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let descriptor = descriptor(listener.local_addr().unwrap().port());
+            let nonce = descriptor.nonce.clone();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                assert_eq!(request, format!("ATTACH {nonce}\n"));
+                stream.write_all(reply.as_bytes()).unwrap();
+            });
+            let error = try_activate_until(&descriptor, Instant::now() + Duration::from_secs(2))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(needle),
+                "reply {reply:?} error {error}"
+            );
+            server.join().unwrap();
         }
     }
 

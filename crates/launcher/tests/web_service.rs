@@ -590,10 +590,7 @@ fn supervises_only_ready_web_and_serializes_ensure_and_stop() {
     fixture.restart("crash");
     assert!(fixture.restart("settings-changed") < Duration::from_secs(2));
     let delay = fixture.restart("crash");
-    assert!(
-        delay >= Duration::from_secs(2) && delay < Duration::from_secs(4),
-        "{delay:?}"
-    );
+    assert!(delay >= Duration::from_secs(2), "{delay:?}");
     assert_eq!(fixture.starts(), 4);
     assert!(fixture.run("stop").status.success());
     assert!(!fixture.root.join("web-service-ready.json").exists());

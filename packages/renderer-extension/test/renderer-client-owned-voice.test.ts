@@ -26,7 +26,11 @@ import {
   CHAT_LIVE_VOICE_STORAGE_KEY,
   CPA_LIVE_VOICE_STORAGE_KEY,
 } from "../src/renderer-cpa-live-voice-preference.js";
-import { installHashedOverlayVoiceHook } from "../src/renderer-hashed-overlay-voice.js";
+import {
+  HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+  hashedOverlayVoiceSupported,
+  installHashedOverlayVoiceHook,
+} from "../src/renderer-hashed-overlay-voice.js";
 import { voiceImplementationRevision } from "../src/renderer-voice-profiles.js";
 import {
   hashedVoiceTestIdentity,
@@ -1812,6 +1816,117 @@ describe("client-owned voice gateway", () => {
       hook.dispose();
     }
   });
+
+  it.each([true, false])(
+    "binds 26.1204 overlay Work to its exact WebFetch factory (isolated marker: %s)",
+    async (isolated) => {
+      vi.useFakeTimers();
+      const f = fixture();
+      const decoy = vi.fn(async () => new Response("decoy"));
+      const decoyClient = { fetch: decoy };
+      const fetchClass = Object.assign(function WebFetch() {}, {
+        getInstance: () => f.client,
+      });
+      const require = Object.assign(
+        vi.fn((id: string) => {
+          if (id === "VDGE") return { _n: fetchClass };
+          if (id === "TL6G") return { O1: f.bridge };
+          if (id === "eShZ") return { s1: f.responseError };
+          throw new Error(id);
+        }),
+        {
+          m: {
+            J8sO: () => ({ other: decoyClient }),
+            VDGE: () => ({ _n: fetchClass }),
+          },
+          c: {
+            J8sO: { exports: { other: decoyClient } },
+            VDGE: { exports: { _n: fetchClass } },
+          },
+        },
+      );
+      rememberVoiceProductExperience({ productExperience: "work" });
+      expect(
+        hashedOverlayVoiceSupported({
+          enabled: true,
+          auditedDesktopVersion: "26.1007.30912",
+          auditedAppInitialAsset: "app-initial-6350d04672d0.js",
+          desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+          desktopPlatform: "darwin",
+        }),
+      ).toBe(true);
+      const appPath = "/tmp/voice-test/ChatGPT.app";
+      const implementationRevision = voiceImplementationRevision();
+      const hook = installHashedOverlayVoiceHook({
+        target: {
+          [CPA_LIVE_VOICE_HOOK_GLOBAL]: {
+            enabled: true,
+            desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+            desktopPlatform: "darwin",
+            desktopBuild: TEST_REVIEWED_NATIVE_BUILD,
+            asarDigest: TEST_REVIEWED_ASAR_DIGEST,
+            desktopAppPath: appPath,
+            implementationRevision,
+            isolatedQualification: isolated
+              ? {
+                  path: "work-codex",
+                  run: "fixture",
+                  expiresAt: new Date(Date.now() + 60_000).toISOString(),
+                  desktopPlatform: "darwin",
+                  desktopVersion: HASHED_OVERLAY_WRAP_DESKTOP_VERSION,
+                  desktopBuild: TEST_REVIEWED_NATIVE_BUILD,
+                  asarDigest: TEST_REVIEWED_ASAR_DIGEST,
+                  appPath,
+                  implementationRevision,
+                  label: "unqualified-isolated",
+                }
+              : undefined,
+            auditedDesktopVersion: "26.1007.30912",
+            auditedAppInitialAsset: "app-initial-6350d04672d0.js",
+          },
+          location: { href: "app://-/index.html?initialRoute=%2Favatar-overlay" },
+          localStorage: {
+            getItem: (key: string) =>
+              key === "codexhost.voice-routes-cache.v1"
+                ? JSON.stringify({
+                    chatExperience: "chatgpt",
+                    chatConnection: "desktop",
+                    workConnection: "gateway",
+                  })
+                : null,
+          },
+          document: {
+            querySelectorAll: () => [{ getAttribute: () => "app://-/assets/348410.9d4100e689.js" }],
+          } as unknown as ParentNode,
+          setTimeout,
+          clearTimeout,
+        },
+        importModule: async (url: string) => {
+          expect(url).toBe("app://-/assets/348410.9d4100e689.js");
+          return { __webpack_require__: require };
+        },
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(hook.status).toBe("active");
+        expect(decoyClient.fetch).toBe(decoy);
+        const call = f.client.fetch(
+          url,
+          options(speechBody(), { originator: "codex_work_desktop" }),
+        );
+        if (isolated) {
+          await expect(call).resolves.toHaveProperty("status", 201);
+          expect(f.dispatch).toHaveBeenCalledOnce();
+        } else {
+          await expect(call).rejects.toThrow(/Work voice is not/);
+          expect(f.dispatch).not.toHaveBeenCalled();
+        }
+        expect(f.original).not.toHaveBeenCalled();
+      } finally {
+        hook.dispose();
+      }
+    },
+  );
 
   it("records hashed webpack import failure without wrapping", async () => {
     vi.useFakeTimers();

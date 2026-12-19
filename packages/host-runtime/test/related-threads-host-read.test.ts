@@ -224,18 +224,17 @@ describe("Related Threads Host Read-Only RPC", () => {
             id: expect.any(String),
             items: expect.arrayContaining([
               expect.objectContaining({ type: "agentMessage", text: "Child result" }),
-              expect.objectContaining({
-                type: "collabAgentToolCall",
-                id: "child-spawn",
-                prompt: "Nested task",
-                status: "completed",
-                receiverThreadIds: [],
-                agentsStates: {},
-              }),
             ]),
           },
         ],
       });
+      const childItems = ((reply.result as JsonObject).data as JsonObject[])[0]!
+        .items as JsonObject[];
+      expect(childItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(childItems.filter((item) => item.type === "subAgentActivity")).toEqual([]);
+      expect(JSON.stringify(childItems)).not.toContain("native-grandchild");
+      expect(JSON.stringify(childItems)).not.toContain("nested-call");
+      expect(JSON.stringify(childItems)).not.toContain("spawnAgent");
       expect(readSnapshot).toHaveBeenCalledExactlyOnceWith({
         parent: before!.nativeSessionRef,
         nativeSubagentId: "native-child",
@@ -371,6 +370,32 @@ describe("Related Threads Host Read-Only RPC", () => {
       expect(openSpy).toHaveBeenCalledWith(expect.objectContaining({ kind: "resume" }));
       const turns = (desktopTurns.result as { data: JsonObject[] }).data;
       expect(turns).toHaveLength(1);
+
+      await closeFixture(fixture);
+      const turnAdapter = new ResumeOnlyAdapter(saved);
+      fixture = createFixture({
+        mappingStoreDirectory: dir,
+        externalAdapters: new Map([["pi", turnAdapter]]),
+        externalOnly: true,
+      });
+      const started = await call(fixture, 12, "turn/start", {
+        threadId: sideId,
+        input: [{ type: "text", text: "Side chat follow-up" }],
+      });
+      const turnId = ((started.result as JsonObject).turn as JsonObject).id as string;
+      await fixture.collector.waitFor((message) => turnEvent(message, "turn/started", turnId));
+      const partial = await fixture.host.handleClientRequest(RELATED_THREADS_HOST_READ_METHOD, {
+        mode: "readHistory",
+        parentId,
+        childId: sideId,
+        kind: "sidechat",
+      });
+      expect(partial.result).toMatchObject({
+        bodyAvailable: false,
+        reason: "cold-read-unsupported",
+      });
+      turnAdapter.sessions[0]!.succeedTurn();
+      await fixture.collector.waitFor((message) => turnEvent(message, "turn/completed", turnId));
     } finally {
       await closeFixture(fixture);
       rmSync(dir, { recursive: true, force: true });
@@ -520,15 +545,11 @@ describe("Related Threads Host Read-Only RPC", () => {
       expect(headRes.bodyAvailable).toBe(true);
       expect(headRes.data).toHaveLength(1);
       expect(JSON.stringify(headRes.data)).toContain("Side own S2");
-      const failedCard = (headRes.data[0]!.items as JsonObject[]).find(
-        (item) => item.type === "collabAgentToolCall",
-      );
-      expect(failedCard).toMatchObject({
-        tool: "spawnAgent",
-        status: "failed",
-        receiverThreadIds: [],
-      });
-      expect(failedCard?.agentsStates).toEqual({});
+      const headItems = headRes.data[0]!.items as JsonObject[];
+      expect(headItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(headItems.filter((item) => item.type === "subAgentActivity")).toEqual([]);
+      expect(JSON.stringify(headItems)).not.toContain("display-only-call");
+      expect(JSON.stringify(headItems)).not.toContain("spawnAgent");
       expect(JSON.stringify(headRes.data)).not.toContain("Parent secret");
       expect(headRes.nextCursor).toBeTruthy();
 

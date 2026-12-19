@@ -16,11 +16,13 @@ import { compactDelegationOutput, jsonDelegationOutput } from "./delegation-cli-
 import { resolveCliTextInput } from "./delegation-cli-text-input.js";
 import { startWithDelegationWorktree } from "./delegation-worktree.js";
 import { assertDelegationTextCommand, textDelegationOutput } from "./delegation-cli-text.js";
+import { dotReceiptCli } from "./dot-receipt-cli.js";
 import { runEnrollmentRelayLink } from "./client-enrollment-relay-link.js";
 import { runEnrollmentTailnetServe } from "./client-enrollment-tailnet.js";
 import {
   ENROLLED_CLIENT_OPTION,
   resolveCliRuntimeConnection,
+  runEnrollAppend,
   runEnrollRequest,
   runEnrollRevoke,
   runEnrollStatus,
@@ -298,9 +300,19 @@ export async function runDelegationCli(input: {
 }): Promise<number> {
   const output = input.output ?? process.stdout;
   const diagnosticOutput = input.diagnosticOutput ?? process.stderr;
-  const environment = prefixedDelegationEnvironment(input.environment ?? process.env);
-  const nowMs = (input.now ?? Date.now)();
   try {
+    if (input.arguments[0] === "dot") {
+      output.write(
+        await dotReceiptCli(
+          input.arguments.slice(1),
+          input.stdin ?? process.stdin,
+          input.now ?? Date.now,
+        ),
+      );
+      return 0;
+    }
+    const environment = prefixedDelegationEnvironment(input.environment ?? process.env);
+    const nowMs = (input.now ?? Date.now)();
     const [group, command, ...rest] = input.arguments;
     const help = delegationCliHelp(input.arguments);
     if (help !== undefined) {
@@ -341,7 +353,8 @@ export async function runDelegationCli(input: {
         });
         return 0;
       }
-      const subcommand = command === "status" || command === "revoke" ? command : undefined;
+      const subcommand =
+        command === "status" || command === "revoke" || command === "append" ? command : undefined;
       const enrollRest = subcommand ? rest : [...(command ? [command] : []), ...rest];
       const parsed = parseDelegationArguments(enrollRest);
       const enrollFormat = value(parsed, "--format") ?? "json";
@@ -362,7 +375,9 @@ export async function runDelegationCli(input: {
               "--from-env-file",
               "--as-thread",
             ]
-          : ["--client", ENROLLED_CLIENT_OPTION, "--from-pid", "--from-env-file", "--as-thread"];
+          : subcommand === "append"
+            ? ["--client", "--enrollment-id", "--thread", "--verbs"]
+            : ["--client", ENROLLED_CLIENT_OPTION, "--from-pid", "--from-env-file", "--as-thread"];
       rejectUnknown(parsed, enrollOptions);
       if (parsed.positionals.length > 0) {
         throw new DelegationControlError(
@@ -389,6 +404,19 @@ export async function runDelegationCli(input: {
         writeEnroll(
           "enroll revoke",
           await runEnrollRevoke({ environment, parsed, nowMs, request }),
+        );
+        return 0;
+      }
+      if (subcommand === "append") {
+        writeEnroll(
+          "enroll append",
+          await runEnrollAppend({
+            environment,
+            parsed,
+            stdin: input.stdin ?? process.stdin,
+            diagnosticOutput,
+            request,
+          }),
         );
         return 0;
       }

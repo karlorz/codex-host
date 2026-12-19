@@ -11,6 +11,7 @@ This is not the same product as operational MCP clients. Same-Mac `:4398`, Conso
 | Command | Purpose |
 | --- | --- |
 | `enroll --client <id> [--allow <threadId:verb[,verb][;...]>] [--executable <path>] [--machine] [--session]` | Request attended enrollment |
+| `enroll append --client <id> --enrollment-id <id> --thread <local-thread-id> --verbs <verbs>` | Confirm additional access to one local Thread on the same machine pairing |
 | `enroll status [--client <id>] [--enrolled-client <id>]` | Show the local store and selected authentication source without printing the token |
 | `enroll revoke [--client <id>] [--enrolled-client <id>]` | Revoke at Runtime and delete the local store |
 | `enroll serve --client <id> --listen <tailscale-ipv4> [--port 4398] --export-file <absolute-path>` | Expose one existing enrollment over Tailscale |
@@ -64,7 +65,22 @@ Production Desktop has no enrollment consent UI. An unmanaged bootstrap request 
 
 ## Machine pairing
 
-Enrollment defaults to machine pairing for that client id, like an SSH authorized key, with a recorded ten-year expiry unless revoked sooner. A Host-authenticated calling session is the trust step: it auto-approves issuance the same way it already issues any enrollment. Unmanaged bootstrap fails immediately with `consent_ui_unavailable` and cannot mint or reuse a machine pairing. Later Host-session `enroll` with the same client and allowlist returns the same credentials and does not prompt again. Changing the allowlist is a new trust step and replaces the previous key. `enroll revoke` removes the key. `--session` issues a 24-hour token. The CLI stores the record only when the issued pairing matches the request; a Runtime that omits pairing is treated as session and is rejected for `--machine` with `pairing_mismatch`. Until Desktop loads this Runtime, only `--session` succeeds against the previous 24-hour issuer.
+Enrollment defaults to machine pairing for that client id, like an SSH authorized key, with a recorded ten-year expiry unless revoked sooner. A Host-authenticated calling session is the trust step: it auto-approves issuance the same way it already issues any enrollment. Unmanaged bootstrap fails immediately with `consent_ui_unavailable` and cannot mint or reuse a machine pairing. Later Host-session `enroll` with the same client and allowlist returns the same credentials and does not prompt again. Running ordinary `enroll --allow` with a different list replaces the previous key. `enroll revoke` removes the key. `--session` issues a 24-hour token. The CLI stores the record only when the issued pairing matches the request; a Runtime that omits pairing is treated as session and is rejected for `--machine` with `pairing_mismatch`. Until Desktop loads this Runtime, only `--session` succeeds against the previous 24-hour issuer.
+
+## Add one Thread to a machine pairing
+
+Use `enroll status --client <id>` to identify the stored enrollment ID. Verify the active client and grants in Host Settings or Console. From an authorized Host session with an interactive terminal, run the following command with the approved IDs.
+
+```sh
+codexhost enroll append --client '<id>' --enrollment-id '<enrollment-id>' \
+  --thread '<local-thread-id>' --verbs read
+```
+
+Confirm the displayed client, enrollment, Thread and verbs with `y` within 60 seconds. `read` includes wait. Select `send` separately or use `read,send` for both. Send retains the existing answer permission on the local API. Interrupt and watch require their own grants. Append cannot add cancel or watch, remove grants, extend expiry or create a pairing. Remote references, wildcards, multiple targets, unresolved Thread workspaces and targets outside the named client's selected workspaces fail closed.
+
+Only the Host session can approve `POST /v1/enroll/append`. Bootstrap, enrolled, Thread-bound and named-client credentials cannot approve it. The shared Host serializes changes with issuance and revocation. It verifies the active machine pairing, merges the selected verbs with its current allowlist and saves the new digest and audit entry together. Each entry in the private Runtime store's `scopeChanges` records the client, enrollment, target, newly added verbs, approval source and time. The receipt contains no credentials. Repeating a grant returns an empty `addedVerbs` array without another entry. A revoked, replaced or expired pairing cannot be extended.
+
+The client store stays unchanged. Its `enroll status` allowlist is a snapshot from issuance. Use Settings, Console or the relay's `enroll_status` for current grants. The existing token and caller Thread keep working on the connected relay. If the CLI or Runtime lacks append support, stop. Repeating ordinary `enroll --allow` with a different list replaces the pairing.
 
 ## Local collaborator send
 

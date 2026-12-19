@@ -1020,6 +1020,8 @@ describe("Codex Desktop 26.1204 Octane usage reason gate", () => {
         ownerCount: 1,
         reserveGateCount: 1,
         accountGateCount: 1,
+        validOwnerCount: 0,
+        accountGateOwnerCount: 0,
       });
       expect(external.rerender).not.toHaveBeenCalled();
       expect(external.blocked()).toBe(true);
@@ -1058,6 +1060,8 @@ describe("Codex Desktop 26.1204 Octane usage reason gate", () => {
       ownerCount: 0,
       reserveGateCount: 0,
       accountGateCount: 0,
+      validOwnerCount: 0,
+      accountGateOwnerCount: 0,
     });
     expect(f.gate.update(true)).toBe("unsupported");
     source.setAuthMethod("chatgpt");

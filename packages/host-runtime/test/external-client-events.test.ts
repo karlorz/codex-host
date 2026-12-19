@@ -77,7 +77,7 @@ describe("client event log", () => {
             result: { availability: "pending" },
           }),
         },
-        { pollIntervalMs: 20, clientEvents: log },
+        { pollIntervalMs: 20, quietMs: 0, clientEvents: log },
       );
       const clientPath = path.join(directory, "bot");
       const probe = await open(path.join(directory, "probe"), "w");

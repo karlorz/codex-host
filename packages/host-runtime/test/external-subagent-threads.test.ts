@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { HostThreadSnapshot, HostTurnSnapshot } from "@codexhost/harness-adapter";
-import { FakeHarnessAdapter } from "@codexhost/harness-adapter/testing";
+import { FakeHarnessAdapter, FakeHarnessSession } from "@codexhost/harness-adapter/testing";
 import { MappingStore, storedThreadCoreV1Schema } from "@codexhost/mapping-store";
 import { decodeThreadListRequest, type JsonObject } from "@codexhost/protocol-core";
 import {
@@ -18,6 +18,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { listExternalTurns } from "../src/external-thread-history.js";
+import { ExternalThreadLifecycle } from "../src/external-thread-lifecycle.js";
 import { listExternalThreadMetadata } from "../src/external-thread-list.js";
 import {
   ExternalThreadRepository,
@@ -36,6 +37,31 @@ const sourceRef = nativeSessionRefSchema.parse({
 const replacementRef = nativeSessionRefSchema.parse({
   ...sourceRef,
   nativeSessionId: "replacement",
+});
+
+it("does not retry release when a queued read-only operation encounters a failed close", async () => {
+  const lifecycle = new ExternalThreadLifecycle();
+  const session = new FakeHarnessSession(harnessId);
+  const close = vi.spyOn(session, "close").mockRejectedValueOnce(new Error("Close failed"));
+  const ready = Promise.withResolvers<void>();
+  const release = lifecycle.run(parentId, async () => {
+    await ready.promise;
+    await lifecycle.release(parentId, session, Promise.resolve());
+  });
+  const rejected = expect(release).rejects.toThrow(
+    "External Session shutdown could not be confirmed",
+  );
+  const read = lifecycle.run(parentId, async () => lifecycle.isReleasing(parentId), {
+    retryRelease: false,
+  });
+  ready.resolve();
+  await rejected;
+  await expect(read).resolves.toBe(true);
+  expect(close).toHaveBeenCalledTimes(1);
+  await expect(lifecycle.run(parentId, async () => lifecycle.isReleasing(parentId))).resolves.toBe(
+    false,
+  );
+  expect(close).toHaveBeenCalledTimes(2);
 });
 
 function turn(ref: NativeSessionRef, key: string, children: string[] = []): HostTurnSnapshot {
@@ -396,19 +422,26 @@ describe("External native child identity", () => {
       const id = (await repository.materializeSubagent(child, grandchild))!.hostThreadId;
       const original = await repository.find(child.hostThreadId);
       const read = () => repository.projectStoredSnapshot(child, snapshot);
-      const card = async () =>
-        ((await read())?.turns[0]?.items as JsonObject[] | undefined)?.find(
-          (item) => item.type === "collabAgentToolCall",
-        );
-      const verified = await card();
-      expect(verified?.receiverThreadIds).toEqual([id]);
-      expect(verified?.agentsStates).toEqual({ [id]: { status: "completed", message: null } });
+      const itemsOf = async () =>
+        ((await read())?.turns[0]?.items as JsonObject[] | undefined) ?? [];
+      const activities = (items: JsonObject[]) =>
+        items.filter((item) => item.type === "subAgentActivity");
+      const verifiedItems = await itemsOf();
+      expect(verifiedItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(activities(verifiedItems).map((item) => [item.agentThreadId, item.kind])).toEqual([
+        [id, "started"],
+        [id, "completed"],
+      ]);
+      expect(JSON.stringify(verifiedItems)).not.toContain("unopened-grandchild");
+      expect(JSON.stringify(verifiedItems)).not.toContain("call-only");
       grandchild.nativeSubagentId = "not-materialized";
       expect(await read()).toBeNull();
       delete grandchild.nativeSubagentId;
-      const unlinked = await card();
-      expect(unlinked?.receiverThreadIds).toEqual([]);
-      expect(unlinked?.agentsStates).toEqual({});
+      const unlinked = await read();
+      expect(unlinked).not.toBeNull();
+      const unlinkedItems = (unlinked?.turns[0]?.items as JsonObject[]) ?? [];
+      expect(unlinkedItems.some((item) => item.type === "collabAgentToolCall")).toBe(false);
+      expect(activities(unlinkedItems)).toEqual([]);
       expect(await repository.find(child.hostThreadId)).toEqual(original);
       expect((await repository.list()).filter(({ subagent }) => subagent)).toHaveLength(2);
     } finally {

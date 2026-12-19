@@ -68,6 +68,8 @@ it(
     const moved = join(root, "relocated");
     renameSync(output, moved);
     rmSync(input, { recursive: true });
+    assert.ok(existsSync(join(moved, "app/console-server.mjs")));
+    assert.ok(existsSync(join(moved, "app/console-web.js")));
     assert.deepEqual(JSON.parse(readFileSync(join(moved, "adapters/enabled.json"), "utf8")), {
       version: 1,
       enabled: ["fake"],
