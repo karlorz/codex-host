@@ -21,9 +21,7 @@ The local command prints JSON containing `feed`, `latest`, `pins`, `baselines` a
 `feed.installationAvailability` is `not-checked`; optional release metadata includes
 publication date, architecture, minimum OS and phased-rollout interval. It exits
 with status 1 when macOS Sparkle latest is numerically newer than either surface's
-monitoring baseline, except pull-request CI sets `COMPAT_DAILY_PR_NONBLOCKING=true`
-so the same findings are recorded (and annotated) without failing the PR check.
-Schedule and default-branch runs still fail until that public Desktop is qualified. Equal or older feed versions produce no drift findings. Version comparison
+monitoring baseline. Equal or older feed versions produce no drift findings. Version comparison
 uses three numeric components; malformed versions are operational errors. `pins` preserves the retained named-profile versions and asset identities.
 `baselines` selects the newest reviewed macOS Chat evidence and the newest exact
 Desktop version/build shared by reviewed Work/Codex and Work/Grok evidence, with
