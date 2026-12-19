@@ -296,6 +296,17 @@ fn serve_command(options: &Options, node_ready: &Path) -> Result<Command, Box<dy
     Ok(command)
 }
 
+/// Crash-path sleep and next stored delay. Settings-changed exit 42 never calls this.
+/// Reset applies to this sleep; doubling applies only after that sleep completes.
+fn crash_backoff(current: Duration, child_lived: Duration) -> (Duration, Duration) {
+    let sleep_for = if child_lived >= Duration::from_secs(60) {
+        Duration::from_secs(1)
+    } else {
+        current
+    };
+    (sleep_for, (sleep_for * 2).min(Duration::from_secs(30)))
+}
+
 fn serve(options: &Options) -> Result<(), Box<dyn Error>> {
     let ready = options
         .ready
@@ -414,17 +425,15 @@ fn serve(options: &Options) -> Result<(), Box<dyn Error>> {
                 }
                 break;
             }
-            if started.elapsed() >= Duration::from_secs(60) {
-                delay = Duration::from_secs(1);
-            }
-            let until = Instant::now() + delay;
+            let (sleep_for, next_delay) = crash_backoff(delay, started.elapsed());
+            let until = Instant::now() + sleep_for;
             while Instant::now() < until && !stop.exists() {
                 thread::sleep(Duration::from_millis(100));
             }
             if stop.exists() {
                 break;
             }
-            delay = (delay * 2).min(Duration::from_secs(30));
+            delay = next_delay;
         }
         Ok(())
     })();
@@ -837,3 +846,42 @@ pub fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 #[path = "web_service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod crash_backoff_tests {
+    use super::crash_backoff;
+    use std::time::Duration;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn initial_sleep_is_one_second_and_next_is_two() {
+        assert_eq!(crash_backoff(secs(1), Duration::ZERO), (secs(1), secs(2)));
+    }
+
+    #[test]
+    fn doubles_until_thirty_second_cap() {
+        assert_eq!(crash_backoff(secs(2), secs(1)), (secs(2), secs(4)));
+        assert_eq!(crash_backoff(secs(4), secs(1)), (secs(4), secs(8)));
+        assert_eq!(crash_backoff(secs(8), secs(1)), (secs(8), secs(16)));
+        assert_eq!(crash_backoff(secs(16), secs(1)), (secs(16), secs(30)));
+        assert_eq!(crash_backoff(secs(30), secs(1)), (secs(30), secs(30)));
+    }
+
+    #[test]
+    fn reset_at_sixty_seconds_returns_to_one_then_two() {
+        assert_eq!(crash_backoff(secs(16), secs(60)), (secs(1), secs(2)));
+        assert_eq!(crash_backoff(secs(30), secs(60)), (secs(1), secs(2)));
+    }
+
+    #[test]
+    fn below_sixty_seconds_keeps_escalation() {
+        assert_eq!(crash_backoff(secs(16), secs(59)), (secs(16), secs(30)));
+        assert_eq!(
+            crash_backoff(secs(2), Duration::from_millis(59_999)),
+            (secs(2), secs(4))
+        );
+    }
+}
