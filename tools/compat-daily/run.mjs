@@ -252,7 +252,17 @@ async function main() {
   const latest = await fetchAppcast();
   const report = evaluate(pins, latest, baselines);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  if (report.findings.length > 0) process.exitCode = 1;
+  if (report.findings.length === 0) return;
+  if (process.env.GITHUB_ACTIONS === "true") {
+    for (const finding of report.findings) {
+      const title = String(finding.title ?? "compat-daily").replace(/[\r\n]/gu, " ");
+      const detail = String(finding.detail ?? "").replace(/[\r\n]/gu, " ");
+      process.stderr.write(`::warning title=${title}::${detail}\n`);
+    }
+  }
+  // Pull requests keep the finding and still pass so an accepted reviewed pin can
+  // ship. Schedule and default-branch runs keep failing until that Desktop is qualified.
+  process.exitCode = process.env.COMPAT_DAILY_PR_NONBLOCKING === "true" ? 0 : 1;
 }
 
 const invoked = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -75,6 +75,8 @@ jobs:
 
       - name: Compare Sparkle latest to voice pins
         id: compare
+        env:
+          COMPAT_DAILY_PR_NONBLOCKING: ${{ github.event_name == 'pull_request' }}
         run: |
           set -o pipefail
           node tools/compat-daily/run.mjs | tee compat-daily.json
