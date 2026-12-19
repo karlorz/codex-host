@@ -1541,7 +1541,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn controlled_attachment_treats_unix_local_write_shutdown_as_broken_pipe() {
-        let descriptor = descriptor(0);
+        let descriptor = descriptor(1);
         let (mut probe, _probe_peer) = tcp_stream_with_local_write_shutdown();
         let error = writeln!(probe, "ATTACH {}", descriptor.nonce).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
