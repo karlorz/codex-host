@@ -311,8 +311,9 @@ describe("synthetic Devin native history wire", () => {
   }, 10_000);
   it("does not adopt a late listSteps response as the next Turn baseline", async () => {
     environment.DEVIN_HISTORY_SCENARIO = "late-pre-prompt-response";
-    const fastAdapter = new DevinAdapter({ environment, timeoutMs: 300 });
-    const opened = await fastAdapter.open({ kind: "resume", nativeRef: sourceRef, cwd: root });
+    // Optional listSteps stays capped at two seconds; required reads use the larger budget.
+    const lateAdapter = new DevinAdapter({ environment, timeoutMs: 10_000 });
+    const opened = await lateAdapter.open({ kind: "resume", nativeRef: sourceRef, cwd: root });
     if (!opened.ok) throw new Error(opened.error.message);
     const session = opened.value;
     const outputs: HarnessOutput[] = [];
@@ -325,13 +326,12 @@ describe("synthetic Devin native history wire", () => {
       );
     try {
       for (const [index, id] of ["turn-1", "turn-2", "turn-3"].entries()) {
-        expect(
-          await session.execute({
-            type: "turn.start",
-            turnId: hostTurnIdSchema.parse(id),
-            input: [{ type: "text", text: "synthetic" }],
-          }),
-        ).toMatchObject({ ok: true });
+        const started = await session.execute({
+          type: "turn.start",
+          turnId: hostTurnIdSchema.parse(id),
+          input: [{ type: "text", text: "synthetic" }],
+        });
+        if (!started.ok) throw new Error(`${id}: ${started.error.code}: ${started.error.message}`);
         await vi.waitFor(() => expect(completed()).toHaveLength(index + 1), { timeout: 4_000 });
       }
       expect(completed()[0]).toMatchObject({
@@ -362,7 +362,7 @@ describe("synthetic Devin native history wire", () => {
           .filter((request) => request.method === "_cognition.ai/revert/listSteps"),
       ).toHaveLength(1);
     } finally {
-      await fastAdapter.close();
+      await lateAdapter.close();
       await done;
     }
   }, 10_000);
