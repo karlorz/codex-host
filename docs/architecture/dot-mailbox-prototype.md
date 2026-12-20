@@ -1,0 +1,5 @@
+# Offline Dot mailbox prototype
+
+The unregistered [Dot mailbox prototype](../../packages/dot-mailbox-prototype/README.md) defines one synthetic request/receipt service, CLI and headless Web entry points, and a source skill that invokes the CLI. Its README owns the contract, executable fixture instructions, transport decision and live-integration gates.
+
+The prototype reports `directConversationConnected: false`. Its fixtures cover correlation, duplicate/replay handling, exact binding, expiry/revocation and uncertain submission through mock transport. The explicitly selected synthetic store retains bounded versioned receipts across process restart, records dispatch intent before mock delivery, and recovers interrupted intent without resending. Server-owned synthetic handles enforce principal, operation, lifetime and exact target scope. Exclusive ownership, killed-owner recovery and storage failures remain part of the offline acceptance matrix; power-loss durability and real authentication retain separate gates. Product navigation and Host-managed Thread mailboxes retain their own contracts.

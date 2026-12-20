@@ -1588,6 +1588,22 @@ export const en = {
   "session.copyAsMarkdownCopied": "Conversation copied as Markdown",
   "session.copyAsMarkdownEmpty": "This conversation has no messages to copy",
   "session.copyAsMarkdownFailed": "Could not copy conversation as Markdown",
+  "dot.open": "Open Dot",
+  "dot.settings.title": "Dot sidebar shortcut",
+  "dot.settings.description":
+    "Saved only in this browser. Same-origin code can read it. ChatGPT opens externally, so check the account and space before continuing.",
+  "dot.settings.urlLabel": "Dot URL",
+  "dot.settings.placeholder": "https://chatgpt.com/dots/…",
+  "dot.settings.save": "Save",
+  "dot.settings.clear": "Clear",
+  "dot.settings.invalid":
+    "Enter an https://chatgpt.com/dots/<id> link without credentials, query parameters or fragments.",
+  "dot.settings.storageError":
+    "Could not use this browser's local storage. Your saved link was left unchanged.",
+  "dot.settings.mobileGuidance":
+    "Dot settings and the sidebar shortcut are available on desktop. Open this page in a desktop browser to configure or open Dot.",
+  "dot.settings.invalidSaved":
+    "A saved link is invalid and was left unchanged. Saving a valid link replaces it.",
 } as const;
 
 export type ImportLocaleKey = keyof typeof en;
@@ -3067,4 +3083,17 @@ export const zh: Record<ImportLocaleKey, string> = {
   "session.copyAsMarkdownCopied": "已复制对话为 Markdown",
   "session.copyAsMarkdownEmpty": "该会话暂无可复制的对话内容",
   "session.copyAsMarkdownFailed": "复制对话为 Markdown 失败",
+  "dot.open": "打开 Dot",
+  "dot.settings.title": "Dot 侧边栏快捷入口",
+  "dot.settings.description":
+    "仅保存在此浏览器中，同源代码可以读取。ChatGPT 将在外部打开，继续前请确认账号与空间。",
+  "dot.settings.urlLabel": "Dot 链接",
+  "dot.settings.placeholder": "https://chatgpt.com/dots/…",
+  "dot.settings.save": "保存",
+  "dot.settings.clear": "清除",
+  "dot.settings.invalid": "请输入不含凭据、查询参数或片段的 https://chatgpt.com/dots/<id> 链接。",
+  "dot.settings.storageError": "无法使用此浏览器的本地存储，已保存的链接保持不变。",
+  "dot.settings.mobileGuidance":
+    "Dot 设置和侧边栏快捷入口仅在桌面端可用。请在桌面浏览器中打开此页面以配置或打开 Dot。",
+  "dot.settings.invalidSaved": "已保存的链接无效，已保持原样。保存有效链接后会替换它。",
 };

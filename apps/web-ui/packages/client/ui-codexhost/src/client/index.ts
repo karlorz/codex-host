@@ -225,6 +225,7 @@ import { LazyQuotaFloatingOrb } from "./LazyQuotaFloatingOrb.tsx";
 import { AndroidHostSwitcherAction } from "./AndroidHostSwitcherAction.tsx";
 import { SidebarStarCard, type SidebarStarCardFace } from "./SidebarStarCard.tsx";
 import { getCodexDesktopBridge, type CodexDesktopRowFace } from "./codex-desktop-bridge.ts";
+import { registerDotEntry } from "./DotEntry.tsx";
 import {
   LazyCodexDesktopRow,
   LazyGroupChatsVisibilityRow,
@@ -431,6 +432,7 @@ export function apply(ctx: ClientContext): void {
       LazyWallpaperRow,
     ),
   );
+  registerDotEntry(ctx, NS);
   const shellZoomBridge = getShellZoomBridge();
   if (shellZoomBridge !== undefined) {
     const shellZoom = new ShellZoomController(shellZoomBridge);
