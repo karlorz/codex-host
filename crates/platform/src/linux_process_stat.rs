@@ -3,6 +3,7 @@ use super::PlatformError;
 
 static LINUX_CLOCK_TICKS_PER_SECOND: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
 
+#[derive(Debug)]
 pub(super) struct LinuxStat {
     pub parent_id: u32,
     pub process_group_id: u32,
@@ -32,15 +33,12 @@ fn linux_stat_error(process_id: u32, error: std::io::Error) -> PlatformError {
 }
 
 fn linux_proc_stat_absent(process_id: u32) -> bool {
-    match std::fs::File::open(format!("/proc/{process_id}/stat")) {
+    matches!(
+        std::fs::File::open(format!("/proc/{process_id}/stat")),
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
-                || error.raw_os_error() == Some(nix::libc::ESRCH) =>
-        {
-            true
-        }
-        _ => false,
-    }
+                || error.raw_os_error() == Some(nix::libc::ESRCH)
+    )
 }
 
 /// Map a parsed `/proc/PID/stat` record to live identity fields.
