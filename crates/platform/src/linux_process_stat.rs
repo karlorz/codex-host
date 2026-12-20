@@ -15,8 +15,8 @@ pub(super) fn linux_stat_fields(process_id: u32) -> Result<(u32, u32, u64), Plat
     let file = std::fs::File::open(format!("/proc/{process_id}/stat"))
         .map_err(|error| linux_stat_error(process_id, error))?;
     let parsed = read_linux_stat(process_id, file);
-    let proc_stat_absent = matches!(&parsed, Err(PlatformError::Invalid(_)))
-        && linux_proc_stat_absent(process_id);
+    let proc_stat_absent =
+        matches!(&parsed, Err(PlatformError::Invalid(_))) && linux_proc_stat_absent(process_id);
     linux_identity_from_stat(process_id, parsed, proc_stat_absent)
 }
 
@@ -274,7 +274,10 @@ mod tests {
 
         let negative = parse_linux_stat_bytes(42, &complete_stat("S", "7", "-1", "9", "0"))
             .expect_err("negative pgrp is not a live identity");
-        assert_eq!(invalid_message(&negative), "PID 42 has invalid process group: -1");
+        assert_eq!(
+            invalid_message(&negative),
+            "PID 42 has invalid process group: -1"
+        );
         assert!(matches!(
             linux_identity_from_stat(42, Err(negative), false),
             Err(PlatformError::Invalid(_))
