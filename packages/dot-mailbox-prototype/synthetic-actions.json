@@ -1,0 +1,52 @@
+{
+  "mode": "offline_mock",
+  "actions": [
+    {
+      "surface": "cli",
+      "operation": "create",
+      "input": {
+        "requestId": "synthetic-request",
+        "bindingId": "synthetic-binding",
+        "binding": {
+          "account": "synthetic-account",
+          "workspace": "synthetic-workspace",
+          "dot": "synthetic-dot",
+          "thread": "synthetic-thread",
+          "subscription": "synthetic-subscription"
+        },
+        "message": "Synthetic request marker",
+        "expiresAt": 1060000
+      }
+    },
+    {
+      "surface": "web",
+      "request": {
+        "method": "POST",
+        "path": "/prototype/dot-mailbox/dispatch",
+        "body": { "requestId": "synthetic-request", "bindingId": "synthetic-binding" }
+      }
+    },
+    {
+      "surface": "plugin",
+      "input": {
+        "requestId": "synthetic-request",
+        "bindingId": "synthetic-binding",
+        "binding": {
+          "account": "synthetic-account",
+          "workspace": "synthetic-workspace",
+          "dot": "synthetic-dot",
+          "thread": "synthetic-thread",
+          "subscription": "synthetic-subscription"
+        },
+        "eventId": "evt_lfls_1",
+        "replyId": "synthetic-reply",
+        "text": "Synthetic correlated answer"
+      }
+    },
+    {
+      "surface": "cli",
+      "operation": "wait",
+      "input": { "requestId": "synthetic-request", "bindingId": "synthetic-binding" }
+    }
+  ]
+}

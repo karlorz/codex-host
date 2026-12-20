@@ -3,10 +3,12 @@ import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-const SKILL_VERSION = 17;
+const SKILL_VERSION = 18;
 export const DELEGATION_SKILL_NAME = "codexhost-delegation";
 const SKILL_RELATIVE_PATH = path.join("skills", DELEGATION_SKILL_NAME, "SKILL.md");
 const PREVIOUS_MANAGED_DIGESTS: readonly string[] = [
+  // v17, before the CLI THREAD_BUSY error name.
+  "57e5ef7962338687572329085187d5cfc3914530647d4b611c6123ca925832af",
   "9d2f491850fb0b4084a31ba9b5e4a550b5e833747af322090d8ed0ff80b88c30",
   "2bb0aebb9b06febbc6c0c0bcdb0b32506c7cdbf8dc3b734cc6b2a86621270e4e",
   "aff258622dc8ff321f32b15620d081e578cb9c9ed1134d6a57f35ca8e7762c0a",
@@ -37,7 +39,7 @@ const PREVIOUS_MANAGED_DIGESTS: readonly string[] = [
   "41c2672e34b7a52dee9111f8284a4261b4dbcd42908262dcc814b323bb278e59",
   // v15, before the CodexHost-specific trigger scope.
   "1ff56f80948aae392c908ae87e7c3763d329c60fd305c4b1f1a29cf32b8f93a3",
-  // v16, before default watch on managed delegate start and thread watch-all guidance.
+  // v16, before default delegate watch, watch-all, and existing-Thread single-message guidance.
   "112f34807620f49b327f32d34345c100f9bea5515602acdc71592f7021c0ebf4",
 ];
 
@@ -84,9 +86,11 @@ Use the Harness native defaults unless a Model or Thinking selection is needed.
 For a new delegation, create an independent child session and submit the
 requested task. Give it a short task name that tells it apart from sibling
 tasks. When the change is large, or parallel tasks may touch the same files, an
-isolated git worktree for the child is an option. For an existing external
-session, resolve the target from the user-provided session link, identifier, or
-context and operate on that Thread directly; it need not have been created by
+isolated git worktree for the child is an option.
+
+For an existing external session, resolve the exact target (account, workspace,
+Thread, and read state) from the user-provided session link, identifier, or
+context, and operate on that Thread directly; it need not have been created by
 the current assistant. If the target is ambiguous, ask the user to identify it.
 Keep requests to view or summarize a session read-only.
 
@@ -102,6 +106,21 @@ multiple parallel subtasks and you want a single aggregated wake-up after all
 of them finish, pass \`--watch false\` on each \`delegate start\` and then run one
 \`codexhost thread watch-all <T1> <T2>...\` with the child Thread IDs (any
 failure, pending input, or cancellation still wakes you immediately).
+
+Use this session's own supplied caller identity for the parent and watch
+recipient. Never copy another process's CODEXHOST_THREAD_ID or
+CODEX_THREAD_ID, or source a shared runtime environment file. If this session
+has no supplied identity, use an independently verified chat ID with the
+explicit parent or notify option; otherwise report the missing caller context.
+Verify the returned parent before registering a watch.
+
+For a follow-up, set finite submission and completion deadlines, send the
+message once, then prefer a bounded wait followed by a read. If an external
+session refuses with THREAD_BUSY, stop and report it. Match the returned turn or
+request to the successful answer before reporting; acceptance alone establishes
+no answer. If acceptance is ambiguous, reconcile the original request only when
+the installed help documents duplicate-safe receipt recovery; otherwise stop.
+Send a fresh duplicate only with renewed user authorization.
 
 Then choose the next action from the user's request: send a follow-up, cancel,
 read now, answer a pending question, wait for a bounded period, check later, or
