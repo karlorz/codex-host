@@ -3,7 +3,11 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { expect, it } from "vitest";
-import { ENROLLMENT_LIST_METHOD, ENROLLMENT_REVOKE_METHOD } from "@codexhost/shared-contracts";
+import {
+  ENROLLMENT_APPEND_METHOD,
+  ENROLLMENT_LIST_METHOD,
+  ENROLLMENT_REVOKE_METHOD,
+} from "@codexhost/shared-contracts";
 import { EnrollmentAuthority } from "../src/client-enrollment-authority.js";
 import { createStubEnrollmentConsent } from "../src/client-enrollment-consent.js";
 import { DelegationControlRegistry } from "../src/delegation-control-registry.js";
@@ -56,6 +60,34 @@ it("lists and revokes enrollments on Desktop and console without returning token
     expect(await desktop.collector.waitFor((message) => requestId(message, 801))).toMatchObject({
       result: { enrollments: [{ enrollmentId: "enroll-host" }] },
     });
+    expect(
+      await consoleHost.host.handleConsoleRequest(ENROLLMENT_APPEND_METHOD, {
+        enrollmentId: "enroll-host",
+        threadId: "thread-extra",
+      }),
+    ).toMatchObject({
+      result: {
+        enrollments: [
+          {
+            enrollmentId: "enroll-host",
+            allowlist: expect.arrayContaining([{ threadId: "thread-extra", verbs: ["read"] }]),
+          },
+        ],
+      },
+    });
+    expect(
+      JSON.stringify(
+        await consoleHost.host.handleConsoleRequest(ENROLLMENT_APPEND_METHOD, {
+          enrollmentId: "enroll-host",
+          threadId: "thread-extra",
+        }),
+      ),
+    ).not.toContain("host-listed-token");
+    expect(
+      await consoleHost.host.handleConsoleRequest(ENROLLMENT_APPEND_METHOD, {
+        enrollmentId: "enroll-host",
+      }),
+    ).toMatchObject({ error: { code: -32602 } });
     expect(
       await consoleHost.host.handleConsoleRequest(ENROLLMENT_REVOKE_METHOD, {
         enrollmentId: "enroll-host",

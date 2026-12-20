@@ -133,6 +133,52 @@ export function createEnrollmentSettingsPage(
 
           const actions = document.createElement("td");
           actions.className = "settings-enrollment-actions";
+          const threadField = document.createElement("input");
+          threadField.type = "text";
+          threadField.autocomplete = "off";
+          threadField.spellcheck = false;
+          threadField.placeholder = copy.threadPlaceholder;
+          threadField.setAttribute("aria-label", copy.threadPlaceholder);
+          const addRead = document.createElement("button");
+          addRead.type = "button";
+          addRead.className = "settings-command-button";
+          addRead.dataset.enrollmentId = enrollment.enrollmentId;
+          addRead.setAttribute("aria-label", `${copy.addRead} ${enrollment.clientId}`);
+          const addLabel = document.createElement("span");
+          addLabel.textContent = copy.addRead;
+          addRead.append(addLabel);
+          addRead.addEventListener("click", () => {
+            if (!client || addRead.disabled) return;
+            const threadId = threadField.value.trim();
+            if (!threadId) {
+              setStatus(copy.threadPlaceholder, "error");
+              threadField.focus();
+              return;
+            }
+            if (addRead.dataset.armed !== "true") {
+              addRead.dataset.armed = "true";
+              addLabel.textContent = copy.confirmAddRead;
+              return;
+            }
+            addRead.disabled = true;
+            addLabel.textContent = copy.addingRead;
+            void context.runLatest(() => client.appendRead(enrollment.enrollmentId, threadId), {
+              success(result) {
+                setStatus("", "idle");
+                threadField.value = "";
+                addRead.dataset.armed = "false";
+                addLabel.textContent = copy.addRead;
+                addRead.disabled = false;
+                renderRows(result.enrollments);
+              },
+              failure(error) {
+                addRead.disabled = false;
+                addRead.dataset.armed = "true";
+                addLabel.textContent = copy.confirmAddRead;
+                setStatus(errorMessage(error, copy.failed), "error");
+              },
+            });
+          });
           const revoke = document.createElement("button");
           revoke.type = "button";
           revoke.className = "settings-command-button settings-command-button--secondary";
@@ -169,7 +215,7 @@ export function createEnrollmentSettingsPage(
               },
             );
           });
-          actions.append(revoke);
+          actions.append(threadField, addRead, revoke);
           row.append(clientCell, pairing, expiry, allowlist, actions);
           tbody.append(row);
         }

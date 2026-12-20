@@ -616,6 +616,10 @@ export interface RendererSettingsMessages {
     readonly validUntilUnlessRevoked: string;
     readonly revoke: string;
     readonly revoking: string;
+    readonly threadPlaceholder: string;
+    readonly addRead: string;
+    readonly confirmAddRead: string;
+    readonly addingRead: string;
   };
   readonly mcpClients: {
     readonly description: string;
@@ -1125,6 +1129,10 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     validUntilUnlessRevoked: "Valid until %s unless revoked earlier",
     revoke: "Revoke",
     revoking: "Revoking…",
+    threadPlaceholder: "Local Thread id",
+    addRead: "Add read",
+    confirmAddRead: "Confirm add read",
+    addingRead: "Adding…",
   }),
   mcpClients: Object.freeze({
     description:
@@ -1632,6 +1640,10 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
     validUntilUnlessRevoked: "有效至 %s，提前撤销则失效",
     revoke: "撤销",
     revoking: "正在撤销…",
+    threadPlaceholder: "本机 Thread id",
+    addRead: "添加 read",
+    confirmAddRead: "确认添加 read",
+    addingRead: "正在添加…",
   }),
   mcpClients: Object.freeze({
     description:
