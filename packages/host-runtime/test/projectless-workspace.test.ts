@@ -330,10 +330,14 @@ describe("owner-allocated projectless execution directories", () => {
       "pinned-project-ids": [legacy.id],
     });
     await writeFile(stateFile, state);
+    const mappingStoreDirectory = path.join(home, "store");
+    const mappingStore = new MappingStore({ directory: mappingStoreDirectory });
+    await mappingStore.initialize();
     const fixture = createFixture({
       externalOnly: true,
       environment: { CODEX_HOME: home },
-      mappingStoreDirectory: path.join(home, "store"),
+      mappingStoreDirectory,
+      mappingStore,
     });
     cleanup.push(() => stopFixture(fixture));
     const official = new JsonLineCollector(fixture.official.stdin);
@@ -344,7 +348,7 @@ describe("owner-allocated projectless execution directories", () => {
         );
       }
     });
-    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    expect(await fixture.mappingStore.listThreads()).toEqual([]);
 
     const read = (params: Record<string, boolean>) =>
       fixture.host.handleClientRequest("codexhost/workspace/read", {
@@ -374,10 +378,14 @@ describe("owner-allocated projectless execution directories", () => {
       "pinned-project-ids": [legacy.id],
     });
     await writeFile(stateFile, state);
+    const mappingStoreDirectory = path.join(home, "store");
+    const mappingStore = new MappingStore({ directory: mappingStoreDirectory });
+    await mappingStore.initialize();
     const fixture = createFixture({
       externalOnly: true,
       environment: { CODEX_HOME: home },
-      mappingStoreDirectory: path.join(home, "store"),
+      mappingStoreDirectory,
+      mappingStore,
     });
     cleanup.push(() => stopFixture(fixture));
     const official = new JsonLineCollector(fixture.official.stdin);
@@ -400,7 +408,7 @@ describe("owner-allocated projectless execution directories", () => {
         );
       }
     });
-    await vi.waitFor(async () => expect(await fixture.mappingStore.listThreads()).toEqual([]));
+    expect(await fixture.mappingStore.listThreads()).toEqual([]);
 
     const reply = await fixture.host.handleClientRequest("codexhost/workspace/read", {
       nativeProjects: true,

@@ -798,8 +798,8 @@ describe("Harness plugin discovery and loading", () => {
     await registry.close();
   });
 
-  it("closes invalid factory results and late results after a timeout", async () => {
-    const directory = await root(["wrong-agent", "slow-agent", "good-agent"]);
+  it("closes invalid factory results", async () => {
+    const directory = await root(["wrong-agent", "good-agent"]);
     const wrong = await plugin(directory, "wrong-agent", {
       code: `
       import { writeFileSync } from "node:fs";
@@ -808,6 +808,21 @@ describe("Harness plugin discovery and loading", () => {
       }
     `,
     });
+    await plugin(directory, "good-agent");
+    const diagnose = vi.fn();
+    const registry = await loadHarnessPlugins({
+      roots: [directory],
+      context,
+      diagnose,
+    });
+    expect(diagnose).toHaveBeenCalledWith({ id: "wrong-agent", code: "loadFailed" });
+    expect(diagnose).not.toHaveBeenCalledWith({ id: "wrong-agent", code: "loadTimeout" });
+    expect(await readFile(path.join(wrong, "closed"), "utf8")).toBe("yes");
+    await registry.close();
+  });
+
+  it("closes late factory results after a timeout", async () => {
+    const directory = await root(["slow-agent", "good-agent"]);
     const slow = await plugin(directory, "slow-agent", {
       code: `
       import { writeFileSync } from "node:fs";
@@ -830,8 +845,6 @@ describe("Harness plugin discovery and loading", () => {
       diagnose,
     });
     expect(diagnose).toHaveBeenCalledWith({ id: "slow-agent", code: "loadTimeout" });
-    expect(diagnose).toHaveBeenCalledWith({ id: "wrong-agent", code: "loadFailed" });
-    expect(await readFile(path.join(wrong, "closed"), "utf8")).toBe("yes");
     expect(await readFile(path.join(slow, "started"), "utf8")).toBe("true");
     await vi.waitFor(async () =>
       expect(await readFile(path.join(slow, "closed"), "utf8")).toBe("yes"),
