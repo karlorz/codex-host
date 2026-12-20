@@ -45,7 +45,10 @@ class Entered {
   }
 }
 
-function snapshot(threadId: string, status: DelegationThreadSnapshot["status"]): DelegationThreadSnapshot {
+function snapshot(
+  threadId: string,
+  status: DelegationThreadSnapshot["status"],
+): DelegationThreadSnapshot {
   return {
     threadId,
     harnessId: "pi",
@@ -118,7 +121,11 @@ describe("DelegationWatchService close store drain", () => {
     while (cleanups.length > 0) await cleanups.pop()?.();
   });
 
-  function track(service: DelegationWatchService, store: ReturnType<typeof gatedStore>, extra?: () => void) {
+  function track(
+    service: DelegationWatchService,
+    store: ReturnType<typeof gatedStore>,
+    extra?: () => void,
+  ) {
     cleanups.push(() => service.close());
     cleanups.push(() => {
       extra?.();
@@ -129,7 +136,11 @@ describe("DelegationWatchService close store drain", () => {
   it("keeps close pending until a gated store save releases", async () => {
     const store = gatedStore();
     store.adoptGate.resolve();
-    const service = new DelegationWatchService(api(), { store, pollIntervalMs: 60_000, quietMs: 0 });
+    const service = new DelegationWatchService(api(), {
+      store,
+      pollIntervalMs: 60_000,
+      quietMs: 0,
+    });
     track(service, store);
     const watch = service.watch({ threadId: "child", notifyThreadId: "parent", timeoutMs: 60_000 });
     await store.saveEntered.wait();
@@ -152,7 +163,11 @@ describe("DelegationWatchService close store drain", () => {
     const store = gatedStore();
     store.adoptGate.resolve();
     store.saveGate.resolve();
-    const service = new DelegationWatchService(api(), { store, pollIntervalMs: 60_000, quietMs: 0 });
+    const service = new DelegationWatchService(api(), {
+      store,
+      pollIntervalMs: 60_000,
+      quietMs: 0,
+    });
     track(service, store);
     await service.watch({ threadId: "child", notifyThreadId: "parent", timeoutMs: 60_000 });
     const unwatch = service.unwatch({ threadId: "child", notifyThreadId: "parent" });
@@ -175,7 +190,11 @@ describe("DelegationWatchService close store drain", () => {
     const store = gatedStore();
     store.saveGate.resolve();
     store.removeGate.resolve();
-    const service = new DelegationWatchService(api(), { store, pollIntervalMs: 60_000, quietMs: 0 });
+    const service = new DelegationWatchService(api(), {
+      store,
+      pollIntervalMs: 60_000,
+      quietMs: 0,
+    });
     track(service, store);
     await store.adoptEntered.wait();
     expect(store.adopts).toBe(1);
@@ -326,7 +345,11 @@ describe("DelegationWatchService close store drain", () => {
   it("lets a second close stay pending before the gate and settle after it", async () => {
     const store = gatedStore();
     store.adoptGate.resolve();
-    const service = new DelegationWatchService(api(), { store, pollIntervalMs: 60_000, quietMs: 0 });
+    const service = new DelegationWatchService(api(), {
+      store,
+      pollIntervalMs: 60_000,
+      quietMs: 0,
+    });
     track(service, store);
     const watch = service.watch({ threadId: "child", notifyThreadId: "parent", timeoutMs: 60_000 });
     await store.saveEntered.wait();
@@ -345,7 +368,10 @@ describe("DelegationWatchService close store drain", () => {
     expect(secondDone).toBe(false);
     store.saveGate.resolve();
     store.removeGate.resolve();
-    await expect(Promise.all([firstTracked, secondTracked])).resolves.toEqual([undefined, undefined]);
+    await expect(Promise.all([firstTracked, secondTracked])).resolves.toEqual([
+      undefined,
+      undefined,
+    ]);
     expect(firstDone).toBe(true);
     expect(secondDone).toBe(true);
     await watch;
@@ -371,12 +397,15 @@ describe("DelegationWatchService close store drain", () => {
   });
 });
 
-function api(options: {
-  read?: (input: { threadId: string }) => Promise<DelegationThreadSnapshot>;
-  send?: (input: ThreadSendInput) => Promise<{ threadId: string; turnId: string }>;
-} = {}) {
+function api(
+  options: {
+    read?: (input: { threadId: string }) => Promise<DelegationThreadSnapshot>;
+    send?: (input: ThreadSendInput) => Promise<{ threadId: string; turnId: string }>;
+  } = {},
+) {
   return {
-    read: options.read ?? (async ({ threadId }: { threadId: string }) => snapshot(threadId, "running")),
+    read:
+      options.read ?? (async ({ threadId }: { threadId: string }) => snapshot(threadId, "running")),
     send:
       options.send ??
       (async (input: ThreadSendInput) => ({ threadId: input.threadId, turnId: "notified-turn" })),
