@@ -20,7 +20,22 @@ fn observation_distinguishes_absent_invalid_and_live_pids() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn observation_distinguishes_absent_and_live_pids() {
+    use super::observe_process_identity;
+    assert!(observe_process_identity(u32::MAX).unwrap().is_none());
+    let own = std::process::id();
+    let observed = observe_process_identity(own).unwrap().unwrap();
+    let live = process_identity(own).unwrap();
+    assert_eq!(observed.id, own);
+    assert_eq!(observed.started_at_micros, live.started_at_micros);
+    assert!(process_instance(own, live.started_at_micros).is_some());
+    assert!(process_instance(own, live.started_at_micros.saturating_add(1)).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn an_unreaped_exited_process_is_not_a_running_instance() {
+    use super::observe_process_identity;
     use std::process::Command;
     use std::time::{Duration, Instant};
     use std::{fs, thread};
@@ -38,6 +53,7 @@ fn an_unreaped_exited_process_is_not_a_running_instance() {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(process_instance(live.id, live.started_at_micros).is_none());
+        assert!(observe_process_identity(live.id).unwrap().is_none());
     });
     let _ = child.kill();
     child.wait().unwrap();
