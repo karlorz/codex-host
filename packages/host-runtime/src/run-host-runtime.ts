@@ -374,10 +374,13 @@ export async function prepareDelegationRuntime(input: {
       enrollment,
     );
   } finally {
-    registry.close();
-    await enrollment.close();
-    await externalServer?.close();
-    await server.close();
+    try {
+      await registry.close();
+    } finally {
+      await enrollment.close();
+      await externalServer?.close();
+      await server.close();
+    }
   }
 }
 

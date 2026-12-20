@@ -1300,7 +1300,7 @@ export class DelegationWatchService {
   }
 
   /** Stops work in this process. Stored watches stay on disk for the next Runtime. */
-  close(): void {
+  async close(): Promise<void> {
     this.#closed = true;
     this.#setListeners.clear();
     this.#nudgePending = false;
@@ -1313,6 +1313,8 @@ export class DelegationWatchService {
     this.#watches.length = 0;
     this.#deliveredWatchTurns.clear();
     this.#suppressedTurns.clear();
+    await this.#ready;
+    await this.#writes;
   }
 
   async #restore() {
@@ -2183,6 +2185,9 @@ export class DelegationWatchService {
   ): Promise<void> {
     const store = this.#store;
     if (!store) return Promise.resolve();
+    // After close, optional persist/remove must not create files during cleanup.
+    // Required writes still run: a send may return after close and must save the receipt.
+    if (this.#closed && !required) return this.#writes;
     const next = this.#enqueue(() => operation(store));
     return required ? next : this.#writes;
   }
