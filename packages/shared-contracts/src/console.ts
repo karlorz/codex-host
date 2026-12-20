@@ -41,6 +41,7 @@ export const CONSOLE_HOST_METHODS = Object.freeze([
   "codexhost/voice/gateway-status",
   "codexhost/enrollment/list",
   "codexhost/enrollment/revoke",
+  "codexhost/enrollment/append",
   "codexhost/external-clients/list",
   "codexhost/external-clients/create",
   "codexhost/external-clients/update",

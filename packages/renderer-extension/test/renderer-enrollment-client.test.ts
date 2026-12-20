@@ -24,7 +24,25 @@ describe("Renderer enrollment client", () => {
           },
         ],
       })
-      .mockResolvedValueOnce({ enrollmentId: "enroll-1", revoked: true });
+      .mockResolvedValueOnce({ enrollmentId: "enroll-1", revoked: true })
+      .mockResolvedValueOnce({
+        enrollments: [
+          {
+            enrollmentId: "enroll-1",
+            threadId: "thread-1",
+            clientId: "cursor-box-grok",
+            executablePath: "/synthetic/grok",
+            endpoint: "http://127.0.0.1:9",
+            issuedAt: "2026-11-07T00:00:00.000Z",
+            expiresAt: "2036-11-07T00:00:00.000Z",
+            pairing: "machine",
+            allowlist: [
+              { threadId: "thread-1", verbs: ["read", "send"] },
+              { threadId: "thread-2", verbs: ["read"] },
+            ],
+          },
+        ],
+      });
     const client = createRendererEnrollmentClient(sendRequest);
     expect(await client.listEnrollments()).toMatchObject({
       enrollments: [{ clientId: "cursor-box-grok", pairing: "machine" }],
@@ -33,12 +51,18 @@ describe("Renderer enrollment client", () => {
       enrollmentId: "enroll-1",
       revoked: true,
     });
+    expect(await client.appendRead("enroll-1", "thread-2")).toMatchObject({
+      enrollments: [
+        { allowlist: expect.arrayContaining([{ threadId: "thread-2", verbs: ["read"] }]) },
+      ],
+    });
     expect(sendRequest.mock.calls).toEqual([
       ["codexhost/enrollment/list", {}],
       ["codexhost/enrollment/revoke", { enrollmentId: "enroll-1" }],
+      ["codexhost/enrollment/append", { enrollmentId: "enroll-1", threadId: "thread-2" }],
     ]);
     await expect(client.revokeEnrollment("")).rejects.toThrow();
-    expect(sendRequest).toHaveBeenCalledTimes(2);
+    expect(sendRequest).toHaveBeenCalledTimes(3);
   });
 
   it.each([-32601, -32076])("normalizes enrollment unavailable code %s", async (code) => {
@@ -50,6 +74,9 @@ describe("Renderer enrollment client", () => {
       RendererEnrollmentUnavailableError,
     );
     await expect(client.revokeEnrollment("enroll-1")).rejects.toBeInstanceOf(
+      RendererEnrollmentUnavailableError,
+    );
+    await expect(client.appendRead("enroll-1", "thread-2")).rejects.toBeInstanceOf(
       RendererEnrollmentUnavailableError,
     );
   });

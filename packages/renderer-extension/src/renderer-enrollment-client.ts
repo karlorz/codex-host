@@ -1,9 +1,13 @@
 import {
+  ENROLLMENT_APPEND_METHOD,
   ENROLLMENT_LIST_METHOD,
   ENROLLMENT_REVOKE_METHOD,
+  enrollmentAppendParamsSchema,
+  enrollmentAppendResultSchema,
   enrollmentListResultSchema,
   enrollmentRevokeParamsSchema,
   enrollmentRevokeResultSchema,
+  type EnrollmentAppendResult,
   type EnrollmentListResult,
   type EnrollmentRevokeResult,
 } from "@codexhost/shared-contracts";
@@ -11,6 +15,7 @@ import {
 export interface RendererEnrollmentClient {
   listEnrollments(): Promise<EnrollmentListResult>;
   revokeEnrollment(enrollmentId: string): Promise<EnrollmentRevokeResult>;
+  appendRead(enrollmentId: string, threadId: string): Promise<EnrollmentAppendResult>;
 }
 
 export class RendererEnrollmentUnavailableError extends Error {
@@ -41,6 +46,10 @@ export function createRendererEnrollmentClient(
     async revokeEnrollment(enrollmentId) {
       const params = enrollmentRevokeParamsSchema.parse({ enrollmentId });
       return enrollmentRevokeResultSchema.parse(await request(ENROLLMENT_REVOKE_METHOD, params));
+    },
+    async appendRead(enrollmentId, threadId) {
+      const params = enrollmentAppendParamsSchema.parse({ enrollmentId, threadId });
+      return enrollmentAppendResultSchema.parse(await request(ENROLLMENT_APPEND_METHOD, params));
     },
   };
 }

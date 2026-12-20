@@ -4,6 +4,8 @@ import { z } from "zod";
 export const ENROLLMENT_LIST_METHOD = "codexhost/enrollment/list";
 /** Host settings and console: revoke one enrollment by id. */
 export const ENROLLMENT_REVOKE_METHOD = "codexhost/enrollment/revoke";
+/** Host settings and console: add read (includes wait) for one local Thread. */
+export const ENROLLMENT_APPEND_METHOD = "codexhost/enrollment/append";
 
 export const enrollmentAllowlistEntrySchema = z.strictObject({
   threadId: z.string().trim().min(1).max(128),
@@ -41,6 +43,14 @@ export const enrollmentRevokeResultSchema = z.strictObject({
   revoked: z.literal(true),
 });
 
+export const enrollmentAppendParamsSchema = z.strictObject({
+  enrollmentId: z.string().trim().min(1).max(128),
+  threadId: z.string().trim().min(1).max(128),
+});
+
+export const enrollmentAppendResultSchema = enrollmentListResultSchema;
+
 export type EnrollmentPublicView = z.infer<typeof enrollmentPublicViewSchema>;
 export type EnrollmentListResult = z.infer<typeof enrollmentListResultSchema>;
 export type EnrollmentRevokeResult = z.infer<typeof enrollmentRevokeResultSchema>;
+export type EnrollmentAppendResult = z.infer<typeof enrollmentAppendResultSchema>;
