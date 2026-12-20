@@ -2,469 +2,373 @@ name: CI
 
 on:
   workflow_dispatch:
-    inputs:
-      platform:
-        description: Platform to check
-        type: choice
-        default: all
-        options:
-          - all
-          - ubuntu-22.04
-          - macos-26
-          - windows-latest
-          # Supplemental GitHub-hosted standard ARM64 image. Manual opt-in only.
-          - macos-15
-
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - "docs/**"
-      - "**/*.md"
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read
 
-# Cold CI builds skip incremental state and debug symbols, retaining debug assertions.
-env:
-  CARGO_INCREMENTAL: "0"
-  CARGO_PROFILE_DEV_DEBUG: "0"
-  CARGO_PROFILE_TEST_DEBUG: "0"
-
-# Superseded PR runs are disposable; main runs provide per-commit release evidence.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: pr69-format-artifact-${{ github.run_id }}
+  cancel-in-progress: false
 
 jobs:
-  # Classify changed files so docs-only commits and Draft PRs skip heavy lanes,
-  # and ordinary TS/UI PRs do not pay for Rust or cross-platform matrix runs.
-  changes:
-    name: Detect changes
+  format-artifact:
+    name: Format artifact
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'karlorz/codex-host' &&
+      github.ref == 'refs/heads/ci/pr69-format-artifact-27fdcd59'
     runs-on: ubuntu-22.04
-    outputs:
-      skip: ${{ steps.filter.outputs.skip }}
-      docs_only: ${{ steps.filter.outputs.docs_only }}
-      ts: ${{ steps.filter.outputs.ts }}
-      web: ${{ steps.filter.outputs.web }}
-      rust: ${{ steps.filter.outputs.rust }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      FORMAT_PATH: packages/host-runtime/test/delegation-watch-close-drain.test.ts
+      FORMAT_SOURCE_SHA: 27fdcd5932784a4c6bd82a15fecda2bc26e6efb3
+      EXPECTED_BLOB: b3de029d5445f1b10dd897e9272f72137e36a8d1
+      EXPECTED_PRETTIER: 3.9.6
+      EXPECTED_PREIMAGE_BYTES: "12963"
+      MAX_POSTIMAGE_BYTES: "25926"
+      MAX_PATCH_BYTES: "32768"
+      MAX_RECEIPT_BYTES: "8192"
+      EXPECTED_PACKAGE_JSON_SHA256: dfcee26333570b6b9fbde96fa147c15917704b251f891cab8a7fa114edc6c4ae
+      EXPECTED_PRETTIERIGNORE_SHA256: 4736947e74d7d6ea618b70b70e5af157cec78201bfebe40e8abcb3d8b126586a
+      EXPECTED_PRETTIER_CONFIG_SHA256: 82287c4fc8fcf3b34e934976c5cad56b93d1c149e5da8a42b7f8750d2f041c94
+      EXPECTED_PREIMAGE_SHA256: 9ac588fc6cf538ab560de873e7312fb041df82ab2cda34d318e8e8fecd5399fc
+      DISPATCH_REF: refs/heads/ci/pr69-format-artifact-27fdcd59
     steps:
-      - name: Check draft state
-        id: draft
-        if: github.event_name == 'pull_request' && github.event.pull_request.draft
-        run: echo "is_draft=true" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout
-        if: steps.draft.outputs.is_draft != 'true' && github.event_name != 'workflow_dispatch'
-        uses: actions/checkout@v4
+      - name: Checkout isolated formatter branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 0
+          persist-credentials: false
+          fetch-depth: 2
 
-      - name: Classify changes
-        id: filter
+      - name: Guard isolated ref, parent 27fdcd59, and one-file preimage
         run: |
-          if [ "${{ steps.draft.outputs.is_draft }}" = "true" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "docs_only=true" >> "$GITHUB_OUTPUT"
-            echo "ts=false" >> "$GITHUB_OUTPUT"
-            echo "web=false" >> "$GITHUB_OUTPUT"
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/format-artifact"
+          if [ "${GITHUB_REPOSITORY}" != "karlorz/codex-host" ]; then
+            echo "repository ${GITHUB_REPOSITORY} is not karlorz/codex-host" >&2
+            exit 1
           fi
-
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "ts=true" >> "$GITHUB_OUTPUT"
-            echo "web=true" >> "$GITHUB_OUTPUT"
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "${GITHUB_REF}" != "${DISPATCH_REF}" ]; then
+            echo "dispatch ref ${GITHUB_REF} is not ${DISPATCH_REF}" >&2
+            exit 1
           fi
-
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            BASE_REF="origin/${{ github.base_ref }}"
-            CHANGED=$(git diff --name-only "$BASE_REF...HEAD" || true)
-          else
-            CHANGED=$(git diff --name-only HEAD^1 HEAD 2>/dev/null || true)
+          HEAD="$(git rev-parse HEAD)"
+          if [ -z "${GITHUB_SHA}" ] || [ "${HEAD}" != "${GITHUB_SHA}" ]; then
+            echo "checkout HEAD ${HEAD} != GITHUB_SHA ${GITHUB_SHA}" >&2
+            exit 1
           fi
-
-          if [ -z "$CHANGED" ]; then
-            # Fallback to full run if diff base cannot be resolved.
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "ts=true" >> "$GITHUB_OUTPUT"
-            echo "web=true" >> "$GITHUB_OUTPUT"
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-            exit 0
+          if [ "${HEAD}" = "${FORMAT_SOURCE_SHA}" ]; then
+            echo "isolated formatter commit must not equal source ${FORMAT_SOURCE_SHA}" >&2
+            exit 1
           fi
-
-          NON_DOCS=$(echo "$CHANGED" | grep -Ev '^(docs/|.*\.md$)' || true)
-          if [ -z "$NON_DOCS" ]; then
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-            echo "docs_only=true" >> "$GITHUB_OUTPUT"
-            echo "ts=false" >> "$GITHUB_OUTPUT"
-            echo "web=false" >> "$GITHUB_OUTPUT"
-            echo "rust=false" >> "$GITHUB_OUTPUT"
-            exit 0
+          if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            echo "refusing synthetic merge checkout" >&2
+            exit 1
           fi
-
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          echo "docs_only=false" >> "$GITHUB_OUTPUT"
-
-          if echo "$NON_DOCS" | grep -qE '^(packages/|tests/|tools/|scripts/|apps/|package(-lock)?\.json|\.node-version|tsconfig|eslint\.config|\.github/workflows/ci\.yml)'; then
-            echo "ts=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ts=false" >> "$GITHUB_OUTPUT"
+          if git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "isolated ref must not be a merge commit" >&2
+            exit 1
           fi
-
-          WEB_INPUTS='^(apps/web-ui/|packages/(web-server|renderer-extension|shared-contracts|desktop-control|remote-relay|session-runtime|harness-discovery|harness-adapter|harness-plugin-files|host-runtime|protocol-core|mapping-store)/|scripts/|tests/(run-web-tests|platform-tests)\.mjs|package(-lock)?\.json|\.node-version|tsconfig|\.github/workflows/ci\.yml)'
-          if echo "$NON_DOCS" | grep -qE "$WEB_INPUTS"; then
-            echo "web=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "web=false" >> "$GITHUB_OUTPUT"
+          PARENTS="$(git rev-list --parents -n 1 HEAD)"
+          set -- ${PARENTS}
+          if [ "$#" -ne 2 ]; then
+            echo "isolated ref must have exactly one parent, got: ${PARENTS}" >&2
+            exit 1
           fi
-
-          if echo "$NON_DOCS" | grep -qE '^(crates/|Cargo\.(toml|lock)|scripts/release/|\.github/workflows/ci\.yml)'; then
-            echo "rust=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "rust=false" >> "$GITHUB_OUTPUT"
+          if [ "$1" != "${HEAD}" ] || [ "$2" != "${FORMAT_SOURCE_SHA}" ]; then
+            echo "single parent must be ${FORMAT_SOURCE_SHA}, got ${PARENTS}" >&2
+            exit 1
           fi
-
-  static:
-    name: Static checks
-    needs: changes
-    if: >-
-      needs.changes.outputs.skip != 'true' &&
-      needs.changes.outputs.docs_only != 'true' &&
-      (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+          CHANGED="$(git diff --name-only HEAD^ HEAD)"
+          if [ "${CHANGED}" != ".github/workflows/ci.yml" ]; then
+            echo "isolated ref must differ by .github/workflows/ci.yml only, got:" >&2
+            printf '%s\n' "${CHANGED}" >&2
+            exit 1
+          fi
+          if [ -L "${FORMAT_PATH}" ] || [ ! -f "${FORMAT_PATH}" ]; then
+            echo "source path must be a regular non-symlink file" >&2
+            exit 1
+          fi
+          HEAD_BLOB="$(git rev-parse "HEAD:${FORMAT_PATH}")"
+          PARENT_BLOB="$(git rev-parse "HEAD^:${FORMAT_PATH}")"
+          if [ "${HEAD_BLOB}" != "${EXPECTED_BLOB}" ] || [ "${PARENT_BLOB}" != "${EXPECTED_BLOB}" ]; then
+            echo "HEAD/parent file blob ${HEAD_BLOB}/${PARENT_BLOB} != ${EXPECTED_BLOB}" >&2
+            exit 1
+          fi
+          TREE="$(git ls-tree HEAD^ -- "${FORMAT_PATH}")"
+          EXPECTED="100644 blob ${EXPECTED_BLOB}	${FORMAT_PATH}"
+          if [ "${TREE}" != "${EXPECTED}" ]; then
+            echo "ls-tree mismatch: ${TREE}" >&2
+            exit 1
+          fi
+          if [ -e node_modules ] || [ -e "${GITHUB_WORKSPACE}/node_modules" ]; then
+            echo "unexpected node_modules in checkout" >&2
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "worktree not clean before format" >&2
+            git status --porcelain >&2
+            exit 1
+          fi
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version-file: .node-version
-          cache: npm
 
-      - name: Setup npm
-        run: npm install --global --prefer-offline npm@11.8.0
-
-      - name: Install dependencies
-        run: npm ci --prefer-offline
-
-      # Rust formatting belongs to the native lane, which installs Rust.
-      - name: Check formatting
-        run: npx prettier --check .
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Typecheck
-        run: npm run typecheck
-
-  vitest:
-    name: Vitest
-    needs: changes
-    if: >-
-      needs.changes.outputs.skip != 'true' &&
-      needs.changes.outputs.ts == 'true' &&
-      (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-          cache: npm
-
-      - name: Setup npm
-        run: npm install --global --prefer-offline npm@11.8.0
-
-      - name: Install dependencies
-        run: npm ci --prefer-offline
-
-      - name: Build TypeScript
-        run: npm run build:typescript
-
-      - name: Test Vitest (full suite)
-        run: npx vitest run --config tests/vitest.config.js
-
-  web:
-    name: Web Host tests
-    needs: changes
-    if: >-
-      needs.changes.outputs.skip != 'true' &&
-      needs.changes.outputs.web == 'true' &&
-      (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-          cache: npm
-
-      - name: Setup npm
-        run: npm install --global --prefer-offline npm@11.8.0
-
-      - name: Install dependencies
-        run: npm ci --prefer-offline
-
-      - name: Build TypeScript
-        run: npm run build:typescript
-
-      - name: Test Web Host (full suite)
-        run: npm run test:web
-
-  web-distribution:
-    name: Web UI distribution
-    needs: changes
-    # Assets, workspace dependencies and toolchain/packaging inputs are not
-    # limited to the Web UI source directory.
-    if: >-
-      needs.changes.outputs.skip != 'true' &&
-      needs.changes.outputs.docs_only != 'true' &&
-      (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
-    runs-on: ubuntu-22.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-          cache: npm
-
-      - name: Setup npm
-        run: npm install --global --prefer-offline npm@11.8.0
-
-      - name: Install dependencies
-        run: npm ci --prefer-offline
-
-      - name: Compile workspace packages
-        run: npm run typecheck
-
-      - name: Build Web UI bundle
-        run: npm run build:web:ui
-
-      - name: Verify Web UI bundle distribution
-        run: npm run test:web:bundle
-
-  # Release and repository maintenance require these existing Check job names.
-  # Native Rust checks and packaging smoke tests run on main, manual dispatch, or
-  # PRs touching Rust/release files; cross-OS TS tests run on main and manual dispatch.
-  check:
-    name: Check ${{ matrix.os }}
-    needs: changes
-    if: >-
-      needs.changes.outputs.skip != 'true' &&
-      needs.changes.outputs.docs_only != 'true' &&
-      (needs.changes.outputs.rust == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.platform != 'all' && format('["{0}"]', inputs.platform) || '["ubuntu-22.04","macos-26","windows-latest"]') }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
-          cache: npm
-
-      - name: Setup npm
-        run: npm install --global --prefer-offline npm@11.8.0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.1
-
-      # Reuse compiled dependencies; only main refreshes the cache so PRs cannot evict it.
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install dependencies
-        id: dependencies
-        run: npm ci --prefer-offline
-
-      - name: Build TypeScript and Renderer
-        id: js-build
-        run: npm run build:typescript && npm run build:renderer
-
-      - name: Check Rust formatting
-        if: runner.os == 'Linux'
-        run: cargo fmt --all --check
-
-      # Structural/fixture discovery after the Renderer build. Not attended call qualification.
-      # `test:typescript` does not build the Renderer. This Linux-only step builds once, then
-      # runs discovery tests and the strict dist identity file through the dedicated
-      # voice-dist Vitest config (shared config excludes that glob, including when the
-      # file is passed on the CLI). `npm run test:voice-dist-artifacts` is the local
-      # equivalent and would build again; CI does not use that script.
-      # macOS/Windows-only workflow_dispatch does not run this gate.
-      # A frozen local dist is not a release pass.
-      # Workspace package exports resolve to dist, so build TypeScript before the Renderer bundle.
-      - name: Test voice discovery command
-        if: runner.os == 'Linux'
+      - name: Install locked Prettier 3.9.6 outside the repo
         run: |
-          npm run build:typescript
-          npm run build:renderer
-          npm run voice:discovery:test
-          npx vitest run --config tests/vitest.voice-dist.config.js
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/prettier-tool"
+          npm install --prefix "${RUNNER_TEMP}/prettier-tool" --no-save --no-package-lock --ignore-scripts --no-audit --no-fund prettier@3.9.6
+          PRETTIER_BIN="${RUNNER_TEMP}/prettier-tool/node_modules/prettier/bin/prettier.cjs"
+          case "${PRETTIER_BIN}" in
+            "${GITHUB_WORKSPACE}"*)
+              echo "prettier binary must not be inside the checkout" >&2
+              exit 1
+              ;;
+          esac
+          if [ ! -f "${PRETTIER_BIN}" ]; then
+            echo "prettier binary missing" >&2
+            exit 1
+          fi
+          VER="$(node "${PRETTIER_BIN}" --version)"
+          if [ "${VER}" != "${EXPECTED_PRETTIER}" ]; then
+            echo "prettier ${VER} != ${EXPECTED_PRETTIER}" >&2
+            exit 1
+          fi
+          if [ -e "${GITHUB_WORKSPACE}/node_modules" ]; then
+            echo "install mutated checkout node_modules" >&2
+            exit 1
+          fi
 
-      # Run OS-sensitive TS tests on macOS/Windows for main pushes and manual dispatch.
-      - name: Test TypeScript (cross-platform)
-        if: runner.os != 'Linux' && github.event_name != 'pull_request'
-        env:
-          CODEXHOST_TEST_SCOPE: platform
-        run: >
-          npx vitest run --config tests/vitest.config.js
-          --exclude 'packages/repository-automation/test/**'
-          --exclude 'packages/shared-contracts/test/**'
-          --exclude 'packages/renderer-extension/test/**'
-          --exclude 'tools/gate-claude-code/run.test.mjs'
-          --exclude 'packages/mapping-store/test/windows-lock-native.test.ts'
-          && npm run test:web
-
-      # Main pushes already build TypeScript in the cross-platform step; PRs need
-      # dist before these native tests import workspace packages.
-      - name: Build TypeScript for Windows native tests
-        if: runner.os == 'Windows' && github.event_name == 'pull_request'
-        run: npm run build:typescript
-
-      # Native PowerShell startup deadlines are part of the behavior under test.
-      # Run these queries without the full suite competing for the Windows runner.
-      - name: Test Windows native lock ownership
-        if: runner.os == 'Windows'
-        run: >
-          npx vitest run --config tests/vitest.config.js
-          packages/mapping-store/test/windows-lock-native.test.ts
-
-      # Asset pairs and export contracts differ even when About versions match.
-      - name: Test Windows native voice profiles
-        if: runner.os == 'Windows'
-        run: >
-          npx vitest run --config tests/vitest.config.js
-          packages/renderer-extension/test/renderer-voice-assets.test.ts
-          packages/renderer-extension/test/renderer-voice-profiles.test.ts
-          packages/renderer-extension/test/renderer-voice-discovery.test.ts
-          packages/renderer-extension/test/renderer-voice-evidence.test.ts
-          packages/renderer-extension/test/renderer-native-chat-voice-runtime.test.ts
-          packages/renderer-extension/test/renderer-client-owned-voice.test.ts
-          packages/renderer-extension/test/renderer-native-chat-voice.test.ts
-          packages/renderer-extension/test/renderer-voice-settings.test.ts
-          packages/renderer-extension/test/renderer-voice-start-capability.test.ts
-          packages/renderer-extension/test/renderer-external-voice-launch.test.ts
-          packages/renderer-extension/test/renderer-voice-capability.test.ts
-
-      # Real Launcher + Node service, with isolated HOME/data and fake Harnesses.
-      - name: Test independent Host lifecycle
-        run: npm run test:shared-host:run
-
-      - name: Test Unix Desktop Controller recovery
-        if: runner.os != 'Windows'
+      - name: Format one file via stdin and write receipt
         run: |
-          export CODEXHOST_TEST_CONTROLLER_BUNDLE="$RUNNER_TEMP/desktop-controller.mjs"
-          npm run build:release -w @codexhost/desktop-control -- --output "$CODEXHOST_TEST_CONTROLLER_BUNDLE"
-          cargo test -p codexhost-launcher --locked --bin codexhost -- recovers_release_controller --ignored
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, stat, subprocess
 
-      # Rust formatting is already covered by the Linux x64 formatting step.
-      - name: Check Rust
-        run: >
-          cargo clippy --workspace --all-targets --locked
-          --features codexhost-shim/test-utils,codexhost-gate-a-native/gate-tools
-          -- -D warnings && npm run test:rust
+          path = os.environ["FORMAT_PATH"]
+          source_sha = os.environ["FORMAT_SOURCE_SHA"]
+          expected_blob = os.environ["EXPECTED_BLOB"]
+          expected_prettier = os.environ["EXPECTED_PRETTIER"]
+          expected_preimage_bytes = int(os.environ["EXPECTED_PREIMAGE_BYTES"])
+          max_postimage_bytes = int(os.environ["MAX_POSTIMAGE_BYTES"])
+          max_patch_bytes = int(os.environ["MAX_PATCH_BYTES"])
+          max_receipt_bytes = int(os.environ["MAX_RECEIPT_BYTES"])
+          expected_pkg = os.environ["EXPECTED_PACKAGE_JSON_SHA256"]
+          expected_ignore = os.environ["EXPECTED_PRETTIERIGNORE_SHA256"]
+          expected_cfg = os.environ["EXPECTED_PRETTIER_CONFIG_SHA256"]
+          expected_pre_sha = os.environ["EXPECTED_PREIMAGE_SHA256"]
+          dispatch_ref = os.environ["DISPATCH_REF"]
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "format-artifact"
+          tool = pathlib.Path(os.environ["RUNNER_TEMP"]) / "prettier-tool"
+          prettier_bin = tool / "node_modules/prettier/bin/prettier.cjs"
+          out.mkdir(parents=True, exist_ok=True)
 
-      - name: Setup cargo-zigbuild
-        id: zigbuild
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.dependencies.outcome == 'success' && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') }}
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zigbuild"
-          "$RUNNER_TEMP/zigbuild/bin/python" -m pip install --disable-pip-version-check \
-            --require-hashes --only-binary :all: -r scripts/release/linux-zigbuild-requirements.txt
-          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+          if os.environ.get("GITHUB_REF") != dispatch_ref:
+              raise SystemExit(f"GITHUB_REF {os.environ.get('GITHUB_REF')} != {dispatch_ref}")
+          if pathlib.Path("node_modules").exists():
+              raise SystemExit("node_modules present in checkout")
 
-      # Keep packaging evidence on main or native/release PRs; reuse this runner.
-      - name: Smoke-test Linux npm package
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.js-build.outcome == 'success' && steps.zigbuild.outcome == 'success' }}
-        run: node scripts/release/smoke-npm-package.mjs --target linux-x64 --version 0.1.6-ci.0 --skip-js-build
+          src = workspace / path
+          if src.is_symlink() or not src.is_file():
+              raise SystemExit("worktree source is not a regular file")
+          pre = src.read_bytes()
+          if len(pre) != expected_preimage_bytes:
+              raise SystemExit(f"preimage bytes {len(pre)} != {expected_preimage_bytes}")
+          pre_sha = hashlib.sha256(pre).hexdigest()
+          if pre_sha != expected_pre_sha:
+              raise SystemExit(f"preimage sha256 {pre_sha} != {expected_pre_sha}")
+          git_blob = hashlib.sha1(b"blob %d\0" % len(pre) + pre).hexdigest()
+          if git_blob != expected_blob:
+              raise SystemExit(f"preimage git blob {git_blob} != {expected_blob}")
 
-  check-linux-arm64:
-    name: Check Linux ARM64
-    needs: changes
-    if: >-
-      needs.changes.outputs.skip != 'true' &&
-      needs.changes.outputs.docs_only != 'true' &&
-      (needs.changes.outputs.rust == 'true' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'all'))
-    runs-on: ubuntu-22.04-arm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+          pkg_bytes = (workspace / "package.json").read_bytes()
+          pkg_sha = hashlib.sha256(pkg_bytes).hexdigest()
+          if pkg_sha != expected_pkg:
+              raise SystemExit(f"package.json sha256 {pkg_sha} != {expected_pkg}")
+          ignore_sha = hashlib.sha256((workspace / ".prettierignore").read_bytes()).hexdigest()
+          if ignore_sha != expected_ignore:
+              raise SystemExit(f".prettierignore sha256 {ignore_sha} != {expected_ignore}")
+          pkg = json.loads(pkg_bytes)
+          cfg = pkg.get("prettier")
+          cfg_sha = hashlib.sha256(
+              json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode()
+          ).hexdigest()
+          if cfg_sha != expected_cfg:
+              raise SystemExit(f"prettier config sha256 {cfg_sha} != {expected_cfg}")
+          if cfg.get("printWidth") != 100:
+              raise SystemExit("printWidth is not 100")
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          prettier_pkg = json.loads((tool / "node_modules/prettier/package.json").read_text())
+          if prettier_pkg.get("version") != expected_prettier:
+              raise SystemExit(f"installed prettier {prettier_pkg.get('version')}")
+
+          (out / "preimage.ts").write_bytes(pre)
+          (out / "preimage.sha256").write_text(pre_sha + "\n")
+          (out / "preimage.git-blob").write_text(git_blob + "\n")
+
+          config_path = str(workspace / "package.json")
+          ignore_path = str(workspace / ".prettierignore")
+          base_cmd = [
+              "node",
+              str(prettier_bin),
+              "--config",
+              config_path,
+              "--ignore-path",
+              ignore_path,
+              "--stdin-filepath",
+              path,
+          ]
+          formatted = subprocess.run(
+              base_cmd,
+              input=pre,
+              cwd=workspace,
+              capture_output=True,
+          )
+          if formatted.returncode != 0:
+              raise SystemExit(formatted.stderr.decode() or "prettier stdin format failed")
+          post = formatted.stdout
+          if not post:
+              raise SystemExit("empty prettier stdout")
+          if post == pre:
+              raise SystemExit("empty diff after prettier stdin format")
+          if len(post) > max_postimage_bytes:
+              raise SystemExit(f"postimage bytes {len(post)} exceed {max_postimage_bytes}")
+
+          checked = subprocess.run(
+              [
+                  "node",
+                  str(prettier_bin),
+                  "--config",
+                  config_path,
+                  "--ignore-path",
+                  ignore_path,
+                  "--check",
+                  "--stdin-filepath",
+                  path,
+              ],
+              input=post,
+              cwd=workspace,
+              capture_output=True,
+          )
+          if checked.returncode != 0:
+              raise SystemExit(
+                  (checked.stderr or checked.stdout).decode() or "prettier --check stdin failed"
+              )
+
+          post_path = out / "postimage.ts"
+          post_path.write_bytes(post)
+          if post_path.is_symlink() or not post_path.is_file():
+              raise SystemExit("postimage is not a regular file")
+          if stat.S_IMODE(post_path.stat().st_mode) != 0o644:
+              raise SystemExit("postimage mode is not 0644")
+          if post_path.read_bytes() != post:
+              raise SystemExit("postimage rewrite mismatch")
+
+          dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=workspace, text=True)
+          if dirty.strip():
+              raise SystemExit(f"worktree changed during format:\n{dirty}")
+          if src.read_bytes() != pre:
+              raise SystemExit("checkout source was rewritten")
+          if pathlib.Path("node_modules").exists():
+              raise SystemExit("node_modules created during format")
+
+          proc = subprocess.run(
+              [
+                  "git",
+                  "--no-pager",
+                  "diff",
+                  "--binary",
+                  "--no-index",
+                  "--",
+                  str(out / "preimage.ts"),
+                  str(post_path),
+              ],
+              capture_output=True,
+          )
+          if proc.returncode not in (0, 1):
+              raise SystemExit(proc.stderr.decode() or "git diff --no-index failed")
+          patch = proc.stdout
+          if not patch:
+              raise SystemExit("empty binary diff")
+          if len(patch) > max_patch_bytes:
+              raise SystemExit(f"patch bytes {len(patch)} exceed {max_patch_bytes}")
+
+          (out / "formatted.bin.patch").write_bytes(patch)
+          (out / "postimage.sha256").write_text(hashlib.sha256(post).hexdigest() + "\n")
+          (out / "postimage.git-blob").write_text(
+              hashlib.sha1(b"blob %d\0" % len(post) + post).hexdigest() + "\n"
+          )
+
+          node = subprocess.check_output(["node", "-v"], text=True).strip()
+          npm = subprocess.check_output(["npm", "-v"], text=True).strip()
+          receipt = {
+              "source_sha": source_sha,
+              "side_ref_sha": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=workspace, text=True).strip(),
+              "source_tree": subprocess.check_output(["git", "rev-parse", "HEAD^^{tree}"], cwd=workspace, text=True).strip(),
+              "dispatch_ref": os.environ.get("GITHUB_REF", ""),
+              "repository": os.environ.get("GITHUB_REPOSITORY", ""),
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+              "workflow": os.environ.get("GITHUB_WORKFLOW", ""),
+              "workflow_blob_sha": subprocess.check_output(
+                  ["git", "rev-parse", "HEAD:.github/workflows/ci.yml"], cwd=workspace, text=True
+              ).strip(),
+              "path": path,
+              "preimage_git_blob": git_blob,
+              "preimage_sha256": pre_sha,
+              "preimage_bytes": len(pre),
+              "postimage_git_blob": hashlib.sha1(b"blob %d\0" % len(post) + post).hexdigest(),
+              "postimage_sha256": hashlib.sha256(post).hexdigest(),
+              "postimage_bytes": len(post),
+              "patch_sha256": hashlib.sha256(patch).hexdigest(),
+              "patch_bytes": len(patch),
+              "prettier_version": prettier_pkg.get("version"),
+              "prettier_config": cfg,
+              "prettier_config_sha256": cfg_sha,
+              "package_json_sha256": pkg_sha,
+              "prettierignore_sha256": ignore_sha,
+              "node": node,
+              "npm": npm,
+              "writeback": False,
+              "checkout_mutated": False,
+          }
+          receipt_text = json.dumps(receipt, indent=2) + "\n"
+          if len(receipt_text.encode()) > max_receipt_bytes:
+              raise SystemExit("receipt exceeds byte bound")
+          (out / "receipt.json").write_text(receipt_text)
+          (out / "prettier-config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+          (out / "identity.txt").write_text(
+              "\n".join(
+                  [
+                      f"github_sha={os.environ.get('GITHUB_SHA', '')}",
+                      f"source_sha={source_sha}",
+                      f"github_ref={os.environ.get('GITHUB_REF', '')}",
+                      f"github_run_id={os.environ.get('GITHUB_RUN_ID', '')}",
+                      f"github_run_attempt={os.environ.get('GITHUB_RUN_ATTEMPT', '')}",
+                      f"path={path}",
+                      f"preimage_git_blob={git_blob}",
+                      f"preimage_sha256={pre_sha}",
+                      f"package_json_sha256={pkg_sha}",
+                      f"prettier_config_sha256={cfg_sha}",
+                      f"prettier={expected_prettier}",
+                  ]
+              )
+              + "\n"
+          )
+          PY
+
+      - name: Upload format artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          node-version-file: .node-version
-          cache: npm
-
-      - name: Setup npm
-        run: npm install --global --prefer-offline npm@11.8.0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.1
-
-      # Reuse compiled dependencies; only main refreshes the cache so PRs cannot evict it.
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install dependencies
-        id: dependencies
-        run: npm ci --prefer-offline
-
-      - name: Build TypeScript and Renderer
-        id: js-build
-        run: npm run build:typescript && npm run build:renderer
-
-      # Linux x64 owns TS tests; ARM64 verifies native code and the installed package.
-      - name: Test independent Host lifecycle
-        run: npm run test:shared-host:run
-
-      - name: Check Rust
-        run: >
-          cargo clippy --workspace --all-targets --locked
-          --features codexhost-shim/test-utils,codexhost-gate-a-native/gate-tools
-          -- -D warnings && npm run test:rust
-
-      - name: Setup cargo-zigbuild
-        id: zigbuild
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zigbuild"
-          "$RUNNER_TEMP/zigbuild/bin/python" -m pip install --disable-pip-version-check \
-            --require-hashes --only-binary :all: -r scripts/release/linux-zigbuild-requirements.txt
-          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
-
-      - name: Smoke-test Linux ARM64 npm package
-        if: ${{ !cancelled() && steps.js-build.outcome == 'success' && steps.zigbuild.outcome == 'success' }}
-        run: node scripts/release/smoke-npm-package.mjs --target linux-arm64 --version 0.1.6-ci.0 --skip-js-build
+          name: pr69-format-artifact-27fdcd59
+          path: ${{ runner.temp }}/format-artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
