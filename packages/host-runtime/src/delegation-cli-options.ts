@@ -8,6 +8,7 @@ const FREE_TEXT_OPTIONS: ReadonlySet<string> = new Set([
   "--message",
   "--content",
   "--note",
+  "--title",
 ]);
 /** Presence flags; a following `true`/`false` is consumed, otherwise the flag is true. */
 const FLAG_OPTIONS: ReadonlySet<string> = new Set(["--fallback-default", "--machine", "--session"]);

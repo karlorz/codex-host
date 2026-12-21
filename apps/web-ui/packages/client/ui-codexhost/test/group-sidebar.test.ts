@@ -22,6 +22,7 @@ import {
   resolveGroupEditorWorktreeState,
 } from "../src/client/groups/derive.ts";
 import {
+  GROUP_LIST_RECOVERY_RETRY_DELAYS_MS,
   INITIAL_GROUP_LOAD_RETRY_DELAY_MS,
   startGroupListRecovery,
 } from "../src/client/groups/recovery.ts";
@@ -157,6 +158,27 @@ describe("deriveSessionGroupPrefixes", () => {
 });
 
 describe("deriveSidebarGroupRooms", () => {
+  it("flags unread group messages only when a recorded read cursor is behind and the room is not selected", () => {
+    const rooms = [
+      makeRoom("room-no-cursor", "No cursor", [{ memberId: "m1", threadId: "t1" }]),
+      makeRoom("room-behind", "Behind", [{ memberId: "m2", threadId: "t2" }], { lastSeq: 9 }),
+      makeRoom("room-caught-up", "Caught up", [{ memberId: "m3", threadId: "t3" }], { lastSeq: 4 }),
+      makeRoom("room-selected", "Selected", [{ memberId: "m4", threadId: "t4" }], { lastSeq: 9 }),
+    ];
+    const items = deriveSidebarGroupRooms(rooms, undefined, {
+      lastReadSeqByRoom: { "room-behind": 5, "room-caught-up": 4, "room-selected": 5 },
+      selectedRoomId: "room-selected",
+    });
+    expect(Object.fromEntries(items.map((item) => [item.roomId, item.hasUnreadMessages]))).toEqual({
+      "room-no-cursor": false,
+      "room-behind": true,
+      "room-caught-up": false,
+      "room-selected": false,
+    });
+    // Callers that do not pass read cursors keep the legacy projection shape.
+    expect(deriveSidebarGroupRooms(rooms)[0]).not.toHaveProperty("hasUnreadMessages");
+  });
+
   it("keeps legacy members without showInSidebar visible and hides only explicit showInSidebar: false", () => {
     expect(isGroupMemberVisibleInSidebar({})).toBe(true);
     expect(isGroupMemberVisibleInSidebar({ showInSidebar: true })).toBe(true);
@@ -184,6 +206,49 @@ describe("deriveSidebarGroupRooms", () => {
       SessionId("t-visible"),
     ]);
     expect(rooms[0]?.hiddenMemberThreadIds).toEqual([SessionId("t-hidden")]);
+    expect(rooms[0]?.members).toEqual([
+      {
+        memberId: "m-legacy",
+        threadId: SessionId("t-legacy"),
+        displayName: "m-legacy",
+        openable: true,
+      },
+      {
+        memberId: "m-hidden",
+        threadId: SessionId("t-hidden"),
+        formerThreadIds: [SessionId("t-former")],
+        displayName: "m-hidden",
+        openable: true,
+      },
+      {
+        memberId: "m-visible",
+        threadId: SessionId("t-visible"),
+        displayName: "m-visible",
+        openable: true,
+      },
+    ]);
+  });
+
+  it("retains openable=false and remote metadata on members of remote or mixed rooms", () => {
+    const rooms = deriveSidebarGroupRooms([
+      makeRoom("room-remote", "Remote", [{ memberId: "m-r", threadId: "t-r", status: "active" }], {
+        remote: { hostId: "remote-peer:p1", displayName: "Peer One", state: "offline" },
+      }),
+    ]);
+    expect(rooms[0]?.members).toEqual([
+      {
+        memberId: "m-r",
+        threadId: SessionId("t-r"),
+        displayName: "m-r",
+        openable: false,
+        remote: {
+          hostId: "remote-peer:p1",
+          displayName: "Peer One",
+          state: "offline",
+          online: false,
+        },
+      },
+    ]);
   });
 
   it("gates per-member sidebar visibility toggle on host support and remote peer capability", () => {
@@ -898,6 +963,101 @@ describe("groups timeout, recovery, and remote capability gates", () => {
     expect(winListeners.get("online")?.size ?? 0).toBe(0);
   });
 
+  it("silently retries partial remote failures with backoff while visible and pauses while hidden", async () => {
+    vi.useFakeTimers();
+    let listAttempt = 0;
+    const localRoom = makeRoom("room-1", "Local Room", [{ memberId: "m1", threadId: "t1" }]);
+    const remoteRoom = makeRoom("remote:peer-a:room-2", "Remote Room", [
+      { memberId: "m2", threadId: "t2" },
+    ]);
+    setGroupRpcTransport(async () => {
+      listAttempt += 1;
+      if (listAttempt <= 3) {
+        return { rooms: [localRoom], failedHostIds: ["remote-peer:peer-a"] } as never;
+      }
+      return { rooms: [localRoom, remoteRoom] } as never;
+    });
+
+    const store = new GroupStore({
+      selectGroupPanel: () => {},
+      closeGroupPanelIfActive: () => {},
+      openNativeThread: () => {},
+      isGroupPanelActive: () => false,
+      markMemberSessionsRead: () => {},
+    });
+
+    const docListeners = new Map<string, Set<EventListener>>();
+    const winListeners = new Map<string, Set<EventListener>>();
+    const fakeDoc = {
+      visibilityState: "visible" as DocumentVisibilityState,
+      addEventListener: (type: string, fn: EventListener) => {
+        const set = docListeners.get(type) ?? new Set<EventListener>();
+        set.add(fn);
+        docListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+    const fakeWin = {
+      addEventListener: (type: string, fn: EventListener) => {
+        const set = winListeners.get(type) ?? new Set<EventListener>();
+        set.add(fn);
+        winListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: EventListener) => {
+        winListeners.get(type)?.delete(fn);
+      },
+    };
+
+    const handle = startGroupListRecovery({
+      groupStore: store,
+      fetchPreferences: async () => ({ showGroupChatsInSidebar: true }),
+      doc: fakeDoc,
+      win: fakeWin,
+      nav: { onLine: true },
+    });
+
+    // Initial load returns partial remote failure while visible
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listAttempt).toBe(1);
+    expect(store.store.getSnapshot().failedHostIds).toEqual(["remote-peer:peer-a"]);
+
+    // First background backoff retry fires after 3_000ms and still sees partial failure
+    await vi.advanceTimersByTimeAsync(GROUP_LIST_RECOVERY_RETRY_DELAYS_MS[0] - 1);
+    expect(listAttempt).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listAttempt).toBe(2);
+    expect(store.store.getSnapshot().failedHostIds).toEqual(["remote-peer:peer-a"]);
+
+    // Second backoff retry waits 6_000ms
+    await vi.advanceTimersByTimeAsync(GROUP_LIST_RECOVERY_RETRY_DELAYS_MS[1] - 1);
+    expect(listAttempt).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listAttempt).toBe(3);
+
+    // Switching tab to hidden pauses scheduled retries
+    fakeDoc.visibilityState = "hidden";
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn({} as Event);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listAttempt).toBe(3);
+
+    // Returning to foreground immediately retries and clears failedHostIds
+    fakeDoc.visibilityState = "visible";
+    for (const fn of docListeners.get("visibilitychange") ?? []) fn({} as Event);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listAttempt).toBe(4);
+    expect(store.store.getSnapshot().failedHostIds).toEqual([]);
+    expect(store.store.getSnapshot().rooms).toHaveLength(2);
+
+    // No further background polling after recovery
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(listAttempt).toBe(4);
+
+    handle.dispose();
+    expect(winListeners.get("offline")?.size ?? 0).toBe(0);
+  });
+
   it("stops a room via codexhost/groups/stop and falls back to relayPaused=true on legacy hosts", async () => {
     const baseRoom = makeRoom("room-stop-1", "Stop Test", [{ memberId: "m-1", threadId: "t-1" }], {
       relayPaused: false,
@@ -1006,6 +1166,55 @@ describe("groups timeout, recovery, and remote capability gates", () => {
         remote: { hostId: "h2", displayName: "Legacy" },
       }),
     ).toBe(false);
+  });
+});
+
+describe("GroupStore group message read cursor", () => {
+  it("projects unread group messages from the read cursor and selected room, and advances the cursor on batch mark read", () => {
+    let panelActive = false;
+    const room1 = makeRoom("room-1", "Room 1", [{ memberId: "m1", threadId: "t1" }], {
+      lastSeq: 5,
+    });
+    const room2 = makeRoom("room-2", "Room 2", [{ memberId: "m2", threadId: "t2" }], {
+      lastSeq: 7,
+    });
+    const store = makeGroupStore([room1, room2], true, {
+      isGroupPanelActive: () => panelActive,
+    });
+    const unreadFlags = () =>
+      Object.fromEntries(
+        store.sidebarRooms.getSnapshot().map((room) => [room.roomId, room.hasUnreadMessages]),
+      );
+
+    // Without a recorded read cursor a room is never reported unread (matches GroupSidebarRow).
+    expect(unreadFlags()).toEqual({ "room-1": false, "room-2": false });
+    store.store.update((draft) => {
+      draft.lastReadSeqByRoom = { "room-1": 5, "room-2": 7 };
+    });
+    expect(unreadFlags()).toEqual({ "room-1": false, "room-2": false });
+
+    // A background reply bumps room-2's lastSeq while it is not being viewed.
+    store.store.update((draft) => {
+      draft.rooms = [room1, { ...room2, lastSeq: 10 }];
+    });
+    expect(unreadFlags()).toEqual({ "room-1": false, "room-2": true });
+
+    // Selecting the room in an active Group Chat panel hides its unread flag without moving the cursor.
+    panelActive = true;
+    store.store.update((draft) => {
+      draft.activeRoomId = "room-2";
+    });
+    expect(unreadFlags()).toEqual({ "room-1": false, "room-2": false });
+    expect(store.store.getSnapshot().lastReadSeqByRoom["room-2"]).toBe(7);
+    store.store.update((draft) => {
+      draft.activeRoomId = "room-1";
+    });
+    expect(unreadFlags()).toEqual({ "room-1": false, "room-2": true });
+
+    // "Mark all read" advances the cursor to the latest sequence, ignoring duplicate and unknown ids.
+    store.markGroupRoomsRead(["room-2", "room-2", "missing-room"]);
+    expect(store.store.getSnapshot().lastReadSeqByRoom).toEqual({ "room-1": 5, "room-2": 10 });
+    expect(unreadFlags()).toEqual({ "room-1": false, "room-2": false });
   });
 });
 

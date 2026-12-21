@@ -12,17 +12,25 @@ codexhost 当前支持两代自建中转：
 
 ### 最快开始：一键脚本安装（Linux）
 
-SSH 登录 Linux 服务器，运行一条命令即可自动下载二进制、配置 `systemd` 后台常驻并打印配对链接（重复运行可平滑升级，保留已有密钥与证书）：
+SSH 登录 Linux 服务器（仅需系统自带 `curl` 与 `bash`，零其他依赖），运行一条命令即可自动竞速选择最快镜像（`dl.chost.dev` R2 / CNB / GitHub）下载并校验二进制、配置非 root `systemd` 后台常驻、执行本地健康自检并打印配对链接（重复运行可平滑升级，保留已有密钥与证书）：
 
 ```bash
-# 纯 IP 无域名（默认自签 TLS，监听 TCP 18443；请在防火墙/云安全组放行 TCP 18443）
-curl -fsSL https://raw.githubusercontent.com/BytePioneer-AI/codex-host/main/services/relay-v2/install.sh | sudo bash
+# 1. 纯 IP 无域名（默认自签 TLS，监听 TCP 18443；放行云安全组 TCP 18443）
+curl -fsSL https://app.chost.dev/install.sh | sudo bash
 
-# 有域名，挂在 Nginx / Caddy / Cloudflare 反向代理后（监听 127.0.0.1:8080）
-curl -fsSL https://raw.githubusercontent.com/BytePioneer-AI/codex-host/main/services/relay-v2/install.sh | sudo bash -s -- --domain relay.example.com
+#    如需自定义端口（如已放行的 8443），追加 --port 即可：
+curl -fsSL https://app.chost.dev/install.sh | sudo bash -s -- --port 8443
+
+# 2. 有域名直连（内置 Let's Encrypt 自动签发与续期 HTTPS，监听 TCP 443 + HTTP-01 TCP 80）
+curl -fsSL https://app.chost.dev/install.sh | sudo bash -s -- --domain relay.example.com
+
+# 3. 挂在已有 Nginx / Caddy / Cloudflare 反向代理后（仅监听本机 127.0.0.1:8080）
+curl -fsSL https://app.chost.dev/install.sh | sudo bash -s -- --proxy relay.example.com
 ```
 
-脚本支持 `--port <端口>`、`--public-url <地址>`、`--version <版本>`、`--data-dir <目录>` 等参数（完整源码见 [`services/relay-v2/install.sh`](../../services/relay-v2/install.sh)）。如果希望手动逐步控制每一步，可按下方手动部署步骤操作。
+> 备选直连 GitHub Raw 地址：`curl -fsSL https://raw.githubusercontent.com/BytePioneer-AI/codex-host/main/services/relay-v2/install.sh | sudo bash`（追加 `-s -- [选项]` 可使用同样参数）。
+
+脚本同时支持 `--port <端口>`、`--public-url <地址>`、`--acme-email <邮箱>`、`--version <版本>`、`--data-dir <目录>` 等参数（完整源码见 [`services/relay-v2/install.sh`](../../services/relay-v2/install.sh)）。如果希望手动逐步控制每一步，可按下方手动部署步骤操作。
 
 ### 手动部署：第一步：下载预编译单二进制
 
@@ -34,7 +42,24 @@ curl -fsSL https://github.com/BytePioneer-AI/codex-host/releases/latest/download
 chmod +x /usr/local/bin/codexhost-relay-v2
 ```
 
-### 场景 A：有域名，挂在现有 Nginx / Caddy / Cloudflare 后（无需独占 443）
+### 场景 A：有域名，直接内置自动 HTTPS（Let's Encrypt，无需 Nginx / Caddy）
+
+将域名 A/AAAA 记录指向服务器并放行防火墙与云安全组的 **TCP 80 与 443** 端口，直接用 `--tls-domain` 启动即可自动签发和续期受信任的 HTTPS 证书（证书缓存在 `<data-dir>/autocert`，默认监听 `:443` 并在 `:80` 提供 HTTP-01 验证与 HTTP→HTTPS 跳转，可通过 `--acme-http-listen` 与 `--acme-email` 调整）：
+
+```bash
+codexhost-relay-v2 \
+  --tls-domain relay.example.com \
+  --data-dir /var/lib/codexhost-relay-v2
+
+# 打印配对链接（受信任证书无需 pin，默认地址为 https://relay.example.com）
+codexhost-relay-v2 link \
+  --tls-domain relay.example.com \
+  --data-dir /var/lib/codexhost-relay-v2
+```
+
+> 使用非 root `systemd` 服务绑定 `80`/`443` 时，需在 `[Service]` 中配置 `AmbientCapabilities=CAP_NET_BIND_SERVICE`（一键脚本 `--domain` 模式会自动写入）。
+
+### 场景 B：有域名，挂在现有 Nginx / Caddy / Cloudflare 后（无需独占 443）
 
 **1. 创建并启动 `systemd` 服务**（将 `relay.example.com` 替换为你的域名；仅监听本机 `127.0.0.1:8080`，状态持久化在 `/var/lib/codexhost-relay-v2`）：
 
@@ -113,7 +138,7 @@ codexhost-relay-v2 link \
   --public-url https://relay.example.com
 ```
 
-### 场景 B：纯 IP 无域名（自签证书 + SPKI Pin）
+### 场景 C：纯 IP 无域名（自签证书 + SPKI Pin）
 
 无需域名，直接监听公网非 443 端口（默认 TCP `18443`）：
 
@@ -241,7 +266,7 @@ Relay v1 需要自己的域名，不支持只用 IP。没有域名时，推荐�
    ```
 
    Compose 从仓库源码构建镜像，无需安装 Node.js，也无需提前构建或从镜像仓库下载 codexhost 镜像。仅映射 TCP 443，容器以非 root 用户运行；控制地址默认 `relay.example.com`。
-5. 在运行 codexhost 的电脑上打开“设置 → 连接设备”，选择“自建中转”，依次填写“中转域名”（如 `example.com`，不带 `https://` 和 `relay.`）和“设备名称”（如 `mycomputer`），确认预览中的手机访问地址后点击“启用中转”。中转服务器地址随中转域名显示为 `relay.example.com`；服务器应使用默认的 `relay.<基础域名>` 控制地址。名称留空时使用电脑 ID。
+5. 新建自建中转配置默认使用 Relay v2（页面不再提供 v2/v1 协议切换器）。如需首次启用兼容旧版的 Relay v1，请先用 `codexhost web --relay relay.example.com` 预填控制地址，再打开“设置 → 连接设备”选择“自建中转”；页面会识别已保存或已预填的 v1 地址并显示“中转域名”（如 `example.com`，不带 `https://` 和 `relay.`）与“设备名称”（如 `mycomputer`），确认预览中的手机访问地址后点击“启用中转”。中转服务器地址随中转域名显示为 `relay.example.com`；服务器应使用默认的 `relay.<基础域名>` 控制地址。名称留空时使用电脑 ID。
 
 **知道控制地址的人都能注册使用，证书透明日志会公开域名；本示例不提供准入功能。** 手机登录仍需要电脑的访问令牌，不要分享登录链接或二维码。
 

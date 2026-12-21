@@ -23,6 +23,7 @@ import {
   CODEX_STATUS_METHOD,
   GROUPS_ADD_MEMBER_METHOD,
   GROUPS_CANCEL_WAKE_METHOD,
+  GROUPS_STEER_WAKE_METHOD,
   GROUPS_CREATE_METHOD,
   GROUPS_DELETE_METHOD,
   GROUPS_GET_METHOD,
@@ -43,6 +44,9 @@ import {
   GROUPS_UPDATE_MEMBER_METHOD,
   GROUPS_UPDATE_MEMORY_METHOD,
   GROUPS_UPDATE_METHOD,
+  GROUPS_UPLOAD_ATTACHMENT_METHOD,
+  GROUPS_READ_ATTACHMENT_IMAGE_METHOD,
+  GROUPS_OPEN_LOCAL_FILE_METHOD,
   RELATED_THREADS_HOST_READ_METHOD,
   PROJECTLESS_WORKSPACE_GET_METHOD,
   PROJECTLESS_WORKSPACE_SET_METHOD,
@@ -124,6 +128,7 @@ const METHODS = new Set([
   CLIENT_THREAD_SECTION_MUTATIONS.update.method,
   CLIENT_THREAD_SECTION_MUTATIONS.delete.method,
   "codexhost/thread/pins/set",
+  "codexhost/thread/pins/reorder",
   "codexhost/harness/display-settings/get",
   "codexhost/harness/display-settings/set",
   "codexhost/harness/display-settings/capabilities",
@@ -135,9 +140,11 @@ const METHODS = new Set([
   "thread/read",
   "thread/turns/list",
   "thread/revert",
+  "codexhost/thread/rewind",
   "thread/start",
   "thread/resume",
   "thread/fork",
+  "thread/inject_items",
   "thread/name/set",
   "codexhost/thread/title/generate",
   "thread/archive",
@@ -188,6 +195,7 @@ const METHODS = new Set([
   GROUPS_UPDATE_METHOD,
   GROUPS_STOP_METHOD,
   GROUPS_CANCEL_WAKE_METHOD,
+  GROUPS_STEER_WAKE_METHOD,
   GROUPS_DELETE_METHOD,
   GROUPS_ADD_MEMBER_METHOD,
   GROUPS_UPDATE_MEMBER_METHOD,
@@ -204,6 +212,9 @@ const METHODS = new Set([
   GROUPS_UPDATE_MEMBER_CONFIG_METHOD,
   GROUPS_INSPECT_USAGE_METHOD,
   GROUPS_COMPACT_MEMBER_METHOD,
+  GROUPS_UPLOAD_ATTACHMENT_METHOD,
+  GROUPS_READ_ATTACHMENT_IMAGE_METHOD,
+  GROUPS_OPEN_LOCAL_FILE_METHOD,
 ]);
 
 async function requestPins(
@@ -413,8 +424,8 @@ export async function createChHostClient(
       );
     }
   }
-  const request: ChHostClient["request"] = (method, params) =>
-    hostOperation(channel.request(method, params));
+  const request: ChHostClient["request"] = (method, params, timeoutMs) =>
+    hostOperation(channel.request(method, params, timeoutMs));
   const realtimeRequest = <T = unknown>(
     method: string,
     params: Record<string, unknown>,

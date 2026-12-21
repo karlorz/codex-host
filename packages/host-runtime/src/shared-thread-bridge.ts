@@ -91,6 +91,7 @@ export type SharedGroupNotificationOutcome =
 // section move has none, and a GUI rereads its lists as soon as the reply lands.
 const LIST_CHANGING_METHODS = new Set([
   "codexhost/thread/pins/set",
+  "codexhost/thread/pins/reorder",
   "codexhost/thread/sections/move",
   "thread/archive",
   "thread/delete",
@@ -98,6 +99,7 @@ const LIST_CHANGING_METHODS = new Set([
   "thread/metadata/update",
   "thread/name/set",
   "thread/revert",
+  "codexhost/thread/rewind",
   "thread/rollback",
   "thread/section/move",
   "thread/start",

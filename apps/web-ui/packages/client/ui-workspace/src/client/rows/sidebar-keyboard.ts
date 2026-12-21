@@ -1,4 +1,5 @@
 import type { KeyboardEvent } from "react";
+import { threadTreeRowKeyPrefix } from "../thread-tree.ts";
 
 const rowSelector = "[data-row-key]";
 
@@ -15,6 +16,50 @@ function isNavigableRow(row: HTMLElement): boolean {
     if (style.display === "none" || style.contentVisibility === "hidden") return false;
   }
   return true;
+}
+
+const pendingTabStopTrees = new WeakSet<HTMLElement>();
+
+function hasValidSidebarTabStop(tree: HTMLElement): boolean {
+  const current = tree.querySelector<HTMLElement>(`${rowSelector}[tabindex="0"]`);
+  return current !== null && isNavigableRow(current);
+}
+
+/**
+ * Coalesce non-urgent tab-stop refreshes into a post-paint macrotask to avoid mid-frame style recalcs.
+ * When the tree currently has no valid navigable tab stop (initial mount, search results mount,
+ * or after the active entry row was removed), sync synchronously so Tab never skips the tree.
+ */
+export function scheduleSidebarTabStop(tree: HTMLElement | null): void {
+  if (!tree) return;
+  if (typeof requestAnimationFrame !== "function" || !hasValidSidebarTabStop(tree)) {
+    syncSidebarTabStop(tree);
+    return;
+  }
+  if (pendingTabStopTrees.has(tree)) return;
+  pendingTabStopTrees.add(tree);
+  requestAnimationFrame(() => {
+    setTimeout(() => {
+      pendingTabStopTrees.delete(tree);
+      if (tree.isConnected) syncSidebarTabStop(tree);
+    }, 120);
+  });
+}
+
+/** Move an initialized tree's Tab entry without checking visibility on unrelated rows. */
+export function focusSidebarTabStop(tree: HTMLElement | null, target: EventTarget | null): void {
+  if (!tree) return;
+  const row = target instanceof Element ? target.closest<HTMLElement>(rowSelector) : null;
+  if (row && tree.contains(row) && row.hasAttribute("tabindex") && isNavigableRow(row)) {
+    const entries = tree.querySelectorAll<HTMLElement>(`${rowSelector}[tabindex="0"]`);
+    if (entries.length === 1) {
+      const previous = entries[0]!;
+      if (previous !== row) previous.tabIndex = -1;
+      if (row.tabIndex !== 0) row.tabIndex = 0;
+      return;
+    }
+  }
+  syncSidebarTabStop(tree);
 }
 
 /** One Tab entry per tree. Tab within a focused row still reaches its actions. */
@@ -79,13 +124,15 @@ export function navigateSidebar(event: KeyboardEvent<HTMLDivElement>): void {
       else {
         const parent = row.dataset.threadParent;
         if (parent !== undefined) {
-          // A tree's rows share one key prefix: `recent:`, `session:` or `linked:<group>:`.
+          // A tree's rows share one key prefix: `recent:`, `session:`, `linked:<group>:`,
+          // or `<placement>-group:<roomId>:` / `group:<roomId>:`.
           const key = row.dataset.rowKey ?? "";
-          const prefix = key.startsWith("linked:")
-            ? key.slice(0, key.indexOf(":", "linked:".length) + 1)
-            : key.startsWith("recent:")
-              ? "recent:"
-              : "session:";
+          const direct = rows.find((candidate) => candidate.dataset.rowKey === parent);
+          if (direct) {
+            next = direct;
+            break;
+          }
+          const prefix = threadTreeRowKeyPrefix(key);
           next = rows.find((candidate) => candidate.dataset.rowKey === `${prefix}${parent}`);
           break;
         }

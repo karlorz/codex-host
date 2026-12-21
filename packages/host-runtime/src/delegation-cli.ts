@@ -30,8 +30,6 @@ import {
 } from "./delegation-cli-enrollment.js";
 import { resolveRuntimeConnection, usesExternalClient } from "./delegation-runtime-connection.js";
 import { runClientCommand } from "./external-client-cli.js";
-import { runGroupCli } from "./group-cli.js";
-import { runRoleCli } from "./role-cli.js";
 import { originClientName } from "./external-client-origin.js";
 import { isRemoteHostId, isRemotePeerHostId } from "./remote-peer-delegation.js";
 
@@ -424,6 +422,7 @@ export async function runDelegationCli(input: {
       return 0;
     }
     if (group === "role") {
+      const { runRoleCli } = await import("./role-cli.js");
       const result = await runRoleCli({
         command,
         arguments: rest,
@@ -433,6 +432,7 @@ export async function runDelegationCli(input: {
       return result.exitCode;
     }
     if (group === "group") {
+      const { runGroupCli } = await import("./group-cli.js");
       output.write(
         await runGroupCli({
           command,
@@ -1056,6 +1056,43 @@ export async function runDelegationCli(input: {
             ...(isRemoteHostId(target.hostId) && caller
               ? { callerThreadId: normalizeThreadId(caller) }
               : {}),
+          },
+          ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+        }),
+      );
+      return 0;
+    }
+    if (group === "thread" && command === "rename") {
+      rejectUnknown(parsed, ["--title"]);
+      if (parsed.positionals.length > 1) {
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "thread rename accepts at most one Thread identifier",
+        );
+      }
+      const explicitThread = parsed.positionals[0];
+      if (parsed.positionals.length === 1 && !explicitThread) {
+        throw new DelegationControlError("INVALID_ARGUMENT", "Thread identifier is required");
+      }
+      const rawThread = explicitThread ?? callerThreadId(environment);
+      if (!rawThread) {
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "thread rename requires a Thread identifier when called outside a managed session",
+        );
+      }
+      const title = value(parsed, "--title");
+      if (!title?.trim()) {
+        throw new DelegationControlError("INVALID_ARGUMENT", "--title must be a non-empty string");
+      }
+      writeResult(
+        "thread rename",
+        await requestRuntime({
+          environment,
+          path: "/v1/thread/rename",
+          body: {
+            ...readThreadReference(rawThread),
+            title: title.trim(),
           },
           ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
         }),

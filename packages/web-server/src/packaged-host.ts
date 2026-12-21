@@ -23,6 +23,10 @@ export async function snapshotPackagedHost(distribution: string, data: string): 
   try {
     await mkdir(join(staging, "app"));
     await cp(join(distribution, "app/host-runtime.mjs"), join(staging, "app/host-runtime.mjs"));
+    for (const name of await readdir(join(distribution, "app"))) {
+      if (/^host-chunk-[A-Z0-9]{8}\.mjs$/u.test(name))
+        await cp(join(distribution, "app", name), join(staging, "app", name));
+    }
     for (const name of ["desktop-mcp-client.mjs", "console-server.mjs", "console-web.js"]) {
       const source = join(distribution, "app", name);
       if ((await stat(source).catch(() => null))?.isFile()) {

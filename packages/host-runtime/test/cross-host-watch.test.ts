@@ -22,11 +22,11 @@ import {
   type DelegationControlRegistration,
   type DelegationThreadSnapshot,
 } from "../src/delegation-types.js";
-import { FileDelegationWatchStore } from "../src/delegation-watch-store.js";
 import { ClientEventLog } from "../src/external-client-events.js";
 import { externalClientMcp } from "../src/external-client-mcp.js";
 import { externalClientRouter } from "../src/external-client-routes.js";
 import type { RemotePeerDelegationClient } from "../src/remote-peer-delegation.js";
+import { FileDelegationWatchStore } from "../src/delegation-watch-store.js";
 
 function snapshot(
   threadId: string,

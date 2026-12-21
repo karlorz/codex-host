@@ -352,8 +352,8 @@ function runtimeFixture(t: TestContext): ReturnType<typeof fixture> {
   const base = fixture(t);
   write(join(base.root, "import-manifest.json"), JSON.stringify({ version: "0.2.1-alpha.1" }));
   for (const [name, version, path] of [
-    ["react", "18.3.1", "apps/web/node_modules/react"],
-    ["react-dom", "18.3.1", "apps/web/node_modules/react-dom"],
+    ["react", "19.3.1", "apps/web/node_modules/react"],
+    ["react-dom", "19.3.1", "apps/web/node_modules/react-dom"],
     ["@deepseek-ai/cordis", "4.0.5-alpha.1", "vendor/cordis"],
     [THEME, "0.2.1-alpha.1", "packages/client/theme"],
     ["@deepseek-ai/dsh-goal", "0.2.1-alpha.1", "packages/goal/goal"],
@@ -401,8 +401,8 @@ for (const mode of ["source", "packed"] as const) {
     editManifest(directory, (manifest) => {
       manifest.engines = { dsh: ">=0.2.1-alpha.1 <0.3.0" };
       manifest.peerDependencies = {
-        react: "^18.0.0",
-        "react-dom": "^18.0.0",
+        react: "^19.0.0",
+        "react-dom": "^19.0.0",
         "@deepseek-ai/cordis": "*",
         [THEME]: "*",
       };
@@ -410,13 +410,13 @@ for (const mode of ["source", "packed"] as const) {
     // The installer may place different peers beside the extension; none are the browser Host.
     write(
       join(directory, "node_modules/react/package.json"),
-      JSON.stringify({ name: "react", version: "19.0.0" }),
+      JSON.stringify({ name: "react", version: "18.3.1" }),
     );
     const selected = { ...base, externalPlugins: [{ id: ADDON, directory }] };
     assert.doesNotThrow(() => new WebAssets(selected));
     for (const [name, range, actual] of [
-      ["react", "^19.0.0", "18.3.1"],
-      ["react-dom", "^19.0.0", "18.3.1"],
+      ["react", "^18.0.0", "19.3.1"],
+      ["react-dom", "^18.0.0", "19.3.1"],
       ["@deepseek-ai/cordis", ">=5", "4.0.5-alpha.1"],
       [THEME, ">=0.3.0", "0.2.1-alpha.1"],
     ]) {
@@ -465,23 +465,23 @@ it("exports exact runtime versions and packed validation never resolves host-mac
     readFileSync(join(packed.packedRoot, CLIENT_RUNTIME_VERSIONS_FILE), "utf8"),
   ) as { dsh: string; packages: Record<string, string> };
   assert.equal(snapshot.dsh, "0.2.1-alpha.1");
-  assert.equal(snapshot.packages.react, "18.3.1");
+  assert.equal(snapshot.packages.react, "19.3.1");
   assert.equal(snapshot.packages["@deepseek-ai/cordis"], "4.0.5-alpha.1");
   assert.equal(snapshot.packages[THEME], "0.2.1-alpha.1");
   assert.equal(snapshot.packages["@deepseek-ai/dsh-goal"], undefined);
   write(
     join(root, "apps/web/node_modules/react/package.json"),
-    JSON.stringify({ name: "react", version: "19.0.0" }),
+    JSON.stringify({ name: "react", version: "20.0.0" }),
   );
   editManifest(directory, (manifest) => {
-    manifest.peerDependencies = { react: "^18.0.0" };
+    manifest.peerDependencies = { react: "^19.0.0" };
   });
   assert.doesNotThrow(
     () => new WebAssets({ ...packed, externalPlugins: [{ id: ADDON, directory }] }),
   );
   assert.throws(
     () => new WebAssets({ ...options, externalPlugins: [{ id: ADDON, directory }] }),
-    /Host provides 19\.0\.0/u,
+    /Host provides 20\.0\.0/u,
   );
 });
 
@@ -493,7 +493,7 @@ it("refuses constrained plugins when a packed distribution has no runtime versio
   const selected = { ...packed, externalPlugins: [{ id: ADDON, directory }] };
   assert.doesNotThrow(() => new WebAssets(selected));
   editManifest(directory, (manifest) => {
-    manifest.peerDependencies = { react: "^18.0.0" };
+    manifest.peerDependencies = { react: "^19.0.0" };
   });
   assert.throws(() => new WebAssets(selected), /Host version snapshot is unavailable/u);
   editManifest(directory, (manifest) => {
@@ -527,10 +527,10 @@ it("validates ranges with DSH prerelease and workspace rules and respects option
   });
   assert.doesNotThrow(() => new WebAssets(selected));
   editManifest(directory, (manifest) => {
-    manifest.peerDependencies = { react: "^19.0.0" };
+    manifest.peerDependencies = { react: "^20.0.0" };
     manifest.peerDependenciesMeta = { react: { optional: true } };
   });
-  assert.throws(() => new WebAssets(selected), /Host provides 18\.3\.1/u);
+  assert.throws(() => new WebAssets(selected), /Host provides 19\.3\.1/u);
 });
 
 it("injects an inline boot recovery watchdog that reloads once, prevents loops, and cleans up after mount", async (t) => {
@@ -786,7 +786,7 @@ it("injects an inline boot recovery watchdog that reloads once, prevents loops, 
     };
   }
 
-  // 1. First failed boot script clears shell cache and reloads once automatically.
+  // 1. First failed boot script clears shell & asset caches and reloads once automatically.
   const sharedSession = new Map<string, string>();
   const desktopGlobals = { __CODEXHOST_DESKTOP_SHELL__: true };
   const first = runHarness({ sessionData: sharedSession, desktopGlobals });
@@ -795,7 +795,7 @@ it("injects an inline boot recovery watchdog that reloads once, prevents loops, 
   assert.deepEqual(JSON.parse(JSON.stringify(first.swMessages)), [
     { type: "codexhost/clear-shell-cache" },
   ]);
-  assert.deepEqual(first.deletedCaches, ["codexhost-shell-v1"]);
+  assert.deepEqual(first.deletedCaches, ["codexhost-shell-v1", "codexhost-assets-v1"]);
   assert.equal(first.reloadCount, 1);
   assert.equal(sharedSession.get("codexhost.boot.recovery.v1"), "1");
 
@@ -804,6 +804,8 @@ it("injects an inline boot recovery watchdog that reloads once, prevents loops, 
   second.emitScriptError("./assets/index-stale.js");
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(second.reloadCount, 0);
+  assert.deepEqual(second.deletedCaches, ["codexhost-shell-v1", "codexhost-assets-v1"]);
+  second.deletedCaches.length = 0;
   const overlay = findById(second.documentElement, "codexhost-boot-recovery");
   assert.ok(overlay, "fallback recovery overlay must render when auto-reload already fired");
   assert.equal(overlay.style.zIndex, "2147483635");
@@ -811,6 +813,7 @@ it("injects an inline boot recovery watchdog that reloads once, prevents loops, 
   assert.ok(button);
   for (const click of button.listeners.get("click") ?? []) click();
   await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.deepEqual(second.deletedCaches, ["codexhost-shell-v1", "codexhost-assets-v1"]);
   assert.equal(second.reloadCount, 1);
 
   // 3. Mounting #root disconnects the watchdog, removes any overlay, and clears the recovery flag.
@@ -846,7 +849,7 @@ it("injects an inline boot recovery watchdog that reloads once, prevents loops, 
   assert.ok(reloadButton);
   for (const click of reloadButton.listeners.get("click") ?? []) click();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.deepEqual(slowDesktop.deletedCaches, ["codexhost-shell-v1"]);
+  assert.deepEqual(slowDesktop.deletedCaches, ["codexhost-shell-v1", "codexhost-assets-v1"]);
   assert.equal(slowDesktop.reloadCount, 1);
   slowDesktop.mountRootChild();
 

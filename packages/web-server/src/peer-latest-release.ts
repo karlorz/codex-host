@@ -1,8 +1,8 @@
 /**
  * Cached latest stable-channel release version resolver for remote peer version checks.
  *
- * Avoids per-peer fanout against GitHub/npm APIs by coalescing in-flight checks
- * and caching the latest stable release version with TTL + ETag revalidation.
+ * Avoids per-peer fanout against upstream hosts by coalescing in-flight checks
+ * and caching the latest stable release version with TTL + monotonic version tracking.
  */
 import * as c from "@codexhost/shared-contracts";
 import {
@@ -10,15 +10,15 @@ import {
   compareSemanticVersions,
   fetchLatestCnbRelease,
   OFFICIAL_GITHUB_REPO,
-  validateRepoSlug,
   raceReleaseDiscovery,
+  validateRepoSlug,
 } from "@codexhost/update-manager";
 
 const DEFAULT_TTL_MS = 10 * 60_000;
 const DEFAULT_FAILURE_TTL_MS = 60_000;
 const DEFAULT_FORCE_COOLDOWN_MS = 30_000;
 const DEFAULT_FETCH_TIMEOUT_MS = 8_000;
-const DEFAULT_CNB_FRESHNESS_WAIT_MS = 1_500;
+const DEFAULT_FRESHNESS_WAIT_MS = 1_500;
 
 // Fork releases keep upstream's version plus a numeric counter (`0.39.0-0`) on the stable
 // channel; named prereleases (`-rc.1`, `-beta.1`, `-test.1`) remain off it.
@@ -67,10 +67,10 @@ export class PeerLatestReleaseCache {
   private lastResolvedAt = 0;
   private lastAttemptAt = 0;
   private lastSucceeded = false;
-  private lastEtag: string | null = null;
-  private lastGitHubVersion: string | null = null;
   private inFlight: Promise<string | null> | undefined;
   private closed = false;
+  private lastEtag: string | null = null;
+  private lastGitHubVersion: string | null = null;
 
   private readonly ttlMs: number;
   private readonly failureTtlMs: number;
@@ -158,7 +158,7 @@ export class PeerLatestReleaseCache {
       succeeded = true;
     };
 
-    // 1. Primary source: reuse local Host Runtime's update check (shares gh auth, ETag, npm fallback).
+    // 1. Primary source: reuse local Host Runtime's update check.
     if (this.options.checkLocalUpdate) {
       try {
         const local = await this.options.checkLocalUpdate();
@@ -180,6 +180,7 @@ export class PeerLatestReleaseCache {
     }
 
     // 2. Fallback: use the fork’s GitHub feed unless an alternate repository is configured.
+
     if (resolved === null && !this.options.disableGitHubFallback) {
       try {
         const fetched = await this.fetchRemoteLatestVersion();
@@ -218,7 +219,7 @@ export class PeerLatestReleaseCache {
         : CODEXHOST_LATEST_RELEASE_URL;
       return await raceReleaseDiscovery<string>({
         timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
-        freshnessWaitMs: this.options.freshnessWaitMs ?? DEFAULT_CNB_FRESHNESS_WAIT_MS,
+        freshnessWaitMs: this.options.freshnessWaitMs ?? DEFAULT_FRESHNESS_WAIT_MS,
         getVersion: (version) => version,
         fetchGitHub: async (signal) => {
           const version = await this.fetchGitHubLatestVersion(fetchImpl, githubUrl, signal);
@@ -244,7 +245,6 @@ export class PeerLatestReleaseCache {
       return null;
     }
   }
-
   private async fetchGitHubLatestVersion(
     fetchImpl: typeof fetch,
     githubUrl: string,

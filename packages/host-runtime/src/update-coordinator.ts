@@ -23,8 +23,10 @@ import {
   discoverRecentCompletedUpdateStatus,
   fetchLatestGitHubRelease,
   fetchLatestGitHubReleaseWithGitHubCli,
+
   fetchLatestNpmRelease,
   fetchLatestRelease,
+  formatUpdateError,
   isUpdateOperationActive,
   readRuntimeMetadata,
   readStagedUpdate,
@@ -86,8 +88,10 @@ export interface CreateHostUpdateCoordinatorOptions {
 }
 
 function boundedError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.slice(0, ERROR_MAX_LENGTH) || "Update operation failed";
+  return formatUpdateError(error, {
+    maxLength: ERROR_MAX_LENGTH,
+    fallback: "Update operation failed",
+  });
 }
 
 function publicStatus(status: BackgroundUpdateStatus): UpdateStatus {
@@ -100,6 +104,8 @@ function publicStatus(status: BackgroundUpdateStatus): UpdateStatus {
     ...(status.totalBytes === undefined ? {} : { totalBytes: status.totalBytes }),
     ...(status.npmDownload === undefined ? {} : { npmDownload: status.npmDownload }),
     error: status.error?.slice(0, ERROR_MAX_LENGTH) ?? null,
+    ...(status.rollback === undefined ? {} : { rollback: status.rollback }),
+    ...(status.serviceRecovery === undefined ? {} : { serviceRecovery: status.serviceRecovery }),
     ...(status.serviceStopOutput === undefined
       ? {}
       : { serviceStopOutput: status.serviceStopOutput }),
@@ -143,9 +149,6 @@ export function createHostUpdateCoordinator(
     return contextPromise;
   };
 
-  let lastEtag: string | null = null;
-  let lastEtagRelease: CodexhostLatestRelease | null = null;
-
   const fetchLatest = async (
     currentVersion?: string,
     signal?: AbortSignal,
@@ -174,6 +177,7 @@ export function createHostUpdateCoordinator(
         lastEtagRelease = fetched;
         return fetched;
       },
+
     });
   };
 

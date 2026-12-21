@@ -48,6 +48,7 @@ import {
   type UnifiedExternalAccountRow,
 } from "./accounts-list.js";
 import { mountAccountResetCountdowns } from "./accounts-reset-time.js";
+import { preserveAccountListScroll } from "./accounts-scroll-anchor.js";
 import type { AccountUsageDisplay, AccountUsageViewState } from "./accounts-usage.js";
 import type {
   RendererConnectionAgentSnapshot,
@@ -614,9 +615,7 @@ export function createAccountsSettingsPage(
                     ? cached?.activeLogin?.loginId
                     : null;
                 const skipAccountIds =
-                  mode === "refresh" && candidate.id !== CODEX_HARNESS_ID
-                    ? pausedSlotIdsForHarness(candidate.id)
-                    : [];
+                  mode === "refresh" ? pausedSlotIdsForHarness(candidate.id) : [];
                 const next = pendingLoginId
                   ? await activeClient.harnessAuth!({
                       harnessId: candidate.id,
@@ -626,9 +625,7 @@ export function createAccountsSettingsPage(
                   : await activeClient.harnessAuth!({
                       harnessId: candidate.id,
                       action: "status",
-                      ...(mode === "refresh" && candidate.id !== CODEX_HARNESS_ID
-                        ? { refresh: true }
-                        : {}),
+                      ...(mode === "refresh" ? { refresh: true } : {}),
                       ...(skipAccountIds.length > 0 ? { skipAccountIds } : {}),
                     });
                 if (context.signal.aborted || authGenerationFor(candidate.id) !== generation) {
@@ -869,6 +866,7 @@ export function createAccountsSettingsPage(
           displayName: account.email ?? account.label,
           plan: formatCodexSlotPlan(account.plan),
           provider: null,
+          authKind: account.authKind,
           isCurrent: false,
           isSecondarySlot: true,
           canSwitch: account.switchable !== false,
@@ -1080,22 +1078,26 @@ export function createAccountsSettingsPage(
       };
 
       const renderActiveLoginBanner = (candidates: AccountsAuthPickerCandidate[]): void => {
-        activeLoginBanner.replaceChildren();
         if (openDialog) {
-          activeLoginBanner.hidden = true;
+          if (!activeLoginBanner.hidden || activeLoginBanner.childElementCount > 0) {
+            activeLoginBanner.hidden = true;
+            activeLoginBanner.replaceChildren();
+          }
           return;
         }
         const pendingEntry = candidates.find(({ status }) =>
           isHarnessAuthLoginPending(status.activeLogin),
         );
         if (!pendingEntry) {
-          activeLoginBanner.hidden = true;
+          if (!activeLoginBanner.hidden || activeLoginBanner.childElementCount > 0) {
+            activeLoginBanner.hidden = true;
+            activeLoginBanner.replaceChildren();
+          }
           return;
         }
         const { id: harnessId, status: authStatus } = pendingEntry;
         const loginId = authStatus.activeLogin?.loginId;
         const harnessName = resolveHarnessName(harnessId);
-        activeLoginBanner.hidden = false;
 
         const copyWrap = document.createElement("div");
         copyWrap.className = "settings-account-login-banner__copy";
@@ -1131,7 +1133,8 @@ export function createAccountsSettingsPage(
           actions.append(cancelBtn);
         }
 
-        activeLoginBanner.append(copyWrap, actions);
+        activeLoginBanner.hidden = false;
+        activeLoginBanner.replaceChildren(copyWrap, actions);
       };
 
       const credentialImports = mountCredentialImports(
@@ -1165,13 +1168,14 @@ export function createAccountsSettingsPage(
       search.addEventListener("input", () => render());
 
       const renderConflictBanner = (): void => {
-        conflictBanner.replaceChildren();
         if (!pendingForceAction) {
-          conflictBanner.hidden = true;
+          if (!conflictBanner.hidden || conflictBanner.childElementCount > 0) {
+            conflictBanner.hidden = true;
+            conflictBanner.replaceChildren();
+          }
           return;
         }
         const pending = pendingForceAction;
-        conflictBanner.hidden = false;
 
         const copy = document.createElement("div");
         copy.className = "settings-account-conflict-banner__copy";
@@ -1208,7 +1212,8 @@ export function createAccountsSettingsPage(
         });
 
         actions.append(forceBtn, cancelBtn);
-        conflictBanner.append(copy, actions);
+        conflictBanner.hidden = false;
+        conflictBanner.replaceChildren(copy, actions);
       };
 
       context.content.append(
@@ -1466,12 +1471,17 @@ export function createAccountsSettingsPage(
           return;
         }
         renderDeferred = false;
+        const restoreScroll = preserveAccountListScroll(list, body, credentialImports.section);
         const restoreFocus = accountListFocusRestorer(list, search);
         closeActivePopover();
-        body.replaceChildren();
-        status.replaceChildren();
-        status.dataset.tone = loadMessageTone;
-        if (loadMessage) status.append(loadMessage);
+        if (status.dataset.tone !== loadMessageTone) {
+          status.dataset.tone = loadMessageTone;
+        }
+        const nextStatusText = loadMessage ?? "";
+        if (status.textContent !== nextStatusText) {
+          status.textContent = nextStatusText;
+        }
+        const nextBodyChildren: Node[] = [];
 
         const codexAuthStatus = authByHarness.get(CODEX_HARNESS_ID);
         const codexStandbyRows = buildCodexStandbyRows(codexAuthStatus, accounts.length > 0);
@@ -1530,7 +1540,7 @@ export function createAccountsSettingsPage(
             : isInitialLoading()
               ? messages.accountLoading
               : messages.accountEmpty;
-          body.append(empty);
+          nextBodyChildren.push(empty);
         }
 
         const codexBusy = busyHarnesses.has(CODEX_HARNESS_ID);
@@ -1543,7 +1553,10 @@ export function createAccountsSettingsPage(
 
         const openCodexOverflowMenu = (
           anchor: HTMLButtonElement,
-          singleRowAccount: CodexAccountSummary | null,
+          singleRowProbe: {
+            readonly quotaProbePaused: boolean;
+            readonly onToggleQuotaProbe: () => void;
+          } | null,
         ): void => {
           if (!codexAuthStatus) return;
           const alreadyOpen = openPopover?.element.dataset.accountsOverflow === CODEX_HARNESS_ID;
@@ -1558,12 +1571,10 @@ export function createAccountsSettingsPage(
             status: codexAuthStatus,
             busy: codexBusy,
             messages: messages.harnessAuth,
-            ...(singleRowAccount
+            ...(singleRowProbe
               ? {
-                  quotaProbePaused: pausedProbes.has(
-                    codexAccountProbeKey(singleRowAccount.accountId),
-                  ),
-                  onToggleQuotaProbe: () => toggleCodexQuotaProbe(singleRowAccount),
+                  quotaProbePaused: singleRowProbe.quotaProbePaused,
+                  onToggleQuotaProbe: singleRowProbe.onToggleQuotaProbe,
                 }
               : {}),
             onAddAccount: () => {
@@ -1572,9 +1583,12 @@ export function createAccountsSettingsPage(
             onRefresh: () => {
               loadUsage(accounts, { force: true });
               refreshInBackground();
+              const skipAccountIds = pausedSlotIdsForHarness(CODEX_HARNESS_ID);
               void runHarnessAuthAction(CODEX_HARNESS_ID, {
                 harnessId: CODEX_HARNESS_ID,
                 action: "status",
+                refresh: true,
+                ...(skipAccountIds.length > 0 ? { skipAccountIds } : {}),
               });
             },
             onRelogin: () => {
@@ -1589,6 +1603,15 @@ export function createAccountsSettingsPage(
             onClose: () => {
               openPopover = null;
             },
+          });
+        };
+
+        const refreshCodexStandbyAccount = (accountId: string): void => {
+          void runHarnessAuthAction(CODEX_HARNESS_ID, {
+            harnessId: CODEX_HARNESS_ID,
+            action: "status",
+            refresh: true,
+            accountId,
           });
         };
 
@@ -1653,7 +1676,10 @@ export function createAccountsSettingsPage(
             ...(includeSingleRowOverflow && codexAuthStatus
               ? {
                   onOpenOverflow: (anchor: HTMLButtonElement) =>
-                    openCodexOverflowMenu(anchor, account),
+                    openCodexOverflowMenu(anchor, {
+                      quotaProbePaused: pausedProbes.has(probeKey),
+                      onToggleQuotaProbe: () => toggleCodexQuotaProbe(account),
+                    }),
                 }
               : {}),
           });
@@ -1661,7 +1687,7 @@ export function createAccountsSettingsPage(
 
         const visibleCodexTotal = visibleAccounts.length + visibleCodexStandbyRows.length;
         if (visibleCodexTotal > 1) {
-          body.append(
+          nextBodyChildren.push(
             renderCodexAccountGroup(document, messages, {
               totalCount: visibleCodexTotal,
               collapsed: query ? false : codexSlotsCollapsed,
@@ -1671,10 +1697,14 @@ export function createAccountsSettingsPage(
               standbyItems: visibleCodexStandbyRows,
               display: usageDisplay,
               hideEmails,
+              isQuotaProbePaused: (item) => pausedProbes.has(probeKeyForExternalRow(item)),
+              probeKeyFor: (item) => probeKeyForExternalRow(item),
+              onToggleQuotaProbe: (item) => toggleExternalQuotaProbe(item),
               onToggleCollapsed: () => {
                 codexSlotsCollapsed = !codexSlotsCollapsed;
                 render();
               },
+              onRefreshAccount: refreshCodexStandbyAccount,
               onSwitchAccount: switchCodexAccount,
               onRemoveAccount: removeCodexAccount,
               ...(codexAuthStatus
@@ -1686,11 +1716,13 @@ export function createAccountsSettingsPage(
             }),
           );
         } else if (visibleAccounts.length === 1) {
-          body.append(buildCodexRow(visibleAccounts[0]!, false, Boolean(codexAuthStatus)));
+          nextBodyChildren.push(
+            buildCodexRow(visibleAccounts[0]!, false, Boolean(codexAuthStatus)),
+          );
         } else if (visibleCodexStandbyRows.length === 1) {
           const standbyOnly = visibleCodexStandbyRows[0]!;
           if (codexNotice) {
-            body.append(
+            nextBodyChildren.push(
               renderCodexAccountGroup(document, messages, {
                 totalCount: 1,
                 collapsed: false,
@@ -1700,6 +1732,10 @@ export function createAccountsSettingsPage(
                 standbyItems: [standbyOnly],
                 display: usageDisplay,
                 hideEmails,
+                isQuotaProbePaused: (item) => pausedProbes.has(probeKeyForExternalRow(item)),
+                probeKeyFor: (item) => probeKeyForExternalRow(item),
+                onToggleQuotaProbe: (item) => toggleExternalQuotaProbe(item),
+                onRefreshAccount: refreshCodexStandbyAccount,
                 onSwitchAccount: switchCodexAccount,
                 onRemoveAccount: removeCodexAccount,
                 ...(codexAuthStatus
@@ -1711,7 +1747,7 @@ export function createAccountsSettingsPage(
               }),
             );
           } else {
-            body.append(
+            nextBodyChildren.push(
               renderExternalAccountRow(
                 document,
                 { ...standbyOnly, showOverflowMenu: Boolean(codexAuthStatus) },
@@ -1722,12 +1758,19 @@ export function createAccountsSettingsPage(
                   busy: codexBusy,
                   isSibling: false,
                   grouped: false,
+                  quotaProbePaused: pausedProbes.has(probeKeyForExternalRow(standbyOnly)),
+                  probeKey: probeKeyForExternalRow(standbyOnly),
+                  onToggleQuotaProbe: () => toggleExternalQuotaProbe(standbyOnly),
+                  onRefreshAccount: refreshCodexStandbyAccount,
                   onSwitchAccount: switchCodexAccount,
                   onRemoveAccount: removeCodexAccount,
                   ...(codexAuthStatus
                     ? {
                         onOpenOverflow: (anchor: HTMLButtonElement) =>
-                          openCodexOverflowMenu(anchor, null),
+                          openCodexOverflowMenu(anchor, {
+                            quotaProbePaused: pausedProbes.has(probeKeyForExternalRow(standbyOnly)),
+                            onToggleQuotaProbe: () => toggleExternalQuotaProbe(standbyOnly),
+                          }),
                       }
                     : {}),
                 },
@@ -1833,7 +1876,7 @@ export function createAccountsSettingsPage(
           const singleRow = chunk.length === 1;
           const authHandlers = buildAuthHandlers(lead, singleRow);
           if (!singleRow) {
-            body.append(
+            nextBodyChildren.push(
               renderExternalAccountGroup(document, chunk, messages, {
                 display: usageDisplay,
                 hideEmails,
@@ -1850,7 +1893,7 @@ export function createAccountsSettingsPage(
             );
           } else {
             const leadProbeKey = probeKeyForExternalRow(lead);
-            body.append(
+            nextBodyChildren.push(
               renderExternalAccountRow(document, lead, messages, {
                 display: usageDisplay,
                 hideEmails,
@@ -1866,7 +1909,9 @@ export function createAccountsSettingsPage(
           }
         }
 
+        body.replaceChildren(...nextBodyChildren);
         restoreFocus();
+        restoreScroll();
       };
 
       const client = (): RendererCodexAccountClient => {

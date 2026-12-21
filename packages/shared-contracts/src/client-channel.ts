@@ -27,6 +27,7 @@ import {
 import {
   GROUPS_ADD_MEMBER_METHOD,
   GROUPS_CANCEL_WAKE_METHOD,
+  GROUPS_STEER_WAKE_METHOD,
   GROUPS_CREATE_METHOD,
   GROUPS_DELETE_METHOD,
   GROUPS_GET_METHOD,
@@ -48,7 +49,13 @@ import {
   GROUPS_UPDATE_MEMBER_METHOD,
   GROUPS_UPDATE_MEMORY_METHOD,
   GROUPS_UPDATE_METHOD,
-} from "./group-chat.js";
+  GROUPS_UPLOAD_ATTACHMENT_METHOD,
+  GROUPS_READ_ATTACHMENT_IMAGE_METHOD,
+  GROUPS_OPEN_LOCAL_FILE_METHOD,
+  GROUPS_LIST_INTERACTIONS_METHOD,
+  GROUPS_RESPOND_INTERACTION_METHOD,
+  GROUP_RECORD_INTERACTION_ANSWER_METHOD,
+} from "./group-chat-pure.js";
 import { THREAD_ARCHIVE_CONFIRM_METHOD } from "./thread-archive-confirm.js";
 import { threadTreeHandoffSchema } from "./thread-tree-watch.js";
 import {
@@ -165,6 +172,7 @@ export const CLIENT_CHANNEL_METHODS = [
   GROUPS_UPDATE_METHOD,
   GROUPS_STOP_METHOD,
   GROUPS_CANCEL_WAKE_METHOD,
+  GROUPS_STEER_WAKE_METHOD,
   GROUPS_DELETE_METHOD,
   GROUPS_ADD_MEMBER_METHOD,
   GROUPS_UPDATE_MEMBER_METHOD,
@@ -182,6 +190,12 @@ export const CLIENT_CHANNEL_METHODS = [
   GROUPS_INSPECT_USAGE_METHOD,
   GROUPS_COMPACT_MEMBER_METHOD,
   GROUPS_CREATE_MEMBER_THREAD_METHOD,
+  GROUPS_UPLOAD_ATTACHMENT_METHOD,
+  GROUPS_READ_ATTACHMENT_IMAGE_METHOD,
+  GROUPS_OPEN_LOCAL_FILE_METHOD,
+  GROUPS_LIST_INTERACTIONS_METHOD,
+  GROUPS_RESPOND_INTERACTION_METHOD,
+  GROUP_RECORD_INTERACTION_ANSWER_METHOD,
   "codexhost/voice/status",
   "codexhost/voice/transcribe",
   VOICE_SETTINGS_METHOD,
@@ -206,8 +220,10 @@ export const CLIENT_CHANNEL_METHODS = [
   "thread/fork",
   "thread/turns/list",
   "thread/revert",
+  "codexhost/thread/rewind",
   "thread/items/list",
   "thread/start",
+  "thread/inject_items",
   "thread/name/set",
   "codexhost/thread/title/generate",
   "thread/archive",
@@ -237,6 +253,7 @@ export const CLIENT_CHANNEL_METHODS = [
   CLIENT_THREAD_SECTION_MUTATIONS.update.method,
   CLIENT_THREAD_SECTION_MUTATIONS.delete.method,
   "codexhost/thread/pins/set",
+  "codexhost/thread/pins/reorder",
   "codexhost/harness/plugins/list",
   HARNESS_ENABLEMENT_GET_METHOD,
   HARNESS_ENABLEMENT_SET_METHOD,
@@ -310,6 +327,7 @@ export const CLIENT_CHANNEL_METHODS = [
 export const clientThreadSectionsSchema = z.object({
   [THREAD_SECTION_CAPABILITY]: z.literal(true).optional(),
   complete: z.literal(false).optional(),
+  officialUnavailable: z.boolean().optional(),
   sections: z.array(
     z.object({
       id: z.string().min(1),
@@ -334,6 +352,25 @@ export const clientThreadPinsSchema = z.object({ threadIds: z.array(z.string().m
 export const clientThreadPinParamsSchema = z
   .object({ threadId: z.string().min(1).max(1_024), pinned: z.boolean() })
   .strict();
+
+/** A single relative move. The visible snapshot is a precondition, never a replacement order. */
+export const clientThreadPinReorderSchema = z
+  .strictObject({
+    threadId: z.string().min(1).max(1024),
+    targetThreadId: z.string().min(1).max(1024),
+    position: z.enum(["before", "after"]),
+    expectedThreadIds: z.array(z.string().min(1).max(1024)).min(2).max(25_600),
+  })
+  .refine(({ threadId, targetThreadId, expectedThreadIds }) => {
+    const ids = new Set(expectedThreadIds);
+    return (
+      threadId !== targetThreadId &&
+      ids.size === expectedThreadIds.length &&
+      ids.has(threadId) &&
+      ids.has(targetThreadId)
+    );
+  });
+export type ClientThreadPinReorder = z.infer<typeof clientThreadPinReorderSchema>;
 
 /** Delegation parents for the sidebar tree; independent of native Subagent ownership. */
 export const clientThreadTreeReadParamsSchema = z.strictObject({
@@ -704,6 +741,11 @@ export const clientSnapshotRequestSchema = z.object({
    * unlocking Host-side unread steer protection for returned settled Turns. Background
    * observer snapshots (notifications, interaction/group sync) omit this flag. */
   acknowledgeHistory: z.boolean().optional(),
+  /** Local Web gateway to Host only: the Thread is a just-created official Codex Thread whose
+   * first-turn history may not be readable yet. `new` = nothing sent yet, `turnSeen` = a Turn
+   * is known to exist. Only shapes this foreground read; never forwarded to the native RPC
+   * and stripped by the public gateway. */
+  nativeFirstHistory: z.enum(["new", "turnSeen"]).optional(),
 });
 export type ClientSnapshotRequest = z.infer<typeof clientSnapshotRequestSchema>;
 export type ClientSnapshotOptions = Omit<ClientSnapshotRequest, "threadId">;
@@ -713,6 +755,33 @@ export const clientThreadImportSourceSchema = z.object({
   nativeSessionId: z.string().min(1),
 });
 export type ClientThreadImportSource = z.infer<typeof clientThreadImportSourceSchema>;
+/** Last confirmed progress of a running native Codex Turn; volatile, never persisted. */
+export const nativeThreadProgressStageSchema = z.enum([
+  "replyStarted",
+  "replyReceived",
+  "toolStarted",
+  "toolCompleted",
+  "commandCompleted",
+  "awaitingInput",
+  "sleeping",
+]);
+export type NativeThreadProgressStage = z.infer<typeof nativeThreadProgressStageSchema>;
+export const nativeThreadProgressSchema = z.object({
+  turnId: z.string().min(1).optional(),
+  stage: nativeThreadProgressStageSchema.optional(),
+  /** Unix epoch milliseconds of the native event that established the stage. */
+  atMs: z.number().nonnegative().optional(),
+  sleep: z
+    .object({
+      itemId: z.string().min(1).optional(),
+      startedAtMs: z.number().nonnegative(),
+      durationMs: z.number().nonnegative().optional(),
+      /** Present only when both start time and duration were reported by the native event. */
+      expectedWakeAtMs: z.number().nonnegative().optional(),
+    })
+    .optional(),
+});
+export type NativeThreadProgress = z.infer<typeof nativeThreadProgressSchema>;
 export const clientThreadSnapshotSchema = z.object({
   cursor: clientChannelCursorSchema,
   /** Current interruptible Host Turn, including command Turns omitted from client history. */
@@ -769,6 +838,7 @@ export const clientThreadSnapshotSchema = z.object({
     .optional(),
   interactions: z.array(clientInteractionSchema),
   handoff: threadHandoffMetadataSchema.optional(),
+  threadProgress: nativeThreadProgressSchema.optional(),
 });
 export type ClientThreadSnapshot = z.infer<typeof clientThreadSnapshotSchema>;
 export type ClientFileOperation = NonNullable<

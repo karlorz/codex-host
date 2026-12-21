@@ -15,9 +15,10 @@ import type { JSONRPCMessage, RequestId } from "@modelcontextprotocol/sdk/types.
 import type { JsonObject } from "@codexhost/protocol-core";
 import {
   DesktopMcpConfigTransform,
-  desktopStdioConfig,
   desktopNativeMcpOverrides,
+  desktopStdioConfig,
 } from "./desktop-mcp-config.js";
+import { createDesktopMcpTrust, type TrustedAppToolsInvocation } from "./desktop-mcp-trust.js";
 import { jsonBody } from "./delegation-control-server.js";
 import { OfficialProcessLifecycle } from "./official-process-lifecycle.js";
 import { MAX_MCP_REQUEST_BYTES, runDesktopMcpClient } from "./desktop-mcp-client.js";
@@ -136,6 +137,7 @@ interface Profile {
   args: string[];
   env: Record<string, string>;
   cwd?: string;
+  refreshAppTools?: (current: TrustedAppToolsInvocation) => TrustedAppToolsInvocation | undefined;
   sessions: Map<string, DesktopMcpSession>;
 }
 
@@ -329,9 +331,24 @@ class DesktopMcpSession {
   }
 
   #createStdioHandle(): ActiveStdioHandle {
-    const encodedTarget = Buffer.from(
-      JSON.stringify([this.#profile.command, ...this.#profile.args]),
-    ).toString("base64");
+    let target: { command: string; args: string[]; cwd?: string } = this.#profile;
+    if (this.#profile.refreshAppTools) {
+      const current =
+        target.cwd === undefined
+          ? undefined
+          : { command: target.command, args: target.args, cwd: target.cwd };
+      const refreshed = current ? this.#profile.refreshAppTools(current) : undefined;
+      if (!refreshed) throw new Error("Trusted codex-app-tools MCP path is unavailable");
+      if (refreshed !== current) {
+        this.#profile.command = refreshed.command;
+        this.#profile.args = refreshed.args;
+        this.#profile.cwd = refreshed.cwd;
+      }
+      target = refreshed;
+    }
+    const encodedTarget = Buffer.from(JSON.stringify([target.command, ...target.args])).toString(
+      "base64",
+    );
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [
@@ -342,7 +359,7 @@ class DesktopMcpSession {
         encodedTarget,
       ],
       env: this.#profile.env,
-      ...(this.#profile.cwd === undefined ? {} : { cwd: this.#profile.cwd }),
+      ...(target.cwd === undefined ? {} : { cwd: target.cwd }),
       stderr: "pipe",
       maxBufferSize: Number.MAX_SAFE_INTEGER,
     });
@@ -646,52 +663,34 @@ export interface DesktopMcpBridge {
   close(): Promise<void>;
 }
 
-function isTrustedBrowserServer(
-  definition: ReturnType<typeof desktopStdioConfig.parse>,
-  nodeReplExecutable: string | undefined,
-): boolean {
-  if (!nodeReplExecutable) return false;
-  try {
-    const wrapper =
-      definition.command === "/bin/sh" &&
-      definition.args.length === 4 &&
-      definition.args[0] === "-c" &&
-      definition.args[1] ===
-        'export BROWSER_USE_ACCESS_EXECUTOR_ID="${BROWSER_USE_ACCESS_EXECUTOR_ID-}"; exec "$@"' &&
-      definition.args[2] === "cua-repl";
-    const target = wrapper ? definition.args[3] : definition.command;
-    if (target === undefined || realpathSync(target) !== nodeReplExecutable) return false;
-  } catch {
-    return false;
-  }
-  let services: unknown;
-  try {
-    services = JSON.parse(String(definition.env.NODE_REPL_TRUSTED_SERVICES ?? "{}"));
-  } catch {
-    return false;
-  }
-  return typeof services === "object" && services !== null && "browser" in services;
-}
 
 /** Hosts only Desktop-selected first-party browser and app-tools MCP processes inside its tree. */
 export async function createDesktopMcpBridge(options: {
   nodeReplPath: string;
   runtimePath: string;
   environment: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
   native?: { executable: string; arguments: readonly string[] };
   detachedSessionTimeoutMs?: number;
   sseKeepAliveMs?: number;
   untouchedToolIdleTimeoutMs?: number;
   toolReinitTimeoutMs?: number;
 }): Promise<DesktopMcpBridge | undefined> {
+  const platform = options.platform ?? process.platform;
+  const trust = createDesktopMcpTrust({
+    platform,
+    nodeReplPath: options.nodeReplPath,
+    runtimePath: options.runtimePath,
+    environment: options.environment,
+  });
+  if (!trust.hasBrowserRuntime && !options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]) {
+    return undefined;
+  }
   let nodeReplExecutable: string | undefined;
   try {
     nodeReplExecutable = realpathSync(options.nodeReplPath);
   } catch {
     nodeReplExecutable = undefined;
-  }
-  if (!nodeReplExecutable && !options.environment[DESKTOP_APP_TOOLS_PIPE_ENV]) {
-    return undefined;
   }
   const profiles = new Map<string, Profile>();
   const configurations = new Map<string, Profile>();
@@ -708,37 +707,43 @@ export async function createDesktopMcpBridge(options: {
     const parsed = desktopStdioConfig.safeParse(config);
     if (!parsed.success) return;
     const definition = parsed.data;
-    const isBrowser = isTrustedBrowserServer(definition, nodeReplExecutable);
-    const appLaunch = isBrowser ? undefined : appToolsResolver?.(definition, threadCwd);
+    const browser = trust.resolveTrustedBrowserServer(definition);
+    const appLaunch = browser ? undefined : trust.resolveTrustedAppToolsServer(definition);
     const appToolsPipe = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV];
     if (appLaunch && !appToolsPipe) {
       diagnostics.record("unavailable", "pipe-unavailable");
       return;
     }
-    if (!isBrowser && !appLaunch) {
+    if (!browser && !appLaunch) {
       if (definition.command.endsWith("/launch_codex_app_tools_mcp")) {
         diagnostics.record("unavailable", "definition-mismatch");
       }
       return;
     }
     const { env: overrides, env_vars: inherited } = definition;
-    const command = appLaunch ? appLaunch.command : definition.command;
-    const args = appLaunch ? appLaunch.args : definition.args;
+    const command = appLaunch ? appLaunch.command : browser!.command;
+    const args = appLaunch ? appLaunch.args : browser!.args;
+
     const env = { ...getDefaultEnvironment() };
     for (const key of Object.keys(env)) {
       const value = options.environment[key];
       if (value !== undefined) env[key] = value;
     }
-    const bridgeContextEnv = isBrowser ? DESKTOP_BROWSER_ACCESS_ENV : [DESKTOP_APP_TOOLS_PIPE_ENV];
+    const bridgeContextEnv = browser ? DESKTOP_BROWSER_ACCESS_ENV : [DESKTOP_APP_TOOLS_PIPE_ENV];
     for (const name of [...bridgeContextEnv, ...inherited]) {
       const value = options.environment[name];
       if (value !== undefined) env[name] = value;
     }
-    const childEnv = { ...env, ...overrides };
+    const sanitizedOverrides = Object.fromEntries(
+      Object.entries(overrides).filter(([key]) => key.toLowerCase() !== "node_options"),
+    );
+    const childEnv = { ...env, ...sanitizedOverrides };
     if (appLaunch) {
+      childEnv.CODEX_MCP_NODE_PATH =
+        options.environment.CODEX_MCP_NODE_PATH?.trim() || process.execPath;
       if (appToolsPipe !== undefined) childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = appToolsPipe;
-      delete childEnv.NODE_OPTIONS;
       delete childEnv.NODE_PATH;
+
     }
     const cwd = appLaunch ? appLaunch.cwd : (definition.cwd ?? threadCwd);
     const signature = createHash("sha256")
@@ -746,6 +751,10 @@ export async function createDesktopMcpBridge(options: {
       .digest("hex");
     let profile = configurations.get(signature);
     if (!profile) {
+      const appToolsEnvVars =
+        appLaunch && definition.env_vars.includes(DESKTOP_APP_TOOLS_PIPE_ENV)
+          ? [DESKTOP_APP_TOOLS_PIPE_ENV]
+          : undefined;
       profile = {
         kind: appLaunch ? "app-tools" : "browser",
         id: randomUUID(),
@@ -755,6 +764,12 @@ export async function createDesktopMcpBridge(options: {
         args,
         env: childEnv,
         ...(cwd === undefined ? {} : { cwd }),
+        ...(appToolsEnvVars
+          ? {
+              refreshAppTools: (current: TrustedAppToolsInvocation) =>
+                trust.refreshTrustedAppToolsServer(current, appToolsEnvVars),
+            }
+          : {}),
         sessions: new Map(),
       };
       profiles.set(profile.id, profile);

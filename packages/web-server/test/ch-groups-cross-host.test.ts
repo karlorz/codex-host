@@ -17,6 +17,7 @@ import {
   GROUPS_INSPECT_CWD_METHOD,
   GROUPS_LIST_METHOD,
   GROUPS_POST_MESSAGE_METHOD,
+  GROUPS_STEER_WAKE_METHOD,
   GROUPS_READ_MESSAGES_METHOD,
   GROUPS_REBIND_MEMBER_METHOD,
   GROUPS_REMOVE_MEMBER_METHOD,
@@ -65,6 +66,7 @@ interface MockPeerThread {
     readonly id: string;
     readonly clientUserMessageId?: string;
     readonly prompt: string;
+    steer?: unknown;
     status: "inProgress" | "completed" | "failed" | "interrupted";
     finalText?: string;
   }>;
@@ -80,6 +82,8 @@ interface MockPeerNode {
   readonly rpcLog: Array<{ method: string; params: Record<string, unknown> }>;
   online: boolean;
   remoteRooms: GroupRoom[];
+  loseNextSteerReceipt?: boolean;
+  steerOutcomeUnknown?: boolean;
   completeNextTurnWith?: (thread: MockPeerThread, turnId: string, prompt: string) => string | null;
   close: () => Promise<void>;
 }
@@ -212,6 +216,7 @@ async function startMockPeerNode(options: {
             ...(t.clientUserMessageId ? { clientId: t.clientUserMessageId } : {}),
             content: [{ type: "text", text: t.prompt }],
           },
+          ...(t.steer ? [{ type: "userMessage", id: "steer", content: t.steer }] : []),
           ...(t.finalText !== undefined
             ? [
                 {
@@ -232,6 +237,9 @@ async function startMockPeerNode(options: {
               id: thread.id,
               cwd: thread.cwd,
               modelProvider: thread.harnessId === "codex" ? "openai" : "codexhost",
+              cliVersion: "codexhost",
+              codexhostSupportsStrictSteer: true,
+              codexhostSupportsConfirmedSteer: true,
               createdAt: 1700000000,
               updatedAt: 1700000000,
               name: thread.title,
@@ -407,6 +415,34 @@ async function startMockPeerNode(options: {
         return;
       }
 
+      if (method === "turn/steer") {
+        const thread = threads.get(String(params.threadId));
+        const turn = thread?.turns.at(-1);
+        if (!thread || !turn || thread.activeTurnId !== params.expectedTurnId) {
+          replyErr(-32074, "Turn changed");
+          return;
+        }
+        turn.steer = params.input;
+        turn.status = "completed";
+        turn.finalText = "Steered peer reply";
+        thread.running = false;
+        thread.activeTurnId = null;
+        if (node.steerOutcomeUnknown) {
+          // The CH gateway puts the numeric Host code directly on error.code.
+          res.writeHead(400, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              error: {
+                code: -32074,
+                message: "Pi steer was handled without confirming same-Turn queue admission",
+              },
+            }),
+          );
+          return;
+        }
+        replyOk(node.loseNextSteerReceipt ? {} : { turnId: turn.id });
+        node.loseNextSteerReceipt = false;
+        return;
+      }
       if (method === "turn/start") {
         const threadId = String(params.threadId ?? "");
         const thread = threads.get(threadId);
@@ -627,6 +663,8 @@ it("runs real multi-host loopback HTTP mixed group chat across Hub A + modern Pe
       localTurns.push({ threadId, turnId, context });
       return turnId;
     },
+    steerTurn: (member, turnId, context, images) =>
+      coordinator.steerTurn(member, turnId, context, images),
     startRemoteTurn: (input) => coordinator.startTurn(input),
     inspectRemoteCwd: (hostId, cwd) => coordinator.inspectCwd(hostId, cwd),
     trackRemoteMember: (hostId, threadId) => coordinator.trackMember(hostId, threadId),
@@ -657,6 +695,8 @@ it("runs real multi-host loopback HTTP mixed group chat across Hub A + modern Pe
           return groupHost.removeMember(params as never);
         case GROUPS_DELETE_METHOD:
           return groupHost.delete(params as never);
+        case GROUPS_STEER_WAKE_METHOD:
+          return groupHost.steerWake(params as never);
         case GROUPS_POST_MESSAGE_METHOD:
           return groupHost.post(params as never);
         case GROUPS_READ_MESSAGES_METHOD:
@@ -812,6 +852,82 @@ it("runs real multi-host loopback HTTP mixed group chat across Hub A + modern Pe
   assert.equal(legacyReply?.senderHostId, peerBHostId);
   assert.equal(localReply?.content, "Reply from Local Host!");
   assert.equal(localReply?.senderThreadId, SHARED_RAW_ID);
+
+  // Select an already-posted message for a running member across the HTTP bridge.
+  peerA.completeNextTurnWith = () => null;
+  const memberId = studioNewMember.memberId;
+  await callWebRpc(GROUPS_POST_MESSAGE_METHOD, {
+    roomId: room.roomId,
+    content: "peer task",
+    targetMemberIds: [memberId],
+  });
+  await waitFor(async () => {
+    const state = await callWebRpc<{ room: GroupRoom }>(GROUPS_GET_METHOD, { roomId: room.roomId });
+    return !!state.room.steerTargets?.some((target) => target.memberId === memberId);
+  });
+  const waiting = await callWebRpc<{ room: GroupRoom; message: GroupMessage }>(
+    GROUPS_POST_MESSAGE_METHOD,
+    {
+      roomId: room.roomId,
+      content: "urgent peer correction",
+      targetMemberIds: [memberId],
+    },
+  );
+  const target = waiting.room.steerTargets!.find((t) => t.memberId === memberId)!;
+  const result = await callWebRpc<{ steered: boolean }>(GROUPS_STEER_WAKE_METHOD, {
+    roomId: room.roomId,
+    memberId,
+    expectedTurnId: target.expectedTurnId,
+    triggerSeq: waiting.message.seq,
+  });
+  assert.equal(result.steered, true);
+  const steer = peerA.rpcLog.find((r) => r.method === "turn/steer");
+  assert.equal(steer?.params.codexhostSteerDelivery, "activeTurn");
+  assert.equal(steer?.params.codexhostSteerStrictTarget, true);
+  assert.equal(steer?.params.codexhostRequireConfirmedSteer, true);
+  await waitFor(
+    async () =>
+      (
+        await callWebRpc<{ messages: GroupMessage[] }>(GROUPS_READ_MESSAGES_METHOD, {
+          roomId: room.roomId,
+        })
+      ).messages.at(-1)?.content === "Steered peer reply",
+  );
+
+  // A lost receipt cannot be treated as a refusal: the peer already executed the steer.
+  for (const unknown of [false, true]) {
+    peerA.loseNextSteerReceipt = !unknown;
+    peerA.steerOutcomeUnknown = unknown;
+    await callWebRpc(GROUPS_POST_MESSAGE_METHOD, {
+      roomId: room.roomId,
+      content: "another task",
+      targetMemberIds: [memberId],
+    });
+    await waitFor(
+      async () =>
+        (
+          await callWebRpc<{ room: GroupRoom }>(GROUPS_GET_METHOD, { roomId: room.roomId })
+        ).room.steerTargets?.some((t) => t.memberId === memberId) === true,
+    );
+    const uncertain = await callWebRpc<{ room: GroupRoom }>(GROUPS_POST_MESSAGE_METHOD, {
+      roomId: room.roomId,
+      content: formatGroupMemberMentionLink("!Studio Antigravity", memberId) + " check first",
+    });
+    assert.equal(uncertain.room.pendingWakes, undefined);
+    const notice = (
+      await callWebRpc<{ messages: GroupMessage[] }>(GROUPS_READ_MESSAGES_METHOD, {
+        roomId: room.roomId,
+      })
+    ).messages.at(-1);
+    assert.match(notice?.content ?? "", /could not confirm delivery/i);
+    assert.deepEqual(notice?.visibleToMemberIds, [memberId]);
+    assert.equal(notice?.seq, uncertain.room.lastSeq);
+    await waitFor(
+      async () =>
+        !(await callWebRpc<{ room: GroupRoom }>(GROUPS_GET_METHOD, { roomId: room.roomId })).room
+          .steerTargets?.length,
+    );
+  }
 
   // 8. Verify existing remote-owned room on Peer A coexists cleanly with local mixed room in `groups/list`.
   const remoteNativeRoomId = "99999999-9999-4999-8999-999999999999";
@@ -1370,6 +1486,205 @@ it("legacy createThread enforces Harness owner confirmation and distinguishes ar
   assert.equal(unknownOwner.ok, false);
   assert.equal(unknownOwner.error.code, "DELEGATION_FAILED");
   assert.equal(unknownOwner.error.details?.archived, true);
+});
+
+it("legacy createThread persists and verifies Codex thinkingOptionId via thinking/select and thread/resume", async () => {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const callLegacyCodex = (resumeEffort: string | null) =>
+    handlePeerGroupMemberBridgeRequest(
+      {
+        operation: "createThread",
+        hostId: "remote-peer:peer-legacy-codex" as RemotePeerHostId,
+        input: {
+          harnessId: "codex",
+          cwd: "/srv/repo",
+          title: "Codex Member",
+          model: "gpt-5.4",
+          thinkingOptionId: "high",
+        },
+      },
+      {
+        peerManager: {
+          client: () =>
+            ({
+              record: { enabled: true, name: "Legacy Codex Peer" },
+              isHttpReady: true,
+              manifest: {},
+            }) as never,
+          peerHost: () =>
+            ({
+              request: async (method: string, params: Record<string, unknown>) => {
+                calls.push({ method, params });
+                if (method === GROUPS_CREATE_MEMBER_THREAD_METHOD) {
+                  throw Object.assign(new Error("Method not found"), { code: -32601 });
+                }
+                if (method === "thread/start") {
+                  return {
+                    thread: { id: "legacy-codex-1", cwd: "/srv/repo" },
+                    model: "gpt-5.4",
+                    reasoningEffort: resumeEffort,
+                  };
+                }
+                if (method === "codexhost/thread/inspect") {
+                  return { owner: "codex" };
+                }
+                if (method === "thread/name/set") {
+                  return {};
+                }
+                if (method === "codexhost/thread/thinking/select") {
+                  return {
+                    effectiveModel: { id: "gpt-5.4" },
+                    effectiveThinkingOptionId: resumeEffort,
+                  };
+                }
+                if (method === "thread/resume") {
+                  return {
+                    thread: { id: "legacy-codex-1", cwd: "/srv/repo" },
+                    model: "gpt-5.4",
+                    reasoningEffort: resumeEffort,
+                  };
+                }
+                if (method === "thread/archive") {
+                  return {};
+                }
+                return {};
+              },
+            }) as never,
+        },
+      },
+    );
+
+  // 1. Persisted effort confirmed via thinking/select + thread/resume succeeds.
+  const ok = await callLegacyCodex("high");
+  assert.equal(ok.ok, true);
+  assert.ok(
+    calls.some(
+      (entry) =>
+        entry.method === "codexhost/thread/thinking/select" &&
+        entry.params.thinkingOptionId === "high",
+    ),
+  );
+  assert.ok(calls.some((entry) => entry.method === "thread/resume"));
+
+  // 2. Unconfirmed / null reasoningEffort on resume archives the Thread and fails instead of silently passing.
+  calls.length = 0;
+  const rejected = await callLegacyCodex(null);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, "DELEGATION_FAILED");
+  assert.equal(rejected.error.details?.archived, true);
+  assert.ok(calls.some((entry) => entry.method === "thread/archive"));
+});
+
+it("legacy createThread rejects older Peers without automatic directory support instead of falling back to a manifest workspace", async () => {
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const res = await handlePeerGroupMemberBridgeRequest(
+    {
+      operation: "createThread",
+      hostId: "remote-peer:peer-old-auto" as RemotePeerHostId,
+      input: { harnessId: "opencode", title: "Legacy Auto" },
+    },
+    {
+      peerManager: {
+        client: () =>
+          ({
+            record: { enabled: true, name: "Old Auto Peer" },
+            isHttpReady: true,
+            manifest: {
+              homeDir: "/home/old-auto-peer",
+              projects: [{ path: "/srv/old-auto-peer/project" }],
+            },
+          }) as never,
+        peerHost: () =>
+          ({
+            request: async (method: string, params: Record<string, unknown>) => {
+              requests.push({ method, params });
+              if (method === GROUPS_CREATE_MEMBER_THREAD_METHOD) {
+                throw Object.assign(new Error("Method not found"), { code: -32601 });
+              }
+              if (method === "thread/start") {
+                throw new RpcError(
+                  "remote/request-failed",
+                  "Invalid params: projectless start is not supported",
+                  { hostCode: -32602 },
+                );
+              }
+              return {};
+            },
+          }) as never,
+      },
+    } as never,
+  );
+
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, "UNSUPPORTED");
+    assert.equal(res.error.details?.notStarted, true);
+    assert.match(res.error.message, /update the remote peer|explicit workspace/i);
+  }
+  const threadStarts = requests.filter((entry) => entry.method === "thread/start");
+  assert.equal(threadStarts.length, 1);
+  assert.equal("cwd" in threadStarts[0]!.params, false);
+  assert.ok(threadStarts[0]!.params.projectlessWorkspace);
+  assert.equal(
+    requests.some((entry) => entry.method === "codexhost/thread/inspect"),
+    false,
+  );
+});
+
+it("legacy createThread keeps the original error when a legacy Peer rejects an unrelated -32602 parameter", async () => {
+  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const res = await handlePeerGroupMemberBridgeRequest(
+    {
+      operation: "createThread",
+      hostId: "remote-peer:peer-old-params" as RemotePeerHostId,
+      input: { harnessId: "opencode", title: "Legacy Params" },
+    },
+    {
+      peerManager: {
+        client: () =>
+          ({
+            record: { enabled: true, name: "Old Params Peer" },
+            isHttpReady: true,
+            manifest: {
+              homeDir: "/home/old-params-peer",
+              projects: [{ path: "/srv/old-params-peer/project" }],
+            },
+          }) as never,
+        peerHost: () =>
+          ({
+            request: async (method: string, params: Record<string, unknown>) => {
+              requests.push({ method, params });
+              if (method === GROUPS_CREATE_MEMBER_THREAD_METHOD) {
+                throw Object.assign(new Error("Method not found"), { code: -32601 });
+              }
+              if (method === "thread/start") {
+                throw new RpcError(
+                  "remote/request-failed",
+                  "Invalid params: unknown field permissions",
+                  { hostCode: -32602 },
+                );
+              }
+              return {};
+            },
+          }) as never,
+      },
+    } as never,
+  );
+
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.equal(res.error.code, "DELEGATION_FAILED");
+    assert.match(res.error.message, /Invalid params: unknown field permissions/);
+    assert.doesNotMatch(res.error.message, /isolated directories|explicit workspace/i);
+  }
+  const threadStarts = requests.filter((entry) => entry.method === "thread/start");
+  assert.equal(threadStarts.length, 1);
+  assert.equal("cwd" in threadStarts[0]!.params, false);
+  assert.ok(threadStarts[0]!.params.projectlessWorkspace);
+  assert.equal(
+    requests.some((entry) => entry.method === "codexhost/thread/inspect"),
+    false,
+  );
 });
 
 it("startTurn with attachments returns confirmed turnId or accepted:true instead of forcing unknown error (#16)", async () => {

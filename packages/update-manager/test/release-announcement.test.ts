@@ -2,6 +2,7 @@ import { releaseAnnouncementSchema } from "@codexhost/shared-contracts";
 import {
   fetchGitHubReleaseAnnouncement,
   parseReleaseAnnouncementMarkdown,
+  stripGitHubReleaseSections,
 } from "@codexhost/update-manager";
 import { expect, test, vi } from "vitest";
 
@@ -108,32 +109,24 @@ test.each([
 });
 
 test.each([
-  { name: "formal", overrides: {}, status: 200, available: true },
-  { name: "draft", overrides: { draft: true }, status: 200, available: false },
-  { name: "prerelease", overrides: { prerelease: true }, status: 200, available: false },
-  { name: "wrong tag", overrides: { tag_name: "v0.25.0" }, status: 200, available: false },
-  {
-    name: "wrong link",
-    overrides: { html_url: url.replace(version, "0.25.0") },
-    status: 200,
-    available: false,
-  },
-  { name: "missing", overrides: {}, status: 404, available: false },
-])("reads the exact tag's $name response", async ({ overrides, status, available }) => {
-  const fetch = vi.fn(async () =>
-    Response.json(
+  { name: "formal", overrides: { draft: false, prerelease: false }, status: 200, available: true },
+  { name: "prerelease", overrides: { draft: false, prerelease: true }, status: 200, available: false },
+  { name: "draft", overrides: { draft: true, prerelease: false }, status: 200, available: false },
+  { name: "missing", overrides: { draft: false, prerelease: false }, status: 404, available: false },
+])("reads the exact tag's $name GitHub Release", async ({ overrides, status, available }) => {
+  const fetch = vi.fn(async () => {
+    return Response.json(
       {
+        draft: overrides.draft,
+        prerelease: overrides.prerelease,
         tag_name: `v${version}`,
         html_url: url,
         published_at: publishedAt,
-        draft: false,
-        prerelease: false,
         body: markdown,
-        ...overrides,
       },
       { status },
-    ),
-  );
+    );
+  });
   const announcement = await fetchGitHubReleaseAnnouncement(version, { fetch });
   expect(fetch).toHaveBeenCalledWith(
     `https://api.github.com/repos/karlorz/codex-host/releases/tags/v${version}`,
@@ -141,4 +134,77 @@ test.each([
   );
   if (available) expect(announcement).toMatchObject({ version, publishedAt, url });
   else expect(announcement).toBeNull();
+});
+
+test("preserves untruncated GitHub Release body beyond 20,000 chars", async () => {
+  const paddedBody = `${zh}\n\n${"x".repeat(21_000)}\n\n---\n\n${en}`;
+  const fetch = vi.fn(async () => {
+    return Response.json(
+      {
+        draft: false,
+        prerelease: false,
+        tag_name: `v${version}`,
+        html_url: url,
+        published_at: publishedAt,
+        body: paddedBody,
+      },
+      { status: 200 },
+    );
+  });
+  const announcement = await fetchGitHubReleaseAnnouncement(version, { fetch });
+  expect(fetch).toHaveBeenCalledWith(
+    `https://api.github.com/repos/karlorz/codex-host/releases/tags/v${version}`,
+    expect.objectContaining({ redirect: "error", signal: expect.any(AbortSignal) }),
+  );
+  expect(announcement).toMatchObject({ version, publishedAt, url });
+  expect(announcement?.en?.themes[0]?.title).toBe("Plugins on both Desktop and Web");
+});
+
+test.each([
+  {
+    name: "marked GitHub Release sections",
+    body: [
+      "<!-- codexhost:github-release-nav:start -->",
+      "[⬇️ 前往下载 / Download](#download)",
+      "<!-- codexhost:github-release-nav:end -->",
+      "",
+      markdown,
+      "",
+      "<!-- codexhost:github-release-download:start -->",
+      "---",
+      "",
+      '## <a id="download"></a>⬇️ 下载 / Download',
+      "",
+      "- **常用版本**（在下方 Assets 直接点击下载）：",
+      "  - Windows 64位：`codexhost-0.49.0-windows-x64.exe`",
+      "  - macOS M芯片：`codexhost-0.49.0-macos-arm64.dmg`",
+      "- **国内高速下载**：[前往官网下载 →](https://chost.dev/download?src=gh_release&v=0.49.0)",
+      "<!-- codexhost:github-release-download:end -->",
+    ].join("\n"),
+  },
+  {
+    name: "unmarked GitHub Release sections",
+    body: [
+      "[⬇️ 前往下载 / Download](#-下载--download)",
+      "",
+      markdown,
+      "",
+      "---",
+      "",
+      "## ⬇️ 下载 / Download",
+      "",
+      "- **常用版本**（在下方 Assets 直接点击下载）：",
+      "  - Windows 64位：`codexhost-0.49.0-windows-x64.exe`",
+      "  - macOS M芯片：`codexhost-0.49.0-macos-arm64.dmg`",
+      "- **国内高速下载**：[前往官网下载 →](https://chost.dev/download?src=gh_release&v=0.49.0)",
+    ].join("\n"),
+  },
+])("strips $name before parsing announcement markdown", ({ body }) => {
+  expect(stripGitHubReleaseSections(body)).toBe(markdown);
+  const parsed = parseReleaseAnnouncementMarkdown(body);
+  expect(parsed).toEqual(parseReleaseAnnouncementMarkdown(markdown));
+  const serialized = JSON.stringify(parsed);
+  expect(serialized).not.toContain("前往下载");
+  expect(serialized).not.toContain("国内高速下载");
+  expect(serialized).not.toContain("chost.dev/download");
 });

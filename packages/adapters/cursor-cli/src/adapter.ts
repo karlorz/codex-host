@@ -167,7 +167,7 @@ export class CursorAdapter implements HarnessAdapter {
       } catch (error) {
         return { ok: false, error: cursorError(error) };
       } finally {
-        await replay?.close();
+        await replay?.close().catch(() => undefined);
       }
     },
   };
@@ -308,12 +308,13 @@ export class CursorAdapter implements HarnessAdapter {
         }
       } finally {
         this.#releaseStdio();
+
       }
     })();
     // Keep results, including failures, until explicit refresh or Adapter shutdown.
     this.#inspections.set(cwd, result);
     this.#inspectionTasks.add(result);
-    void result.finally(() => this.#inspectionTasks.delete(result));
+    void result.finally(() => this.#inspectionTasks.delete(result)).catch(() => undefined);
     return result;
   }
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
@@ -483,6 +484,7 @@ export class CursorAdapter implements HarnessAdapter {
       }
     };
     return run();
+
   }
   async #fork(
     input: ForkSessionInput | RollbackLastTurnSessionInput,
@@ -621,8 +623,8 @@ export class CursorAdapter implements HarnessAdapter {
       derived.commit();
       return { ok: true, value: session };
     } catch (error) {
-      await session?.close();
-      await transport?.close();
+      await session?.close().catch(() => undefined);
+      await transport?.close().catch(() => undefined);
       await derived?.discard();
       return { ok: false, error: cursorError(error) };
     } finally {

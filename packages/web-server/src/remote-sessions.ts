@@ -44,7 +44,7 @@ import {
 } from "@codexhost/shared-contracts";
 import { permissionCommand } from "./ch-harness-commands.ts";
 import type { ModelSelection } from "./ch-harness-catalog.ts";
-import { ChInteractions } from "./ch-interactions.ts";
+import { ChInteractions, type ChInteractionsQuestionAnsweredEvent } from "./ch-interactions.ts";
 import { ChThreadHistory } from "./ch-thread-history.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
 import { formatThreadAsMarkdown } from "./ch-thread-markdown.ts";
@@ -54,6 +54,8 @@ import { ChThreadView, type ChThread } from "./ch-thread-view.ts";
 import type { PeerThreadSource } from "./peer-thread-source.ts";
 import { translateContentTextParts, translateThreadLinksForPeer } from "./peer-thread-links.ts";
 import { RemotePeerAttachments, type PeerAttachmentEndpoint } from "./remote-peer-attachments.ts";
+import { isDesktopSshHost, type DesktopSshFiles } from "./desktop-ssh-files.ts";
+import { DesktopSshUploads } from "./desktop-ssh-uploads.ts";
 import type { WebFileRef } from "./web-files.ts";
 import { WEB_IMAGE_LIMITS } from "./web-images.ts";
 import { IDLE_VIEW_MS } from "./web-thread-state.ts";
@@ -86,6 +88,8 @@ import {
   type RemoteSessionCall,
 } from "./remote-session-delivery.ts";
 import { relatedThreadRequestOf } from "./related-threads-request.ts";
+import { WORKSPACE_FILE_WRITE_METHOD } from "./workspace-file-write.ts";
+import { pinnedMove } from "./ch-pinned-threads.ts";
 import { requestOf } from "./store.ts";
 import {
   RpcError,
@@ -356,6 +360,11 @@ export class RemoteSessions {
   private discoveryUnavailable = false;
   private closed = false;
   private hiddenGroupVisibilityProvider?: () => WebGroupsSidebarVisibility;
+  private peerQuestionAnsweredHandler?:
+    | ((
+        event: ChInteractionsQuestionAnsweredEvent & { readonly hostId: string },
+      ) => void | Promise<void>)
+    | undefined;
   private readonly timer: NodeJS.Timeout;
   private readonly idleViewTimer: NodeJS.Timeout;
   private readonly peerHandlers: {
@@ -384,6 +393,7 @@ export class RemoteSessions {
     private readonly workspaces?: Workspaces,
     private readonly peers?: RemotePeerProvider,
     private readonly attachments: RemotePeerAttachments = new RemotePeerAttachments(),
+    private readonly sshFiles?: Pick<DesktopSshFiles, "connect" | "retain" | "close">,
   ) {
     this.peerHandlers = {
       onThreadChanged: (hostId, threadId) => this.handlePeerThreadChanged(hostId, threadId),
@@ -450,6 +460,19 @@ export class RemoteSessions {
       }
       throw error;
     }
+  }
+  setPeerQuestionAnsweredHandler(
+    handler?:
+      | ((
+          event: ChInteractionsQuestionAnsweredEvent & { readonly hostId: string },
+        ) => void | Promise<void>)
+      | undefined,
+  ): void {
+    this.peerQuestionAnsweredHandler = handler;
+  }
+  /** Reconcile pending interactions for a remote Peer group member without opening a 1:1 view. */
+  reconcilePeerThreadInteractions(hostId: string, threadId: string): void {
+    void this.handlePeerInteractionChanged(hostId, threadId);
   }
   /** Reconcile pending interactions for an unwatched Peer Thread via a bounded snapshot without reading full history. */
   private handlePeerInteractionChanged(hostId: string, threadId: string): Promise<void> {
@@ -822,10 +845,37 @@ export class RemoteSessions {
     if (!hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX)) return undefined;
     return this.peers?.client?.(hostId);
   }
+  private readonly sshUploads = new DesktopSshUploads();
+  private usesSshFiles(hostId: string): boolean {
+    return this.sshFiles !== undefined && isDesktopSshHost(hostId);
+  }
+  // The browser's composite id is not authority to create a tunnel. Only a live
+  // Desktop catalog entry or a server-owned draft can select a file destination.
+  async fileEndpoint(hostId: string, threadId: string) {
+    if (!this.usesSshFiles(hostId)) return this.peerEndpoint(hostId);
+    const id = remoteSessionId(hostId, threadId);
+    const entry = this.entries.get(id);
+    if (!entry?.online) throw new RpcError("remote/not-found", "Unknown or offline SSH Thread.");
+    const endpoint = await this.sshEndpoint(hostId);
+    if (this.entries.get(id) !== entry || !entry.online)
+      throw new RpcError("remote/connection-changed", "SSH Thread changed before dispatch.");
+    return endpoint;
+  }
+  private async sshEndpoint(hostId: string, draftEpoch?: string) {
+    const host = this.hosts.get(hostId);
+    if (!host?.online || !host.epoch || (draftEpoch !== undefined && draftEpoch !== host.epoch))
+      throw new RpcError("remote/offline", "Reconnect this SSH project in Desktop.");
+    const endpoint = await this.sshFiles?.connect(hostId, host.epoch);
+    const current = this.hosts.get(hostId);
+    if (this.closed || !current?.online || current.epoch !== host.epoch)
+      throw new RpcError("remote/connection-changed", "SSH connection changed before dispatch.");
+    return endpoint;
+  }
   private peerAttachmentsSupported(hostId: string): boolean {
-    return this.attachments.supported(this.peerEndpoint(hostId));
+    return this.usesSshFiles(hostId) || this.attachments.supported(this.peerEndpoint(hostId));
   }
   private peerWorkspaceFilesSupported(hostId: string): boolean {
+    if (this.usesSshFiles(hostId)) return true;
     const peer = this.peerEndpoint(hostId);
     return peer?.state === "connected" && peer.manifest?.capabilities?.workspaceFiles === 1;
   }
@@ -896,6 +946,25 @@ export class RemoteSessions {
   ): Promise<{ receiptId: string; file: WebFileRef }> {
     if (this.closed) throw new RpcError("remote/offline", "Remote session gateway is closed");
     const draft = this.drafts.get(id);
+    const sshHost = draft?.target.hostId ?? this.entries.get(id)?.identity.hostId;
+    if (sshHost && this.usesSshFiles(sshHost)) {
+      const epoch = this.hosts.get(sshHost)?.epoch;
+      if (!epoch || (!draft && !this.entries.get(id)?.online))
+        throw new RpcError("remote/offline", "Reconnect this SSH project in Desktop.");
+      if (draft) draft.lastUsed = Date.now();
+      const endpoint = await this.sshEndpoint(sshHost, draft?.target.epoch ?? epoch);
+      if (!endpoint) throw new RpcError("remote/offline", "SSH file service unavailable.");
+      return this.sshUploads.upload(
+        this.attachments,
+        endpoint,
+        draft?.canonicalId ?? id,
+        epoch,
+        chunks,
+        name,
+        imageMediaType,
+        contentLength,
+      );
+    }
     if (draft) {
       draft.lastUsed = Date.now();
       if (!draft.canonicalId) {
@@ -967,13 +1036,13 @@ export class RemoteSessions {
     } catch {
       identity = undefined;
     }
-    if (!identity || !identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX)) {
+    if (!identity) {
       response
         .writeHead(404, PROXY_NOT_FOUND_HEADERS)
         .end(isHead ? undefined : "image unavailable");
       return;
     }
-    const peer = this.peerEndpoint(identity.hostId);
+    const peer = await this.fileEndpoint(identity.hostId, identity.threadId).catch(() => undefined);
     if (!peer || !this.attachments.supported(peer)) {
       response
         .writeHead(404, PROXY_NOT_FOUND_HEADERS)
@@ -1317,6 +1386,7 @@ export class RemoteSessions {
       this.cancelAllPeerGroupStatusReads();
       this.offlineEntries(() => true);
       for (const host of this.hosts.values()) host.online = false;
+      this.sshFiles?.retain(this.hosts);
       this.syncedPeerSources.clear();
       this.publishDraftSummaries();
       this.syncGroups();
@@ -1324,6 +1394,7 @@ export class RemoteSessions {
     }
     const previousHosts = this.hosts;
     this.hosts = new Map(hosts.map((host) => [host.hostId, host]));
+    this.sshFiles?.retain(this.hosts);
     for (const [hostId, lookup] of peerLookups) {
       if (!this.hosts.get(hostId)?.online || !this.peers?.source(hostId)) lookup.resolve(false);
     }
@@ -3030,9 +3101,16 @@ export class RemoteSessions {
     const existing = this.peerInteractions.get(hostId);
     if (existing && existing.realtime === realtime) return existing.interactions;
     existing?.interactions.clear();
-    const interactions = new ChInteractions(realtime, this.events, (sessionId, message) => {
-      this.entries.get(sessionId)?.view?.log.setProjection("nativeInteractionError", message);
-    });
+    const interactions = new ChInteractions(
+      realtime,
+      this.events,
+      (sessionId, message) => {
+        this.entries.get(sessionId)?.view?.log.setProjection("nativeInteractionError", message);
+      },
+      {
+        onQuestionAnswered: (event) => this.peerQuestionAnsweredHandler?.({ ...event, hostId }),
+      },
+    );
     this.peerInteractions.set(hostId, { realtime, interactions });
     return interactions;
   }
@@ -3960,6 +4038,10 @@ export class RemoteSessions {
     origin = 0,
     identity?: { hostId: string; threadId: string },
   ): ChThreadView {
+    const projector =
+      identity && this.usesSshFiles(identity.hostId)
+        ? this.attachments.projector(identity.threadId)
+        : undefined;
     const view = new ChThreadView(
       row,
       harnessId,
@@ -3972,8 +4054,8 @@ export class RemoteSessions {
       0,
       origin,
       undefined,
-      undefined,
-      undefined,
+      projector?.projectInput,
+      projector?.projectImage,
       identity
         ? {
             compactToolOutputs: true,
@@ -4240,6 +4322,7 @@ export class RemoteSessions {
       if (
         method === "fileReferences/list" ||
         method === DROPPED_FOLDER_RESOLVE_METHOD ||
+        method === WORKSPACE_FILE_WRITE_METHOD ||
         method.startsWith("codexhost/git/")
       )
         return next();
@@ -4265,6 +4348,25 @@ export class RemoteSessions {
       }
       if (method === "session/prompt") {
         const pending = this.pendingFirstTurns.get(id);
+        const firstTurnDraft = pending ?? draft;
+        const hostId = firstTurnDraft?.target.hostId ?? this.entries.get(id)?.identity.hostId;
+        const input = request as Record<string, unknown>;
+        if (hostId && this.usesSshFiles(hostId) && hasContentPartType(input.content, "file")) {
+          const host = this.hosts.get(hostId);
+          if (!host?.online || (!firstTurnDraft && !this.entries.get(id)?.online))
+            throw new RpcError("remote/offline", "Reconnect this SSH project in Desktop.");
+          return this.sshUploads.submit(
+            firstTurnDraft?.id ?? id,
+            host.epoch,
+            input.content,
+            (text, assertEpoch) => {
+              const prompt = { ...input, content: [{ type: "text", text }] };
+              if (!firstTurnDraft) return this.handle(method, id, prompt, assertEpoch);
+              assertEpoch(firstTurnDraft.target.epoch);
+              return this.firstTurn(firstTurnDraft, prompt);
+            },
+          );
+        }
         if (pending) return this.firstTurn(pending, request as Record<string, unknown>);
       }
       if (draft) {
@@ -4484,16 +4586,36 @@ export class RemoteSessions {
   private async search(
     args: Record<string, unknown>,
     next: () => Promise<unknown>,
-  ): Promise<{ items: Array<{ sessionId: string; snippet: string }>; hasMore: boolean }> {
-    const req = requestOf<{ query?: unknown; hostId?: unknown }>(args);
+  ): Promise<{
+    items: Array<{ sessionId: string; snippet: string; [key: string]: unknown }>;
+    hasMore: boolean;
+  }> {
+    type SearchItem = { sessionId: string; snippet: string; [key: string]: unknown };
+    const req = requestOf<{ query?: unknown; hostId?: unknown; scope?: unknown }>(args);
     const rawQuery = req.query;
     const rawHostId = typeof req.hostId === "string" ? req.hostId.trim() : "";
+    const rawScope = typeof req.scope === "string" ? req.scope.trim() : "";
     const needle = typeof rawQuery === "string" ? rawQuery.toLowerCase() : "";
     const limit = 20;
 
+    if (rawScope === "messages") {
+      if (rawHostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX)) {
+        return { items: [], hasMore: false };
+      }
+      const local = (await next()) as {
+        items?: SearchItem[];
+        hasMore?: boolean;
+      };
+      const localItems = Array.isArray(local?.items) ? local.items : [];
+      return {
+        items: localItems.slice(0, limit),
+        hasMore: local?.hasMore === true || localItems.length > limit,
+      };
+    }
+
     if (rawHostId === "local") {
       const local = (await next()) as {
-        items?: Array<{ sessionId: string; snippet: string }>;
+        items?: SearchItem[];
         hasMore?: boolean;
       };
       const localItems = Array.isArray(local?.items) ? local.items : [];
@@ -4509,7 +4631,7 @@ export class RemoteSessions {
     const local =
       remoteHostFilter === undefined
         ? ((await next()) as {
-            items?: Array<{ sessionId: string; snippet: string }>;
+            items?: SearchItem[];
             hasMore?: boolean;
           })
         : undefined;
@@ -4552,9 +4674,17 @@ export class RemoteSessions {
         hasMore: localHasMore,
       };
     }
+    const minRemoteQuota = Math.min(remoteMatches.length, Math.floor(limit / 2));
+    const maxLocalQuota = limit - minRemoteQuota;
+    const localMessageCount = localItems.filter((item) => item.matchKind === "message").length;
     const localQuota = Math.min(
       localItems.length,
-      Math.max(Math.floor(limit / 2), limit - remoteMatches.length),
+      maxLocalQuota,
+      Math.max(
+        Math.min(localMessageCount, maxLocalQuota),
+        Math.floor(limit / 2),
+        limit - remoteMatches.length,
+      ),
     );
     const remoteQuota = Math.min(remoteMatches.length, limit - localQuota);
     return {
@@ -4571,6 +4701,7 @@ export class RemoteSessions {
     method: string,
     id: string,
     request: Record<string, unknown>,
+    assertAttachmentEpoch?: (epoch: string) => void,
   ): Promise<unknown> {
     if (method === "codexhost/turnDiffs") {
       const parsed = webTurnDiffsRequestSchema.safeParse(request);
@@ -4618,7 +4749,10 @@ export class RemoteSessions {
     if (method === "session/attachment") {
       const identity = remoteSessionIdentity(id);
       if (!identity) throw new RpcError("remote/identity-invalid", "Remote identity required");
-      if (!identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX)) {
+      if (
+        !identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX) &&
+        !this.usesSshFiles(identity.hostId)
+      ) {
         throw new RpcError(
           "remote/unsupported",
           "This operation is unavailable for remote Threads",
@@ -4628,7 +4762,7 @@ export class RemoteSessions {
       if (!attachmentId) {
         throw new RpcError("session/attachment-not-found", "The referenced image is unavailable.");
       }
-      const peer = this.peerEndpoint(identity.hostId);
+      const peer = await this.fileEndpoint(identity.hostId, identity.threadId);
       if (!this.attachments.supported(peer)) {
         throw new RpcError(
           "remote/attachments-unsupported",
@@ -4703,6 +4837,8 @@ export class RemoteSessions {
       const invoke = (operation: RemoteSessionOperation) => {
         if (this.entries.get(id) !== entry)
           throw new RpcError("remote/connection-changed", "Remote Thread changed before dispatch.");
+        if (operation.kind === "delivery" || operation.kind === "prompt")
+          assertAttachmentEpoch?.(operation.epoch);
         return this.invoke(operation);
       };
       const deliveryRequest =
@@ -4748,7 +4884,11 @@ export class RemoteSessions {
       });
       return { accepted: true };
     }
-    if (method === "workspace/pinSession" || method === "workspace/unpinSession") {
+    if (
+      method === "workspace/pinSession" ||
+      method === "workspace/unpinSession" ||
+      method === "workspace/reorderPinnedSession"
+    ) {
       const identity = remoteSessionIdentity(id);
       if (!identity) throw new RpcError("remote/identity-invalid", "Remote identity required");
       if (!identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX)) {
@@ -4758,6 +4898,13 @@ export class RemoteSessions {
         );
       }
       const pinned = method === "workspace/pinSession";
+      const move =
+        method === "workspace/reorderPinnedSession"
+          ? pinnedMove(request, (sessionId) => {
+              const target = remoteSessionIdentity(sessionId);
+              return target?.hostId === identity.hostId ? target.threadId : undefined;
+            })
+          : undefined;
       let source = this.requireOnlinePeerSource(identity.hostId);
       let entry = this.entries.get(id);
       if (!entry) {
@@ -4774,12 +4921,18 @@ export class RemoteSessions {
       this.pinRevision++;
       let updatedPins: string[];
       try {
-        updatedPins = await source.pinSession(identity.threadId, pinned);
+        updatedPins = move
+          ? await source.reorderPinnedSession(move)
+          : await source.pinSession(identity.threadId, pinned);
       } catch (error) {
+        // pinRevision discarded any concurrent catalog read. Reconcile this Peer without replaying.
+        if (move && !this.closed) this.queueHostRefresh(identity.hostId);
         if (isMethodUnavailableError(error)) {
           throw new RpcError(
             "remote/unsupported",
-            "This remote peer does not support pinning Threads.",
+            move
+              ? "This remote peer does not support pin reordering."
+              : "This remote peer does not support pinning Threads.",
           );
         }
         throw error;
@@ -4996,6 +5149,7 @@ export class RemoteSessions {
     let operation: RemoteSessionOperation;
     switch (method) {
       case "session/prompt": {
+        assertAttachmentEpoch?.(base.epoch);
         const text = this.translatePeerOutboundText(
           entry.identity.hostId,
           remotePromptText(request.content),
@@ -5118,6 +5272,7 @@ export class RemoteSessions {
   }
   close(): void {
     this.closed = true;
+    this.sshFiles?.close();
     for (const lookup of this.pendingPeerLookups.values()) lookup.resolve(false);
     this.pendingPeerLookups.clear();
     clearInterval(this.timer);
