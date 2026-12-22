@@ -187,7 +187,7 @@ describe("DelegationWatchService", () => {
         child: [question],
       },
     );
-    const service = new DelegationWatchService(fake, { pollIntervalMs: POLL_MS });
+    const service = new DelegationWatchService(fake, { pollIntervalMs: POLL_MS, quietMs: 0 });
     const input = { threadId: "child", notifyThreadId: "parent", timeoutMs: 60_000 };
     await expect(service.watch(input)).resolves.toMatchObject({
       state: "alreadyNeedsInput",
