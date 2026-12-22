@@ -39,6 +39,7 @@ import {
   threadQuestionRespondParamsSchema,
   threadQuestionRecordsResultSchema,
   type QuestionRecordOutcome,
+  type ThreadQuestionRespondParams,
 } from "@codexhost/shared-contracts";
 import { REALTIME_CALL_METHOD } from "@codexhost/shared-contracts";
 import { NativeVoiceGateway, voiceGatewayFailureStage } from "./native-voice-gateway.js";
@@ -15851,58 +15852,61 @@ export class AppServerHost {
         await this.#writer.json(rpcError(request, -32602, "Invalid question response"));
         return;
       }
-      const params = parsed.data;
-      await this.#externalRuntime.idleRelease.runOperation(params.threadId, async () => {
-        const pending = this.#findSharedQuestion(params);
-        if (!pending || !this.#isCurrentSharedQuestion(pending)) {
-          await this.#writer.json(rpcError(request, -32080, "Question is no longer pending"));
-          return;
-        }
-        const response = {
-          type: "question" as const,
-          answers: params.answers,
-          cancelled: params.cancelled ?? false,
-        };
-        try {
-          validateSharedQuestionResponse(pending.interaction, response);
-        } catch (error) {
-          await this.#writer.json(rpcError(request, -32602, errorMessage(error)));
-          return;
-        }
-        pending.responding = true;
-        try {
-          const result = await pending.thread.session.execute({
-            type: "interaction.respond",
-            interactionId: params.interactionId,
-            response,
-          });
-          if (!result.ok) {
-            if (result.error.code === "invalidState") {
-              this.#rememberQuestion(pending, "closedByHarness", {});
-              await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
-            }
-            await this.#writer.json(rpcError(request, -32080, result.error.message));
-            return;
-          }
-          this.#rememberQuestion(
-            pending,
-            response.cancelled ? "skipped" : "answered",
-            response.answers,
-          );
-          await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
-          await this.#writer.json(rpcEnvelope(request, { result: { accepted: true } }));
-        } catch (error) {
-          // Delivery is ambiguous; do not allow the same answer to be written twice.
-          this.#rememberQuestion(pending, "closedByHarness", {});
-          await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
-          await this.#writer.json(rpcError(request, -32080, errorMessage(error)));
-        } finally {
-          pending.responding = false;
-          if (pending.alertFallbackPending) await this.#fallbackQuestionAlert(pending);
-        }
-      });
+      const response = await this.#respondSharedQuestion(parsed.data);
+      await this.#writer.json(rpcEnvelope(request, response));
       return;
     }
+  }
+
+  async #respondSharedQuestion(
+    params: ThreadQuestionRespondParams,
+  ): Promise<{ result: { accepted: true } } | { error: { code: number; message: string } }> {
+    return this.#externalRuntime.idleRelease.runOperation(params.threadId, async () => {
+      const pending = this.#findSharedQuestion(params);
+      if (!pending || !this.#isCurrentSharedQuestion(pending)) {
+        return { error: { code: -32080, message: "Question is no longer pending" } };
+      }
+      const response = {
+        type: "question" as const,
+        answers: params.answers,
+        cancelled: params.cancelled ?? false,
+      };
+      try {
+        validateSharedQuestionResponse(pending.interaction, response);
+      } catch (error) {
+        return { error: { code: -32602, message: errorMessage(error) } };
+      }
+      pending.responding = true;
+      try {
+        const result = await pending.thread.session.execute({
+          type: "interaction.respond",
+          interactionId: params.interactionId,
+          response,
+        });
+        if (!result.ok) {
+          if (result.error.code === "invalidState") {
+            this.#rememberQuestion(pending, "closedByHarness", {});
+            await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
+          }
+          return { error: { code: -32080, message: result.error.message } };
+        }
+        this.#rememberQuestion(
+          pending,
+          response.cancelled ? "skipped" : "answered",
+          response.answers,
+        );
+        await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
+        return { result: { accepted: true } };
+      } catch (error) {
+        // Delivery is ambiguous; do not allow the same answer to be written twice.
+        this.#rememberQuestion(pending, "closedByHarness", {});
+        await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
+        return { error: { code: -32080, message: errorMessage(error) } };
+      } finally {
+        pending.responding = false;
+        if (pending.alertFallbackPending) await this.#fallbackQuestionAlert(pending);
+      }
+    });
   }
 
   #findSharedQuestion(params: {
@@ -16103,13 +16107,14 @@ export class AppServerHost {
     if (pending.extended || pending.shared) {
       if (!fromClient) return true;
       const response = pending.projection.parseResponse(value.result);
-      await this.#respondSharedQuestion({
+      const reply = await this.#respondSharedQuestion({
         threadId: pending.thread.id,
         turnId: pending.interaction.turnId,
         interactionId: pending.interaction.interactionId,
         answers: response.answers,
         cancelled: response.cancelled === true,
       });
+      if ("error" in reply) throw new Error(reply.error.message);
       return true;
     }
     return this.#externalRuntime.idleRelease.runOperation(pending.thread.id, async () => {

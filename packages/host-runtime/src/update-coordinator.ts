@@ -23,7 +23,6 @@ import {
   discoverRecentCompletedUpdateStatus,
   fetchLatestGitHubRelease,
   fetchLatestGitHubReleaseWithGitHubCli,
-
   fetchLatestNpmRelease,
   fetchLatestRelease,
   formatUpdateError,
@@ -149,6 +148,8 @@ export function createHostUpdateCoordinator(
     return contextPromise;
   };
 
+  let lastEtag: string | null = null;
+  let lastEtagRelease: CodexhostLatestRelease | null = null;
   const fetchLatest = async (
     currentVersion?: string,
     signal?: AbortSignal,
@@ -177,7 +178,6 @@ export function createHostUpdateCoordinator(
         lastEtagRelease = fetched;
         return fetched;
       },
-
     });
   };
 

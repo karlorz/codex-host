@@ -190,9 +190,9 @@ function release(version = "1.2.3"): CodexhostLatestRelease {
 }
 
 describe("Host update coordinator", () => {
-  it("discovers official releases via static GitHub manifest without spawning gh CLI", async () => {
+  it("discovers fork releases through the authenticated GitHub lookup", async () => {
     const fixture = await npmFixture();
-    discovery.http.mockResolvedValue(release());
+    discovery.cli.mockResolvedValueOnce(release());
     const coordinator = createHostUpdateCoordinator({
       ...fixture,
       platform: "darwin",
@@ -202,9 +202,12 @@ describe("Host update coordinator", () => {
       latestVersion: "1.2.3",
       error: null,
     });
-    expect(discovery.cli).not.toHaveBeenCalled();
-    expect(discovery.http).toHaveBeenCalledTimes(1);
-    expect(discovery.http.mock.calls[0]?.[0]?.signal).toBeInstanceOf(AbortSignal);
+    expect(discovery.cli).toHaveBeenCalledWith({
+      environment: fixture.environment,
+      platform: "darwin",
+      signal: expect.any(AbortSignal),
+    });
+    expect(discovery.http).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -386,8 +389,9 @@ describe("Host update coordinator", () => {
       updateAvailable: false,
       installationAvailable: false,
     });
-    expect(result.error).toContain("GitHub: GitHub latest Release request failed with HTTP 403");
-    expect(result.error).toContain("CNB: CNB mirror unavailable in default mock");
+    expect(result.error).toBe("GitHub latest Release request failed with HTTP 403");
+    expect(discovery.cnb).not.toHaveBeenCalled();
+    expect(discovery.r2).not.toHaveBeenCalled();
     expect(npmRegistry.latest).not.toHaveBeenCalled();
   });
 
