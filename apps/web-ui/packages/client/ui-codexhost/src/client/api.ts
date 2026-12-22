@@ -89,8 +89,10 @@ import type {
   WebBackgroundState,
   WebFileDiff,
   WebRelayState,
+  WebRelayV2Node,
   WebTailscaleState,
   WebThreadMarkdownResult,
+  WebThreadTreeDetachResult,
 } from "@codexhost/shared-contracts";
 
 import type { RestoredQueuedMessage } from "@deepseek-ai/dsh-client-ui-conversation/client";
@@ -716,6 +718,8 @@ export async function copyText(text: string): Promise<void> {
 export const accessTokenApi = {
   relay: async (enabled: boolean, settings?: WebRelaySetSettings): Promise<WebRelayState> =>
     call<WebRelayState>("codexhost/relaySet", { enabled, ...compactRelaySettings(settings) }),
+  probeRelayNodes: async (): Promise<WebRelayV2Node[]> =>
+    call<WebRelayV2Node[]>("codexhost/relayProbeV2Nodes", {}),
   migrateToV2: async (params: RelayMigrateToV2Params = {}): Promise<RelayMigrateToV2Result> =>
     call<RelayMigrateToV2Result>(
       RELAY_MIGRATE_TO_V2_METHOD,
@@ -792,6 +796,14 @@ export const turnDiffsApi = {
 export const threadMarkdownApi = {
   read: (sessionId: string): Promise<WebThreadMarkdownResult> =>
     call<WebThreadMarkdownResult>("codexhost/threadMarkdown", {
+      request: { sessionId },
+    }),
+};
+
+/** Detach a delegated child Thread from its parent so it stands as a top-level root. */
+export const threadTreeApi = {
+  detachParent: (sessionId: string): Promise<WebThreadTreeDetachResult> =>
+    call<WebThreadTreeDetachResult>("codexhost/detachThreadParent", {
       request: { sessionId },
     }),
 };

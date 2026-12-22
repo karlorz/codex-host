@@ -428,7 +428,21 @@ export const en = {
     "Ready across networks with no phone app needed. Scan the QR code or open the link below.",
   "connectDevices.relay.v2Off": "Connect across networks with no setup.",
   "connectDevices.relay.v2Connecting": "Connecting to relay…",
+  "connectDevices.relay.v2NodesSummaryWithRtt": "Auto · {region} {ms} ms · {count} nodes",
+  "connectDevices.relay.v2NodesSummaryRegion": "Auto · {region} · {count} nodes",
+  "connectDevices.relay.v2NodesSummaryCount": "Auto · {count} nodes",
+  "connectDevices.relay.v2NodeCurrent": "Current",
+  "connectDevices.relay.v2NodeStatusHealthy": "Healthy",
+  "connectDevices.relay.v2NodeStatusBusy": "Busy",
+  "connectDevices.relay.v2NodeStatusUnavailable": "Unavailable",
+  "connectDevices.relay.v2NodeHistory24h": "24-hour node health history",
+  "connectDevices.relay.v2NodesAutoNote":
+    "Automatically selects the best node and fails over on outage.",
+  "connectDevices.relay.v2NodesRetest": "Re-test",
+  "connectDevices.relay.v2NodeRtt": "{ms} ms",
   "connectDevices.relay.draining": "Relay server is restarting. Reconnecting automatically.",
+  "connectDevices.relay.quotaDraining":
+    "Official relay nodes are at monthly quota. Retrying automatically.",
   "connectDevices.relay.unauthorized":
     "Access key was rejected by the relay server. Check your key and try again.",
   "connectDevices.relay.openLink": "Open remote access link",
@@ -1688,6 +1702,10 @@ export const en = {
     "Dot settings and the sidebar shortcut are available on desktop. Open this page in a desktop browser to configure or open Dot.",
   "dot.settings.invalidSaved":
     "A saved link is invalid and was left unchanged. Saving a valid link replaces it.",
+  "session.detachFromParent": "Move to top level",
+  "session.detachFromParentDone": "Moved to top level",
+  "session.detachFromParentFailed": "Could not move to top level",
+  "session.detachFromParentPeerForbidden": "Remote-delegated sessions cannot move to top level",
 } as const;
 
 export type ImportLocaleKey = keyof typeof en;
@@ -2095,7 +2113,19 @@ export const zh: Record<ImportLocaleKey, string> = {
   "connectDevices.relay.v2Hint": "已就绪，手机扫码或点击下方链接即可跨网秒开。",
   "connectDevices.relay.v2Off": "跨网访问，无需配置。",
   "connectDevices.relay.v2Connecting": "正在连接中转…",
+  "connectDevices.relay.v2NodesSummaryWithRtt": "自动优选 · {region} {ms} ms · 共 {count} 个节点",
+  "connectDevices.relay.v2NodesSummaryRegion": "自动优选 · {region} · 共 {count} 个节点",
+  "connectDevices.relay.v2NodesSummaryCount": "自动优选 · 共 {count} 个节点",
+  "connectDevices.relay.v2NodeCurrent": "当前",
+  "connectDevices.relay.v2NodeStatusHealthy": "健康",
+  "connectDevices.relay.v2NodeStatusBusy": "繁忙",
+  "connectDevices.relay.v2NodeStatusUnavailable": "不可用",
+  "connectDevices.relay.v2NodeHistory24h": "过去 24 小时节点健康记录",
+  "connectDevices.relay.v2NodesAutoNote": "系统自动选择最优节点，故障时自动切换。",
+  "connectDevices.relay.v2NodesRetest": "重新测速",
+  "connectDevices.relay.v2NodeRtt": "{ms} ms",
   "connectDevices.relay.draining": "中转服务器正在重启，正在自动重连。",
+  "connectDevices.relay.quotaDraining": "官方中转节点月流量已满，正在自动重试。",
   "connectDevices.relay.unauthorized": "中转服务器拒绝了访问密钥，请检查密钥后重试。",
   "connectDevices.relay.openLink": "打开远程访问链接",
   "connectDevices.relay.v2Upgrade.title": "升级至远程访问 v2",
@@ -3262,4 +3292,8 @@ export const zh: Record<ImportLocaleKey, string> = {
   "dot.settings.mobileGuidance":
     "Dot 设置和侧边栏快捷入口仅在桌面端可用。请在桌面浏览器中打开此页面以配置或打开 Dot。",
   "dot.settings.invalidSaved": "已保存的链接无效，已保持原样。保存有效链接后会替换它。",
+  "session.detachFromParent": "独立为顶层会话",
+  "session.detachFromParentDone": "已独立为顶层会话",
+  "session.detachFromParentFailed": "无法独立为顶层会话",
+  "session.detachFromParentPeerForbidden": "远端委派来源会话无法独立为顶层会话",
 };

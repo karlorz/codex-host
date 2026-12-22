@@ -761,6 +761,12 @@ export interface HarnessSession {
   ): Promise<HarnessResult<QuestionAutoResolution | null>>;
   /** True after a failed first startup has released its native resources. Reset on retry. */
   readonly failedStartupReleased?: boolean;
+  /**
+   * Whether the underlying Adapter supports independent history reads for this Session.
+   * Proxies report this when their Adapter-level readSnapshot method can return unsupported.
+   * Direct Adapters can omit it and rely on the presence of their readSnapshot method.
+   */
+  readonly supportsIndependentSnapshotRead?: boolean;
 
   /**
    * Fresh capabilities for transports whose synchronous property is only an open-time snapshot.

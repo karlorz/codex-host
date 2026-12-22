@@ -1215,7 +1215,12 @@ export async function runDelegationCli(input: {
       rejectUnknown(
         parsed,
         register
-          ? ["--notify", "--host", "--timeout-ms", ...(batch ? ["--request-id", "--turn"] : [])]
+          ? [
+              "--notify",
+              "--host",
+              "--timeout-ms",
+              ...(batch ? ["--request-id", "--turn"] : ["--skip-question"]),
+            ]
           : ["--notify"],
       );
       const caller = callerThreadId(environment);
@@ -1252,6 +1257,8 @@ export async function runDelegationCli(input: {
               "thread watch requires one Thread identifier",
             );
           Object.assign(body, members[0], { timeoutMs: DEFAULT_WATCH_TIMEOUT_MS });
+          const skipQuestions = parsed.repeated.get("--skip-question");
+          if (skipQuestions) body.skipQuestions = skipQuestions;
           if (isRemoteHostId(members[0]?.hostId) && caller)
             body.callerThreadId = normalizeThreadId(caller);
         } else {

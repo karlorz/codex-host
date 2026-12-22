@@ -18,7 +18,7 @@ import type {
   WorkspaceFileRange,
   WorkspaceFileText,
 } from "@deepseek-ai/dsh-api-workspace-files/types";
-import type { SessionId, SessionSeq } from "@deepseek-ai/dsh-session/types";
+import type { SessionEvent, SessionId, SessionSeq } from "@deepseek-ai/dsh-session/types";
 import type {
   CommandNode,
   CompactionSummaryNode,
@@ -159,6 +159,8 @@ export type QuotaNoticeHostProps = PropsRuntime<"shell.overlay"> &
 /** Product-owned application links and their directory presentation. */
 export interface ChatLinks {
   resolve: MarkdownLinkResolver;
+  /** Session-scoped link resolver so host-relative links inherit a remote Session's host. */
+  resolveForSession?: (sessionId: SessionId) => MarkdownLinkResolver;
   saveAs?: (sessionId: SessionId, path: string) => Promise<void>;
   describe?: (href: string) => { title: string; icon: ReactNode } | undefined;
   /** Resolve a Thread watch notice target on `hostId` (or `sessionId`'s host when omitted), loading its summary on demand when absent from the list. */
@@ -360,7 +362,7 @@ export interface ReadOnlyChatOwnerProps {
   /** Opt into in-memory reading restoration for this transcript and history generation. */
   readonly readingKey?: string;
   /** Monotonic DSH SessionEvent[] transcript (projected via ChThreadView). */
-  readonly events: readonly import("@deepseek-ai/dsh-session/types").SessionEvent[];
+  readonly events: readonly SessionEvent[];
   /** Source turn IDs in transcript order, including turns without a displayed reply. */
   readonly turnIds?: readonly string[];
   /** Whether the underlying related Thread is actively running. */
@@ -381,7 +383,7 @@ export interface ReadOnlyChatOwnerProps {
   readonly loadingOlder?: boolean;
   readonly loadOlderLabel?: string;
   readonly loadingOlderLabel?: string;
-  readonly onLoadOlder?: () => void;
+  readonly onLoadOlder?: () => void | Promise<void>;
   readonly empty?: ReactNode;
 }
 
@@ -637,6 +639,16 @@ declare module "@deepseek-ai/dsh-client-ui-slots" {
       kind: "single";
       scope: "session";
       owner: ReadOnlyChatOwnerProps;
+    };
+    /** A retained Session, read-only and independent of the selected conversation. */
+    "conversation.chat.preview": {
+      kind: "single";
+      scope: "session";
+      owner: {
+        readonly empty: ReactNode;
+        readonly unavailable: ReactNode;
+        readonly loading: ReactNode;
+      };
     };
     /** Dedicated read-only transcript slot for the standalone Side Chat right-sidebar tab. */
     "conversation.chat.readonly.sidechat": {

@@ -8,7 +8,6 @@ import css from "./ConnectDevicesSection.module.css";
 
 export const ANDROID_APK_RELEASES_URL = "https://github.com/karlorz/codex-host/releases/latest";
 
-
 export function MobileGuideCard({ t }: { t: PropsLocale<"codexhostImport">["t"] }): ReactNode {
   const [open, setOpen] = useState(false);
   const [apkQrOpen, setApkQrOpen] = useState(false);
@@ -73,18 +72,26 @@ export function MobileGuideCard({ t }: { t: PropsLocale<"codexhostImport">["t"] 
                   />
                 </Button>
               </div>
-              {apkQrOpen && (
-                <div id={apkQrId} className={css.apkQrPanel}>
-                  <span className={css.apkQrFrame}>
-                    <QrCode
-                      value={ANDROID_APK_RELEASES_URL}
-                      label={t("connectDevices.mobile.androidQrLabel")}
-                      className={css.apkQr}
-                    />
-                  </span>
-                  <p className={css.meta}>{t("connectDevices.mobile.androidQrHint")}</p>
+              <div
+                id={apkQrId}
+                className={css.apkQrCollapse}
+                data-open={apkQrOpen ? "true" : "false"}
+                aria-hidden={!apkQrOpen}
+                inert={!apkQrOpen || undefined}
+              >
+                <div className={css.apkQrCollapseInner}>
+                  <div className={css.apkQrPanel}>
+                    <span className={css.apkQrFrame}>
+                      <QrCode
+                        value={ANDROID_APK_RELEASES_URL}
+                        label={t("connectDevices.mobile.androidQrLabel")}
+                        className={css.apkQr}
+                      />
+                    </span>
+                    <p className={css.meta}>{t("connectDevices.mobile.androidQrHint")}</p>
+                  </div>
                 </div>
-              )}
+              </div>
             </div>
             <div className={css.mobileCard} data-mobile-guide="ios">
               <div className={css.mobileCardHeader}>
