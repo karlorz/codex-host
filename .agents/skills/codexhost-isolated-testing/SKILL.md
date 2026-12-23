@@ -32,7 +32,7 @@ Use the scratch window and distinct test conversations. Pass the same explicit `
 
 ## Production rollout
 
-Production receives a tagged GitHub Release through the operator's Console in-app update. Agents may prepare builds for review, but must not install over production bundles, copy development assets into them, initiate their update, stop them or restart them. Publishing follows the release skill and requires its release approval; a test request does not authorize publication. See [fork updates](../../../docs/operations/fork-versioning.md#npm-and-in-app-updates).
+Routine tests leave the installed app and services running. A user-authorized local update follows the local-first workflow: focused checks, a normal merge into local main, then a build and verified installation with a rollback backup. Local use does not wait for a PR, hosted CI or GitHub Release. Published updates use the operator's Console in-app update. Publication follows the release skill and its release approval; a test request alone does not authorize installation or publication. See [fork updates](../../../docs/operations/fork-versioning.md#npm-and-in-app-updates).
 
 ## 3. 浏览器驱动与测试模式选型
 

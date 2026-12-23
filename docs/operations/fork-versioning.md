@@ -232,11 +232,13 @@ Fork versions stay on the **upstream version that is currently held**, plus a nu
 - `v0.13.3-0` is valid SemVer (prerelease `0` of `0.13.3`). Prepare it with `npm run release:prepare -- 0.13.3-0`.
 - Numeric prerelease `0.13.3-0` compares **below** upstream `0.13.3`. The in-app updater and Settings command must therefore **not** read BytePioneer `releases/latest` or install `@codexhost/cli`. They use `karlorz/codex-host` and `@karlorz/codexhost-cli` instead.
 
-The four prepared files (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`) must equal that version. Packaged `app/codexhost-distribution.json` is written later by `release:package` / `release:npm`, not by `release:prepare`. The Web console overview **codexhost 版本** reads that distribution file (installer/npm) or workspace `package.json` (source). After prepare, rebuild the candidate payload and verify its distribution version in an isolated Console. Production retains its installed version until the operator performs the released upgrade; do not copy metadata into production to make it display an unpublished tag.
+The four prepared files (`package.json`, `package-lock.json`, `Cargo.toml`, `Cargo.lock`) must equal that version. Packaged `app/codexhost-distribution.json` is written later by `release:package` / `release:npm`, not by `release:prepare`. The Web console overview **codexhost 版本** reads that distribution file (installer/npm) or workspace `package.json` (source). After prepare, rebuild the candidate payload and verify its distribution version in an isolated Console. The installed version changes only after a verified local installation or released upgrade; do not copy metadata alone into the installed app to make it display a new version.
 
 ## npm and in-app updates
 
-Production delivery follows the tagged GitHub Release on `karlorz/codex-host`. The operator initiates the installed app's upgrade from Console after that version is published as GitHub latest; the updater owns the installation and any required stop/restart. Agents must not replace production bundles with local builds, copy development assets into them, initiate the production upgrade, or stop/restart production services. Publishing a release does not authorize starting its installation. Keep development and testing on [isolated profiles and instances](isolated-dev-test.md).
+Local delivery is local-first: after focused checks pass, merge into local main with a normal merge commit, then build and perform the user-authorized local installation with a verified rollback backup. Do not open a PR or wait for hosted CI, a tag or a GitHub Release for local use. Push, PR, tag and publication are separate steps performed when the user requests publication. Keep routine tests on [isolated profiles and instances](isolated-dev-test.md).
+
+Published delivery follows the tagged GitHub Release on `karlorz/codex-host`. The operator initiates the installed app's upgrade from Console after that version is published as GitHub latest; the updater owns the installation and any required stop/restart. Publishing alone does not authorize installation.
 
 Fork operators install and update with:
 
