@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { isHostChunk, validateHostChunks } from "./host-chunks.mjs";
 import { writeDistributionMetadata } from "./distribution-metadata.mjs";
 import {
   buildPreinstalledHarnessPlugins,
@@ -427,6 +428,7 @@ export async function validatePayload({ payloadRoot, target, root }) {
     (relative) =>
       !expected.includes(relative) &&
       !isWebResource(relative, target) &&
+      !isHostChunk(relative) &&
       !isPreinstalledHarnessPluginSharedChunk(relative),
   );
   if (missing.length > 0)
@@ -434,6 +436,7 @@ export async function validatePayload({ payloadRoot, target, root }) {
   if (extra.length > 0) {
     throw new Error(`release Payload contains non-allowlist files: ${extra.join(", ")}`);
   }
+  await validateHostChunks(payloadRoot, actual);
   await validatePreinstalledHarnessPluginSharedChunks({
     rootDirectory: payloadRoot,
     actualFiles: actual,
@@ -663,24 +666,8 @@ export function linuxArchiveCommand({ payloadRoot, artifactPath, rootName }) {
   };
 }
 
-export async function existingReleasePayload({ target, root = repositoryRoot }) {
-  if (target.hostPlatform !== process.platform) {
-    throw new Error(
-      `release target '${target.id}' requires host platform '${target.hostPlatform}', current host is '${process.platform}'`,
-    );
-  }
-  const version = await productVersion(root);
-  const installerVersion = numericPackageVersion(version);
-  const outputRoot = path.join(root, "build", "release", version, target.id);
-  const payloadRoot = path.join(outputRoot, "payload");
-  await validatePayload({ payloadRoot, target, root });
-  return { version, installerVersion, outputRoot, payloadRoot };
-}
-
-export async function packageReleaseTarget({ target, root = repositoryRoot, packageOnly = false }) {
-  const prepared = packageOnly
-    ? await existingReleasePayload({ target, root })
-    : await prepareReleasePayload({ target, root });
+export async function packageReleaseTarget({ target, root = repositoryRoot }) {
+  const prepared = await prepareReleasePayload({ target, root });
   const artifactName = `codexhost-${prepared.version}-${target.id}`;
   const artifactBase = path.join(prepared.outputRoot, artifactName);
   const artifactPath = `${artifactBase}${releaseArtifactExtension(target)}`;
@@ -751,17 +738,7 @@ export async function runReleaseCli(arguments_) {
     console.log(releaseUsage());
     return;
   }
-  if (parsed.prepareOnly) {
-    const prepared = await prepareReleasePayload({ target: parsed.target });
-    console.log(`version=${prepared.version}`);
-    console.log(`payload=${prepared.payloadRoot}`);
-    return;
-  }
-  const result = await packageReleaseTarget({
-    target: parsed.target,
-    packageOnly: parsed.packageOnly,
-  });
-  console.log(`version=${result.version}`);
+  const result = await packageReleaseTarget({ target: parsed.target });
   console.log(`payload=${result.payloadRoot}`);
   console.log(`artifact=${result.artifactPath}`);
 }

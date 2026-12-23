@@ -6,29 +6,31 @@ import {
   rendererRpcForHostOwns,
 } from "../src/renderer-rpc-for-host-hooks.js";
 
-function fixture(options: { foreign?: boolean; ambiguous?: boolean } = {}) {
+function fixture(
+  options: {
+    foreign?: boolean;
+    ambiguous?: boolean;
+    splitBlockScope?: boolean;
+    aliasedBindings?: boolean;
+    duplicateScope?: boolean;
+    moduleOnly?: boolean;
+  } = {},
+) {
   const objects = new Map<string, object>();
-  const ids = new WeakMap<object, string>();
-  const closures = new WeakSet<object>();
+  const scopeDescriptions = new WeakMap<object, string>();
   const scopes = new WeakMap<object, object>();
   let sequence = 0;
   const remote = (value: unknown): Record<string, unknown> => {
     if ((typeof value !== "object" && typeof value !== "function") || value === null)
       return { type: typeof value, value };
-    let objectId = ids.get(value);
-    if (!objectId) {
-      objectId = String(++sequence);
-      ids.set(value, objectId);
-      objects.set(objectId, value);
-    }
+    // Match real V8 CDP behavior: each wrap allocates a fresh remote objectId even for the same object.
+    const objectId = String(++sequence);
+    objects.set(objectId, value);
     return {
       objectId,
       type: typeof value,
-      description: closures.has(value)
-        ? "Closure (native fixture)"
-        : typeof value === "function"
-          ? String(value)
-          : "Object",
+      description:
+        scopeDescriptions.get(value) ?? (typeof value === "function" ? String(value) : "Object"),
     };
   };
   const store = { familyBindings: new Map() };
@@ -46,11 +48,39 @@ function fixture(options: { foreign?: boolean; ambiguous?: boolean } = {}) {
       getReviewPaneSnapshotMetrics() {},
       dispose() {},
     };
-    const bindings = {
-      controller,
-      scope: foreign ? { ...scope, node: { familyBindings: new Map() } } : scope,
-    };
-    closures.add(bindings);
+    const boundScope = foreign ? { ...scope, node: { familyBindings: new Map() } } : scope;
+    if (options.moduleOnly) {
+      const moduleBindings = { controller, scope: boundScope };
+      scopeDescriptions.set(moduleBindings, "Module");
+      scopes.set(controller.collectAppStateSnapshot, [moduleBindings]);
+      return controller;
+    }
+    if (options.splitBlockScope) {
+      // Desktop 26.1212+ Rspack splits destructured parameters (Closure) and body `let` bindings (Block).
+      const blockBindings = options.aliasedBindings
+        ? { $: controller, scopeAlias: boundScope }
+        : { $: controller };
+      const closureBindings = options.aliasedBindings
+        ? { e: boundScope, controllerAlias: controller }
+        : { e: boundScope };
+      const outerClosureBindings = options.duplicateScope
+        ? { extraScope: { ...scope, node: { familyBindings: new Map() } } }
+        : { moduleHelper: {} };
+      const moduleBindings = { controller, scope: boundScope };
+      scopeDescriptions.set(blockBindings, "Block (K.serviceUsesPort)");
+      scopeDescriptions.set(closureBindings, "Closure (K.serviceUsesPort)");
+      scopeDescriptions.set(outerClosureBindings, "Closure (MB3j)");
+      scopeDescriptions.set(moduleBindings, "Module");
+      scopes.set(controller.collectAppStateSnapshot, [
+        blockBindings,
+        closureBindings,
+        outerClosureBindings,
+        moduleBindings,
+      ]);
+      return controller;
+    }
+    const bindings = { controller, scope: boundScope };
+    scopeDescriptions.set(bindings, "Closure (native fixture)");
     scopes.set(controller.collectAppStateSnapshot, [bindings]);
     return controller;
   };
@@ -58,8 +88,10 @@ function fixture(options: { foreign?: boolean; ambiguous?: boolean } = {}) {
   const snapshots = [controller.collectAppStateSnapshot];
   if (options.ambiguous) snapshots.push(makeController().collectAppStateSnapshot);
   const install = vi.fn(() => true);
+  let manager = { kind: "main-process-rpc" };
+  const routing = { forHost: () => ({ manager }) };
   const window: Record<string, unknown> = {
-    __codexhostHostRoutingV1: { forHost: () => ({ manager: { kind: "main-process-rpc" } }) },
+    __codexhostHostRoutingV1: routing,
     __codexhostInstallRpcSteeringV1: install,
   };
   const globals = { window, document };
@@ -99,6 +131,15 @@ function fixture(options: { foreign?: boolean; ambiguous?: boolean } = {}) {
     install,
     command,
     window,
+    replaceManager() {
+      manager = { kind: "main-process-rpc" };
+    },
+    navigate() {
+      globals.window = {
+        __codexhostHostRoutingV1: routing,
+        __codexhostInstallRpcSteeringV1: install,
+      };
+    },
     client: {
       command,
       async evaluate<T>(expression: string): Promise<T> {
@@ -109,28 +150,41 @@ function fixture(options: { foreign?: boolean; ambiguous?: boolean } = {}) {
 }
 
 describe("native RPC steering owner discovery", () => {
-  it("installs only on the Controller paired with this committed app scope and releases handles", async () => {
-    const f = fixture();
-    await expect(installRendererRpcSteeringDirect(f.client)).resolves.toBe(true);
-    expect(f.install).toHaveBeenCalledExactlyOnceWith(f.controller);
-    expect(f.command).toHaveBeenLastCalledWith("Runtime.releaseObjectGroup", {
-      objectGroup: expect.any(String),
-    });
-  });
-  it.each([{ foreign: true }, { ambiguous: true }])(
-    "fails closed for an unverified owner: %j",
-    async (options) => {
+  it.each([
+    { label: "single Closure scope", options: {} },
+    { label: "split Block and Closure scopes", options: { splitBlockScope: true } },
+    {
+      label: "aliased controller and scope bindings across Block and Closure",
+      options: { splitBlockScope: true, aliasedBindings: true },
+    },
+  ])(
+    "installs only on the Controller paired with this committed app scope ($label) and releases handles",
+    async ({ options }) => {
       const f = fixture(options);
-      const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
-      await expect(installRendererRpcSteeringDirect(f.client)).resolves.toBe(false);
-      expect(logged).toHaveBeenCalledOnce();
-      expect(f.install).not.toHaveBeenCalled();
+      await expect(installRendererRpcSteeringDirect(f.client)).resolves.toBe(true);
+      expect(f.install).toHaveBeenCalledExactlyOnceWith(f.controller);
       expect(f.command).toHaveBeenLastCalledWith("Runtime.releaseObjectGroup", {
         objectGroup: expect.any(String),
       });
-      logged.mockRestore();
     },
   );
+  it.each([
+    { foreign: true },
+    { ambiguous: true },
+    { splitBlockScope: true, foreign: true },
+    { splitBlockScope: true, duplicateScope: true },
+    { moduleOnly: true },
+  ])("fails closed for an unverified owner: %j", async (options) => {
+    const f = fixture(options);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    await expect(installRendererRpcSteeringDirect(f.client)).resolves.toBe(false);
+    expect(logged).toHaveBeenCalledOnce();
+    expect(f.install).not.toHaveBeenCalled();
+    expect(f.command).toHaveBeenLastCalledWith("Runtime.releaseObjectGroup", {
+      objectGroup: expect.any(String),
+    });
+    logged.mockRestore();
+  });
   it("backs off heap discovery after a failure instead of repeating it every monitor tick", async () => {
     const f = fixture({ ambiguous: true });
     const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -149,6 +203,132 @@ describe("native RPC steering owner discovery", () => {
     await installRendererRpcSteeringDirect(f.client, () => now);
     expect(discoveries()).toBe(2);
     logged.mockRestore();
+  });
+  it("stops heap discovery after repeated failures until the page changes", async () => {
+    const f = fixture({ ambiguous: true });
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let now = 1_000;
+    const discover = () => installRendererRpcSteeringDirect(f.client, () => now);
+    const discoveries = () =>
+      f.command.mock.calls.filter(([method]) => method === "Runtime.queryObjects").length;
+    try {
+      await discover();
+      now += 5_000;
+      await discover();
+      now += 10_000;
+      await discover();
+      now += 300_000;
+      await discover();
+      expect(discoveries()).toBe(3);
+
+      f.replaceManager();
+      await discover();
+      expect(discoveries()).toBe(3);
+
+      f.navigate();
+      await discover();
+      expect(discoveries()).toBe(4);
+      now += 5_000;
+      await discover();
+      expect(discoveries()).toBe(5);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+  it("restores the budget after installation even if a later evaluation fails", async () => {
+    const f = fixture();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let evaluationUnavailable = false;
+    const client = {
+      command: f.command,
+      async evaluate<T>(expression: string): Promise<T> {
+        if (evaluationUnavailable) throw new Error("CDP unavailable");
+        return f.client.evaluate<T>(expression);
+      },
+    };
+    f.install
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(false)
+      .mockImplementationOnce(() => {
+        f.window.__codexhostRpcSteeringV1 = {
+          controller: f.controller,
+          forHost: f.controller.forHost,
+          release: () => delete f.window.__codexhostRpcSteeringV1,
+        };
+        evaluationUnavailable = true;
+        return true;
+      });
+    let now = 1_000;
+    try {
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(false);
+      now += 5_000;
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(false);
+      now += 10_000;
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(true);
+      evaluationUnavailable = false;
+      f.controller.forHost = () => undefined;
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(true);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+  it("does not install a discovery from a previous page into a new realm", async () => {
+    const f = fixture();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const client = {
+      evaluate: f.client.evaluate,
+      async command(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+        if (
+          method === "Runtime.callFunctionOn" &&
+          String(params.functionDeclaration).includes("__codexhostInstallRpcSteeringV1")
+        )
+          f.navigate();
+        return f.command(method, params);
+      },
+    };
+    try {
+      await expect(installRendererRpcSteeringDirect(client)).resolves.toBe(false);
+      expect(f.install).not.toHaveBeenCalled();
+    } finally {
+      logged.mockRestore();
+    }
+  });
+  it("keeps a newer attempt's backoff when an expired discovery finishes", async () => {
+    const f = fixture();
+    const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    let startQuery!: () => void;
+    let finishQuery!: () => void;
+    const started = new Promise<void>((resolve) => (startQuery = resolve));
+    const blocked = new Promise<void>((resolve) => (finishQuery = resolve));
+    let firstQuery = true;
+    const client = {
+      evaluate: f.client.evaluate,
+      async command(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+        if (method === "Runtime.queryObjects" && firstQuery) {
+          firstQuery = false;
+          startQuery();
+          await blocked;
+        }
+        return f.command(method, params);
+      },
+    };
+    let now = 1_000;
+    try {
+      const first = installRendererRpcSteeringDirect(client, () => now);
+      await started;
+      now += 60_000;
+      f.install.mockReturnValueOnce(false);
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(false);
+      finishQuery();
+      await expect(first).resolves.toBe(false);
+      now += 5_000;
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(false);
+      now += 5_000;
+      await expect(installRendererRpcSteeringDirect(client, () => now)).resolves.toBe(true);
+    } finally {
+      finishQuery();
+      logged.mockRestore();
+    }
   });
   it("keeps a wrapper that still owns forHost and reinstalls one a later install displaced", async () => {
     const f = fixture();

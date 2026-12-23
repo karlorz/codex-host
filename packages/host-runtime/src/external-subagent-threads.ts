@@ -23,7 +23,12 @@ import { presentExternalVoiceTurn } from "./external-voice-presentation.js";
 import { withoutInjectedText } from "./external-thread-side-chat.js";
 import { normalizeTurnTiming } from "./external-thread-repository.js";
 
-const GENERIC_SUBAGENT_TOOL_TITLES = new Set(["invoke_subagent", "send_message"]);
+const GENERIC_SUBAGENT_TOOL_TITLES = new Set([
+  "invoke_subagent",
+  "send_message",
+  "swarm",
+  "run swarm",
+]);
 
 function isGenericSubagentToolTitle(title: string | null | undefined): boolean {
   if (typeof title !== "string") return true;

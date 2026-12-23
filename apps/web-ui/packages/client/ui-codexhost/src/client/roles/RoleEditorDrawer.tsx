@@ -2,6 +2,7 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -36,6 +37,7 @@ import {
   StateDot,
   useModalLayer,
   usePortalContainer,
+  usePresenceExit,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import { SelectField } from "../SelectField.tsx";
@@ -52,24 +54,22 @@ import {
   splitRoleModelKey,
   type RoleModelSpeed,
 } from "./role-model-speed.ts";
+import {
+  formatRoleThinkingEffortLabel,
+  nextThinkingOptionIdForModelChange,
+  resolveDefaultRoleModel,
+  resolveRoleThinkingEfforts,
+} from "./role-thinking.ts";
 import css from "./RoleEditorDrawer.module.css";
 
+export { resolveRoleThinkingEfforts } from "./role-thinking.ts";
+
 const ACCENT_COLORS: readonly RoleAccentColor[] = roleAccentColorSchema.options;
+const DRAWER_EXIT_MS = 200;
 
 export type RoleEditorTarget =
   | { readonly mode: "create"; readonly seed?: Partial<SaveAgentRoleInput> }
   | { readonly mode: "edit"; readonly role: AgentRole };
-
-export function resolveRoleThinkingEfforts(
-  availableModels: ModelProviderGroup["models"],
-  model: string,
-) {
-  const target =
-    model.length > 0
-      ? availableModels.find((candidate) => candidate.id === model)
-      : availableModels[0];
-  return target?.reasoning?.efforts ?? [];
-}
 
 export interface RoleEditorDrawerProps {
   readonly target: RoleEditorTarget | null;
@@ -198,12 +198,21 @@ export function RoleEditorDrawer({
   t,
 }: RoleEditorDrawerProps): ReactNode {
   const open = target !== null;
+  const lastTargetRef = useRef<RoleEditorTarget | null>(target);
+  const { mounted, leaving } = usePresenceExit(open, DRAWER_EXIT_MS);
+  const renderTarget = target ?? lastTargetRef.current;
   const portalContainer = usePortalContainer();
   const canUploadAvatar = isRoleAvatarUploadEnabled();
   const dialogRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const defaultHarnessIdRef = useRef(defaultHarnessId);
-  defaultHarnessIdRef.current = defaultHarnessId;
+  useLayoutEffect(() => {
+    if (target !== null) lastTargetRef.current = target;
+    defaultHarnessIdRef.current = defaultHarnessId;
+  }, [target, defaultHarnessId]);
+  useEffect(() => {
+    if (!mounted) lastTargetRef.current = null;
+  }, [mounted]);
   const editSessionRef = useRef(0);
   const nameInputId = useId();
   const descInputId = useId();
@@ -360,18 +369,23 @@ export function RoleEditorDrawer({
     () => splitRoleModelKey(availableModels, model),
     [availableModels, model],
   );
+  const defaultModel = useMemo(
+    () => resolveDefaultRoleModel(availableModels, selectedHarness?.defaultModelId),
+    [availableModels, selectedHarness?.defaultModelId],
+  );
   const selectedModel = useMemo(
     () =>
       baseModelKey.length > 0
         ? availableModels.find((candidate) => candidate.id === baseModelKey)
-        : availableModels[0],
-    [availableModels, baseModelKey],
+        : defaultModel,
+    [availableModels, baseModelKey, defaultModel],
   );
   const modelUnavailable =
     baseModelKey.length > 0 && !availableModels.some((candidate) => candidate.id === baseModelKey);
   const thinkingEfforts = useMemo(
-    () => resolveRoleThinkingEfforts(availableModels, baseModelKey),
-    [availableModels, baseModelKey],
+    () =>
+      resolveRoleThinkingEfforts(availableModels, baseModelKey, selectedHarness?.defaultModelId),
+    [availableModels, baseModelKey, selectedHarness?.defaultModelId],
   );
   const showThinking = thinkingEfforts.length > 0 || thinkingOptionId.length > 0;
   const supportedSpeeds =
@@ -399,11 +413,11 @@ export function RoleEditorDrawer({
           : "editor.speedUnsupported";
   const speedLocked = supportedSpeeds.length === 0 && !savedSpeedUnsupported;
 
-  if (!open || target === null) return null;
+  if (!mounted || renderTarget === null) return null;
 
-  const isEdit = target.mode === "edit";
+  const isEdit = renderTarget.mode === "edit";
   const externallyDeleted = isEdit && liveRole === null;
-  const effectiveEditRole = isEdit ? (liveRole ?? baselineRole ?? target.role) : null;
+  const effectiveEditRole = isEdit ? (liveRole ?? baselineRole ?? renderTarget.role) : null;
   const harnessDisplayName = selectedHarness?.name ?? harnessId;
   const fallbackModelLabel =
     baseModelKey.length > 0
@@ -421,7 +435,17 @@ export function RoleEditorDrawer({
         (speed === "standard" || fallbackModelLabel === undefined
           ? fallbackModelLabel
           : `${fallbackModelLabel} · ${roleModelSpeedLabel(speed)}`))
-      : (defaultModelLabelOf?.(harnessId) ?? availableModels[0]?.name);
+      : (defaultModelLabelOf?.(harnessId) ??
+        selectedHarness?.defaultModelLabel ??
+        defaultModel?.name);
+  const thinkingDisplayName =
+    thinkingOptionId.length > 0
+      ? formatRoleThinkingEffortLabel(
+          thinkingOptionId,
+          thinkingEfforts.find((effort) => effort.id === thinkingOptionId)?.name,
+          t,
+        )
+      : undefined;
   const stageAccent = ROLE_ACCENT_SWATCHES[accentColor];
 
   const handleHarnessChange = (nextHarnessId: string) => {
@@ -432,21 +456,23 @@ export function RoleEditorDrawer({
   };
 
   const handleModelChange = (nextModelId: string) => {
+    const nextThinking = nextThinkingOptionIdForModelChange(
+      availableModels,
+      nextModelId,
+      thinkingOptionId,
+      selectedHarness?.defaultModelId,
+    );
     if (nextModelId.length === 0) {
       setModel("");
-      if (thinkingOptionId.length > 0) setThinkingOptionId("");
+      if (nextThinking !== thinkingOptionId) setThinkingOptionId(nextThinking);
       return;
     }
     const nextModel = availableModels.find((candidate) => candidate.id === nextModelId);
     const nextSpeed =
       speed !== "standard" && roleModelSpeedOptions(nextModel).includes(speed) ? speed : "standard";
     setModel(composeRoleModelKey(availableModels, { baseKey: nextModelId, speed: nextSpeed }));
-    if (
-      thinkingOptionId.length > 0 &&
-      nextModel !== undefined &&
-      !(nextModel.reasoning?.efforts.some((effort) => effort.id === thinkingOptionId) ?? false)
-    ) {
-      setThinkingOptionId("");
+    if (nextThinking !== thinkingOptionId) {
+      setThinkingOptionId(nextThinking);
     }
   };
 
@@ -485,6 +511,8 @@ export function RoleEditorDrawer({
   };
 
   const handleSubmit = async (submitAfterSave = false) => {
+    if (!open || leaving) return;
+    const session = editSessionRef.current;
     const trimmedName = name.trim();
     if (trimmedName.length === 0) {
       setNameError(t("editor.nameRequired"));
@@ -507,7 +535,7 @@ export function RoleEditorDrawer({
           ? harnessThinkingOptionIdSchema.parse(trimmedThinking)
           : undefined;
       const payload: SaveAgentRoleInput = {
-        ...(isEdit && !externallyDeleted ? { slug: target.role.slug } : {}),
+        ...(isEdit && !externallyDeleted ? { slug: renderTarget.role.slug } : {}),
         name: trimmedName,
         description: description.trim(),
         harnessId: parsedHarness.data,
@@ -518,24 +546,35 @@ export function RoleEditorDrawer({
         instructions,
       };
       const saved = await onSave(payload);
+      if (editSessionRef.current !== session) return;
       onClose();
       if (submitAfterSave) {
         onSaveAndSubmit?.(saved);
       }
     } catch (error: unknown) {
+      if (editSessionRef.current !== session) return;
       setSaveError(
         t("editor.saveFailed", {
           message: error instanceof Error ? error.message : String(error),
         }),
       );
     } finally {
-      setSaving(false);
+      if (editSessionRef.current === session) setSaving(false);
     }
   };
 
   return createPortal(
-    <div className={css.root} role="presentation">
-      <div className={css.mask} aria-hidden="true" onClick={handleRequestClose} />
+    <div
+      className={css.root}
+      data-leaving={leaving ? "true" : undefined}
+      inert={leaving || undefined}
+      role="presentation"
+    >
+      <div
+        className={css.mask}
+        aria-hidden="true"
+        onClick={leaving ? undefined : handleRequestClose}
+      />
       <div
         ref={dialogRef}
         tabIndex={-1}
@@ -558,7 +597,7 @@ export function RoleEditorDrawer({
             className={css.closeButton}
             aria-label={t("editor.close")}
             disabled={saving}
-            onClick={handleRequestClose}
+            onClick={leaving ? undefined : handleRequestClose}
           >
             <IconCloseOutlineRegular size={14} />
           </button>
@@ -631,7 +670,7 @@ export function RoleEditorDrawer({
                     preview
                     t={t}
                     role={{
-                      ...(isEdit ? { slug: target.role.slug } : {}),
+                      ...(isEdit ? { slug: renderTarget.role.slug } : {}),
                       name,
                       description,
                       avatar,
@@ -639,6 +678,7 @@ export function RoleEditorDrawer({
                       harnessId,
                       harnessLabel: harnessDisplayName || t("editor.harness"),
                       modelLabel: modelDisplayName,
+                      thinkingLabel: thinkingDisplayName,
                       instructions,
                     }}
                   />
@@ -878,11 +918,20 @@ export function RoleEditorDrawer({
                           { value: "", label: t("editor.default") },
                           ...(thinkingOptionId.length > 0 &&
                           !thinkingEfforts.some((effort) => effort.id === thinkingOptionId)
-                            ? [{ value: thinkingOptionId, label: thinkingOptionId }]
+                            ? [
+                                {
+                                  value: thinkingOptionId,
+                                  label: formatRoleThinkingEffortLabel(
+                                    thinkingOptionId,
+                                    undefined,
+                                    t,
+                                  ),
+                                },
+                              ]
                             : []),
                           ...thinkingEfforts.map((effort) => ({
                             value: effort.id,
-                            label: effort.name,
+                            label: formatRoleThinkingEffortLabel(effort.id, effort.name, t),
                           })),
                         ]}
                         onChange={setThinkingOptionId}
@@ -988,7 +1037,7 @@ export function RoleEditorDrawer({
                     type="button"
                     className={css.submitShortcutButton}
                     data-role-editor-submit-shortcut=""
-                    disabled={saving || uploading}
+                    disabled={saving || uploading || leaving}
                     onClick={() => void handleSubmit(true)}
                   >
                     <SubmitUpIcon size={12.5} />
@@ -1004,14 +1053,19 @@ export function RoleEditorDrawer({
             <span />
           )}
           <div className={css.footerActions}>
-            <Button variant="outline" size="sm" disabled={saving} onClick={onClose}>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={saving}
+              onClick={leaving ? undefined : onClose}
+            >
               {t("cancel")}
             </Button>
             <Button
               variant="primary"
               size="sm"
               className={css.saveButton}
-              disabled={saving || uploading}
+              disabled={saving || uploading || leaving}
               onClick={() => void handleSubmit(false)}
             >
               {saving

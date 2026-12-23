@@ -224,6 +224,7 @@ describe("Renderer settings foundation", () => {
       "Voice",
       "Updates",
       "About",
+      "Sponsor",
     ]);
     expect(pages.map(({ icon }) => icon)).toEqual([
       "connections",
@@ -240,6 +241,7 @@ describe("Renderer settings foundation", () => {
       "settings",
       "updates",
       "about",
+      "heart",
     ]);
     expect(registry.defaultPageId).toBe("connections");
     expect(Object.isFrozen(pages)).toBe(true);
@@ -264,6 +266,7 @@ describe("Renderer settings foundation", () => {
       "voice",
       "updates",
       "about",
+      "sponsor",
     ]);
     expect(pages.find(({ id }) => id === "connections")?.mount.toString()).toContain(
       "connectionRefresh",

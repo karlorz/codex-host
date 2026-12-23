@@ -325,7 +325,10 @@ export class CdpClient {
     params: Record<string, unknown>,
     sessionId?: string,
     // Native RPC discovery scans the live renderer heap, which can take tens of seconds.
-    timeoutMs = this.#commandTimeoutMs ?? (method === "Runtime.queryObjects" ? 60_000 : 10_000),
+    timeoutMs = this.#commandTimeoutMs ??
+      (method === "Runtime.queryObjects" || method === "Page.addScriptToEvaluateOnNewDocument"
+        ? 60_000
+        : 10_000),
   ): Promise<unknown> {
     if (this.#closed) return Promise.reject(new CdpConnectionClosedError("CDP client is closed"));
     const id = this.#nextId++;

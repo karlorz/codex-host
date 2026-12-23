@@ -1,6 +1,6 @@
 # 站内登录与账号槽位切换
 
-本文档描述 `codexhost` 统一的免终端站内登录与非反代账号切换架构、安全约束，覆盖 22 个外部 Harness 以及本机文件型官方 Codex（`harnessId: "codex"`）。
+本文档描述 `codexhost` 统一的免终端站内登录与非反代账号切换架构、安全约束，覆盖 23 个外部 Harness 以及本机文件型官方 Codex（`harnessId: "codex"`）。
 
 ## 架构概览
 
@@ -20,8 +20,8 @@
 
 | 原语 | 适用场景 | 远程 Web 兼容方式 |
 | --- | --- | --- |
-| `device-code` | 设备码登录（Kimi、Grok、Copilot、Kiro、Hermes 等） | 展示等宽短码、一键复制与验证链接，1.5s 轮询 `loginStatus` |
-| `browser-oauth` | 浏览器 OAuth 登录（Claude Code、Antigravity、OpenCode、Cursor 等） | 展示授权链接，并提供可折叠的回调链接 / 授权码提交框 |
+| `device-code` | 设备码登录（Kimi、Grok、Copilot、Kiro、Hermes 等） | 展示等宽短码、一键复制验证码与验证链接（链接可复制到其他浏览器），1.5s 轮询 `loginStatus` |
+| `browser-oauth` | 浏览器 OAuth 登录（Codex、Claude Code、Antigravity、OpenCode、Cursor 等） | 展示授权链接（可复制到其他浏览器），并提供可折叠的回调链接 / 授权码提交框 |
 | `qr-image` | 二维码扫码登录（Doubao） | 内存读取经路径与魔数校验的 PNG，居中白底静区展示并轮询状态 |
 | `secret-form` | API Key / PAT / 网关 Token 录入 | 表单提交瞬间同步清空 DOM 与内存草稿，密钥仅走环境变量 / stdin / `0o600` 文件 |
 | `external-app-handoff` | 强绑定官方桌面端加密态（WorkBuddy、ZCode） | 本机拉起官方应用并在完成后重新检测，不绕过原生加密 |
@@ -39,17 +39,17 @@
 3. **二维码路径防护**：`readValidatedQrPngDataUrl` 先经 `lstat` 拒绝符号链接与非普通文件，再校验 `realpath` 严格位于白名单目录内、以 `O_NOFOLLOW` 打开、校验 PNG 魔数与 512 KiB 上限。
 4. **macOS Keychain 与本地数据库安全**：
    - `claude-code`：NFC 规范化 `CLAUDE_CONFIG_DIR` 派生 Keychain service；仅 `exitCode === 44` 回退 `.credentials.json`，非 44 错误立即中止；通过 `security -i` stdin `-X <hex>` `-U` 写入单行 JSON；按固定顺序获取并逆序释放三级 `mkdir` 锁；保留 `mcpOAuth` 键；切槽绝不调用 `claude auth logout`。
-   - `antigravity`：Keyring `(service="gemini", account="antigravity")` 采用 `go-keyring-base64:` 编解码；切槽前检测环境变量覆盖、拒绝活跃 Turn 与 60 秒内非空 `*.db-wal` 外部写入、关闭空闲 ACP 会话，并在写入后回读校验 `email` 与 `refresh_token`，不一致即回滚。
+   - `antigravity`：macOS Keychain 的 `gemini` 服务采用 `go-keyring-base64:` 编解码。切换到统一登录账号时，先写入 `antigravity-unified`，再创建 `~/.gemini/antigravity-unified-session` 空文件；切回旧版登录账号时，先写入 `antigravity`，再移除标记。原生 CLI 根据标记选择凭据，标记同步后才清理旧项。切槽前检测环境变量覆盖、拒绝活跃 Turn 与 60 秒内非空 `*.db-wal` 外部写入、关闭空闲 ACP 会话，并在写入后回读校验 `email` 与 `refresh_token`。写入、标记同步或回读校验失败时尝试恢复原账号和对应标记。`agy acp` 只在启动时读取一次 Keyring，因此每个 Session 记录启动时的 Keyring 账号；在 CodexHost 之外（如终端 `agy` 重新登录）切换账号后，下一个 Turn 开始前若 Session 空闲且账号已变化，会重启 `agy acp` 并恢复同一原生会话。
    - `kiro-cli`：切槽前同样检查活跃 Turn、关闭空闲会话并拒绝 60 秒内非空 `-wal`；严格校验 `startUrl`（仅允许无凭据的公网 `https:`）与 `region` 格式。
 5. **外部应用安全启动**：Windows 平台直接 `spawn(executable, [])` 启动目标可执行文件，不经过 `cmd.exe /c start`。
 6. **官方 Codex 文件型槽位与隔离登录约束**：
    - 仅在 `$CODEX_HOME/config.toml` 的 `cli_auth_credentials_store` 为 `"file"`（缺省值）且无 `OPENAI_API_KEY` / `CODEX_API_KEY` / `CODEX_AUTH_TOKEN` / `CODEX_ACCESS_TOKEN` 覆盖时允许修改活跃凭据；绝不读写系统 Keychain，也不读取或迁移历史 `.codexhost-native-accounts`。
    - 槽位原样保存 `$CODEX_HOME/auth.json` 原始字节，不修改 `state_5.sqlite`、`config.toml`、MCP 或 Skills；按 ChatGPT `(issuer, sub, accountId)` 或 API Key SHA-256 派生稳定 `slotId`，元数据仅保留脱敏展示字段。
-   - 隔离新增登录支持 `chatgpt-device-code`（`device-code`）、`chatgpt-browser`（`browser-oauth`）与 `api-key`（`secret-form`）；ChatGPT 登录在临时隔离 `CODEX_HOME` 下启动短命 `codex app-server`，`addAsNewSlot: true` 且已有活跃号时落槽即销毁临时目录，不中断当前账号。
+   - 隔离新增登录默认首选 `chatgpt-browser`（`browser-oauth`，`remoteSupported: true`，支持本机自动回环回调与远程 Web 经 `validateLoopbackCallbackUrl` 校验后手动提交回调 URL），同时保留 `chatgpt-device-code`（`device-code`）与 `api-key`（`secret-form`）；ChatGPT 登录在临时隔离 `CODEX_HOME` 下启动短命 `codex app-server`，`addAsNewSlot: true` 且已有活跃号时落槽即销毁临时目录，不中断当前账号。
    - 切号先检测外部冲突（`-32089`，支持 `force: true`；不对自身托管的 `codex app-server` 误报），再中断活跃原生 Turn（宽限 1.5s 并上报 `interruptedTurnCount`）、保存旧槽缓存额度快照（`cachedCredits` / `cachedQuotaUpdatedAt`）与停机后最新 `auth.json`、原子写入目标槽并重启校验身份，任一步失败即停机回滚。
    - 休眠 Codex 槽位不发起后台 OAuth 刷新或实时额度探测，仅展示上次切出时的缓存额度快照。
 
-## 22 个外部 Harness 覆盖矩阵
+## 23 个外部 Harness 覆盖矩阵
 
 | Harness | 账号模式 | 支持原语与方式 | 关键边界与缓存清理 |
 | --- | --- | --- | --- |
@@ -58,6 +58,7 @@
 | `kimi-code` | `single-slot` | `device-code`（支持 `mainland-cn`/`global`）、`secret-form` | 多文件槽位 + `config.toml` 段级合并 + ACP `logout`；清空检查与命令缓存 |
 | `grok` | `single-slot` | `device-code`、`secret-form`（`XAI_API_KEY`） | OAuth 与 `XAI_API_KEY` 严格互斥；切号/登出同步清空 `#credits` |
 | `doubao` | `single-slot` | `qr-image`（`doubao login --qr=png`） | 换号前先 `doubao logout`；清空 `#inspections` 全部键 |
+| `command-code` | `single-slot` | `secret-form`（`COMMAND_CODE_API_KEY` 槽位） | 原生 `~/.commandcode/auth.json` 只读展示；密钥仅走环境变量，不拼入 CLI `argv`；清空可用性缓存 |
 | `opencode` | `coexistence` | v2 SDK `browser-oauth` / `device-code` / `secret-form` | OAuth 期间保活单一 `V2Connection` 并等待配置插件就绪 |
 | `hermes` | `coexistence` | `browser-oauth`（含 Google AI Ultra）、`device-code`、`secret-form`（Python stdin） | 统一走 `HARNESS_AUTH_METHOD`；排空 `#gatewayPool` 与检查缓存 |
 | `pi` | `coexistence` | 动态加载原生 `ModelRuntime.login`/`logout`（OAuth + API Key） | 委派 `codexhost-account-*` 移除给 `credentialImports`；清空 `#inspectionInFlight` |

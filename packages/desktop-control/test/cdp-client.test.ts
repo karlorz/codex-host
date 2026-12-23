@@ -146,6 +146,27 @@ describe("CDP client", () => {
     }
   });
 
+  it("allows a large future-document script to register within one minute", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const socket = new FakeSocket();
+    socket.responseDelayMs = 19_500;
+    const client = await CdpClient.connect("ws://127.0.0.1:9222/devtools/page/page-1", {
+      socketFactory: () => socket,
+    });
+    try {
+      const registered = client.command("Page.addScriptToEvaluateOnNewDocument", {
+        source: "x".repeat(16 * 1024 * 1024),
+      });
+      await vi.advanceTimersByTimeAsync(19_500);
+      await expect(registered).resolves.toEqual({ accepted: true });
+      expect(client.isClosed).toBe(false);
+    } finally {
+      client.close();
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
   it("uses the remote operation deadline without changing the ordinary command deadline", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const socket = new FakeSocket();

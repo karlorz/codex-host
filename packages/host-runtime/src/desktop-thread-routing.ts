@@ -5,6 +5,7 @@ import {
   decodeThreadListRequest,
   decodeThreadMetadataUpdateRequest,
   decodeThreadRevertRequest,
+  decodeThreadRewindRequest,
   decodeThreadRollbackRequest,
   decodeThreadSectionMoveRequest,
   type DecodedThreadForkRequest,
@@ -71,7 +72,9 @@ const EXPLICIT_EXTERNAL_THREAD_METHODS = new Set([
   "thread/read",
   "thread/resume",
   "thread/revert",
+  "codexhost/thread/rewind",
   "thread/rollback",
+  "thread/searchOccurrences",
   "thread/section/move",
   "thread/turns/list",
   "thread/unarchive",
@@ -100,7 +103,7 @@ export interface DesktopThreadRoutingHost {
   locateExternalThread(threadId: string): Promise<ExternalThreadLocation>;
   resolveExternalThread(
     threadId: string,
-    options?: { skipInitialSnapshot?: boolean },
+    options?: { skipInitialSnapshot?: boolean; cwd?: string },
   ): Promise<ExternalThreadResolution>;
   replayExternalSteer(request: JsonRpcRequest, threadId: string): Promise<boolean>;
   readColdExternalThread(threadId: string): Promise<ExternalThreadColdRead>;
@@ -178,6 +181,11 @@ export interface DesktopThreadRoutingHost {
     thread: ExternalThread,
     revert: DecodedThreadRevertRequest,
   ): Promise<void>;
+  rewindExternalThread(
+    request: JsonRpcRequest,
+    thread: ExternalThread,
+    rewind: DecodedThreadRevertRequest,
+  ): Promise<void>;
   rollbackExternalThread(
     request: JsonRpcRequest,
     derived: ExternalThread,
@@ -193,6 +201,15 @@ export interface DesktopThreadRoutingHost {
     request: JsonRpcRequest,
     cold: Extract<ExternalThreadColdRead, { kind: "cold" }>,
     params: JsonObject,
+  ): Promise<void>;
+  searchExternalThreadOccurrences(
+    request: JsonRpcRequest,
+    thread: ExternalThread,
+    historyFresh: boolean,
+  ): Promise<void>;
+  searchColdExternalThreadOccurrences(
+    request: JsonRpcRequest,
+    cold: Extract<ExternalThreadColdRead, { kind: "cold" }>,
   ): Promise<void>;
   startExternalTurn(request: JsonRpcRequest, thread: ExternalThread): Promise<void>;
   steerExternalTurn(request: JsonRpcRequest, thread: ExternalThread): Promise<void>;
@@ -584,6 +601,32 @@ export class DesktopThreadRouting {
         return true;
       }
     }
+    if (request.method === "codexhost/thread/rewind") {
+      const params = isRecord(request.params) ? request.params : {};
+      const resolution =
+        typeof params.threadId === "string"
+          ? await this.#host.resolveExternalThread(params.threadId)
+          : ({ kind: "official" } as const);
+      if (resolution.kind === "error") {
+        await this.#host.writeJson(
+          rpcError(request, resolution.error.code, resolution.error.message),
+        );
+        return true;
+      }
+      if (resolution.kind === "external") {
+        let rewind: DecodedThreadRevertRequest;
+        try {
+          const decoded = decodeThreadRewindRequest(request);
+          if (!decoded) throw new Error("Expected codexhost/thread/rewind request");
+          rewind = decoded;
+        } catch (error) {
+          await this.#host.writeJson(rpcError(request, -32602, errorMessage(error)));
+          return true;
+        }
+        await this.#host.rewindExternalThread(request, resolution.thread, rewind);
+        return true;
+      }
+    }
     if (request.method === "thread/rollback") {
       const params = isRecord(request.params) ? request.params : {};
       const resolution =
@@ -636,6 +679,54 @@ export class DesktopThreadRouting {
           resolution.thread,
           params,
           resolution.historyFresh,
+        );
+        return true;
+      }
+    }
+    if (request.method === "thread/searchOccurrences") {
+      const params = routingParams(request);
+      if (typeof params.threadId === "string") {
+        const cold = await this.#host.readColdExternalThread(params.threadId);
+        if (await this.#host.writeResolutionError(request, cold)) {
+          return true;
+        }
+        if (cold.kind === "cold") {
+          this.#host.dispatchReply(
+            request,
+            () => this.#host.searchColdExternalThreadOccurrences(request, cold),
+            params.threadId,
+          );
+          return true;
+        }
+        if (cold.kind === "loaded") {
+          this.#host.dispatchReply(
+            request,
+            () => this.#host.searchExternalThreadOccurrences(request, cold.thread, false),
+            params.threadId,
+          );
+          return true;
+        }
+        if (cold.kind === "official") {
+          return false;
+        }
+      }
+      const resolution =
+        typeof params.threadId === "string"
+          ? await this.#host.resolveExternalThread(params.threadId)
+          : ({ kind: "official" } as const);
+      if (await this.#host.writeResolutionError(request, resolution)) {
+        return true;
+      }
+      if (resolution.kind === "external") {
+        this.#host.dispatchReply(
+          request,
+          () =>
+            this.#host.searchExternalThreadOccurrences(
+              request,
+              resolution.thread,
+              resolution.historyFresh,
+            ),
+          resolution.thread.id,
         );
         return true;
       }
@@ -754,9 +845,18 @@ export class DesktopThreadRouting {
     }
     if (request.method === "thread/read" || request.method === "thread/resume") {
       const params = routingParams(request);
+      const requestedCwd =
+        request.method === "thread/resume" &&
+        typeof params.cwd === "string" &&
+        params.cwd.length > 0
+          ? params.cwd
+          : undefined;
       const resolution =
         typeof params.threadId === "string"
-          ? await this.#host.resolveExternalThread(params.threadId)
+          ? await this.#host.resolveExternalThread(
+              params.threadId,
+              requestedCwd ? { cwd: requestedCwd } : undefined,
+            )
           : ({ kind: "official" } as const);
       if (await this.#host.writeResolutionError(request, resolution)) return true;
       if (resolution.kind === "external") {

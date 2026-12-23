@@ -36,6 +36,7 @@ const windowsOnly = Object.freeze([
   "packages/adapters/acp/test/process-termination.test.ts",
   "packages/adapters/claude-code/test/windows-close.test.ts",
   "packages/adapters/codebuddy/test/windows-close.test.ts",
+  "packages/adapters/pi/test/windows-install.test.ts",
   "packages/mapping-store/test/windows-lock.test.ts",
   "packages/mapping-store/test/windows-lock-native.test.ts",
   "packages/host-runtime/test/harness-display-settings.windows.test.ts",
@@ -55,6 +56,7 @@ const macosOnly = Object.freeze([
   "packages/host-runtime/test/remote-host-probe.test.ts",
   "packages/host-runtime/test/remote-official-socket-link.test.ts",
   "tests/integration/renderer-harness-preferences.test.ts",
+  "tests/release/install-macos.test.mjs",
   "tests/release/macos-shell-bundle.test.mjs",
 ]);
 
@@ -133,7 +135,11 @@ const shared = Object.freeze([
   "packages/adapters/deepseek-harness/test/modern/session-directory.test.ts",
   "packages/adapters/deepseek-harness/test/modern/v4-journal.test.ts",
 
-  // Adapters: Devin, Doubao, Grok, Hermes
+  // Adapters: Command Code, Devin, Doubao, Grok, Hermes
+  "packages/adapters/command-code/test/command-code-adapter.test.ts",
+  "packages/adapters/command-code/test/command-code-auth.test.ts",
+  "packages/adapters/command-code/test/command-code-history.test.ts",
+  "packages/adapters/command-code/test/command-code-session.test.ts",
   "packages/adapters/devin/test/account-usage.test.ts",
   "packages/adapters/devin/test/configuration-transport.test.ts",
   "packages/adapters/devin/test/discovery.test.ts",
