@@ -25,6 +25,61 @@ fn output_of_copied_binary(command: &mut Command) -> io::Result<Output> {
     }
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_taskbar_shortcut_tracks_portable_desktop_updates() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("codexhost taskbar {} {unique}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let resources = root.join("portable/resources");
+    fs::create_dir_all(&resources).unwrap();
+    let launcher = root.join("codexhost.exe");
+    fs::copy(launcher_path(), &launcher).unwrap();
+    fs::write(root.join("portable/ChatGPT.exe"), b"desktop").unwrap();
+    fs::write(resources.join("codex.exe"), b"cli").unwrap();
+    fs::write(resources.join("app.asar"), b"asar").unwrap();
+    let menu = root.join("menu");
+    let link = menu.join("ChatGPT (codexhost).lnk");
+    let icon = root.join("codexhost/desktop-taskbar/desktop.ico");
+    let run = |action| {
+        let output = Command::new(&launcher)
+            .args(["shortcut", action, "--windows-taskbar"])
+            .env("LOCALAPPDATA", &root)
+            .env("CODEXHOST_DATA_DIR", root.join("data"))
+            .env("CODEXHOST_INSTALL_ROOT", root.join("portable"))
+            .env("CODEXHOST_SHORTCUT_START_MENU_DIR", &menu)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for version in [1, 2] {
+        let bytes = [0, 0, 1, 0, version];
+        fs::write(resources.join("chatgpt-app-light.ico"), bytes).unwrap();
+        run("install");
+        assert_eq!(fs::read(&icon).unwrap(), bytes);
+    }
+    let modified = |path: &PathBuf| fs::metadata(path).unwrap().modified().unwrap();
+    let unchanged = (modified(&link), modified(&icon));
+    run("install");
+    assert_eq!(unchanged, (modified(&link), modified(&icon)));
+    let helper = root.join("codexhost-start.exe");
+    fs::write(&helper, b"helper").unwrap();
+    run("install");
+    fs::remove_file(&helper).unwrap();
+    run("install");
+    run("remove");
+    assert!(!link.exists() && !icon.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn production_launcher_uses_the_three_state_running_desktop_flow() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -192,7 +247,7 @@ fn npm_launch_starts_recovery_console_without_desktop_or_bundled_node() {
     fs::write(root.join("console-server.mjs"), "fixture").unwrap();
     let node = root.join("npm-node");
     let calls = root.join("calls");
-    fs::write(&node, "#!/bin/sh\nprintf '%s\n' \"$3\" >> \"$TEST_CONSOLE_CALLS\"\necho 'codexhost console: http://127.0.0.1:4399/'\n").unwrap();
+    fs::write(&node, "#!/bin/sh\nprintf '%s\n' \"$4\" >> \"$TEST_CONSOLE_CALLS\"\necho 'codexhost console: http://127.0.0.1:4399/'\n").unwrap();
     fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
 
     let output = output_of_copied_binary(
@@ -321,6 +376,10 @@ fn native_subcommand_help_succeeds_without_starting_services() {
         (&["app"], "codexhost app [--onboarding]"),
         (&["launch-prefs"], "codexhost launch-prefs get --json"),
         (&["autostart"], "codexhost autostart on|off|status"),
+        (
+            &["shortcut"],
+            "codexhost shortcut install|remove|status [--json]\n  codexhost shortcut install|remove --windows-taskbar",
+        ),
         (&["console"], "codexhost console"),
         (&["update"], "codexhost update"),
         (&["desktop-screenshot"], "codexhost desktop-screenshot"),
@@ -649,4 +708,58 @@ fn web_ssh_handshake_help_supports_direct_and_npm_injected_options() {
             "{stdout}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn internal_exec_disclaimed_validates_arguments_and_replaces_process_in_place() {
+    use std::process::Stdio;
+
+    for invalid in [
+        &["internal", "exec-disclaimed"][..],
+        &["internal", "exec-disclaimed", "/bin/echo"][..],
+        &["internal", "exec-disclaimed", "--"][..],
+        &["internal", "exec-disclaimed", "--", "relative/echo"][..],
+    ] {
+        let output = Command::new(launcher_path())
+            .args(invalid)
+            .output()
+            .expect("run invalid exec-disclaimed");
+        assert!(!output.status.success(), "{invalid:?}");
+    }
+
+    let mut child = Command::new(launcher_path())
+        .args([
+            "internal",
+            "exec-disclaimed",
+            "--",
+            "/bin/sh",
+            "-c",
+            "body=$(cat); printf 'PID:%s ARG:%s BODY:%s' \"$$\" \"$1\" \"$body\"; exit 17",
+            "--",
+            "--help",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn exec-disclaimed");
+    let spawned_pid = child.id();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"payload")
+        .expect("write stdin");
+    let output = child.wait_with_output().expect("wait exec-disclaimed");
+    assert_eq!(output.status.code(), Some(17));
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("PID:{spawned_pid} ARG:--help BODY:payload")
+    );
 }

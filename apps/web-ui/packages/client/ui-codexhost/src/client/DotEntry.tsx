@@ -13,6 +13,7 @@ import {
 import type { Context as ClientContext } from "@deepseek-ai/cordis";
 import { Button, Input } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
+import { ExternalLink } from "lucide-react";
 import type {} from "@deepseek-ai/dsh-client-locale/client";
 import type {} from "@deepseek-ai/dsh-client-ui-renderer/client";
 import type {} from "@deepseek-ai/dsh-client-ui-settings/client";
@@ -25,24 +26,6 @@ import {
   watchDotUrlStorage,
 } from "./dot-entry.ts";
 import css from "./DotEntry.module.css";
-
-const ExternalLinkIcon = ({ size = 16 }: { readonly size?: number }): ReactNode => (
-  <svg
-    width={size}
-    height={size}
-    viewBox="0 0 24 24"
-    fill="none"
-    stroke="currentColor"
-    strokeWidth="1.75"
-    strokeLinecap="round"
-    strokeLinejoin="round"
-    aria-hidden="true"
-  >
-    <path d="M14 4h6v6" />
-    <path d="M20 4 10.5 13.5" />
-    <path d="M19 14.5V19a1.5 1.5 0 0 1-1.5 1.5h-12A1.5 1.5 0 0 1 4 19V7a1.5 1.5 0 0 1 1.5-1.5H10" />
-  </svg>
-);
 
 const COMPACT_VIEWPORT_QUERY = "(max-width: 767px), (pointer: coarse)";
 
@@ -82,7 +65,7 @@ export function DotAction({
       if (current === null) return;
       window.open(current, "_blank", "noopener,noreferrer");
     },
-    icon: <ExternalLinkIcon size={size} />,
+    icon: <ExternalLink size={size} strokeWidth={1.75} aria-hidden="true" />,
   });
 }
 

@@ -16,6 +16,7 @@ import {
 import { isOrbitComposer, orbitComposerKind } from "./renderer-composer-kind.js";
 import { handleRemoteConnectionsRequest } from "./remote-connections-request.js";
 import {
+  GROUPS_LIST_METHOD,
   ROLES_AVATAR_METHOD,
   ROLES_LIST_METHOD,
   catalogModelForRef,
@@ -27,6 +28,7 @@ import {
   permissionModeFixedAtCreate,
   VOICE_GATEWAY_STATUS_METHOD,
   VOICE_SETTINGS_METHOD,
+  type GroupsListResult,
   type HarnessCommandDescriptor,
   type HarnessEnablementGetResult,
   type HarnessInspection,
@@ -199,7 +201,11 @@ import {
   openCodexSchedules,
   openCodexThread,
 } from "./codex-schedule-navigation.js";
-import { createDesktopTreeRelay, openLocalExtensionThread } from "./desktop-extension-api.js";
+import {
+  createDesktopGroupsRelay,
+  createDesktopTreeRelay,
+  openLocalExtensionThread,
+} from "./desktop-extension-api.js";
 import { installDesktopExtensionHost } from "./desktop-extension-host.js";
 import { createDesktopExtensionWidgetHost } from "./desktop-extension-widget-host.js";
 import { openRendererThread } from "./renderer-fork-control.js";
@@ -961,6 +967,96 @@ function hasUsableModelCatalog(
   return catalog !== undefined && catalog.models.length > 0;
 }
 
+function appendCatalogModel(
+  models: HarnessModelCatalog["models"],
+  thinkingOptions: HarnessModelCatalog["thinkingOptions"],
+  thinkingById: Map<string, HarnessModelCatalog["thinkingOptions"][number]>,
+  source: HarnessModelCatalog,
+  entry: HarnessModelCatalog["models"][number],
+): void {
+  for (const id of entry.supportedThinkingOptionIds ?? []) {
+    if (thinkingById.has(id)) continue;
+    const opt = source.thinkingOptions.find((candidate) => candidate.id === id);
+    if (opt) {
+      thinkingOptions.push(opt);
+      thinkingById.set(id, opt);
+    }
+  }
+  models.push({
+    ...entry,
+    ...(entry.supportedThinkingOptionIds
+      ? {
+          supportedThinkingOptionIds: entry.supportedThinkingOptionIds.filter((id) =>
+            thinkingById.has(id),
+          ),
+        }
+      : {}),
+  });
+}
+
+function mergeInspectedAndSessionCatalog(
+  inspected: HarnessModelCatalog | undefined,
+  session: HarnessModelCatalog | undefined,
+  activeModel?: HarnessModelRef,
+  preserveExtraFromSession?: (entry: HarnessModelCatalog["models"][number]) => boolean,
+): HarnessModelCatalog | undefined {
+  if (!hasUsableModelCatalog(inspected)) {
+    return hasUsableModelCatalog(session) ? session : undefined;
+  }
+  if (!hasUsableModelCatalog(session)) {
+    return inspected;
+  }
+  const thinkingOptions =
+    inspected.thinkingOptions.length > 0
+      ? [...inspected.thinkingOptions]
+      : [...session.thinkingOptions];
+  const thinkingById = new Map(thinkingOptions.map((option) => [option.id, option]));
+  const defaultThinkingOptionId =
+    inspected.thinkingOptions.length > 0
+      ? inspected.defaultThinkingOptionId
+      : session.defaultThinkingOptionId;
+  const thinkingOptionsScope =
+    inspected.thinkingOptions.length > 0
+      ? inspected.thinkingOptionsScope
+      : session.thinkingOptionsScope;
+  const models = inspected.models.map((model) => {
+    if (
+      inspected.thinkingOptions.length === 0 &&
+      session.thinkingOptions.length > 0 &&
+      model.supportedThinkingOptionIds === undefined
+    ) {
+      const sessionMatch = catalogModelForRef(session, model.ref);
+      if (sessionMatch?.supportedThinkingOptionIds) {
+        return { ...model, supportedThinkingOptionIds: sessionMatch.supportedThinkingOptionIds };
+      }
+    }
+    return model;
+  });
+  if (activeModel && !catalogModelForRef({ ...inspected, models, thinkingOptions }, activeModel)) {
+    const activeEntry = catalogModelForRef(session, activeModel);
+    if (activeEntry) {
+      appendCatalogModel(models, thinkingOptions, thinkingById, session, activeEntry);
+    }
+  }
+  if (preserveExtraFromSession) {
+    for (const entry of session.models) {
+      if (
+        preserveExtraFromSession(entry) &&
+        !catalogModelForRef({ ...inspected, models, thinkingOptions }, entry.ref)
+      ) {
+        appendCatalogModel(models, thinkingOptions, thinkingById, session, entry);
+      }
+    }
+  }
+  return {
+    ...inspected,
+    models,
+    thinkingOptions,
+    ...(defaultThinkingOptionId ? { defaultThinkingOptionId } : {}),
+    ...(thinkingOptionsScope ? { thinkingOptionsScope } : {}),
+  };
+}
+
 function sessionSupportsThinkingSelection(
   catalog: HarnessModelCatalog,
   configuration: HarnessModelSelectionState | undefined,
@@ -1215,6 +1311,7 @@ export function installRendererBindingProbe(
     disposed: () => disposed,
   });
   let desktopSurfaces: DesktopSurfacesLifecycleControl | null = null;
+  let groupsRelay: ReturnType<typeof createDesktopGroupsRelay> | null = null;
   const settingsLifecycle = installRendererSettingsLifecycle(window, {
     requestVoiceSettings: (params) => requestLocalSettings("codexhost/voice/settings", params),
     harnessSchedules: {
@@ -1433,6 +1530,8 @@ export function installRendererBindingProbe(
   };
   desktopSurfaces = installDesktopSurfacesLifecycle(window, {
     getClient: () => modelClientForHost("local"),
+    setGroupMemberProjectExclusions: sidebarThreadState.setGroupMemberProjectExclusions,
+    refreshGroupProjectFilter: sidebarThreadState.refreshGroupProjectFilter,
     getLocale: () => settingsLifecycle.locale,
     getWorkspaceRoots: () => [...draftWorkspaces.values()],
     openThread: (threadId, signal) => openLocalDesktopThread(threadId, signal),
@@ -1486,6 +1585,19 @@ export function installRendererBindingProbe(
         ? undefined
         : hostHarnessAvailabilityState("local").plugins?.find(({ id }) => id === agent);
     return compatibleRendererPluginPresentation(plugin, reference);
+  }
+  function syncDesktopSurfaceHarnessPlugins(): void {
+    const byId = new Map<string, HarnessPluginDescriptor>();
+    for (const [hostId, state] of harnessAvailabilityByHost) {
+      if (hostId === "local") continue;
+      for (const plugin of state.plugins ?? []) {
+        if (!byId.has(plugin.id)) byId.set(plugin.id, plugin);
+      }
+    }
+    for (const plugin of hostHarnessAvailabilityState("local").plugins ?? []) {
+      byId.set(plugin.id, plugin);
+    }
+    desktopSurfaces?.syncHarnessPlugins([...byId.values()]);
   }
   const codexAccountsForHost = (hostId: string | null): RendererCodexAccountState | null => {
     if (!hostId) return null;
@@ -2504,11 +2616,15 @@ export function installRendererBindingProbe(
         roleBinding?.configurationPending && roleBinding.role.harnessId === agent
           ? roleBinding.role
           : undefined;
-      const modelCatalog =
-        current.phase === "locked" && mounted.sessionCatalog
-          ? mounted.sessionCatalog
-          : readyInspection!.catalog;
       const previousModel = controller.modelForAgent(mounted.composer, agent);
+      const modelCatalog =
+        !refresh && current.phase === "locked" && mounted.sessionCatalog
+          ? mounted.sessionCatalog
+          : (mergeInspectedAndSessionCatalog(
+              readyInspection?.catalog,
+              current.phase === "locked" ? mounted.sessionCatalog : undefined,
+              previousModel,
+            ) ?? readyInspection!.catalog);
       const previousModelAvailable =
         previousModel !== undefined &&
         catalogModelForRef(modelCatalog, previousModel) !== undefined;
@@ -2944,6 +3060,7 @@ export function installRendererBindingProbe(
           let modelCatalog = readyInspection?.catalog;
           let sessionCatalogEmpty = false;
           if (threadId) {
+            const previousSessionCatalog = candidate.sessionCatalog;
             const sessionCatalog = await inspectThreadModelCatalog(client, threadId, agent).catch(
               () => undefined,
             );
@@ -2952,11 +3069,24 @@ export function installRendererBindingProbe(
             if (sessionCatalog !== undefined) {
               candidate.sessionCatalog = sessionCatalog;
             }
-            if (readyInspection) {
-              modelCatalog = sessionCatalog ?? modelCatalog;
-            } else if (hasUsableModelCatalog(sessionCatalog)) {
-              modelCatalog = sessionCatalog;
-            } else if (sessionCatalog !== undefined) {
+            const sessionCatalogUpdatedWithExtraModels =
+              readyInspection !== undefined &&
+              hasUsableModelCatalog(sessionCatalog) &&
+              previousSessionCatalog !== undefined &&
+              JSON.stringify(previousSessionCatalog) !== JSON.stringify(sessionCatalog) &&
+              sessionCatalog.models.some(
+                (model) => !catalogModelForRef(readyInspection.catalog, model.ref),
+              );
+            const merged = sessionCatalogUpdatedWithExtraModels
+              ? sessionCatalog
+              : mergeInspectedAndSessionCatalog(
+                  readyInspection?.catalog,
+                  sessionCatalog,
+                  candidate.modelView.selected,
+                );
+            if (merged) {
+              modelCatalog = merged;
+            } else if (!readyInspection && sessionCatalog !== undefined) {
               sessionCatalogEmpty = true;
             }
           }
@@ -3101,10 +3231,17 @@ export function installRendererBindingProbe(
           throw new Error("External Harness did not confirm an effective Model");
         }
         effectiveModel = state.effectiveModel;
+        const previousSessionCatalog = mounted.sessionCatalog;
         const sessionCatalog = await inspectThreadModelCatalog(client, threadId, agent);
         if (!isCurrent()) return;
         mounted.sessionCatalog = sessionCatalog;
-        confirmedCatalog = sessionCatalog ?? catalog;
+        confirmedCatalog =
+          mergeInspectedAndSessionCatalog(
+            sessionCatalog,
+            catalog,
+            effectiveModel,
+            (entry) => !catalogModelForRef(previousSessionCatalog, entry.ref),
+          ) ?? catalog;
         if (!catalogModelForRef(confirmedCatalog, effectiveModel)) {
           throw new Error("External Harness activated a Model outside the current catalog");
         }
@@ -4087,6 +4224,7 @@ export function installRendererBindingProbe(
     }
     if (state.directoryClient !== client) {
       state.plugins = null;
+      syncDesktopSurfaceHarnessPlugins();
       state.codex = null;
       state.codexRequest = null;
       state.availability = {};
@@ -4173,6 +4311,7 @@ export function installRendererBindingProbe(
           );
           controller.setEnabledAgents(enabledAgents);
           sidebarAgentIcons.refresh();
+          syncDesktopSurfaceHarnessPlugins();
           for (const mounted of mountedByComposer.values()) {
             if (mounted.hostId === hostId || hostId === "local") renderMounted(mounted);
           }
@@ -4192,6 +4331,7 @@ export function installRendererBindingProbe(
             state.errors = {};
             state.webUi = {};
             sidebarAgentIcons.refresh();
+            syncDesktopSurfaceHarnessPlugins();
             for (const mounted of mountedByComposer.values()) {
               if (mounted.hostId === hostId) renderMounted(mounted);
             }
@@ -5081,6 +5221,7 @@ export function installRendererBindingProbe(
   });
   const onHostRouteChange = (): void => {
     desktopSurfaces?.syncLocalHostClient();
+    groupsRelay?.syncClient();
     // Reapply each draft's selection after its native connection changes.
     // Do this before rebinding Hosts: an old local draft is not a remote choice.
     for (const mounted of mountedByComposer.values()) {
@@ -5122,6 +5263,7 @@ export function installRendererBindingProbe(
   };
   const onAdapterStatus = () => {
     desktopSurfaces?.syncLocalHostClient();
+    groupsRelay?.syncClient();
     publishConnectionStatus();
     if (shouldRefreshCodexAccountsForAdapterState(adapterStatus.state)) {
       reconcileHarnessAvailabilityHost();
@@ -5147,6 +5289,7 @@ export function installRendererBindingProbe(
   mutationObserver.observe(document.documentElement, {
     attributes: true,
     attributeFilter: [
+      "data-app-shell-active-page",
       "hidden",
       "aria-hidden",
       "aria-label",
@@ -5460,11 +5603,21 @@ export function installRendererBindingProbe(
   const treeRelay = createDesktopTreeRelay(
     (callback) => modelClientForHost("local")?.watchThreadTree?.(callback) ?? (() => undefined),
   );
+  groupsRelay = createDesktopGroupsRelay(() => {
+    const client = modelClientForHost("local");
+    if (!client?.sendDesktopSurfaceRequest || !client.subscribeGroupsChanged) return null;
+    return {
+      identity: client,
+      listGroups: () => client.sendDesktopSurfaceRequest!<GroupsListResult>(GROUPS_LIST_METHOD, {}),
+      subscribeGroupsChanged: (listener) => client.subscribeGroupsChanged!(() => listener()),
+    };
+  });
   const unbindDesktopExtensions = installDesktopExtensionHost().bind({
     ready: () =>
       !disposed && window.__codexhostRendererBindingProbeV1?.status().adapter.state === "ready",
     sidebar: sidebarDom,
     watchTree: treeRelay.subscribe,
+    watchGroups: groupsRelay.subscribe,
     watchUnread: createDesktopThreadUnreadWatcher(window),
     describe: (id) => {
       const plugin = pluginForHost("local", id);
@@ -5601,6 +5754,7 @@ export function installRendererBindingProbe(
       adapterStatus = status;
       widgets.refresh();
       treeRelay.reconnect();
+      groupsRelay?.reconnect();
       publishConnectionStatus();
       const installedModelControl = modelControl;
       queueMicrotask(() => {
@@ -5622,6 +5776,7 @@ export function installRendererBindingProbe(
         if (state.retryTimer !== null) window.clearTimeout(state.retryTimer);
       }
       harnessAvailabilityByHost.clear();
+      syncDesktopSurfaceHarnessPlugins();
       nativeDraftWorkspaces.clear();
       activeAvailabilityHostId = "local";
       sidebarAgentIcons.refresh();

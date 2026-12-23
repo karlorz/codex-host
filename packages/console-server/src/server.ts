@@ -11,6 +11,7 @@ import {
   VOICE_GATEWAY_STATUS_METHOD,
   type ConsoleAnnouncement,
 } from "@codexhost/shared-contracts";
+import { formatUpdateError } from "@codexhost/update-manager";
 import { readAnnouncement } from "./announcement.js";
 import { allowedChange, allowedHost, CONSOLE_REQUEST_HEADER } from "./request-guard.js";
 import {
@@ -687,7 +688,7 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
         const status =
           error instanceof ConsoleUpdateError && error.code === "codex-running" ? 409 : 500;
         sendJson(response, status, {
-          error: error instanceof Error ? error.message : String(error),
+          error: formatUpdateError(error, { fallback: "Update operation failed" }),
         });
       }
       return;

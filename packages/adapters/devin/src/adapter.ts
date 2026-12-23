@@ -167,13 +167,12 @@ export class DevinAdapter implements HarnessAdapter {
     const cwd = path.resolve(input.cwd ?? process.cwd());
     // Status-only observations must not replace the selected Harness's full catalog.
     const key = input.purpose === "availability" ? JSON.stringify([cwd, input.purpose]) : cwd;
-    const cached = this.#inspections.get(key);
     if (input.refresh) {
       this.#inspections.clear();
-      if (cached && this.#inspectionTasks.has(cached)) this.#inspections.set(key, cached);
+    } else {
+      const current = this.#inspections.get(key);
+      if (current) return current;
     }
-    const current = this.#inspections.get(key);
-    if (current) return current;
     const result = (async (): Promise<HarnessInspection> => {
       if (input.purpose === "availability") {
         try {
@@ -219,13 +218,13 @@ export class DevinAdapter implements HarnessAdapter {
           error: failure,
         };
       } finally {
-        await transport?.close();
+        await transport?.close().catch(() => undefined);
       }
     })();
     // Keep results, including failures, until explicit refresh or Adapter shutdown.
     this.#inspections.set(key, result);
     this.#inspectionTasks.add(result);
-    void result.finally(() => this.#inspectionTasks.delete(result));
+    void result.finally(() => this.#inspectionTasks.delete(result)).catch(() => undefined);
     return result;
   }
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {

@@ -269,6 +269,17 @@ describe("public authenticated owner channel", () => {
         })}\n`,
       );
       if (!fails) {
+        const account = await readJsonLine(fixture.official.stdin);
+        expect(account.method).toBe("account/read");
+        fixture.official.stdout.write(
+          `${JSON.stringify({
+            id: account.id,
+            result: {
+              requiresOpenaiAuth: true,
+              account: { type: "chatgpt", email: "a@example.com", accountId: "account-a" },
+            },
+          })}\n`,
+        );
         const config = await readJsonLine(fixture.official.stdin);
         expect(config.method).toBe("config/read");
         fixture.official.stdout.write(
@@ -502,6 +513,17 @@ describe("public authenticated owner channel", () => {
     expect(request.method).toBe("model/list");
     fixture.official.stdout.write(
       `${JSON.stringify({ id: request.id, result: { data: [{ model: "gpt", isDefault: true }] } })}\n`,
+    );
+    const account = await readJsonLine(fixture.official.stdin);
+    expect(account.method).toBe("account/read");
+    fixture.official.stdout.write(
+      `${JSON.stringify({
+        id: account.id,
+        result: {
+          requiresOpenaiAuth: true,
+          account: { type: "chatgpt", email: "a@example.com", accountId: "account-a" },
+        },
+      })}\n`,
     );
     const config = await readJsonLine(fixture.official.stdin);
     expect(config.method).toBe("config/read");
@@ -2161,5 +2183,57 @@ describe("bounded invalidation recovery", () => {
       await server.close();
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it("allows thread/inject_items over real HostClientChannel for external Threads and rejects invalid params", async () => {
+    const { a, fixture } = await setup({}, "service");
+    const threadId = await startPiThread(fixture);
+    const injected = await a.request("thread/inject_items", {
+      threadId,
+      items: [
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "<side_chat_context>note</side_chat_context>" }],
+        },
+      ],
+    });
+    expect(injected).toEqual({});
+
+    const turnStarted = await a.request<{ turn: { id: string } }>("turn/start", {
+      threadId,
+      clientUserMessageId: "inject-items-turn-1",
+      input: [{ type: "text", text: "Hello", text_elements: [] }],
+    });
+    expect(turnStarted.turn.id).toBeTruthy();
+    const session = current(fixture);
+    session.succeedTurn();
+    const snapshot = await session.readSnapshot();
+    expect(snapshot.ok).toBe(true);
+    if (snapshot.ok) {
+      expect(snapshot.value.turns[0]?.input[0]?.text).toBe(
+        "<side_chat_context>note</side_chat_context>\n\nHello",
+      );
+    }
+
+    await expect(
+      a.request("thread/inject_items", {
+        threadId,
+        items: [{ type: "function_call_output", call_id: "c1", output: "bad" }],
+      }),
+    ).rejects.toMatchObject({ code: -32602 });
+
+    await expect(
+      a.request("thread/inject_items", {
+        threadId: "missing-thread",
+        items: [
+          {
+            type: "message",
+            role: "user",
+            content: [{ type: "input_text", text: "hi" }],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: -32078 });
   });
 });

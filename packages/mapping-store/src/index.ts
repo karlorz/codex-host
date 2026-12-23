@@ -29,6 +29,7 @@ export type {
   ReplaceReadySessionAfterLastTurnInput,
   ReplaceReadySessionAfterRollbackInput,
   ReplaceReadySessionInput,
+  ReplaceReadySessionPrefixInput,
   StoredDelegationRecordV1,
   StoredThreadMetadataV1,
   StoredThreadRecordV1,

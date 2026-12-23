@@ -182,7 +182,7 @@ export class OfficialRuntimeScope {
     if (
       !transition &&
       this.owner.running &&
-      !this.owner.hasActiveWork &&
+      !this.owner.busyForRestart &&
       this.#shouldReplaceIdleBackend()
     ) {
       transition = this.stop();

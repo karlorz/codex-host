@@ -8,6 +8,7 @@ The update capability SHALL discover the latest stable codexhost version only fr
 
 Explicitly configured upstream discovery may also use the official CNB mirror for its own GitHub repository. Mirror requests follow the allowed HTTPS redirect hosts and keep verified size and SHA-256 checks.
 
+
 #### Scenario: New stable Release exists
 - **WHEN** the configured GitHub source or its explicitly enabled mirror returns a non-draft, non-prerelease Release with a valid newer `v<semver>` tag
 - **THEN** Host SHALL report the current version, latest version, update availability, bounded plain-text Release body, and release-notes URL

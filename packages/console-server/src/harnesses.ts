@@ -7,7 +7,11 @@ import {
   readPluginIcon,
   setGrokComputerUse,
 } from "@codexhost/harness-plugin-files";
-import type { GrokComputerUseSet, GrokComputerUseSettings } from "@codexhost/shared-contracts";
+import type {
+  GrokComputerUseSet,
+  GrokComputerUseSettings,
+  HarnessPluginDescriptor,
+} from "@codexhost/shared-contracts";
 
 import { dataDirectory } from "./paths.js";
 
@@ -22,6 +26,7 @@ export interface ConsoleHarness {
   launchCommand: boolean;
   links: { documentation?: string | undefined; installation?: string | undefined } | null;
   icon: string | null;
+  iconStyle: HarnessPluginDescriptor["iconStyle"] | null;
   launchPath: string | null;
   computerUse?: GrokComputerUseSettings;
   /** Why the saved launch settings cannot be read; saving or resetting replaces them. */
@@ -108,6 +113,7 @@ export function createConsoleHarnesses(
         launchCommand: manifest.launchCommand === true,
         links: manifest.links ?? null,
         icon,
+        iconStyle: manifest.iconStyle ?? null,
         launchPath,
         ...(manifest.id === "grok"
           ? { computerUse: await getGrokComputerUseSettings(environment) }

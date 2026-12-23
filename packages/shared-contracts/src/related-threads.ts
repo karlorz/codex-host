@@ -1,10 +1,15 @@
 import { z } from "zod";
+import { webFileDiffSchema } from "./web.js";
 export {
   RELATED_THREADS_CHANGED_EVENT,
   RELATED_THREADS_FOLLOW_METHOD,
   RELATED_THREADS_HOST_READ_METHOD,
   RELATED_THREADS_LIST_METHOD,
   RELATED_THREADS_READ_METHOD,
+  RELATED_THREADS_SIDE_CHAT_CREATE_METHOD,
+  RELATED_THREADS_SIDE_CHAT_INTERRUPT_METHOD,
+  RELATED_THREADS_SIDE_CHAT_SEND_METHOD,
+  RELATED_THREADS_TURN_DIFFS_METHOD,
   RELATED_THREAD_HIDDEN_ERROR_CODE,
   RELATED_THREAD_IMAGE_PATH,
 } from "./web-constants.js";
@@ -235,6 +240,21 @@ export const relatedThreadReadResponseSchema = z.object({
 });
 export type RelatedThreadReadResponse = z.infer<typeof relatedThreadReadResponseSchema>;
 
+export const relatedThreadTurnDiffsRequestSchema = z.object({
+  hostId: z.string().min(1),
+  parentId: z.string().min(1),
+  childId: z.string().min(1),
+  kind: relatedThreadKindSchema,
+  turnId: z.string().min(1),
+  path: z.string().min(1).optional(),
+});
+export type RelatedThreadTurnDiffsRequest = z.infer<typeof relatedThreadTurnDiffsRequestSchema>;
+
+export const relatedThreadTurnDiffsResponseSchema = z.object({
+  diffs: z.array(webFileDiffSchema),
+});
+export type RelatedThreadTurnDiffsResponse = z.infer<typeof relatedThreadTurnDiffsResponseSchema>;
+
 export const relatedThreadProbeResponseSchema = z.union([
   z.object({
     hidden: z.literal(false),
@@ -332,3 +352,96 @@ export const relatedThreadFollowFrameSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type RelatedThreadFollowFrame = z.infer<typeof relatedThreadFollowFrameSchema>;
+
+export const relatedSideChatContextModeSchema = z.enum(["fork", "summary", "empty"]);
+export type RelatedSideChatContextMode = z.infer<typeof relatedSideChatContextModeSchema>;
+
+export const relatedSideChatCreateRequestSchema = z.object({
+  hostId: z.string().min(1),
+  parentId: z.string().min(1),
+  harnessId: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  reasoningEffort: z.string().min(1).optional(),
+  title: z.string().max(120).optional(),
+});
+export type RelatedSideChatCreateRequest = z.infer<typeof relatedSideChatCreateRequestSchema>;
+
+export const relatedSideChatCreateResponseSchema = z.object({
+  hostId: z.string().min(1),
+  parentId: z.string().min(1),
+  childId: z.string().min(1),
+  kind: z.literal("sidechat"),
+  epoch: z.string().nullable(),
+  summary: relatedThreadSummarySchema,
+  contextMode: relatedSideChatContextModeSchema,
+  fallbackNotice: z.string().optional(),
+});
+export type RelatedSideChatCreateResponse = z.infer<typeof relatedSideChatCreateResponseSchema>;
+
+export const relatedSideChatQuoteSchema = z.object({
+  text: z.string().min(1).max(16_000),
+  source: z.string().max(200).optional(),
+});
+export type RelatedSideChatQuote = z.infer<typeof relatedSideChatQuoteSchema>;
+
+/** Raster image media types a Side Chat message accepts; the same set as the main conversation. */
+export const relatedSideChatImageMediaTypes = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+] as const;
+
+/** One inline image of a Side Chat message: canonical base64 bytes and their media type. */
+export const relatedSideChatImageSchema = z.object({
+  data: z.string().min(4),
+  mediaType: z.enum(relatedSideChatImageMediaTypes),
+});
+export type RelatedSideChatImage = z.infer<typeof relatedSideChatImageSchema>;
+
+export const relatedSideChatSendRequestSchema = z
+  .object({
+    hostId: z.string().min(1),
+    parentId: z.string().min(1),
+    childId: z.string().min(1),
+    text: z.string().max(64_000),
+    quotes: z.array(relatedSideChatQuoteSchema).max(12).optional(),
+    images: z.array(relatedSideChatImageSchema).optional(),
+    model: z.string().min(1).optional(),
+    reasoningEffort: z.string().min(1).optional(),
+    requestId: z.string().min(1).max(128).optional(),
+  })
+  .refine(
+    (value) =>
+      value.text.trim().length > 0 ||
+      (value.quotes !== undefined && value.quotes.some((quote) => quote.text.trim().length > 0)) ||
+      (value.images !== undefined && value.images.length > 0),
+    { message: "Side chat message must include text, at least one quote, or at least one image." },
+  );
+export type RelatedSideChatSendRequest = z.infer<typeof relatedSideChatSendRequestSchema>;
+
+export const relatedSideChatSendResponseSchema = z.object({
+  hostId: z.string().min(1),
+  parentId: z.string().min(1),
+  childId: z.string().min(1),
+  turnId: z.string().min(1).optional(),
+  accepted: z.literal(true),
+});
+export type RelatedSideChatSendResponse = z.infer<typeof relatedSideChatSendResponseSchema>;
+
+export const relatedSideChatInterruptRequestSchema = z.object({
+  hostId: z.string().min(1),
+  parentId: z.string().min(1),
+  childId: z.string().min(1),
+});
+export type RelatedSideChatInterruptRequest = z.infer<typeof relatedSideChatInterruptRequestSchema>;
+
+export const relatedSideChatInterruptResponseSchema = z.object({
+  hostId: z.string().min(1),
+  parentId: z.string().min(1),
+  childId: z.string().min(1),
+  accepted: z.literal(true),
+});
+export type RelatedSideChatInterruptResponse = z.infer<
+  typeof relatedSideChatInterruptResponseSchema
+>;
