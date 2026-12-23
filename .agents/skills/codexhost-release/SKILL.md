@@ -5,6 +5,8 @@ description: 发布 codexhost 正式版、预览版，编写或确认 Release No
 
 # codexhost 版本发布
 
+Local delivery is local-first: after focused checks pass, merge into local main with a normal merge commit, then build and perform the user-authorized local installation with a verified rollback backup. Do not open a PR or wait for hosted CI, a tag or a GitHub Release for local use. This skill's publication gates apply when the user requests remote publication; they do not gate local delivery.
+
 目标：通过仓库既有 GitHub Actions 发布，不在本地执行 `npm publish`，不手动创建 GitHub Release。是否等待 CI 由用户每次选择（见“确认 CI 策略”），跳过 CI 时其他发布校验不变。
 
 ## 必须先读
