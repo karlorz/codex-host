@@ -225,6 +225,23 @@ describe("Command Code Sessions over the fixture CLI", () => {
     const adapter = createAdapter("simple");
     await expect(
       adapter.open({
+        kind: "rollbackToCheckpoint",
+        sourceRef: {
+          harnessId: "command-code",
+          nativeSessionId: "11111111-1111-4111-8111-111111111111",
+          formatVersion: 1,
+        },
+        checkpoint: {
+          harnessId: "command-code",
+          nativeSessionId: "11111111-1111-4111-8111-111111111111",
+          checkpointId: "checkpoint",
+          formatVersion: 1,
+        },
+        cwd: cli.project,
+      }),
+    ).resolves.toMatchObject({ ok: false, error: { code: "unsupported" } });
+    await expect(
+      adapter.open({
         kind: "fork",
         sourceRef: {
           harnessId: "command-code",

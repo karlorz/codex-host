@@ -96,7 +96,6 @@ import {
   rollbackFailed,
   updateRollbackUsable,
 } from "./update-failure-messages.js";
-import { RendererRequestTransportError } from "../renderer-request-sender.js";
 
 import {
   CODEXHOST_GITHUB_REPOSITORY_URL,
@@ -339,7 +338,6 @@ function aboutPage(
     releasesUrl: CODEXHOST_RELEASES_URL,
     issuesUrl: CODEXHOST_ISSUES_URL,
     createConsoleRow: consoleSection,
-
   });
 }
 

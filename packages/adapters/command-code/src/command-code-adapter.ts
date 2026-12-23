@@ -217,12 +217,16 @@ export class CommandCodeAdapter implements HarnessAdapter {
 
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
     if (this.#closed) return rejected("invalidState", "Command Code adapter is closed");
-    if (input.kind === "fork" || input.kind === "rollbackLastTurn") {
+    if (
+      input.kind === "fork" ||
+      input.kind === "rollbackLastTurn" ||
+      input.kind === "rollbackToCheckpoint"
+    ) {
       return rejected(
         "unsupported",
         input.kind === "fork"
           ? "Command Code has no native Session fork"
-          : "Command Code has no native rollback of the last Turn",
+          : "Command Code has no native rollback",
       );
     }
     const unattended =
