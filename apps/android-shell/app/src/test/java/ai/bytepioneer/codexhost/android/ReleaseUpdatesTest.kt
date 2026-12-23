@@ -115,6 +115,7 @@ class ReleaseUpdatesTest {
                     installed = "0.46.0-1",
                     githubManifestUrl = older.url("/release-manifest.json").toString(),
                     cnbManifestUrl = newer.url("/release-manifest.json").toString(),
+                    validateGitHubUrl = { true },
                     validateCnbUrl = { true },
                 )
                 assertEquals("v0.55.0-1", available?.version)
