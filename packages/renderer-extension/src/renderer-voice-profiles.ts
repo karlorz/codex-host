@@ -397,25 +397,23 @@ export const CLIENT_OWNED_VOICE_ASSETS: readonly ClientOwnedVoiceProfile[] = [
 export const HISTORICAL_CPA_LIVE_VOICE_DESKTOP_VERSION = "26.1007.30912";
 export const HISTORICAL_CPA_LIVE_VOICE_APP_INITIAL_ASSET = "app-initial-6350d04672d0.js";
 
-/** Rollback pin if 26.1215 live Instant Connect fails. */
-export const HASHED_WEBPACK_VOICE_VERSION_ROLLBACK = "26.1106.51428";
-/** macOS 26.1215.41732 ChatGPT Desktop; Instant Connect in 814243.fd619459d3.js. */
-export const HASHED_WEBPACK_VOICE_VERSION = "26.1215.41732";
-/** Overlay wrap only. Does not qualify Chat Instant Connect or change the hashed Chat pin. */
+/** macOS 26.1106.51428 entry exports live `__webpack_require__`. */
+export const HASHED_WEBPACK_VOICE_VERSION = "26.1106.51428";
+/** Overlay wrap only. Does not qualify Chat Instant Connect or change the 26.1106 pin. */
 export const HASHED_OVERLAY_WRAP_DESKTOP_VERSION = "26.1204.51411";
-export const HASHED_WEBPACK_VOICE_RUNTIME_ASSET = "348410.00c1bec4ea.js";
+export const HASHED_WEBPACK_VOICE_RUNTIME_ASSET = "348410.1a97dde15f.js";
 export const HASHED_OVERLAY_WRAP_RUNTIME_ASSET = "348410.9d4100e689.js";
 export const HASHED_OVERLAY_WRAP_FETCH_FACTORY_ID = "VDGE";
-/** 26.1215 hashed Instant Connect START / VoiceRoom / initializeVoiceSession. */
-export const HASHED_NATIVE_CHAT_START_ASSET = "719283.d80ae9d3aa.js";
-/** 26.1215 hashed prewarm chunk (webpack id 586788, new hash). */
-export const HASHED_NATIVE_CHAT_PREWARM_ASSET = "586788.63e7e826dd.js";
+/** Hashed Instant Connect START / VoiceRoom. */
+export const HASHED_NATIVE_CHAT_START_ASSET = "530142.1e51e7f4b2.js";
+/** Hashed VoiceInstantConnectCacheController. */
+export const HASHED_NATIVE_CHAT_PREWARM_ASSET = "586788.c871bb9b7d.js";
 
-/** Dependency graph used by Desktop 26.1215's native Chat voice initializer. */
+/** Dependency graph used by Desktop 26.1106's native Chat voice initializer. */
 export const NATIVE_CHAT_VOICE_CHUNKS = [
   157963, 74692, 198336, 543449, 904485, 459859, 822019, 431137, 108823, 208490, 384218, 843292,
   652289, 907652, 796195, 144338, 140959, 587936, 904817, 426774, 452048, 490954, 445991, 612928,
-  42903, 363341, 997826, 223736, 21878, 89655, 333490, 422391, 792483, 719283,
+  42903, 363341, 997826, 223736, 21878, 89655, 333490, 422391, 792483, 530142,
 ] as const;
 
 export const HASHED_NATIVE_CHAT_ROLES = {
