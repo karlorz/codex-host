@@ -85,10 +85,7 @@ test("persists a Desktop acknowledgement, skips automatic Web fetches, and allow
 });
 
 test("does not cache a mirror failure and shares a successful result across concurrent queries", async () => {
-  github
-    .mockRejectedValueOnce(new Error("github unavailable"))
-    .mockRejectedValueOnce(new Error("cnb unavailable"))
-    .mockRejectedValueOnce(new Error("r2 unavailable"));
+  github.mockRejectedValueOnce(new Error("github unavailable"));
   const { host } = startHost();
   await expect(host.handleClientRequest(GET, {})).resolves.toEqual(noAnnouncement);
   const callsAfterFailure = github.mock.calls.length;
@@ -102,7 +99,7 @@ test("does not cache a mirror failure and shares a successful result across conc
     releaseAnnouncementGetResultSchema.safeParse("result" in first && first.result).success,
   ).toBe(true);
   const callsAfterSuccess = github.mock.calls.length;
-  expect(callsAfterSuccess).toBe(callsAfterFailure * 2);
+  expect(callsAfterSuccess).toBe(callsAfterFailure + 1);
   await expect(host.handleClientRequest(GET, {})).resolves.toEqual(first);
   expect(github).toHaveBeenCalledTimes(callsAfterSuccess);
 });

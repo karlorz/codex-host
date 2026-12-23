@@ -2537,7 +2537,7 @@ describe("Renderer Connections page", () => {
     const page = createConnectionsSettingsPage(
       rendererSettingsMessages("zh-CN"),
       () => diagnostics,
-      store,
+      () => store,
     );
     const document = new FakeDocument();
     const content = document.createElement("main");

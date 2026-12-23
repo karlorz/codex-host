@@ -20,7 +20,6 @@ import {
   createNpmReleaseAvailability,
   fetchLatestGitHubRelease,
   fetchLatestGitHubReleaseWithGitHubCli,
-
   fetchLatestNpmRelease,
   fetchLatestRelease,
   formatUpdateError,
@@ -141,7 +140,6 @@ export function createConsoleUpdates(options: CreateConsoleUpdatesOptions): Cons
         });
         return authenticated ?? fetchLatestGitHubRelease({ signal: githubSignal });
       },
-
     });
   };
   let candidate: CodexhostLatestRelease | null = null;

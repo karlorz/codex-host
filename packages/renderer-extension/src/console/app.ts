@@ -180,7 +180,6 @@ export function startConsoleApp(document: Document): void {
     undefined,
     () => enrollmentClient,
     () => externalClientsClient,
-
   );
   const navigate = (pageId: string): void => {
     navigation.classList.remove("is-open");

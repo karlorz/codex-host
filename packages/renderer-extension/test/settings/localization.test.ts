@@ -82,9 +82,9 @@ describe("Renderer settings localization", () => {
     );
     expect(chinese.pageLabels.about).toBe("关于");
     expect(chinese.pageLabels["session-import"]).toBe("会话导入");
-    expect(chinese.aboutTagline).toBe("在 Codex Desktop 中运行 Pi 和其他 Harness");
-    expect(chinese.aboutParagraphs).toHaveLength(3);
-    expect(chinese.aboutStarCallout).toContain("请给我们一个 Star");
+    expect(chinese.aboutTagline).toBe("多 Agent 协作工作台，桌面、Web 与手机实时同步");
+    expect(chinese.aboutParagraphs).toHaveLength(2);
+    expect(chinese.aboutStarCallout).toContain("欢迎去 GitHub 点一个 Star");
     expect(chinese.aboutRepository).toBe("GitHub 开源仓库");
     expect(chinese.pageLabels.enrollment).toBe("客户端登记");
     expect(english.enrollment.refresh).toBe("Refresh");
@@ -116,6 +116,7 @@ describe("Renderer settings localization", () => {
       "语音",
       "更新",
       "关于",
+      "赞助",
     ]);
   });
 });

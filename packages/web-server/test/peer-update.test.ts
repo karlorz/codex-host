@@ -297,6 +297,16 @@ it("caches latest stable-channel release across callers, reuses local update che
   assert.equal(await offlineInstalledCache.resolve(), "0.38.0");
 
   // 4. CNB fallback resolves latest version when GitHub is unreachable, and prefers newer GitHub within freshness window.
+  const manifestPayload = (version: string) => ({
+    schemaVersion: 1,
+    tagName: `v${version}`,
+    version,
+    name: `codexhost ${version}`,
+    body: `Release ${version}`,
+    publishedAt: "2026-12-13T00:00:00.000Z",
+    prerelease: false,
+    assets: [],
+  });
   const cnbFallbackCache = new PeerLatestReleaseCache({
     now: () => currentTime,
     githubRepo: "BytePioneer-AI/codex-host",
@@ -477,6 +487,7 @@ it("caches latest stable-channel release across callers, reuses local update che
   // 8. R2 (dl.chost.dev) fallback resolves latest version when both GitHub and CNB fail.
   const r2FallbackCache = new PeerLatestReleaseCache({
     now: () => currentTime,
+    githubRepo: "BytePioneer-AI/codex-host",
     freshnessWaitMs: 50,
     fetchImpl: (async (input: string | URL | Request) => {
       const url = String(input);

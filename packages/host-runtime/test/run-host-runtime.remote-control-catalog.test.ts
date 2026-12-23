@@ -155,4 +155,3 @@ it.each([true, false])(
     }
   },
 );
-

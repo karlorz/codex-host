@@ -249,7 +249,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       echo "version=\${ver}"
       echo "sha=\${sha}"
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -319,7 +319,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       download_and_verify_dmg "\${tag}" "${dmgName}" "${dmgPath}" "\${sha}"
       echo "version=\${ver}"
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -374,7 +374,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       download_and_verify_dmg "\${tag}" "${dmgName}" "${dmgPath}" "\${sha}"
       echo "version=\${ver}"
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -418,7 +418,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       source "${INSTALL_SCRIPT}"
       download_and_verify_dmg "v0.46.0" "${dmgName}" "${dmgPath}" "${goodSha}"
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -458,7 +458,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       source "${INSTALL_SCRIPT}"
       download_and_verify_dmg "v0.46.0" "${dmgName}" "${dmgPath}" "${expectedSha}"
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status).not.toBe(0);
@@ -499,7 +499,13 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       echo "version=\${ver}"
       echo "sha=\${sha}"
       `,
-      { binDir, env: { CODEXHOST_VERSION: "v0.40.0" } },
+      {
+        binDir,
+        env: {
+          CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host",
+          CODEXHOST_VERSION: "v0.40.0",
+        },
+      },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -542,7 +548,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       source "${INSTALL_SCRIPT}"
       resolve_version
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status, result.stderr).toBe(0);
@@ -562,7 +568,7 @@ describe.skipIf(process.platform === "win32")("scripts/install-macos.sh", () => 
       source "${INSTALL_SCRIPT}"
       download_and_verify_dmg "v0.46.0" "${dmgName}" "${dmgPath}" ""
       `,
-      { binDir },
+      { binDir, env: { CODEXHOST_RELEASE_REPO: "BytePioneer-AI/codex-host" } },
     );
 
     expect(result.status).not.toBe(0);

@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   CODEXHOST_CNB_LATEST_MANIFEST_URL,
+  CODEXHOST_GITHUB_LATEST_MANIFEST_URL,
   OFFICIAL_GITHUB_REPO,
   downloadArtifact,
   fetchLatestGitHubManifestRelease,
@@ -20,7 +21,6 @@ import {
   stageArtifact,
 } from "../src/index.js";
 
-const officialLatestReleaseUrl = `https://api.github.com/repos/${OFFICIAL_GITHUB_REPO}/releases/latest`;
 const roots: string[] = [];
 
 async function temporaryDirectory(): Promise<string> {
@@ -291,7 +291,7 @@ describe("CNB manifest parsing and dual-source version discovery", () => {
           status: 200,
         });
       }
-      if (url === officialLatestReleaseUrl) {
+      if (url === CODEXHOST_GITHUB_LATEST_MANIFEST_URL) {
         await new Promise((resolve) => setTimeout(resolve, 35));
         return new Response(JSON.stringify(cnbManifest({ tagName: "v1.3.0", version: "1.3.0" })), {
           status: 200,
@@ -323,8 +323,10 @@ describe("CNB manifest parsing and dual-source version discovery", () => {
   it("symmetrically waits for CNB when GitHub responds first with an older version", async () => {
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
-      if (url === officialLatestReleaseUrl) {
-        return new Response(JSON.stringify(githubReleasePayload("1.2.0")), { status: 200 });
+      if (url === CODEXHOST_GITHUB_LATEST_MANIFEST_URL) {
+        return new Response(JSON.stringify(cnbManifest({ tagName: "v1.2.0", version: "1.2.0" })), {
+          status: 200,
+        });
       }
       if (url === CODEXHOST_CNB_LATEST_MANIFEST_URL) {
         await new Promise((resolve) => setTimeout(resolve, 35));
@@ -359,7 +361,7 @@ describe("CNB manifest parsing and dual-source version discovery", () => {
       if (url === CODEXHOST_CNB_LATEST_MANIFEST_URL) {
         return new Response(JSON.stringify(cnbManifest()), { status: 200 });
       }
-      if (url === officialLatestReleaseUrl) {
+      if (url === CODEXHOST_GITHUB_LATEST_MANIFEST_URL) {
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener("abort", () => {
             githubAborted = true;
@@ -404,6 +406,7 @@ describe("CNB manifest parsing and dual-source version discovery", () => {
     await expect(
       fetchLatestRelease({
         r2Mirror: false,
+        githubRepo: OFFICIAL_GITHUB_REPO,
         fetchGitHub: async () => {
           throw githubError;
         },
@@ -470,7 +473,7 @@ describe("CNB manifest parsing and dual-source version discovery", () => {
           status: 200,
         });
       }
-      if (url === officialLatestReleaseUrl) {
+      if (url === CODEXHOST_GITHUB_LATEST_MANIFEST_URL) {
         await new Promise((resolve) => setTimeout(resolve, 40));
         return new Response(JSON.stringify(cnbManifest({ tagName: "v1.3.0", version: "1.3.0" })), {
           status: 200,
@@ -709,7 +712,11 @@ describe("CNB manifest parsing and dual-source version discovery", () => {
       throw new Error(`unexpected URL: ${url}`);
     }) as unknown as typeof fetch;
 
-    const release = await fetchLatestRelease({ fetch: fetchImpl, freshnessWaitMs: 200 });
+    const release = await fetchLatestRelease({
+      fetch: fetchImpl,
+      githubRepo: OFFICIAL_GITHUB_REPO,
+      freshnessWaitMs: 200,
+    });
     expect(release.version).toBe("1.3.0");
     expect(release.discoverySource).toBe("github");
     expect(release.assets[0]?.digest).toBe(`sha256:${"a".repeat(64)}`);

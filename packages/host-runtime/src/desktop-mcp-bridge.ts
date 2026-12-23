@@ -663,7 +663,6 @@ export interface DesktopMcpBridge {
   close(): Promise<void>;
 }
 
-
 /** Hosts only Desktop-selected first-party browser and app-tools MCP processes inside its tree. */
 export async function createDesktopMcpBridge(options: {
   nodeReplPath: string;
@@ -708,7 +707,12 @@ export async function createDesktopMcpBridge(options: {
     if (!parsed.success) return;
     const definition = parsed.data;
     const browser = trust.resolveTrustedBrowserServer(definition);
-    const appLaunch = browser ? undefined : trust.resolveTrustedAppToolsServer(definition);
+    const bundledAppLaunch = browser ? undefined : appToolsResolver?.(definition, threadCwd);
+    const appLaunch = browser
+      ? undefined
+      : appToolsResolver
+        ? bundledAppLaunch
+        : trust.resolveTrustedAppToolsServer(definition);
     const appToolsPipe = options.environment[DESKTOP_APP_TOOLS_PIPE_ENV];
     if (appLaunch && !appToolsPipe) {
       diagnostics.record("unavailable", "pipe-unavailable");
@@ -743,7 +747,6 @@ export async function createDesktopMcpBridge(options: {
         options.environment.CODEX_MCP_NODE_PATH?.trim() || process.execPath;
       if (appToolsPipe !== undefined) childEnv[DESKTOP_APP_TOOLS_PIPE_ENV] = appToolsPipe;
       delete childEnv.NODE_PATH;
-
     }
     const cwd = appLaunch ? appLaunch.cwd : (definition.cwd ?? threadCwd);
     const signature = createHash("sha256")
@@ -752,7 +755,7 @@ export async function createDesktopMcpBridge(options: {
     let profile = configurations.get(signature);
     if (!profile) {
       const appToolsEnvVars =
-        appLaunch && definition.env_vars.includes(DESKTOP_APP_TOOLS_PIPE_ENV)
+        appLaunch && !bundledAppLaunch && definition.env_vars.includes(DESKTOP_APP_TOOLS_PIPE_ENV)
           ? [DESKTOP_APP_TOOLS_PIPE_ENV]
           : undefined;
       profile = {

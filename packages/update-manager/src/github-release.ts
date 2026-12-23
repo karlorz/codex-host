@@ -28,7 +28,6 @@ const RELEASE_NOTES_URL_PATTERN = new RegExp(
   "u",
 );
 
-
 export function validateRepoSlug(repo: string, label = "repository"): string {
   if (!REPO_SLUG_PATTERN.test(repo) || repo.includes("..")) {
     throw new Error(`Invalid ${label} slug: ${repo}`);
@@ -267,7 +266,6 @@ export async function fetchGitHubReleaseAnnouncement(
   } catch {
     return null;
   }
-
 }
 
 function numericIdentifiers(value: string): [number, number, number] {

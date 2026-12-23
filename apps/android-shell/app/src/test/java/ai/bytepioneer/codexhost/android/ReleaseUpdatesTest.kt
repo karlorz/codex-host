@@ -65,19 +65,22 @@ class ReleaseUpdatesTest {
     }
 
     @Test
-    fun checksStaticManifestWithRedirectsAndDualSourceFallback() {
+    fun checksForkNumericManifestAndKeepsDownloadInFork() {
         val digest = "0123456789abcdef".repeat(4)
         MockWebServer().use { server ->
             server.enqueue(
                 MockResponse().setBody(
                     """
                     {
-                      "tag_name": "v0.39.0-10",
+                      "schemaVersion": 1,
+                      "tagName": "v0.55.0-0",
+                      "version": "0.55.0-0",
+                      "prerelease": false,
                       "assets": [
                         {
-                          "name": "codexhost-0.39.0-10-android.apk",
-                          "browser_download_url": "https://github.com/karlorz/codex-host/releases/download/v0.39.0-10/codexhost-0.39.0-10-android.apk",
-                          "digest": "sha256:$digest"
+                          "name": "codexhost-0.55.0-0-android.apk",
+                          "size": 123,
+                          "sha256": "$digest"
                         }
                       ]
                     }
@@ -85,15 +88,46 @@ class ReleaseUpdatesTest {
                 ),
             )
             val available = ReleaseUpdates.checkFromEndpoint(
-                installed = "0.39.0-9",
+                installed = "0.46.0-1",
                 endpointUrl = server.url("/latest").toString(),
                 client = OkHttpClient(),
             )
             assertNotNull(available)
-            assertEquals("v0.39.0-10", available!!.version)
+            assertEquals("v0.55.0-0", available!!.version)
             assertEquals(digest, available.apkSha256)
-            assertTrue(available.apkUrl!!.endsWith("codexhost-0.39.0-10-android.apk"))
-            assertEquals("https://github.com/karlorz/codex-host/releases/tag/v0.39.0-10", available.releaseUrl)
+            assertEquals("https://github.com/karlorz/codex-host/releases/download/v0.55.0-0/codexhost-0.55.0-0-android.apk", available.apkUrl)
+            assertEquals("https://github.com/karlorz/codex-host/releases/tag/v0.55.0-0", available.releaseUrl)
+            assertTrue(available.alternateApkUrls.isEmpty())
+        }
+    }
+
+    @Test
+    fun rejectsNamedPrereleaseAndRanksNumericForkCounters() {
+        MockWebServer().use { older ->
+            MockWebServer().use { newer ->
+                val digest = "0123456789abcdef".repeat(4)
+                fun manifest(version: String) = MockResponse().setBody(
+                    """{"schemaVersion":1,"tagName":"v$version","version":"$version","prerelease":false,"assets":[{"name":"codexhost-$version-android.apk","size":123,"sha256":"$digest"}]}""",
+                )
+                older.enqueue(manifest("0.55.0-0"))
+                newer.enqueue(manifest("0.55.0-1"))
+                val available = ReleaseUpdates.checkDualManifests(
+                    installed = "0.46.0-1",
+                    githubManifestUrl = older.url("/release-manifest.json").toString(),
+                    cnbManifestUrl = newer.url("/release-manifest.json").toString(),
+                    validateCnbUrl = { true },
+                )
+                assertEquals("v0.55.0-1", available?.version)
+                older.enqueue(manifest("0.55.0-rc.1"))
+                try {
+                    ReleaseUpdates.checkFromEndpoint(
+                        installed = "0.46.0-1",
+                        endpointUrl = older.url("/release-manifest.json").toString(),
+                    )
+                    fail("Expected named prerelease to be rejected")
+                } catch (_: IOException) {
+                }
+            }
         }
     }
 

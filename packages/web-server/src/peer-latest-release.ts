@@ -9,6 +9,8 @@ import {
   CODEXHOST_LATEST_RELEASE_URL,
   compareSemanticVersions,
   fetchLatestCnbRelease,
+  fetchLatestGitHubManifestRelease,
+  fetchLatestR2Release,
   OFFICIAL_GITHUB_REPO,
   raceReleaseDiscovery,
   validateRepoSlug,
@@ -52,7 +54,7 @@ export interface PeerLatestReleaseCacheOptions {
   forceCooldownMs?: number;
   /** Clock override for tests. */
   now?: () => number;
-  /** An explicit official repository opt-in also enables its verified CNB mirror. */
+  /** An explicit official repository opt-in also enables its verified CNB and R2 mirrors. */
   githubRepo?: string;
   /** Maximum wait (ms) for GitHub when CNB responds first (defaults to 1500ms). */
   freshnessWaitMs?: number;
@@ -212,11 +214,37 @@ export class PeerLatestReleaseCache {
 
   private async fetchRemoteLatestVersion(): Promise<string | null> {
     const fetchImpl = this.options.fetchImpl ?? fetch;
+    const resolveFrom =
+      (
+        label: string,
+        fetcher: (opts: {
+          fetch: typeof fetch;
+          signal: AbortSignal;
+        }) => Promise<{ version: string }>,
+      ) =>
+      async (signal: AbortSignal): Promise<string> => {
+        const release = await fetcher({ fetch: fetchImpl, signal });
+        const version = normalizeStableVersion(release.version);
+        if (version === null) {
+          throw new Error(`${label} latest release returned no usable stable version`);
+        }
+        return version;
+      };
     try {
       const repo = this.options.githubRepo && validateRepoSlug(this.options.githubRepo);
       const githubUrl = repo
         ? `https://api.github.com/repos/${repo}/releases/latest`
         : CODEXHOST_LATEST_RELEASE_URL;
+      if (repo === OFFICIAL_GITHUB_REPO) {
+        return await raceReleaseDiscovery<string>({
+          timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
+          freshnessWaitMs: this.options.freshnessWaitMs ?? DEFAULT_FRESHNESS_WAIT_MS,
+          getVersion: (version) => version,
+          fetchGitHub: resolveFrom("GitHub", fetchLatestGitHubManifestRelease),
+          fetchCnb: resolveFrom("CNB", fetchLatestCnbRelease),
+          fetchR2: resolveFrom("R2", fetchLatestR2Release),
+        });
+      }
       return await raceReleaseDiscovery<string>({
         timeoutMs: DEFAULT_FETCH_TIMEOUT_MS,
         freshnessWaitMs: this.options.freshnessWaitMs ?? DEFAULT_FRESHNESS_WAIT_MS,
@@ -228,18 +256,6 @@ export class PeerLatestReleaseCache {
           }
           return version;
         },
-        ...(repo === OFFICIAL_GITHUB_REPO
-          ? {
-              fetchCnb: async (signal: AbortSignal) => {
-                const release = await fetchLatestCnbRelease({ fetch: fetchImpl, signal });
-                const version = normalizeStableVersion(release.version);
-                if (version === null) {
-                  throw new Error("CNB latest release returned no usable stable version");
-                }
-                return version;
-              },
-            }
-          : {}),
       });
     } catch {
       return null;

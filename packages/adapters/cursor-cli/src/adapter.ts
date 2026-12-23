@@ -304,11 +304,10 @@ export class CursorAdapter implements HarnessAdapter {
             error: failure,
           };
         } finally {
-          await transport.close();
+          await transport.close().catch(() => undefined);
         }
       } finally {
         this.#releaseStdio();
-
       }
     })();
     // Keep results, including failures, until explicit refresh or Adapter shutdown.
@@ -484,7 +483,6 @@ export class CursorAdapter implements HarnessAdapter {
       }
     };
     return run();
-
   }
   async #fork(
     input: ForkSessionInput | RollbackLastTurnSessionInput,

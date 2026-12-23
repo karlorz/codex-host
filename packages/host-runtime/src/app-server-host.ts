@@ -15860,6 +15860,7 @@ export class AppServerHost {
 
   async #respondSharedQuestion(
     params: ThreadQuestionRespondParams,
+    requestId: string | number = params.interactionId,
   ): Promise<{ result: { accepted: true } } | { error: { code: number; message: string } }> {
     return this.#externalRuntime.idleRelease.runOperation(params.threadId, async () => {
       const pending = this.#findSharedQuestion(params);
@@ -15895,6 +15896,13 @@ export class AppServerHost {
           response.cancelled ? "skipped" : "answered",
           response.answers,
         );
+        this.#recordLocalGroupQuestionAnswer({
+          threadId: pending.thread.id,
+          requestId,
+          turnId: pending.interaction.turnId,
+          allowSticky: false,
+          items: extractHostQuestionAnswerItems(pending.interaction, response),
+        });
         await this.#resolveDesktopQuestion(params.interactionId, pending.thread);
         return { result: { accepted: true } };
       } catch (error) {
@@ -16107,13 +16115,16 @@ export class AppServerHost {
     if (pending.extended || pending.shared) {
       if (!fromClient) return true;
       const response = pending.projection.parseResponse(value.result);
-      const reply = await this.#respondSharedQuestion({
-        threadId: pending.thread.id,
-        turnId: pending.interaction.turnId,
-        interactionId: pending.interaction.interactionId,
-        answers: response.answers,
-        cancelled: response.cancelled === true,
-      });
+      const reply = await this.#respondSharedQuestion(
+        {
+          threadId: pending.thread.id,
+          turnId: pending.interaction.turnId,
+          interactionId: pending.interaction.interactionId,
+          answers: response.answers,
+          cancelled: response.cancelled === true,
+        },
+        requestId,
+      );
       if ("error" in reply) throw new Error(reply.error.message);
       return true;
     }
@@ -16149,6 +16160,15 @@ export class AppServerHost {
       });
       if (!result.ok && result.error.code !== "invalidState") {
         this.#diagnose(`Question response failed: ${result.error.message}`);
+      }
+      if (result.ok) {
+        this.#recordLocalGroupQuestionAnswer({
+          threadId: pending.thread.id,
+          requestId,
+          turnId: pending.interaction.turnId,
+          allowSticky: false,
+          items: extractHostQuestionAnswerItems(pending.interaction, response),
+        });
       }
       return true;
     });

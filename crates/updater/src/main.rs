@@ -405,7 +405,7 @@ mod tests {
             thread::current().id()
         ));
         let _ = fs::remove_dir_all(&root);
-        let package_root = root.join("node_modules/@codexhost/cli-fixture");
+        let package_root = root.join("node_modules/@karlorz/codexhost-cli-fixture");
         let app_dir = package_root.join("app");
         let bin_dir = package_root.join("bin");
         let data_dir = root.join("data");

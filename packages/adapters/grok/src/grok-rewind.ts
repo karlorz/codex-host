@@ -15,7 +15,6 @@ import { isGrokMethodNotFound } from "./grok-fork.js";
 import { mapGrokReplay, resolveGrokTargetPromptIndex } from "./grok-history.js";
 import { grokSameWorkspace } from "./native-storage.js";
 
-
 export const GROK_REWIND_EXECUTE_METHOD = "_x.ai/rewind/execute";
 export const GROK_REWIND_POINTS_METHOD = "_x.ai/rewind/points";
 

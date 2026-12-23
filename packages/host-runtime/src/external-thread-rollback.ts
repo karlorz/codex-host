@@ -465,7 +465,6 @@ export async function executeExternalThreadRollback(input: {
     return { ok: false, error: { code: -32072, message: "External Thread has an active Turn" } };
   }
   if (hasQueuedItems?.(derived.id)) {
-
     return {
       ok: false,
       error: { code: -32080, message: "Clear pending queued messages before rewinding history." },
@@ -563,7 +562,6 @@ export async function executeExternalThreadRollback(input: {
     derived.session.capabilities.history.rollbackToCheckpoint
   ) {
     return executeCurrentRollback({
-
       current: derived,
       numTurns: effectiveNumTurns,
       adapters,

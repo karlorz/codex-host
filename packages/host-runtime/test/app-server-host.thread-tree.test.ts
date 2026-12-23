@@ -991,7 +991,7 @@ it("detaches a delegated child to top level while keeping its subtree, pushing l
 });
 
 it("keeps a running child and its request identity across concurrent detach and completion", async () => {
-  const registry = new DelegationControlRegistry();
+  const registry = new DelegationControlRegistry({ quietMs: 0 });
   let api: DelegationControlRegistration | undefined;
   const fixture = createFixture({
     onDelegationApi: (value) => {

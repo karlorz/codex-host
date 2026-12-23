@@ -63,8 +63,6 @@ internal object ReleaseUpdates {
 
     private val ALLOWED_DOWNLOAD_HOSTS = allowedGitHubHosts + allowedCnbHosts + allowedR2Hosts
 
-    private val fallbackDownloadOrder = listOf(Source.R2, Source.CNB, Source.GITHUB)
-
     private val defaultManifestMirrors = listOf(
         ManifestMirror(Source.GITHUB, GITHUB_LATEST_MANIFEST_URL, ::isAllowedGitHubUrl),
     )
@@ -87,7 +85,6 @@ internal object ReleaseUpdates {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val releaseTag = Regex("v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*))?")
-    private val stableTag = Regex("v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)")
     private val numericCounter = Regex("0|[1-9][0-9]*")
     private val sha256Pattern = Regex("sha256:([0-9a-fA-F]{64})")
     private val rawSha256Hex = Regex("[0-9a-fA-F]{64}")
@@ -204,7 +201,9 @@ internal object ReleaseUpdates {
 
             val winner = manifests.maxWith(
                 Comparator<DiscoveredManifest> { left, right ->
-                    val cmp = compareStableVersions(left.version, right.version)
+                    val cmp = (parseVersion(left.version) ?: return@Comparator 0).compareTo(
+                        parseVersion(right.version) ?: return@Comparator 0,
+                    )
                     if (cmp != 0) cmp else left.source.tieBreakRank.compareTo(right.source.tieBreakRank)
                 },
             )
@@ -271,9 +270,15 @@ internal object ReleaseUpdates {
             alternates = if (shaConflict) {
                 emptyList()
             } else {
-                fallbackDownloadOrder
-                    .filter { it != winner.source }
-                    .map { apkDownloadUrl(it, winner.tagName, apkName) }
+                candidates
+                    .filter { candidate ->
+                        candidate !== winner &&
+                            candidate.source != winner.source &&
+                            candidate.version == winner.version &&
+                            candidate.apkName == apkName &&
+                            candidate.apkSha256?.equals(apkSha256, ignoreCase = true) == true
+                    }
+                    .map { candidate -> apkDownloadUrl(candidate.source, candidate.tagName, apkName) }
             }
         } else {
             primaryUrl = null
@@ -326,7 +331,8 @@ internal object ReleaseUpdates {
         if (!manifest.tagName.startsWith("v") || manifest.tagName != "v${manifest.version}") {
             throw IOException("Release manifest tagName/version mismatch")
         }
-        if (stableTag.matchEntire(manifest.version) == null) {
+        val parsedVersion = parseVersion(manifest.version)
+        if (parsedVersion == null || parsedVersion.named) {
             throw IOException("Invalid release manifest version")
         }
         val expectedApkName = "codexhost-${manifest.version}-android.apk"
@@ -546,16 +552,6 @@ internal object ReleaseUpdates {
             counter = counter,
             named = suffix.isNotEmpty() && counter == null,
         )
-    }
-
-    private fun compareStableVersions(left: String, right: String): Int {
-        val leftParts = stableTag.matchEntire(left)?.groupValues?.drop(1)?.map(String::toBigInteger) ?: return 0
-        val rightParts = stableTag.matchEntire(right)?.groupValues?.drop(1)?.map(String::toBigInteger) ?: return 0
-        for ((a, b) in leftParts.zip(rightParts)) {
-            val cmp = a.compareTo(b)
-            if (cmp != 0) return cmp
-        }
-        return 0
     }
 
     internal fun isNewer(latest: String, installed: String): Boolean {

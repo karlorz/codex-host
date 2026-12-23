@@ -521,7 +521,8 @@ it("forwards Windows Desktop browser MCP arguments through the local bridge", as
     expect(configured).toHaveLength(1);
     const overrides = String(configured[0]?.CODEXHOST_DESKTOP_BROWSER_MCP_ARGUMENTS ?? "");
     expect(overrides).toContain("mcp_servers.cua_repl.command");
-    expect(overrides).toContain("mcp_servers.codex_app.command");
+    expect(overrides).not.toContain("mcp_servers.codex_app.command");
+    expect(configured[0]).not.toHaveProperty("CODEXHOST_DESKTOP_APP_TOOLS");
     expect(configured[0]?.BROWSER_USE_ACCESS_PIPE_PATH).toBe("fixture-browser-pipe");
     expect(configured[0]?.CODEX_APP_TOOLS_PIPE_PATH).toBe("fixture-app-tools-pipe");
   } finally {

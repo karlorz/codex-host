@@ -9,6 +9,7 @@ import {
   CODEXHOST_CNB_LATEST_MANIFEST_URL,
   CODEXHOST_GITHUB_LATEST_MANIFEST_URL,
   CODEXHOST_R2_LATEST_MANIFEST_URL,
+  OFFICIAL_GITHUB_REPO,
   createBackgroundUpdateManager,
   downloadArtifact,
   fetchLatestR2Release,
@@ -771,11 +772,17 @@ describe("Cloudflare R2 (dl.chost.dev) 3rd official mirror", () => {
       throw new Error(`unexpected URL: ${url}`);
     }) as unknown as typeof fetch;
 
-    const release = await fetchLatestRelease({ fetch: fetchImpl, freshnessWaitMs: 300 });
+    const release = await fetchLatestRelease({
+      fetch: fetchImpl,
+      githubRepo: OFFICIAL_GITHUB_REPO,
+      freshnessWaitMs: 300,
+    });
     expect(release.version).toBe("1.6.0");
     expect(release.discoverySource).toBe("r2");
 
-    const selected = selectInstallerReleaseArtifact(release, "macos-arm64");
+    const selected = selectInstallerReleaseArtifact(release, "macos-arm64", {
+      githubRepo: OFFICIAL_GITHUB_REPO,
+    });
     expect(selected.source).toEqual({
       url: "https://dl.chost.dev/releases/v1.6.0/codexhost-1.6.0-macos-arm64.dmg",
       alternateUrls: [
@@ -815,7 +822,11 @@ describe("Cloudflare R2 (dl.chost.dev) 3rd official mirror", () => {
       throw new Error(`unexpected URL: ${url}`);
     }) as unknown as typeof fetch;
 
-    const release = await fetchLatestRelease({ fetch: fetchImpl, freshnessWaitMs: 300 });
+    const release = await fetchLatestRelease({
+      fetch: fetchImpl,
+      githubRepo: OFFICIAL_GITHUB_REPO,
+      freshnessWaitMs: 300,
+    });
     expect(release.version).toBe("1.6.0");
     expect(release.discoverySource).toBe("github");
     expect(release.assets[0]?.digest).toBe(`sha256:${sha256(goodPayload)}`);
@@ -906,7 +917,11 @@ describe("Cloudflare R2 (dl.chost.dev) 3rd official mirror", () => {
       throw new Error(`unexpected URL: ${url}`);
     }) as unknown as typeof fetch;
 
-    const release = await fetchLatestRelease({ fetch: fetchImpl, freshnessWaitMs: 200 });
+    const release = await fetchLatestRelease({
+      fetch: fetchImpl,
+      githubRepo: OFFICIAL_GITHUB_REPO,
+      freshnessWaitMs: 200,
+    });
     expect(release.version).toBe("1.6.0");
     expect(release.discoverySource).toBe("cnb");
 
@@ -915,7 +930,9 @@ describe("Cloudflare R2 (dl.chost.dev) 3rd official mirror", () => {
     const sent: Array<Record<string, unknown>> = [];
     const ok = await reportReleaseDownload({
       version: "1.6.0",
-      source: selectInstallerReleaseArtifact(release, "macos-arm64").source,
+      source: selectInstallerReleaseArtifact(release, "macos-arm64", {
+        githubRepo: OFFICIAL_GITHUB_REPO,
+      }).source,
       finalUrl: "https://dl.chost.dev/releases/v1.6.0/codexhost-1.6.0-macos-arm64.dmg",
       assetName: "codexhost-1.6.0-macos-arm64.dmg",
       platform: "macos-arm64",

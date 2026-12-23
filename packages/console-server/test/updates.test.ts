@@ -641,7 +641,7 @@ describe("console updates", () => {
           JSON.stringify({ ...status, phase: "waiting-for-exit" }),
         );
         resolveSpawned();
-        return Object.assign(new EventEmitter(), { pid: 4321, kill: vi.fn() }) as never;
+        return Object.assign(new EventEmitter(), { pid: process.pid, kill: vi.fn() }) as never;
       },
     );
 

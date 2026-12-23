@@ -110,9 +110,19 @@ test.each([
 
 test.each([
   { name: "formal", overrides: { draft: false, prerelease: false }, status: 200, available: true },
-  { name: "prerelease", overrides: { draft: false, prerelease: true }, status: 200, available: false },
+  {
+    name: "prerelease",
+    overrides: { draft: false, prerelease: true },
+    status: 200,
+    available: false,
+  },
   { name: "draft", overrides: { draft: true, prerelease: false }, status: 200, available: false },
-  { name: "missing", overrides: { draft: false, prerelease: false }, status: 404, available: false },
+  {
+    name: "missing",
+    overrides: { draft: false, prerelease: false },
+    status: 404,
+    available: false,
+  },
 ])("reads the exact tag's $name GitHub Release", async ({ overrides, status, available }) => {
   const fetch = vi.fn(async () => {
     return Response.json(

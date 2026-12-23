@@ -194,6 +194,78 @@ async function setup(
   };
 }
 
+async function rewriteServerConfig(
+  bridge: NonNullable<Awaited<ReturnType<typeof createDesktopMcpBridge>>>,
+  config: JsonObject,
+  cwd?: string,
+): Promise<JsonObject> {
+  const chunks: Buffer[] = [];
+  const collect = (chunk: Buffer) => chunks.push(chunk);
+  bridge.input.on("data", collect);
+  await new Promise<void>((resolve, reject) => {
+    bridge.input.write(
+      `${JSON.stringify({
+        id: 1,
+        method: "thread/start",
+        params: {
+          ...(cwd === undefined ? {} : { cwd }),
+          config: { "mcp_servers.server": config },
+        },
+      })}\n`,
+      (error) => (error ? reject(error) : resolve()),
+    );
+  });
+  bridge.input.off("data", collect);
+  const parsed = JSON.parse(Buffer.concat(chunks).toString()) as {
+    params: { config: Record<string, JsonObject> };
+  };
+  return parsed.params.config["mcp_servers.server"] ?? config;
+}
+
+async function windowsDesktopBridgeFixture() {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), "desktop-mcp-windows-")));
+  cleanup.push(() => rm(root, { recursive: true, force: true }));
+  const codexHome = path.join(root, ".codex");
+  const localAppData = path.join(root, "local-app-data");
+  const runtimePath = path.join(root, "app", "host-runtime.mjs");
+  const launcher = path.join(root, "bin", "codexhost.exe");
+  const wrapper = path.join(root, "libexec", "codexhost-node-repl.exe");
+  const cuaBin = path.join(
+    localAppData,
+    "OpenAI",
+    "Codex",
+    "runtimes",
+    "cua_node",
+    "f16c2a9e4b7d4031",
+    "bin",
+  );
+  await mkdir(path.dirname(wrapper), { recursive: true });
+  await mkdir(cuaBin, { recursive: true });
+  await mkdir(path.dirname(runtimePath), { recursive: true });
+  await writeFile(wrapper, "");
+  await writeFile(path.join(cuaBin, "node.exe"), "");
+  await writeFile(path.join(cuaBin, "node_repl.exe"), "");
+  const environment: NodeJS.ProcessEnv = {
+    ...process.env,
+    CODEX_HOME: codexHome,
+    CODEXHOST_LAUNCHER_EXECUTABLE: launcher,
+    LOCALAPPDATA: localAppData,
+    CODEX_APP_TOOLS_PIPE_PATH: "fixture-app-tools-pipe",
+    BROWSER_USE_ACCESS_EXECUTOR_ID: "fixture-executor",
+    BROWSER_USE_ACCESS_PIPE_PATH: "fixture-browser-pipe",
+    BROWSER_USE_ACCESS_VERIFYING_IDENTITY: "fixture-identity",
+  };
+  return {
+    root,
+    codexHome,
+    runtimePath,
+    wrapper,
+    environment,
+    nodePath: path.join(cuaBin, "node.exe"),
+    nodeReplPath: path.join(cuaBin, "node_repl.exe"),
+  };
+}
+
 it("serves verified Desktop app tools with current pipe context and native tool policy", async () => {
   const f = await setup(true);
   const original = {
@@ -1341,12 +1413,21 @@ it("resolves Windows browser and app-tools servers through desktopNativeMcpOverr
   ) as string[];
   const keys = overrides.filter((value) => value !== "-c").map((value) => value.split("=")[0]);
   expect(keys).toEqual(
-    expect.arrayContaining([
-      "mcp_servers.cua_repl.command",
-      "mcp_servers.cua_repl.args",
-      "mcp_servers.codex_app.command",
-      "mcp_servers.codex_app.args",
-    ]),
+    expect.arrayContaining(["mcp_servers.cua_repl.command", "mcp_servers.cua_repl.args"]),
+  );
+  expect(keys).not.toContain("mcp_servers.codex_app.command");
+  expect(keys).not.toContain("mcp_servers.codex_app.args");
+  const capability = JSON.parse(String(bridge.environment.CODEXHOST_DESKTOP_APP_TOOLS)) as {
+    template: JsonObject;
+  };
+  expect(capability.template).toMatchObject({
+    command: process.execPath,
+    enabled: true,
+    startup_timeout_sec: 10,
+    tool_timeout_sec: 3600,
+  });
+  expect(capability.template.args).toEqual(
+    expect.arrayContaining([expect.stringContaining("http://")]),
   );
 });
 
