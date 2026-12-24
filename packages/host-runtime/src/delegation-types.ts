@@ -2,11 +2,13 @@ import type { WatchSetSnapshot } from "./delegation-watch-set.js";
 import type { ThreadExportInput, ThreadExportResult } from "./delegation-thread-export.js";
 import type { DelegationWorktree } from "./delegation-worktree.js";
 import type { GroupCliApi } from "./group-cli.js";
+import type { ScheduleCliApi } from "./schedule-cli.js";
 import type { JsonObject, JsonValue, RoutedHarnessId } from "@codexhost/protocol-core";
 import type {
   HarnessAccountInspectResult,
   PeerDelegationHostsResult,
   SessionsRecycleResult,
+  ThreadScheduleRef,
 } from "@codexhost/shared-contracts";
 import type {
   HarnessInspection,
@@ -151,8 +153,13 @@ export interface DelegationThreadSnapshot {
     status: DelegationThreadStatus;
     result: DelegationThreadResult;
   };
-  /** Status of the requested historical Turns in the same read as the current Turn. */
-  matchedTurns?: { turnId: string; status: DelegationThreadStatus }[];
+  /** Status (and final text/error) of requested historical Turns in the same read as the current Turn. */
+  matchedTurns?: {
+    turnId: string;
+    status: DelegationThreadStatus;
+    text?: string;
+    errorMessage?: string;
+  }[];
   turns?: DelegationMessageTurn[];
   totalTurns?: number;
   pendingQuestions?: DelegationPendingQuestion[];
@@ -196,6 +203,12 @@ export interface DelegationStartInput {
    * Harness native default instead of rejected. Off by default.
    */
   fallbackDefault?: boolean;
+  /** Optional explicit Permission Mode; omitted keeps unattended-full-access delegation defaults. */
+  permissionModeId?: string;
+  /** Optional sidebar visibility hint persisted on newly created External Threads. */
+  showInSidebar?: boolean;
+  /** Optional schedule provenance persisted on newly created External Threads. */
+  scheduleRef?: ThreadScheduleRef;
   /** Absolute URIs of where the work came from; children inherit them. */
   refs?: string[];
 }
@@ -308,6 +321,12 @@ export interface ThreadMailInput {
   callerThreadId?: string;
   threadId: string;
   message: string;
+  /** Optional deduplication key; pending undelivered mailbox entries with the same key coalesce in place. */
+  dedupeKey?: string;
+  /** Deliver as a direct 1:1 send (detaching sticky group reply) rather than an automatic watch notification. */
+  directDelivery?: true;
+  /** Mark the delivered Turn as schedule-originated so it cannot recursively mutate schedules. */
+  scheduleOriginated?: true;
   /** Watch the Turn that delivers this message, notifying this Thread or client. */
   watch?: { notifyThreadId: string; timeoutMs: number };
 }
@@ -320,6 +339,10 @@ export interface ThreadSendMailboxResult {
   /** The recipient's status when the message was kept. */
   status: DelegationThreadStatus;
   delivery: "mailbox";
+  /** True when the message coalesced into an existing undelivered mailbox entry with the same dedupeKey. */
+  coalesced?: boolean;
+  /** Number of updates merged into this mailbox entry when deduplicated. */
+  coalescedCount?: number;
   /** Present when a watch was requested; it is registered once the message is delivered. */
   watch?:
     | { state: "afterDelivery"; notifyThreadId: string; timeoutMs: number }
@@ -514,6 +537,10 @@ export interface ThreadWatchEntry {
   message?: string;
   /** Mailbox message sender: a Thread ID or `client:<name>`; absent when unidentified. */
   from?: string;
+  /** Optional deduplication key for coalescing pending mailbox updates. */
+  dedupeKey?: string;
+  /** Number of updates merged into this mailbox entry. */
+  coalescedCount?: number;
 }
 
 export interface ThreadWatchListResult {
@@ -598,6 +625,7 @@ export interface HarnessAccountCliListResult {
 
 export interface DelegationControlApi {
   groups?: GroupCliApi | undefined;
+  schedules?: ScheduleCliApi | undefined;
   listHosts?(): Promise<PeerDelegationHostsResult>;
   listHarnesses(input?: HarnessListInput): Promise<HarnessListResult>;
   inspect(input: HarnessInspectInput): Promise<HarnessInspectResult>;
@@ -628,6 +656,10 @@ export type DelegationTurnNotifier = (
 ) => void;
 
 export interface DelegationControlRegistration extends DelegationControlApi {
+  normalizeStartSelection?(input: DelegationStartInput): Promise<{
+    model: DelegationStartInput["model"];
+    thinkingOptionId: DelegationStartInput["thinkingOptionId"];
+  }>;
   roleHarness?(slug: string): Promise<RoutedHarnessId | undefined>;
   executionHostId?(threadId: string): string | undefined;
   nativeExecutionHostId?(threadId: string): string | undefined;

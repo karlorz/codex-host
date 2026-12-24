@@ -3,22 +3,8 @@ import path from "node:path";
 
 export const VOICE_REVIEWED_EVIDENCE_RELATIVE = "voice-reviewed-evidence.json";
 
-/** Accepted product paths must survive packaging independently of registry edits. */
-export function requireAcceptedVoiceActivations(qualification) {
-  for (const voicePath of ["chat", "work-codex", "work-grok"]) {
-    if (
-      !qualification.reviewedEvidence.some(
-        (record) =>
-          record.platform === "darwin" &&
-          record.desktopVersion === "26.1106.51428" &&
-          record.path === voicePath &&
-          record.policy === "reviewed",
-      )
-    ) {
-      throw new Error(`packaging would drop accepted macOS voice activation: ${voicePath}`);
-    }
-  }
-}
+import { requireAcceptedVoiceActivations } from "../../../scripts/release/voice-acceptance.mjs";
+export { requireAcceptedVoiceActivations };
 
 function validateCompatibilityProvenance(record) {
   const tested = record.testedImplementationRevision;

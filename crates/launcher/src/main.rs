@@ -20,7 +20,6 @@ mod launch_preferences;
 mod loopback_http;
 #[cfg(any(target_os = "macos", test))]
 mod macos_desktop_screenshot;
-mod macos_signing;
 mod native_harness_broker;
 mod restart;
 mod runtime_instance;
@@ -317,7 +316,6 @@ const USAGE: &str = "usage:
   codexhost autostart on|off|status
   codexhost shortcut install|remove|status [--json]
   codexhost shortcut install|remove --windows-taskbar
-  codexhost macos-signing status|setup|remove [--app <path>] [--json]
   codexhost console
   codexhost update
   codexhost restart
@@ -334,6 +332,7 @@ const USAGE: &str = "usage:
   codexhost thread export <thread> (rarely needed)
   codexhost enroll [--client <id>]|status|revoke ...
   codexhost group list|read|post|member ...
+  codexhost schedule list|get|runs|create|update|pause|resume|delete|run|reset-binding ...
   codexhost role list|check ...
   codexhost client add|list|set|remove ...
   codexhost events ...";
@@ -2173,7 +2172,6 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         Some("autostart") => autostart::run(&arguments[1..]),
         Some("shortcut") => shortcut::run(&arguments[1..]),
-        Some("macos-signing") => macos_signing::run(&arguments[1..]),
         Some("console") if arguments.len() == 1 => run_console_command("open"),
         Some("update") if arguments.len() == 1 => run_console_command("update"),
         Some("update") => Err("update accepts no arguments".into()),
@@ -2189,8 +2187,8 @@ fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         }
         Some("open-file") if arguments.len() == 2 => {
             let path = PathBuf::from(&arguments[1]).canonicalize()?;
-            if !path.is_file() {
-                return Err("native file opener requires a regular file".into());
+            if !path.is_file() && !path.is_dir() {
+                return Err("native file opener requires a regular file or directory".into());
             }
             let path = path.to_str().ok_or("file path must be valid UTF-8")?;
             codexhost_platform::open_external_url(path).map_err(Into::into)
@@ -2503,21 +2501,8 @@ fn plan_update_recovery_disclaim(
     UpdateRecoveryDisclaimAction::PassThrough(raw_arguments)
 }
 
-fn is_delegation_cli_command(command: &str) -> bool {
-    matches!(
-        command,
-        "project"
-            | "harness"
-            | "delegate"
-            | "thread"
-            | "enroll"
-            | "client"
-            | "events"
-            | "dot"
-            | "group"
-            | "role"
-    )
-}
+mod schedule_cli_tests;
+use schedule_cli_tests::is_delegation_cli_command;
 
 fn is_delegation_host_command(arguments: &[String]) -> bool {
     arguments.first().is_some_and(|arg| arg == "host")

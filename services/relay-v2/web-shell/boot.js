@@ -23,10 +23,17 @@ import {
   buildRelayInfoUrl,
   buildRelayNodesUrl,
 } from "./mux.js";
+import {
+  createNativeRelayWebSocketClass,
+  fetchJsonViaNativeBridge,
+  getNativeRelayTransport,
+  parsePinnedNodesCatalog,
+} from "./native-transport.js";
 import { decodeQrFromImageFile, decodeQrFromSource } from "./qr.js";
 
 const STORAGE_KEY = "codexhost.relayV2.hosts.v1";
 const ACTIVE_HOST_KEY = "codexhost.relayV2.activeHost.v1";
+const LAST_PINNED_NODE_KEY = "codexhost.relayV2.lastPinnedNode.v1";
 const LANG_STORAGE_KEY = "codexhost.relayV2.lang";
 const OFFICIAL_RELAY_URL = "https://ws.chost.dev";
 const OFFICIAL_RELAY_HOST = "ws.chost.dev";
@@ -665,14 +672,81 @@ const NODE_CATALOG_STALE_FALLBACK_MS = 120_000;
 const NODE_CATALOG_FETCH_TIMEOUT_MS = 3_000;
 const NODE_PROBE_TIMEOUT_MS = 3_500;
 const NODE_PROBE_TOTAL_BUDGET_MS = 8_000;
+const PINNED_CONNECT_TIMEOUT_MS = 2_500;
+const PINNED_TOTAL_BUDGET_MS = 3_500;
 const NODE_PROBE_CONCURRENCY = 4;
 const OFFICIAL_WEB_ENTRY_URL = "https://app.chost.dev";
 const OFFICIAL_RELAY_DIRECTORY_SUFFIX = ".n.chost.dev";
 
-let cachedNodesCatalog = { fetchedAt: 0, hasSuccess: false, nodes: [] };
+let cachedNodesCatalog = {
+  fetchedAt: 0,
+  hasSuccess: false,
+  nodes: [],
+  pinnedNodes: [],
+  fetchedViaBridge: false,
+};
 
 export function resetNodesCatalogCacheForTests() {
-  cachedNodesCatalog = { fetchedAt: 0, hasSuccess: false, nodes: [] };
+  cachedNodesCatalog = {
+    fetchedAt: 0,
+    hasSuccess: false,
+    nodes: [],
+    pinnedNodes: [],
+    fetchedViaBridge: false,
+  };
+}
+
+function loadLastPinnedNode(hostId) {
+  if (!hostId) return null;
+  try {
+    const raw = localStorage.getItem(LAST_PINNED_NODE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const entry = parsed && typeof parsed === "object" ? parsed[hostId] : null;
+    if (entry && typeof entry.url === "string" && typeof entry.pin === "string") {
+      return { url: entry.url, pin: entry.pin };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function saveLastPinnedNode(hostId, entry) {
+  if (!hostId) return;
+  try {
+    const raw = localStorage.getItem(LAST_PINNED_NODE_KEY);
+    const map = raw ? JSON.parse(raw) : {};
+    const next = map && typeof map === "object" && !Array.isArray(map) ? { ...map } : {};
+    if (entry && entry.url && entry.pin) {
+      delete next[hostId];
+      next[hostId] = { url: entry.url, pin: entry.pin };
+      const keys = Object.keys(next);
+      while (keys.length > 20) {
+        delete next[keys.shift()];
+      }
+    } else {
+      delete next[hostId];
+    }
+    localStorage.setItem(LAST_PINNED_NODE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+}
+
+export function orderPinnedCandidatesForHost(pinnedNodes, hostId) {
+  const healthy = (Array.isArray(pinnedNodes) ? pinnedNodes : []).filter(
+    (node) => node && node.tier === "official" && node.healthy && node.url && node.pin,
+  );
+  if (healthy.length <= 1 || !hostId) return healthy;
+  const remembered = loadLastPinnedNode(hostId);
+  if (!remembered) return healthy;
+  const matchIdx = healthy.findIndex(
+    (node) =>
+      node.url.toLowerCase() === remembered.url.toLowerCase() && node.pin === remembered.pin,
+  );
+  if (matchIdx <= 0) return healthy;
+  return [healthy[matchIdx], ...healthy.slice(0, matchIdx), ...healthy.slice(matchIdx + 1)];
 }
 
 function normalizeCatalogRelayUrl(rawUrl, { allowInsecureHttp = false } = {}) {
@@ -788,24 +862,36 @@ export function resolveFailoverCandidateUrls(
  */
 export async function probeHostOnCandidateNodes({
   candidateUrls,
+  candidates,
   hostId,
   WebSocketImpl = NativeWebSocket,
+  createWebSocketImpl = null,
   timeoutMs = NODE_PROBE_TIMEOUT_MS,
   totalBudgetMs = NODE_PROBE_TOTAL_BUDGET_MS,
   concurrency = NODE_PROBE_CONCURRENCY,
   keepWinnerSocket = false,
 }) {
-  if (!Array.isArray(candidateUrls) || candidateUrls.length === 0 || !hostId || !WebSocketImpl) {
+  const normalizedCandidates =
+    Array.isArray(candidates) && candidates.length > 0
+      ? candidates
+      : Array.isArray(candidateUrls)
+        ? candidateUrls.map((url) => ({ url, pin: "" }))
+        : [];
+  if (
+    normalizedCandidates.length === 0 ||
+    !hostId ||
+    (!WebSocketImpl && typeof createWebSocketImpl !== "function")
+  ) {
     return null;
   }
 
   const deadline = Date.now() + Math.max(100, totalBudgetMs);
 
-  for (let start = 0; start < candidateUrls.length; start += concurrency) {
+  for (let start = 0; start < normalizedCandidates.length; start += concurrency) {
     const remainingBudget = deadline - Date.now();
     if (remainingBudget <= 50) return null;
     const batchTimeout = Math.max(50, Math.min(timeoutMs, remainingBudget));
-    const batch = candidateUrls.slice(start, start + concurrency);
+    const batch = normalizedCandidates.slice(start, start + concurrency);
     const winner = await new Promise((resolve) => {
       let settled = false;
       let remaining = batch.length;
@@ -834,10 +920,20 @@ export async function probeHostOnCandidateNodes({
       };
       const timer = setTimeout(() => finish(null), batchTimeout);
 
-      for (const candidateUrl of batch) {
+      for (const candidate of batch) {
+        const candidateUrl = typeof candidate === "string" ? candidate : candidate?.url;
+        const candidatePin = typeof candidate === "string" ? "" : candidate?.pin || "";
+        const WsCtor =
+          typeof createWebSocketImpl === "function"
+            ? createWebSocketImpl({ url: candidateUrl, pin: candidatePin })
+            : WebSocketImpl;
+        if (!candidateUrl || !WsCtor) {
+          oneDone();
+          continue;
+        }
         let ws;
         try {
-          ws = new WebSocketImpl(buildRelayConnectWsUrl(candidateUrl, hostId));
+          ws = new WsCtor(buildRelayConnectWsUrl(candidateUrl, hostId));
         } catch {
           oneDone();
           continue;
@@ -857,7 +953,16 @@ export async function probeHostOnCandidateNodes({
               handled = true;
               const pairedCdnBaseUrl =
                 typeof msg.cdnBaseUrl === "string" ? msg.cdnBaseUrl.trim() : "";
-              finish(keepWinnerSocket ? { url: candidateUrl, ws, pairedCdnBaseUrl } : candidateUrl);
+              finish(
+                keepWinnerSocket
+                  ? {
+                      url: candidateUrl,
+                      ...(candidatePin ? { pin: candidatePin } : {}),
+                      ws,
+                      pairedCdnBaseUrl,
+                    }
+                  : candidateUrl,
+              );
             }
           } catch {
             // ignore
@@ -872,28 +977,71 @@ export async function probeHostOnCandidateNodes({
   return null;
 }
 
-async function fetchNodesCatalog({
+export async function fetchNodesCatalog({
   force = false,
   timeoutMs = NODE_CATALOG_FETCH_TIMEOUT_MS,
+  includePinned = false,
 } = {}) {
-  const fetchImpl = globalThis.fetch || NativeFetch;
-  if (!fetchImpl) return cachedNodesCatalog.nodes;
+  const bridge = getNativeRelayTransport();
+  const formatResult = (nodes, pinnedNodes) => (includePinned ? { nodes, pinnedNodes } : nodes);
   const now = Date.now();
+
+  if (bridge) {
+    if (
+      !force &&
+      cachedNodesCatalog.hasSuccess &&
+      cachedNodesCatalog.fetchedViaBridge &&
+      now - cachedNodesCatalog.fetchedAt < NODE_CATALOG_TTL_MS
+    ) {
+      return formatResult(cachedNodesCatalog.nodes, cachedNodesCatalog.pinnedNodes);
+    }
+    const fallbackOnError = () => {
+      if (
+        cachedNodesCatalog.hasSuccess &&
+        cachedNodesCatalog.fetchedViaBridge &&
+        Date.now() - cachedNodesCatalog.fetchedAt <= NODE_CATALOG_STALE_FALLBACK_MS
+      ) {
+        return formatResult(cachedNodesCatalog.nodes, cachedNodesCatalog.pinnedNodes);
+      }
+      return formatResult([], []);
+    };
+    const res = await fetchJsonViaNativeBridge(bridge, {
+      url: buildRelayNodesUrl(OFFICIAL_WEB_ENTRY_URL),
+      timeoutMs: Math.max(50, timeoutMs),
+    });
+    if (!res.ok) return fallbackOnError();
+    const json = res.data;
+    const isValidContainer = Array.isArray(json) || (json && Array.isArray(json.nodes));
+    if (!isValidContainer) return fallbackOnError();
+    const nodes = parseNodesCatalog(json);
+    const pinnedNodes = parsePinnedNodesCatalog(json);
+    cachedNodesCatalog = {
+      fetchedAt: Date.now(),
+      hasSuccess: true,
+      nodes,
+      pinnedNodes,
+      fetchedViaBridge: true,
+    };
+    return formatResult(nodes, pinnedNodes);
+  }
+
+  const fetchImpl = globalThis.fetch || NativeFetch;
+  if (!fetchImpl) return formatResult(cachedNodesCatalog.nodes, []);
   if (
     !force &&
     cachedNodesCatalog.hasSuccess &&
     now - cachedNodesCatalog.fetchedAt < NODE_CATALOG_TTL_MS
   ) {
-    return cachedNodesCatalog.nodes;
+    return formatResult(cachedNodesCatalog.nodes, []);
   }
   const fallbackOnError = () => {
     if (
       cachedNodesCatalog.hasSuccess &&
       Date.now() - cachedNodesCatalog.fetchedAt <= NODE_CATALOG_STALE_FALLBACK_MS
     ) {
-      return cachedNodesCatalog.nodes;
+      return formatResult(cachedNodesCatalog.nodes, []);
     }
-    return [];
+    return formatResult([], []);
   };
   const controller = typeof AbortController === "function" ? new AbortController() : null;
   let timer = null;
@@ -922,8 +1070,14 @@ async function fetchNodesCatalog({
     const isValidContainer = Array.isArray(json) || (json && Array.isArray(json.nodes));
     if (!isValidContainer) return fallbackOnError();
     const parsed = parseNodesCatalog(json);
-    cachedNodesCatalog = { fetchedAt: Date.now(), hasSuccess: true, nodes: parsed };
-    return parsed;
+    cachedNodesCatalog = {
+      fetchedAt: Date.now(),
+      hasSuccess: true,
+      nodes: parsed,
+      pinnedNodes: [],
+      fetchedViaBridge: false,
+    };
+    return formatResult(parsed, []);
   } catch {
     return fallbackOnError();
   } finally {
@@ -1428,9 +1582,22 @@ function installWebSocketProxy(getSession) {
 /**
  * Query `<relay>/v2/info` (best-effort) to learn `cdnBaseUrl`.
  */
-async function fetchRelayInfo(relayUrl) {
+export async function fetchRelayInfo(relayUrl, { pin = "" } = {}) {
   try {
     const infoUrl = buildRelayInfoUrl(relayUrl);
+    const bridge = getNativeRelayTransport();
+    if (bridge && (pin || isOfficialRelayUrl(relayUrl))) {
+      const res = await fetchJsonViaNativeBridge(bridge, {
+        url: infoUrl,
+        pin,
+        timeoutMs: 4000,
+      });
+      if (!res.ok || !res.data || typeof res.data !== "object") return { cdnBaseUrl: "" };
+      return {
+        cdnBaseUrl: typeof res.data.cdnBaseUrl === "string" ? res.data.cdnBaseUrl.trim() : "",
+        version: typeof res.data.version === "string" ? res.data.version : "",
+      };
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4000);
     try {
@@ -5769,6 +5936,8 @@ export class ShellApp {
     this.assetSource = "";
     this.assetIntegrity = {};
     this._wsImpl = options.WebSocketImpl || NativeWebSocket;
+    this._hasCustomWsImpl = Boolean(options.WebSocketImpl);
+    this._connectSeq = 0;
     this._infoFallbackStarted = false;
     this.retryCountdownTimer = null;
     this.retryRemainingSec = 0;
@@ -6055,6 +6224,7 @@ export class ShellApp {
   }
 
   signOut() {
+    this._connectSeq += 1;
     this._stopQrScanner();
     this._stopCountdown();
     this._stopBeams();
@@ -6088,6 +6258,7 @@ export class ShellApp {
   }
 
   switchHost() {
+    this._connectSeq += 1;
     this._stopQrScanner();
     this._stopCountdown();
     this._stopBeams();
@@ -6114,7 +6285,15 @@ export class ShellApp {
     this.render();
   }
 
+  _resolvePublicWebSocketImpl(bridge) {
+    if (bridge && !this._hasCustomWsImpl) {
+      return createNativeRelayWebSocketClass(bridge, { pin: "" });
+    }
+    return this._wsImpl;
+  }
+
   connect(profile) {
+    const connectSeq = ++this._connectSeq;
     this._stopQrScanner();
     this._stopCountdown();
     this._stopBeams();
@@ -6140,12 +6319,99 @@ export class ShellApp {
     this.view = { kind: "connecting", step: "relay", version: profile.lastAppVersion || "" };
     this.render();
 
+    const bridge = getNativeRelayTransport();
+    if (bridge) {
+      if (profile.pin) {
+        const wsImpl = createNativeRelayWebSocketClass(bridge, { pin: profile.pin });
+        const session = new RelayV2MuxSession({
+          relayUrl: profile.relayUrl,
+          hostId: profile.hostId,
+          key: profile.key,
+          pin: profile.pin,
+          WebSocketImpl: wsImpl,
+          onStateChange: (ev) => this._onSessionState(session, ev),
+        });
+        this.session = session;
+        session.start();
+        return;
+      }
+      const isOfficialProfile =
+        profile.trustDomain !== "self-hosted" &&
+        (profile.trustDomain === "official" || isOfficialRelayUrl(profile.relayUrl));
+      if (isOfficialProfile) {
+        void this._connectOfficialWithNativeBridge(profile, bridge, connectSeq);
+        return;
+      }
+    }
+
     const session = new RelayV2MuxSession({
       relayUrl: profile.relayUrl,
       hostId: profile.hostId,
       key: profile.key,
       pin: profile.pin || "",
       WebSocketImpl: this._wsImpl,
+      onStateChange: (ev) => this._onSessionState(session, ev),
+    });
+    this.session = session;
+    session.start();
+  }
+
+  async _connectOfficialWithNativeBridge(profile, bridge, connectSeq) {
+    const catalogResult = await fetchNodesCatalog({
+      force: !cachedNodesCatalog.fetchedViaBridge,
+      includePinned: true,
+    });
+    if (connectSeq !== this._connectSeq) return;
+
+    const orderedPinned = orderPinnedCandidatesForHost(catalogResult.pinnedNodes, profile.hostId);
+    if (orderedPinned.length > 0) {
+      const winner = await probeHostOnCandidateNodes({
+        candidates: orderedPinned,
+        hostId: profile.hostId,
+        createWebSocketImpl: (cand) => createNativeRelayWebSocketClass(bridge, { pin: cand.pin }),
+        timeoutMs: PINNED_CONNECT_TIMEOUT_MS,
+        totalBudgetMs: PINNED_TOTAL_BUDGET_MS,
+        keepWinnerSocket: true,
+      });
+      if (connectSeq !== this._connectSeq) {
+        if (winner?.ws) {
+          try {
+            winner.ws.close(1000, "cancelled");
+          } catch {
+            // ignore
+          }
+        }
+        return;
+      }
+      if (winner) {
+        saveLastPinnedNode(profile.hostId, { url: winner.url, pin: winner.pin });
+        const pinnedWsImpl = createNativeRelayWebSocketClass(bridge, { pin: winner.pin });
+        const session = new RelayV2MuxSession({
+          relayUrl: winner.url,
+          hostId: profile.hostId,
+          key: this.activeProfile.key,
+          pin: winner.pin,
+          WebSocketImpl: pinnedWsImpl,
+          onStateChange: (ev) => this._onSessionState(session, ev),
+        });
+        this.session = session;
+        session.start({
+          prePairedWs: winner.ws,
+          pairedCdnBaseUrl: winner.pairedCdnBaseUrl,
+        });
+        return;
+      }
+    }
+
+    if (connectSeq !== this._connectSeq) return;
+    // Fallback seamlessly to public official `nodes[]` domain relay when pinned nodes are empty,
+    // unreachable, or host is an older desktop without dual-attachment.
+    const session = new RelayV2MuxSession({
+      relayUrl: profile.relayUrl,
+      hostId: profile.hostId,
+      key: this.activeProfile.key,
+      pin: "",
+      WebSocketImpl: this._resolvePublicWebSocketImpl(bridge),
       onStateChange: (ev) => this._onSessionState(session, ev),
     });
     this.session = session;
@@ -6170,11 +6436,20 @@ export class ShellApp {
       this._stopCountdown();
       if (typeof ev.pairedCdnBaseUrl === "string" && ev.pairedCdnBaseUrl) {
         this.cdnBaseUrl = ev.pairedCdnBaseUrl;
-      } else if (!this._infoFallbackStarted && this.activeProfile?.relayUrl) {
+      } else if (!this._infoFallbackStarted && (session.relayUrl || this.activeProfile?.relayUrl)) {
         // Non-blocking fallback for older relays that do not include cdnBaseUrl in `paired`.
         this._infoFallbackStarted = true;
-        void fetchRelayInfo(this.activeProfile.relayUrl).then((info) => {
-          if (this.session !== session || this.cdnBaseUrl || !info.cdnBaseUrl) return;
+        const infoTargetUrl = session.relayUrl || this.activeProfile.relayUrl;
+        const infoPin = session.pin || "";
+        void fetchRelayInfo(infoTargetUrl, { pin: infoPin }).then((info) => {
+          if (
+            this.session !== session ||
+            session.relayUrl !== infoTargetUrl ||
+            session.pin !== infoPin ||
+            this.cdnBaseUrl ||
+            !info.cdnBaseUrl
+          )
+            return;
           this.cdnBaseUrl = info.cdnBaseUrl;
           this.swBridge?.setCdnBaseUrl(info.cdnBaseUrl);
         });
@@ -6197,11 +6472,20 @@ export class ShellApp {
         session.relayUrl === this._pendingRelayMigration.toRelayUrl &&
         this.activeProfile
       ) {
-        const { fromRelayUrl, toRelayUrl } = this._pendingRelayMigration;
+        const { toRelayUrl, isPinned, toPin } = this._pendingRelayMigration;
         this._pendingRelayMigration = null;
-        this.activeProfile = { ...this.activeProfile, relayUrl: toRelayUrl };
-        if (!this.activeProfile.ephemeral) {
-          migrateSavedHostRelayUrl(this.activeProfile.hostId, fromRelayUrl, toRelayUrl);
+        if (isPinned) {
+          saveLastPinnedNode(this.activeProfile.hostId, { url: toRelayUrl, pin: toPin || "" });
+        } else {
+          const previousProfileRelayUrl = this.activeProfile.relayUrl;
+          this.activeProfile = { ...this.activeProfile, relayUrl: toRelayUrl };
+          if (!this.activeProfile.ephemeral) {
+            migrateSavedHostRelayUrl(
+              this.activeProfile.hostId,
+              previousProfileRelayUrl,
+              toRelayUrl,
+            );
+          }
         }
       } else if (this._pendingRelayMigration?.session === session) {
         this._pendingRelayMigration = null;
@@ -6283,8 +6567,10 @@ export class ShellApp {
 
         if (swUnavailable) {
           this.noSw = true;
-          if (!this.cdnBaseUrl && this.activeProfile?.relayUrl) {
-            const info = await fetchRelayInfo(this.activeProfile.relayUrl);
+          if (!this.cdnBaseUrl && (session.relayUrl || this.activeProfile?.relayUrl)) {
+            const info = await fetchRelayInfo(session.relayUrl || this.activeProfile.relayUrl, {
+              pin: session.pin || "",
+            });
             if (this.session !== session) return;
             if (info.cdnBaseUrl) this.cdnBaseUrl = info.cdnBaseUrl;
           }
@@ -6353,9 +6639,11 @@ export class ShellApp {
         this._pendingRelayMigration.session === session &&
         session.relayUrl === this._pendingRelayMigration.toRelayUrl
       ) {
-        const revertUrl = this._pendingRelayMigration.fromRelayUrl;
+        const { fromRelayUrl, fromPin, fromWebSocketImpl } = this._pendingRelayMigration;
         this._pendingRelayMigration = null;
-        session.relayUrl = revertUrl;
+        session.relayUrl = fromRelayUrl;
+        if (fromPin !== undefined) session.pin = fromPin;
+        if (fromWebSocketImpl) session._WebSocket = fromWebSocketImpl;
       }
       if (ev.nodeFailoverEligible === true) {
         void this._maybeDiscoverHostNode(session);
@@ -6385,9 +6673,11 @@ export class ShellApp {
         this._pendingRelayMigration.session === session &&
         session.relayUrl === this._pendingRelayMigration.toRelayUrl
       ) {
-        const revertUrl = this._pendingRelayMigration.fromRelayUrl;
+        const { fromRelayUrl, fromPin, fromWebSocketImpl } = this._pendingRelayMigration;
         this._pendingRelayMigration = null;
-        session.relayUrl = revertUrl;
+        session.relayUrl = fromRelayUrl;
+        if (fromPin !== undefined) session.pin = fromPin;
+        if (fromWebSocketImpl) session._WebSocket = fromWebSocketImpl;
       }
       this._stopCountdown();
       if (this.appMounted) {
@@ -6418,18 +6708,85 @@ export class ShellApp {
     this._nodeDiscoveryInFlight = true;
     this._lastNodeDiscoveryAt = now;
     try {
-      const catalog = await fetchNodesCatalog({ force: true });
+      const bridge = getNativeRelayTransport();
+      const catalogResult = await fetchNodesCatalog({ force: true, includePinned: true });
+      const catalog = catalogResult.nodes;
       if (this.session !== session || session.state === "ready") return;
-      const candidates = resolveFailoverCandidateUrls(profile.relayUrl, catalog, {
+
+      const currentSessionUrl = session.relayUrl || profile.relayUrl;
+      const currentSessionPin = session.pin || "";
+      const currentSessionWsImpl = session._WebSocket;
+
+      // In native shells, try remaining healthy pinnedNodes[] first before falling back to public nodes[].
+      if (bridge) {
+        const pinnedCandidates = orderPinnedCandidatesForHost(
+          catalogResult.pinnedNodes,
+          profile.hostId,
+        ).filter(
+          (node) =>
+            node.url.toLowerCase() !== currentSessionUrl.toLowerCase() ||
+            node.pin !== currentSessionPin,
+        );
+        if (pinnedCandidates.length > 0) {
+          const pinnedWinner = await probeHostOnCandidateNodes({
+            candidates: pinnedCandidates,
+            hostId: profile.hostId,
+            createWebSocketImpl: (cand) =>
+              createNativeRelayWebSocketClass(bridge, { pin: cand.pin }),
+            timeoutMs: PINNED_CONNECT_TIMEOUT_MS,
+            totalBudgetMs: PINNED_TOTAL_BUDGET_MS,
+            keepWinnerSocket: true,
+          });
+          if (pinnedWinner) {
+            if (this.session !== session || session.state === "ready") {
+              try {
+                pinnedWinner.ws.close(1000, "cancelled");
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            const nextWsImpl = createNativeRelayWebSocketClass(bridge, { pin: pinnedWinner.pin });
+            this._pendingRelayMigration = {
+              session,
+              fromRelayUrl: currentSessionUrl,
+              fromPin: currentSessionPin,
+              fromWebSocketImpl: currentSessionWsImpl,
+              toRelayUrl: pinnedWinner.url,
+              toPin: pinnedWinner.pin,
+              isPinned: true,
+            };
+            session.switchRelayUrl(pinnedWinner.url, {
+              prePairedWs: pinnedWinner.ws,
+              pairedCdnBaseUrl: pinnedWinner.pairedCdnBaseUrl,
+              WebSocketImpl: nextWsImpl,
+              pin: pinnedWinner.pin,
+            });
+            return;
+          }
+        }
+      }
+
+      if (this.session !== session || session.state === "ready") return;
+      const publicCandidates = resolveFailoverCandidateUrls(profile.relayUrl, catalog, {
         pin: profile.pin || "",
         trustDomain: profile.trustDomain || "",
       });
+      // When failing over away from a pinned IP node, also allow falling back to profile.relayUrl.
+      const candidates =
+        currentSessionPin && profile.relayUrl
+          ? [
+              profile.relayUrl,
+              ...publicCandidates.filter((u) => u.toLowerCase() !== profile.relayUrl.toLowerCase()),
+            ]
+          : publicCandidates;
       if (candidates.length === 0) return;
 
+      const publicWsImpl = this._resolvePublicWebSocketImpl(bridge);
       const winner = await probeHostOnCandidateNodes({
         candidateUrls: candidates,
         hostId: profile.hostId,
-        WebSocketImpl: this._wsImpl,
+        WebSocketImpl: publicWsImpl,
         keepWinnerSocket: true,
       });
       if (!winner || this.session !== session || session.state === "ready") {
@@ -6443,7 +6800,7 @@ export class ShellApp {
         return;
       }
       const previousUrl = this.activeProfile?.relayUrl || profile.relayUrl;
-      if (winner.url === previousUrl) {
+      if (!currentSessionPin && winner.url === previousUrl) {
         try {
           winner.ws.close(1000, "same node");
         } catch {
@@ -6455,15 +6812,21 @@ export class ShellApp {
       // Defer card/profile update until the reused socket completes E2EE handshake and reaches `ready`.
       this._pendingRelayMigration = {
         session,
-        fromRelayUrl: previousUrl,
+        fromRelayUrl: currentSessionUrl,
+        fromPin: currentSessionPin,
+        fromWebSocketImpl: currentSessionWsImpl,
         toRelayUrl: winner.url,
+        toPin: "",
+        isPinned: false,
       };
       session.switchRelayUrl(winner.url, {
         prePairedWs: winner.ws,
         pairedCdnBaseUrl: winner.pairedCdnBaseUrl,
+        WebSocketImpl: publicWsImpl,
+        pin: "",
       });
     } finally {
-      this._nodeDiscoveryInFlight = false;
+      if (this.session === session) this._nodeDiscoveryInFlight = false;
     }
   }
 
@@ -8160,8 +8523,7 @@ function osIconSvg(platform) {
   return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="11.5" rx="2.2"/><path d="M8.5 19.5h7"/><path d="M12 16v3.5"/></svg>';
 }
 
-const OTTER_SVG =
-  '<svg viewBox="28 8 328 368" focusable="false"><path class="otter-body" fill-rule="evenodd" d="M 152.500 10.075 C 129.025 14.023, 104.595 27.399, 95.563 41.250 C 94.051 43.569, 93.073 44, 89.320 44 C 71.027 44, 63.404 62.631, 76.952 74.227 C 80.957 77.655, 80.957 77.655, 78.826 84.578 C 77.038 90.382, 76.648 94.489, 76.413 110 L 76.132 128.500 64.714 152 C 41.628 199.516, 33.823 235.669, 38.117 275.211 C 42.456 315.166, 60.630 343.145, 92.810 359.411 C 118.968 372.632, 173.494 379.565, 208.895 374.170 C 219.397 372.569, 219.476 361.316, 209.058 350.898 C 202.120 343.960, 196.931 342.052, 182.500 341.135 C 177 340.786, 172.634 340.172, 172.797 339.771 C 172.960 339.370, 174.022 336.943, 175.157 334.379 C 185.925 310.036, 176.859 284.223, 153.603 273.007 C 144.240 268.491, 138.780 267.059, 130.799 267.024 C 113.376 266.950, 97.903 275.331, 87.455 290.501 C 85.372 293.526, 83.536 295.869, 83.375 295.709 C 82.253 294.586, 86.406 282.928, 89.560 278.348 C 94.785 270.762, 107.797 261, 112.683 261 C 115.145 261, 114.931 259.022, 111.951 254.228 C 108.884 249.294, 108.884 249.294, 99.192 248.664 C 80.845 247.473, 65.485 240.122, 60.519 230.157 C 58.194 225.493, 58.692 225.513, 66.274 230.390 C 81.511 240.192, 107.139 244.317, 131.678 240.916 C 148.025 238.650, 154.372 233.751, 154.623 223.203 C 154.891 211.913, 151.463 207.610, 138.500 202.970 C 135.200 201.788, 130.475 199.902, 128 198.778 C 125.525 197.654, 121.649 195.937, 119.388 194.962 C 114.653 192.921, 102.571 182.005, 100.401 177.808 C 96.661 170.577, 107.506 152.012, 120.854 142.792 C 123.207 141.167, 123.207 141.167, 119.975 134.601 C 117.063 128.685, 116.866 127.739, 117.982 125.043 C 119.734 120.815, 127.191 114.260, 133.575 111.337 C 138.979 108.863, 140.126 107.179, 137.750 105.208 C 134.476 102.492, 112.886 113.199, 103.250 122.317 C 100.217 125.187, 100 125.249, 100 123.248 C 100 120.647, 109.225 109.310, 112.587 107.778 C 113.914 107.174, 115 106.378, 115 106.010 C 115 105.141, 122.782 101.608, 130.987 98.752 C 138.540 96.123, 140.156 93.485, 134.812 92.509 C 128.753 91.403, 116.219 94.594, 105.165 100.056 C 99.481 102.865, 94.655 104.988, 94.441 104.775 C 94.227 104.561, 95.953 102.290, 98.276 99.730 C 106.009 91.205, 121.186 85.063, 134.628 85.017 C 137.812 85.007, 140.200 84.463, 140.930 83.584 C 143.855 80.060, 156.139 72.964, 163 70.835 C 177.789 66.246, 200.577 67.946, 208.571 74.235 C 210.996 76.142, 211.681 76.233, 215.642 75.173 C 218.055 74.528, 221.574 74, 223.463 74 C 227.711 74, 241.366 78.270, 245.750 80.970 C 248.732 82.806, 248.999 82.828, 248.993 81.235 C 248.983 78.712, 245.165 63.178, 244.038 61.070 C 243.293 59.680, 243.660 58.739, 245.668 56.888 C 253.535 49.635, 252.566 36.463, 243.759 30.937 C 241.124 29.283, 239.256 28.963, 234 29.268 C 227.544 29.642, 227.457 29.611, 221.138 24.783 C 211.089 17.102, 200.215 12.468, 186.566 10.051 C 179.695 8.834, 159.795 8.848, 152.500 10.075 M 206.655 52.829 C 201.815 58.177, 209.347 66.510, 214.429 61.429 C 216.701 59.156, 216.476 53.325, 214.066 52.035 C 211.182 50.492, 208.511 50.778, 206.655 52.829 M 130.228 60.107 C 126.349 61.549, 125.352 66.523, 128.296 69.750 C 130.847 72.547, 132.976 72.593, 136.365 69.927 C 141.897 65.576, 136.924 57.618, 130.228 60.107 M 170 76.577 C 164.501 78.022, 160 81.620, 160 84.570 C 160 87.230, 166.425 92.916, 171.500 94.747 C 177.094 96.765, 178.267 99.526, 175.929 105.172 C 174.227 109.281, 165.836 113.978, 160.177 113.991 C 154.668 114.003, 154.553 117.015, 160.011 118.361 C 164.807 119.544, 170.663 117.786, 176.137 113.521 C 180.625 110.024, 180.625 110.024, 184.524 112.012 C 189.204 114.398, 195 114.569, 199.113 112.441 C 203.543 110.151, 202.268 108.550, 196.268 108.869 C 182.432 109.603, 178.867 100.798, 189.070 91.090 C 194.710 85.723, 195.117 85.039, 194.820 81.430 C 194.576 78.466, 193.908 77.248, 192 76.288 C 188.683 74.618, 176.862 74.774, 170 76.577 M 218 82.354 C 215.683 83.231, 214.500 84.324, 214.500 85.589 C 214.500 87.235, 215.505 87.590, 221.736 88.146 C 229.250 88.818, 240.850 93.682, 245.684 98.188 C 247.867 100.224, 247.867 100.224, 248.511 96.795 C 250.095 88.347, 249.198 86.732, 241.500 84.173 C 232.924 81.321, 222.801 80.538, 218 82.354 M 215.162 97.033 C 215.433 98.882, 216.757 99.759, 221.835 101.450 C 228.312 103.607, 236 109.646, 236 112.577 C 236 113.767, 235.257 113.661, 232.022 112.011 C 228.043 109.981, 228.043 109.981, 225.459 115.081 C 224.038 117.886, 221.103 122.103, 218.937 124.452 C 214.116 129.682, 214.077 128.895, 219.499 135.551 C 226.900 144.638, 228.056 147.784, 229.748 163.433 C 230.585 171.170, 231.623 177.892, 232.056 178.371 C 232.495 178.858, 234.860 178.554, 237.421 177.682 C 239.939 176.824, 242 176.450, 242 176.852 C 242 179.011, 232.214 186.397, 223.141 191.087 C 211.431 197.140, 207.405 201.119, 206.433 207.595 C 204.593 219.868, 212.158 227.267, 229.386 230.046 C 249.355 233.267, 264.421 228.151, 270.391 216.120 C 279.018 198.735, 275.222 178.470, 258.474 152.500 C 253.212 144.341, 247.317 131.998, 244.995 124.280 C 242.824 117.060, 242.824 117.060, 244.912 111.026 C 246.060 107.707, 247 104.748, 247 104.450 C 247 104.152, 243.147 102.059, 238.439 99.800 C 227.428 94.517, 214.571 92.988, 215.162 97.033 M 306.986 162.517 C 306.031 163.668, 305.941 166.135, 306.614 172.767 C 307.869 185.132, 307.574 210.440, 306.096 217.276 C 296.787 260.333, 263.769 303.618, 231.967 314.458 C 227.500 315.981, 227.500 315.981, 230 313.923 C 246.782 300.107, 257.533 289.291, 263.481 280.239 C 266.128 276.210, 266.251 275.528, 265.741 267.739 C 264.829 253.795, 258.847 244.491, 248.382 240.740 C 238.577 237.225, 238.238 237.495, 237.844 249.143 C 237.500 259.286, 237.500 259.286, 234 261.893 C 220.563 271.901, 215.211 279.679, 201.928 308.500 C 198.179 316.635, 194.149 322.783, 188.657 328.750 C 186.506 331.087, 184.915 333.037, 185.123 333.082 C 185.330 333.127, 186.850 333.369, 188.500 333.620 C 210.412 336.946, 222.715 347.490, 223.820 363.890 L 224.251 370.280 232.875 369.703 C 243.458 368.995, 251.665 367.118, 264.586 362.452 C 330.014 338.826, 363.830 263.317, 338.235 198 C 329.100 174.688, 312.515 155.855, 306.986 162.517"/><path class="otter-accent" fill-rule="evenodd" d="M 208 147.673 C 196.334 149.545, 164.145 154.396, 149.500 156.489 C 122.830 160.300, 123.891 159.337, 126.429 177.418 C 128.742 193.901, 128.373 193.300, 138.181 196.524 C 154.885 202.015, 162 209.476, 162 221.500 C 162 232.829, 156.432 239.510, 143 244.299 C 136.500 246.617, 136.500 246.617, 136.809 251.058 C 137.196 256.617, 140.797 260.411, 144.868 259.551 C 146.316 259.245, 153.125 258.139, 160 257.094 C 233.547 245.912, 230 246.775, 230 240.045 C 230 236.400, 230 236.400, 223.804 235.120 C 207.987 231.853, 199.599 223.464, 199.670 210.983 C 199.730 200.457, 205.028 193.222, 216.660 187.778 C 220.146 186.147, 223.251 184.402, 223.562 183.900 C 224.309 182.692, 220.166 153.178, 218.923 150.856 C 217.114 147.476, 214.314 146.660, 208 147.673"/></svg>';
+const OTTER_SVG = '<img src="/favicon.svg" alt="" draggable="false" />';
 
 const svg16 = (d, w = 1.65, cls = "") =>
   `<svg${cls ? ` class="${cls}"` : ""} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;

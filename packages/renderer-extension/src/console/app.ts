@@ -11,6 +11,7 @@ import { createConsoleConnectionDiagnostics } from "./connection-diagnostics.js"
 import consoleCss from "./console.css";
 import consoleComponentsCss from "./components.css";
 import connectDevicesCss from "./pages/connect-devices.css";
+import receiptCss from "./receipt.css";
 import usageCss from "./usage/usage.css";
 import { h } from "./dom.js";
 import { consoleMessages, type ConsoleMessages } from "./messages.js";
@@ -44,7 +45,9 @@ import {
   createDefaultRendererSettingsPages,
 } from "../settings/pages.js";
 import settingsCss from "../settings/shell.css";
+import updatesPageCss from "../settings/updates-page.css";
 import tailwindCss from "../settings/tailwind.css";
+import { createRendererUpdatePageCache } from "../settings/update-cache.js";
 
 interface NavigationSection {
   label: string;
@@ -164,6 +167,7 @@ export function startConsoleApp(document: Document): void {
     manager.sendRequest(method, params),
   );
   const updateClient = consoleUpdateClient();
+  const updateCache = createRendererUpdatePageCache();
   const remoteConnections = createConsoleRemoteConnections(manager);
   const settingsPages = createDefaultRendererSettingsPages(
     settingsMessages,
@@ -180,6 +184,12 @@ export function startConsoleApp(document: Document): void {
     undefined,
     () => enrollmentClient,
     () => externalClientsClient,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    updateCache,
   );
   const navigate = (pageId: string): void => {
     navigation.classList.remove("is-open");
@@ -233,7 +243,7 @@ export function startConsoleApp(document: Document): void {
   // Constructable sheets: the page CSP forbids inline style elements.
   const sheet = new CSSStyleSheet();
   sheet.replaceSync(
-    `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${enrollmentCss}\n${consoleComponentsCss}\n${usageCss}\n${consoleCss}\n${coloredBrandCss}\n${connectDevicesCss}`,
+    `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${enrollmentCss}\n${updatesPageCss}\n${consoleComponentsCss}\n${usageCss}\n${receiptCss}\n${consoleCss}\n${coloredBrandCss}\n${connectDevicesCss}`,
   );
   shadow.adoptedStyleSheets = [sheet];
 

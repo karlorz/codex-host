@@ -45,6 +45,7 @@
     "fast-uri",
     "graceful-fs",
     "hono",
+    "import-meta-resolve",
     "json-schema-traverse",
     "koffi",
     "lossless-json",
