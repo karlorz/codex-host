@@ -107,6 +107,14 @@ on fork `main` as recovery.
 
 ### Required fork contracts
 
+The fork also retains communication features during upstream syncs:
+
+- **Host A2A:** delegation, Thread send/read/wait/watch, mailbox delivery and Group Rooms keep their Host-owned contracts. Upstream mailbox extraction and schedule activity must retain enrollment callbacks and cancellation/close cleanup.
+- **Enrolled clients:** preserve Settings enrollment, the CLI enrollment verbs and the enrolled MCP relay. Read-only clients remain read-only; the public Muse hop does not gain full dispatch or unwatch as a consequence of a sync.
+- **Dot:** retain the Web navigation entry and offline CLI/prototype. Navigation and synthetic receipts do not establish an authenticated exact-room connection. A live Dot adapter remains a separate integration and acceptance task.
+- **Release assembly:** direct builds and prebuilt shared-JS reuse must carry the accepted voice hooks, profile pins and qualification artifact. Packaging rejects a missing accepted Chat, Work Codex or Work Grok path. Shared-JS assembly must continue to work without installing source build dependencies on target runners.
+- **Fork updates:** release history, manual npm commands and platform installer links use the fork identity, including when upstream moves their implementation into a new module.
+
 Required voice contracts:
 
 - **Existing switches:** Console **Inject live-voice hook** (default on, relaunch)

@@ -117,6 +117,10 @@ describe("npm registry publishing", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+  it("uses a 5-second default visibility poll interval", () => {
+    expect(DEFAULT_POLL_INTERVAL_MS).toBe(5_000);
+  });
+
   it("parses an explicit safe publishing request and rejects invalid or mixed options", () => {
     expect(
       parseNpmPublishArguments([

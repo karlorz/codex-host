@@ -56,6 +56,9 @@ export function SidebarStarCard({
   connection,
 }: PropsRuntime<"sidebar.footer.action"> & PropsLocale<"codexhostImport"> & SidebarStarCardFace) {
   const compact = useIsCompactViewport();
+  const mobileShell =
+    typeof window !== "undefined" &&
+    (window.__codexhostMobileHostSwitcher != null || window.__codexhostAndroidHostSwitcher != null);
   const [visible, setVisible] = useState(false);
   const [documentVisible, setDocumentVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState === "visible",
@@ -79,7 +82,7 @@ export function SidebarStarCard({
   }, []);
 
   useEffect(() => {
-    if (window.__codexhostAndroidHostSwitcher !== undefined) return;
+    if (mobileShell) return;
     let active = true;
     let controller: AbortController | null = null;
 
@@ -153,10 +156,9 @@ export function SidebarStarCard({
       window.clearInterval(interval);
       controller?.abort();
     };
-  }, [connection]);
+  }, [connection, mobileShell]);
 
-  const rendered =
-    wide && !compact && visible && window.__codexhostAndroidHostSwitcher === undefined;
+  const rendered = wide && !compact && visible && !mobileShell;
 
   useEffect(() => {
     if (!rendered || !documentVisible || shownReportedRef.current) return;

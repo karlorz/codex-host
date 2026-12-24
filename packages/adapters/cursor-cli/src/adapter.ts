@@ -46,6 +46,8 @@ import {
   harnessIdSchema,
   harnessPermissionModeIdSchema,
   hostItemIdSchema,
+  nativeTurnRefSchema,
+  sameHarnessModelRef,
 } from "@codexhost/shared-contracts";
 import {
   cursorCapabilities,
@@ -55,12 +57,16 @@ import {
   cursorHostPermissionModes,
   cursorModes,
   cursorModelSelection,
-  cursorModels,
   cursorNativeModeIsWritable,
   cursorRunnableNativeModeId,
   cursorUsesNativeSessionModes,
   HOST_RUN_EVERYTHING_MODE_ID,
+  cursorModelRef,
+  cursorModels,
+  isCursorFastOption,
   normalizeStoredCursorModelRef,
+  recoverStoredCursorThinkingOption,
+  resolveCursorModelSelection,
 } from "./models.js";
 import {
   CursorTransport,
@@ -80,11 +86,16 @@ import {
 } from "./native-history.js";
 import { CursorTurnOutput, cursorSnapshot } from "./projection.js";
 import { isCursorWritableIterableClosed } from "./stream-error.js";
-import { cursorThinking, cursorThinkingState } from "./thinking.js";
+import {
+  cursorThinking,
+  cursorThinkingState,
+  normalizeStoredCursorThinkingOptionId,
+} from "./thinking.js";
 import {
   CURSOR_COMMAND_CATALOG,
-  cursorCommandPrompt,
+  cursorCommands,
   cursorSessionCatalog,
+  cursorCommandPrompt,
 } from "./slash-commands.js";
 import { CursorInteractions } from "./interactions.js";
 import {
@@ -130,6 +141,8 @@ function rejected(code: HarnessError["code"], message: string): { ok: false; err
 const openingSessions = new WeakSet<CursorSession>();
 export class CursorAdapter implements HarnessAdapter {
   readonly normalizeStoredModelRef = normalizeStoredCursorModelRef;
+  readonly normalizeStoredThinkingOptionId = normalizeStoredCursorThinkingOptionId;
+  readonly recoverStoredThinkingOption = recoverStoredCursorThinkingOption;
   readonly commandCatalog = CURSOR_COMMAND_CATALOG;
   readonly liveCommandCatalog = true;
   readonly subagents: HarnessSubagentCapability = {
@@ -1004,16 +1017,87 @@ export class CursorSession implements HarnessSession {
     }
     this.#configuring = true;
     try {
-      let selections: Array<[string, string]>;
+      let published = false;
+      const publish = (): void => {
+        published = true;
+        if (openingSessions.has(this)) return;
+        this.#channel.emit({
+          kind: "event",
+          event: { type: "session.state.changed", state: structuredClone(this.initialState) },
+        });
+      };
+      const applySelection = async (configId: string, value: string): Promise<void> => {
+        // Recheck after each response: selecting a model may change other configuration values.
+        if (
+          this.info.configOptions?.some(
+            (option) => option.id === configId && option.currentValue === value,
+          )
+        )
+          return;
+        const result = await this.transport.configure(configId, value);
+        if (
+          !result.configOptions.some(
+            (option) => option.id === configId && option.currentValue === value,
+          )
+        )
+          throw new Error("Cursor did not confirm configuration selection");
+        // Apply the complete confirmed configuration, including changes caused by selecting a model.
+        this.info.configOptions = result.configOptions;
+        const model = result.configOptions.find((option) => option.id === "model");
+        if (model?.type === "select")
+          this.initialState.effectiveModel = cursorConfiguredModelRef(
+            model.currentValue,
+            result.configOptions,
+          );
+        const mode = result.configOptions.find((option) => option.id === "mode");
+        if (mode) {
+          const nativeId = harnessPermissionModeIdSchema.parse(mode.currentValue);
+          if (command.type === "permissionMode.select" || !cursorNativeModeIsWritable(nativeId)) {
+            this.#autoAllowNativeToolApprovals = false;
+            this.initialState.effectivePermissionModeId = nativeId;
+          } else if (this.#autoAllowNativeToolApprovals) {
+            this.initialState.effectivePermissionModeId = HOST_RUN_EVERYTHING_MODE_ID;
+          } else {
+            this.initialState.effectivePermissionModeId = nativeId;
+          }
+        }
+        delete this.initialState.effectiveThinkingOptionId;
+        Object.assign(this.initialState, cursorThinkingState(this.info));
+        publish();
+      };
+
       if (command.type === "thinking.select") {
         const option = cursorThinking(this.info.configOptions).find(
           ({ id }) => id === command.thinkingOptionId,
         );
         if (!option)
           return rejected("unsupported", "Thinking option is not available for this Cursor model");
-        selections = option.values;
+        for (const [configId, value] of option.values) await applySelection(configId, value);
       } else if (command.type === "model.select") {
-        selections = cursorModelSelection(this.info, command.model.id);
+        const plan = resolveCursorModelSelection(this.info, command.model);
+        await applySelection("model", plan.nativeModel);
+        if (plan.expectedServiceTier !== undefined) {
+          // Re-verify Fast capability and state against the target model's live configOptions.
+          const liveFast = this.info.configOptions?.find(isCursorFastOption);
+          if (plan.expectedServiceTier === "priority") {
+            if (!liveFast) throw new Error("Cursor model does not support Fast mode");
+            await applySelection("fast", "true");
+          } else if (liveFast) {
+            await applySelection("fast", "false");
+          }
+          const expectedModel = cursorModelRef(
+            plan.nativeModel,
+            plan.expectedServiceTier === "priority" ? "priority" : undefined,
+          );
+          if (!sameHarnessModelRef(this.initialState.effectiveModel, expectedModel))
+            throw new Error("Cursor did not confirm model selection");
+        } else {
+          for (const [configId, value] of plan.selections.slice(1)) {
+            if (configId === "fast" && !this.info.configOptions?.find(isCursorFastOption))
+              throw new Error("Cursor model does not support Fast mode");
+            await applySelection(configId, value);
+          }
+        }
       } else {
         const catalog = cursorHostPermissionModes(this.info, {
           ...(this.initialState.effectivePermissionModeId
@@ -1056,55 +1140,7 @@ export class CursorSession implements HarnessSession {
           this.#emitState();
           return { ok: true, value: { completed: true } };
         }
-        selections = [["mode", command.permissionModeId]];
-      }
-      let published = false;
-      const publish = (): void => {
-        published = true;
-        if (openingSessions.has(this)) return;
-        this.#channel.emit({
-          kind: "event",
-          event: { type: "session.state.changed", state: structuredClone(this.initialState) },
-        });
-      };
-      for (const [configId, value] of selections) {
-        // Recheck after each response: selecting a model may change other configuration values.
-        if (
-          this.info.configOptions?.some(
-            (option) => option.id === configId && option.currentValue === value,
-          )
-        )
-          continue;
-        const result = await this.transport.configure(configId, value);
-        if (
-          !result.configOptions.some(
-            (option) => option.id === configId && option.currentValue === value,
-          )
-        )
-          throw new Error("Cursor did not confirm configuration selection");
-        // Apply the complete confirmed configuration, including changes caused by selecting a model.
-        this.info.configOptions = result.configOptions;
-        const model = result.configOptions.find((option) => option.id === "model");
-        if (model?.type === "select")
-          this.initialState.effectiveModel = cursorConfiguredModelRef(
-            model.currentValue,
-            result.configOptions,
-          );
-        const mode = result.configOptions.find((option) => option.id === "mode");
-        if (mode) {
-          const nativeId = harnessPermissionModeIdSchema.parse(mode.currentValue);
-          if (command.type === "permissionMode.select" || !cursorNativeModeIsWritable(nativeId)) {
-            this.#autoAllowNativeToolApprovals = false;
-            this.initialState.effectivePermissionModeId = nativeId;
-          } else if (this.#autoAllowNativeToolApprovals) {
-            this.initialState.effectivePermissionModeId = HOST_RUN_EVERYTHING_MODE_ID;
-          } else {
-            this.initialState.effectivePermissionModeId = nativeId;
-          }
-        }
-        delete this.initialState.effectiveThinkingOptionId;
-        Object.assign(this.initialState, cursorThinkingState(this.info));
-        publish();
+        await applySelection("mode", command.permissionModeId);
       }
       // An already-applied selection is still a confirmation. Desktop waits for this event.
       if (!published) publish();

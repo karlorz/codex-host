@@ -78,6 +78,7 @@ export function sharedHostDesktop(
     official: PreparedLocalCodex;
     owner: SharedThreadOwner;
     sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
+    delegatedThreadActivity?: AppServerHostOptions["delegatedThreadActivity"];
     hostExtensions?: HostExtensionManager | undefined;
     store: ExternalThreadStore;
     prices: ModelPriceCatalog;
@@ -144,6 +145,9 @@ export function sharedHostDesktop(
       }),
       ...(options.sharedExternalStoreOwner
         ? { sharedExternalStoreOwner: options.sharedExternalStoreOwner }
+        : {}),
+      ...(options.delegatedThreadActivity
+        ? { delegatedThreadActivity: options.delegatedThreadActivity }
         : {}),
       ...(delegation ? { sharedDelegation: delegation } : {}),
       ...installedHarnessPluginOptions(

@@ -3,12 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { computeVoiceImplementationIdentity } from "../../packages/renderer-extension/scripts/voice-implementation-identity.mjs";
-import {
-  loadVoiceQualificationArtifact,
-  requireAcceptedVoiceActivations,
-} from "../../packages/renderer-extension/scripts/voice-qualification-artifact.mjs";
-
+import { requireAcceptedVoiceActivations } from "./voice-acceptance.mjs";
 export const VOICE_PROFILE_PINS_RELATIVE = "app/voice-profile-pins.json";
 export const VOICE_QUALIFICATION_RELATIVE = "app/voice-qualification.json";
 export const VOICE_RELEASE_ARTIFACT_PATHS = [
@@ -99,6 +94,10 @@ async function readStagedVoiceFile(stagedAppDir, name, parse) {
 
 export async function loadCurrentSourceVoiceIdentity(repositoryRoot) {
   const { build } = await import("esbuild");
+  const { computeVoiceImplementationIdentity } =
+    await import("../../packages/renderer-extension/scripts/voice-implementation-identity.mjs");
+  const { loadVoiceQualificationArtifact } =
+    await import("../../packages/renderer-extension/scripts/voice-qualification-artifact.mjs");
   const directory = await mkdtemp(path.join(os.tmpdir(), "codexhost-voice-identity-"));
   const outfile = path.join(directory, "voice-profiles.mjs");
   const packageRoot = path.join(repositoryRoot, "packages", "renderer-extension");
@@ -140,6 +139,7 @@ export async function validateStagedVoiceArtifacts({
   sourceDistDir,
   repositoryRoot,
   sourceIdentity,
+  requireAccepted = false,
 }) {
   const pins = await readStagedVoiceFile(
     stagedAppDir,
@@ -151,6 +151,7 @@ export async function validateStagedVoiceArtifacts({
     "voice-qualification.json",
     parseVoiceQualification,
   );
+  if (requireAccepted) requireAcceptedVoiceActivations(qualification.parsed);
   const identity =
     sourceIdentity ??
     (repositoryRoot ? await loadCurrentSourceVoiceIdentity(repositoryRoot) : undefined);
@@ -163,6 +164,8 @@ export async function validateStagedVoiceArtifacts({
     }
   }
   if (repositoryRoot) {
+    const { computeVoiceImplementationIdentity } =
+      await import("../../packages/renderer-extension/scripts/voice-implementation-identity.mjs");
     const implementationRevision = await computeVoiceImplementationIdentity(
       path.join(repositoryRoot, "packages", "renderer-extension"),
     );
