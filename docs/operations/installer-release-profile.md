@@ -47,3 +47,41 @@ is waived merely because hosted Mac packaging is omitted.
 Shared-JS assembly, accepted voice preservation, macOS signing/notarization and
 rendered GitHub notes retain the newer source implementation. Optional Mac jobs
 keep the retained source runner labels; hosted availability still needs qualification.
+
+## Qualification and release job limits
+
+CI uses explicit job limits: Detect changes 5 minutes, Static checks 30, Vitest 40,
+Web Host tests 40, Web UI distribution 30, and each native platform/ARM64 check 90.
+The default nine-job expansion totals at most 505 configured job-minutes. A manual
+single-platform selection can run fewer jobs. These are failure limits, not expected
+durations or evidence that cold builds will finish within them.
+
+Installer packaging is limited to 90 minutes per selected target and GitHub
+publication to 20 minutes. Existing preparation/shared-JS/Android/Relay limits
+remain 35/25/25/10 minutes. The selected installer-only jobs therefore total 475
+configured job-minutes without Macs or 655 with both Macs. npm/mirror jobs remain
+unreachable in this profile. Cancellation or a publication timeout can leave a
+partial remote result; reconcile it before considering any separately approved retry.
+
+Job limits do not include queue time and do not bound all incidental workflows.
+Android APK, Compat Daily, iOS validation and repository-maintenance can also run
+for a replacement PR or main merge; maintenance may write labels/comments and
+Compat may manage drift issues. A hosted GO must identify those effects and an
+independent queue-inclusive wall cap/observer. No run, spending or retry authority
+is granted by these limits.
+
+## iOS workflow publishing boundary
+
+The inherited iOS TestFlight workflow keeps PR/main-push simulator builds and
+unit tests. Its automatic renewal schedule is removed. Manual dispatch defaults
+`upload_testflight=false`; only an explicitly approved manual dispatch with that
+input true receives planning credentials and may archive/upload or distribute.
+Both publication gates also require the planner's upload decision; distribution
+requires a successful iOS build. Build-only planning receives no App Store Connect
+credentials and makes no App Store Connect query. This changes workflow routing,
+not the generic helper's standalone CLI policy for separately invoked operations.
+
+Installing this workflow source on main does not authorize an iOS upload. Any
+manual upload/distribution, secret provisioning or later renewal-policy change
+requires its own owner decision. Mac installer opt-out does not skip macOS CI or
+these iOS build-only checks.

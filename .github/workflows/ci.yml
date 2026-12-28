@@ -49,6 +49,7 @@ jobs:
   changes:
     name: Detect changes
     runs-on: ubuntu-22.04
+    timeout-minutes: 5
     outputs:
       skip: ${{ steps.filter.outputs.skip }}
       docs_only: ${{ steps.filter.outputs.docs_only }}
@@ -145,6 +146,7 @@ jobs:
       needs.changes.outputs.docs_only != 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -179,6 +181,7 @@ jobs:
       needs.changes.outputs.ts == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
     runs-on: ubuntu-22.04
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -209,6 +212,7 @@ jobs:
       needs.changes.outputs.web == 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
     runs-on: ubuntu-22.04
+    timeout-minutes: 40
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -241,6 +245,7 @@ jobs:
       needs.changes.outputs.docs_only != 'true' &&
       (github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'ubuntu-22.04')
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -290,6 +295,7 @@ jobs:
       needs.changes.outputs.docs_only != 'true' &&
       (needs.changes.outputs.rust == 'true' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -432,6 +438,7 @@ jobs:
       needs.changes.outputs.docs_only != 'true' &&
       (needs.changes.outputs.rust == 'true' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'all'))
     runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4

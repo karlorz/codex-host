@@ -223,6 +223,7 @@ jobs:
     if: needs.prepare.outputs.recovery_run_id == ''
     needs: [prepare, build-js-shared]
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       # Skip rust-toolchain.toml component installs (rustfmt/clippy); they conflict with the
       # runner-provided toolchain on Linux ARM64 and the release build does not need them.
@@ -941,6 +942,7 @@ jobs:
       needs.publish-npm.result == 'skipped'
     needs: [prepare, package, android-apk, relay-v2-binaries, publish-npm]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
       actions: read
