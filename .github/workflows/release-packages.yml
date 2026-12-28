@@ -15,15 +15,27 @@ on:
         required: false
         default: false
         type: boolean
-      skip_ci:
-        description: "Skip waiting for and validating CI (default true; set false to require exact-commit CI)"
-        required: false
-        default: true
-        type: boolean
-      skip_npm:
-        description: "Skip npm publication and publish GitHub installers only"
+      release_profile:
+        description: "GitHub installers only; no npm, mirrors, or latest promotion"
+        required: true
+        default: github-installers
+        type: choice
+        options:
+          - github-installers
+      include_macos:
+        description: "Opt in to BOTH macOS installer architectures"
         required: false
         default: false
+        type: boolean
+      skip_ci:
+        description: "Must remain false for the installer-only profile"
+        required: false
+        default: false
+        type: boolean
+      skip_npm:
+        description: "Must remain true for the installer-only profile"
+        required: false
+        default: true
         type: boolean
       recovery_run_id:
         description: "Reuse artifacts from this completed original tag-push release run"
@@ -62,6 +74,10 @@ jobs:
       artifact_run_id: ${{ steps.release.outputs.artifact_run_id }}
       recovery_run_id: ${{ steps.release.outputs.recovery_run_id }}
       ci_skipped: ${{ steps.release.outputs.ci_skipped }}
+      release_profile: ${{ steps.release.outputs.release_profile }}
+      package_matrix: ${{ steps.release.outputs.package_matrix }}
+      publish_npm: ${{ steps.release.outputs.publish_npm }}
+      sync_mirrors: ${{ steps.release.outputs.sync_mirrors }}
     steps:
       # Validation code is from the trusted default branch, not the requested tag.
       - name: Checkout trusted release automation
@@ -76,7 +92,10 @@ jobs:
         id: release
         env:
           RECOVERY_RUN_ID: ${{ github.event_name == 'workflow_dispatch' && inputs.recovery_run_id || '' }}
-          SKIP_CI: ${{ github.event_name != 'workflow_dispatch' || inputs.skip_ci }}
+          SKIP_CI: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_ci || false }}
+          SKIP_NPM: ${{ github.event_name != 'workflow_dispatch' || inputs.skip_npm }}
+          INCLUDE_MACOS: ${{ github.event_name == 'workflow_dispatch' && inputs.include_macos || false }}
+          RELEASE_PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.release_profile || 'github-installers' }}
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
@@ -86,7 +105,12 @@ jobs:
             const { pathToFileURL } = await import('node:url');
             const { resolve } = await import('node:path');
             const { writeFile } = await import('node:fs/promises');
-            const { resolveRelease, validateRecoveryRun } = await import(pathToFileURL(resolve('packages/repository-automation/index.mjs')).href);
+            const { resolveRelease, validateRecoveryRun, resolveInstallerProfile, installerMatrix } = await import(pathToFileURL(resolve('packages/repository-automation/index.mjs')).href);
+            const releaseProfile = resolveInstallerProfile({
+              eventName: context.eventName, profile: process.env.RELEASE_PROFILE,
+              includeMacos: JSON.parse(process.env.INCLUDE_MACOS),
+              skipCi: JSON.parse(process.env.SKIP_CI), skipNpm: JSON.parse(process.env.SKIP_NPM),
+            });
             const result = await resolveRelease({
               github, repo: context.repo, root: process.cwd(),
               tag: process.env.SOURCE_TAG,
@@ -94,6 +118,8 @@ jobs:
               waitForCi: true,
               skipCi: process.env.SKIP_CI === 'true',
             });
+            result.releaseProfile = releaseProfile;
+            if (result.npmTag === 'test') throw new Error('Installer profile does not publish npm test releases');
             const recoveryRunId = process.env.RECOVERY_RUN_ID
               ? await validateRecoveryRun({ github, repo: context.repo, runId: process.env.RECOVERY_RUN_ID, release: result })
               : '';
@@ -104,15 +130,18 @@ jobs:
               ci_run_id: result.ciRunId ?? '', ci_run_attempt: result.ciRunAttempt ?? '',
               artifact_run_id: recoveryRunId || String(context.runId), recovery_run_id: recoveryRunId,
               ci_skipped: result.ciSkipped,
+              release_profile: JSON.stringify(releaseProfile),
+              package_matrix: JSON.stringify(installerMatrix(releaseProfile)),
+              publish_npm: String(releaseProfile.publishNpm), sync_mirrors: String(releaseProfile.syncMirrors),
             })) core.setOutput(name, value);
             await writeFile('release-notes.md', result.notes);
             const { notes, ...evidence } = result;
             if (recoveryRunId) evidence.artifactRunId = recoveryRunId;
             await writeFile('release-evidence.json', JSON.stringify(evidence, null, 2) + '\n');
             const ciSummary = result.ciSkipped
-              ? 'Skipped by release policy (skip_ci=true)'
+              ? 'Explicitly skipped by manual release input'
               : `${result.ciUrl} (attempt ${result.ciRunAttempt})`;
-            if (result.ciSkipped) core.warning('CI validation was skipped for this release (skip_ci=true).');
+            if (result.ciSkipped) core.warning('CI validation was explicitly skipped for this release.');
             await core.summary.addRaw(`Release ${result.tag}\n\nCommit: ${result.sha}\n\nCI: ${ciSummary}\n`).write();
 
       - name: Download original release evidence
@@ -150,6 +179,7 @@ jobs:
 
   build-js-shared:
     name: Build shared JS release bundle
+    if: needs.prepare.outputs.recovery_run_id == ''
     needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -200,26 +230,7 @@ jobs:
       NODE_OPTIONS: --max-old-space-size=4096
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - target: macos-arm64
-            runner: macos-15
-            rustTarget: aarch64-apple-darwin
-          - target: macos-x64
-            runner: macos-15
-            rustTarget: x86_64-apple-darwin
-          - target: windows-x64
-            runner: windows-latest
-            rustTarget: x86_64-pc-windows-msvc
-          - target: windows-arm64
-            runner: windows-latest
-            rustTarget: aarch64-pc-windows-msvc
-          - target: linux-x64
-            runner: ubuntu-22.04
-            rustTarget: x86_64-unknown-linux-gnu
-          - target: linux-arm64
-            runner: ubuntu-22.04-arm
-            rustTarget: aarch64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.prepare.outputs.package_matrix) }}
 
     steps:
       - name: Checkout immutable release commit
@@ -493,6 +504,7 @@ jobs:
   publish-npm:
     name: Publish npm registry packages
     if: >-
+      needs.prepare.outputs.publish_npm == 'true' &&
       !cancelled() && needs.prepare.result == 'success' &&
       (needs.package.result == 'success' ||
       (needs.prepare.outputs.recovery_run_id != '' && needs.package.result == 'skipped')) &&
@@ -580,6 +592,7 @@ jobs:
   android-apk:
     name: Build Signed Android APK
     if: >-
+      needs.prepare.outputs.recovery_run_id == '' &&
       !cancelled() && needs.prepare.result == 'success' &&
       needs.prepare.outputs.npm_tag != 'test'
     needs: [prepare]
@@ -639,6 +652,7 @@ jobs:
   relay-v2-binaries:
     name: Build Relay v2 Linux binaries
     if: >-
+      needs.prepare.outputs.recovery_run_id == '' &&
       !cancelled() && needs.prepare.result == 'success' &&
       needs.prepare.outputs.npm_tag != 'test'
     needs: [prepare]
@@ -684,6 +698,7 @@ jobs:
   sync-relay-v2-cdn:
     name: Sync Relay v2 Web UI CDN
     if: >-
+      needs.prepare.outputs.sync_mirrors == 'true' &&
       !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' &&
       needs.prepare.outputs.npm_tag != 'test'
     needs: [prepare, package]
@@ -772,6 +787,7 @@ jobs:
   sync-relay-v2-r2:
     name: Sync Relay v2 binaries to Cloudflare R2
     if: >-
+      needs.prepare.outputs.sync_mirrors == 'true' &&
       !cancelled() && needs.prepare.result == 'success' && needs.relay-v2-binaries.result == 'success' &&
       needs.prepare.outputs.npm_tag != 'test'
     needs: [prepare, relay-v2-binaries]
@@ -918,11 +934,12 @@ jobs:
     name: Publish GitHub Release
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
-      (needs.package.result == 'success' ||
-      (needs.prepare.outputs.recovery_run_id != '' && needs.package.result == 'skipped')) &&
-      needs.android-apk.result == 'success' && needs.relay-v2-binaries.result == 'success' &&
-      needs.prepare.outputs.npm_tag != 'test'
-    needs: [prepare, package, android-apk, relay-v2-binaries]
+      ((needs.package.result == 'success' && needs.android-apk.result == 'success' && needs.relay-v2-binaries.result == 'success') ||
+      (needs.prepare.outputs.recovery_run_id != '' && needs.package.result == 'skipped' &&
+      needs.android-apk.result == 'skipped' && needs.relay-v2-binaries.result == 'skipped')) &&
+      needs.prepare.outputs.npm_tag != 'test' && needs.prepare.outputs.publish_npm == 'false' &&
+      needs.publish-npm.result == 'skipped'
+    needs: [prepare, package, android-apk, relay-v2-binaries, publish-npm]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -955,7 +972,7 @@ jobs:
         with:
           pattern: codexhost-*
           path: release-assets
-          merge-multiple: true
+          merge-multiple: false
           run-id: ${{ needs.prepare.outputs.artifact_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -974,11 +991,33 @@ jobs:
           CI_RUN_ID: ${{ needs.prepare.outputs.ci_run_id }}
           CI_RUN_ATTEMPT: ${{ needs.prepare.outputs.ci_run_attempt }}
           CI_SKIPPED: ${{ needs.prepare.outputs.ci_skipped }}
+          RELEASE_PROFILE_JSON: ${{ needs.prepare.outputs.release_profile }}
+          JOB_RESULTS_JSON: ${{ toJSON(needs) }}
+          RECOVERY_RUN_ID: ${{ needs.prepare.outputs.recovery_run_id }}
         with:
           script: |
             const { pathToFileURL } = await import('node:url');
             const { resolve } = await import('node:path');
-            const { verifyRelease } = await import(pathToFileURL(resolve('.release-automation/packages/repository-automation/index.mjs')).href);
+            const { readFile } = await import('node:fs/promises');
+            const { isDeepStrictEqual } = await import('node:util');
+            const { verifyRelease, assertInstallerProfile, assertInstallerJobResults } = await import(pathToFileURL(resolve('.release-automation/packages/repository-automation/index.mjs')).href);
+            const evidence = JSON.parse(await readFile('release-metadata/release-evidence.json', 'utf8'));
+            const profile = assertInstallerProfile(evidence.releaseProfile);
+            if (!isDeepStrictEqual(profile, JSON.parse(process.env.RELEASE_PROFILE_JSON)) || evidence.ciSkipped !== false) {
+              throw new Error('Installer publication profile/CI evidence drift');
+            }
+            const jobs = JSON.parse(process.env.JOB_RESULTS_JSON);
+            assertInstallerJobResults(profile, {
+              prepare: jobs.prepare.result, package: jobs.package.result,
+              android: jobs['android-apk'].result, relay: jobs['relay-v2-binaries'].result,
+              npm: jobs['publish-npm'].result,
+            }, Boolean(process.env.RECOVERY_RUN_ID));
+            try {
+              await github.rest.repos.getReleaseByTag({ ...context.repo, tag: process.env.RELEASE_TAG });
+              throw new Error('Existing release requires a separate owner decision; refusing overwrite');
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
             await verifyRelease({ github, repo: context.repo,
               tag: process.env.RELEASE_TAG, sha: process.env.RELEASE_SHA,
               tagObjectSha: process.env.TAG_OBJECT_SHA,
@@ -995,75 +1034,43 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          expected=(
-            "codexhost-${VERSION}-macos-arm64.dmg"
-            "codexhost-${VERSION}-macos-x64.dmg"
-            "codexhost-${VERSION}-windows-x64.exe"
-            "codexhost-${VERSION}-windows-arm64.exe"
-            "codexhost-${VERSION}-linux-x64.tar.gz"
-            "codexhost-${VERSION}-linux-arm64.tar.gz"
-            "codexhost-${VERSION}-android.apk"
-            "codexhost-relay-v2-linux-amd64"
-            "codexhost-relay-v2-linux-arm64"
-          )
-          files=()
-          for name in "${expected[@]}"; do
-            mapfile -d '' matches < <(find release-assets -type f -name "$name" -print0)
-            if [[ "${#matches[@]}" -ne 1 ]]; then
-              echo "expected exactly one release artifact named ${name}, found ${#matches[@]}" >&2
-              exit 1
-            fi
-            if [[ ! -s "${matches[0]}" ]]; then
-              echo "release artifact is empty: ${matches[0]}" >&2
-              exit 1
-            fi
-            files+=("${matches[0]}")
-          done
+          node --input-type=module <<'NODE'
+          import { readFile, writeFile } from 'node:fs/promises';
+          import { pathToFileURL } from 'node:url';
+          import { resolve } from 'node:path';
+          const { validateInstallerAssets } = await import(pathToFileURL(resolve('.release-automation/packages/repository-automation/index.mjs')).href);
+          const evidence = JSON.parse(await readFile('release-metadata/release-evidence.json', 'utf8'));
+          const files = await validateInstallerAssets({ root: 'release-assets', profile: evidence.releaseProfile, version: process.env.VERSION });
+          const { buildReleaseManifest, writeReleaseManifest } = await import(pathToFileURL(resolve('.release-automation/scripts/release/release-manifest.mjs')).href);
+          const manifest = await buildReleaseManifest({ tagName: process.env.TAG, version: process.env.VERSION,
+            name: `codexhost ${process.env.VERSION}`, notesFile: 'release-metadata/release-notes.md',
+            prerelease: process.env.PRERELEASE === 'true', files });
+          manifest.releaseProfile = evidence.releaseProfile;
+          await writeReleaseManifest('release-metadata/release-manifest.json', manifest);
+          await writeFile('release-metadata/release-files.nul', [...files, 'release-metadata/release-manifest.json'].join('\0') + '\0');
+          NODE
+          mapfile -d '' files < release-metadata/release-files.nul
           if [[ ! -s release-metadata/release-notes.md ]]; then
             echo "release notes are missing or empty" >&2
             exit 1
           fi
-
-          RELEASE_EXISTS="false"
-          MANIFEST_PRERELEASE="$PRERELEASE"
-          if EXISTING_PRERELEASE="$(gh release view "$TAG" --repo "${{ github.repository }}" --json isPrerelease --jq .isPrerelease 2>/dev/null)"; then
-            RELEASE_EXISTS="true"
-            if [[ "$EXISTING_PRERELEASE" == "true" || "$EXISTING_PRERELEASE" == "false" ]]; then
-              MANIFEST_PRERELEASE="$EXISTING_PRERELEASE"
-            fi
-          fi
-
-          node .release-automation/scripts/release/release-manifest.mjs \
-            --tag "$TAG" \
-            --version "$VERSION" \
-            --name "codexhost ${VERSION}" \
-            --notes-file release-metadata/release-notes.md \
-            --prerelease "$MANIFEST_PRERELEASE" \
-            --output release-metadata/release-manifest.json \
-            "${files[@]}"
-          files+=("release-metadata/release-manifest.json")
 
           node .release-automation/scripts/release/render-github-release-notes.mjs \
             --version "$VERSION" \
             --notes-file release-metadata/release-notes.md \
             --output release-metadata/github-release-notes.md
 
-          if [[ "$RELEASE_EXISTS" == "true" ]]; then
-            gh release upload "$TAG" "${files[@]}" --clobber --repo "${{ github.repository }}"
-          else
-            flags=(
-              --repo "${{ github.repository }}"
-              --verify-tag
-              --title "codexhost ${VERSION}"
-              --notes-file release-metadata/github-release-notes.md
-            )
-            if [[ "$PRERELEASE" == "true" ]]; then
-              flags+=(--prerelease --latest=false)
-            else
-              flags+=(--latest)
-            fi
-            gh release create "$TAG" "${files[@]}" "${flags[@]}"
+          flags=(
+            --repo "${{ github.repository }}"
+            --verify-tag
+            --title "codexhost ${VERSION}"
+            --notes-file release-metadata/github-release-notes.md
+            --latest=false
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            flags+=(--prerelease)
           fi
+          gh release create "$TAG" "${files[@]}" "${flags[@]}"
 
       - name: Upload release manifest
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -1076,6 +1083,7 @@ jobs:
   sync-cnb-release:
     name: Sync CNB Release mirror
     if: >-
+      needs.prepare.outputs.sync_mirrors == 'true' &&
       !cancelled() && needs.prepare.result == 'success' && needs.publish-release.result == 'success' &&
       needs.prepare.outputs.npm_tag != 'test'
     needs: [prepare, publish-release]
@@ -1160,6 +1168,7 @@ jobs:
   sync-release-r2:
     name: Sync full-platform release to Cloudflare R2
     if: >-
+      needs.prepare.outputs.sync_mirrors == 'true' &&
       !cancelled() && needs.prepare.result == 'success' && needs.publish-release.result == 'success' &&
       needs.prepare.outputs.npm_tag != 'test'
     needs: [prepare, publish-release]

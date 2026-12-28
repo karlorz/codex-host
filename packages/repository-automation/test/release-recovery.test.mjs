@@ -1,14 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { validateRecoveryRun, verifyRecoveryEvidence } from "../src/release-recovery.mjs";
+import { resolveInstallerProfile } from "../src/release-profile.mjs";
 
-const targets = [
-  "macos-arm64",
-  "macos-x64",
-  "windows-x64",
-  "windows-arm64",
-  "linux-x64",
-  "linux-arm64",
-];
+const targets = ["windows-x64", "windows-arm64", "linux-x64", "linux-arm64"];
 const release = {
   tag: "v0.16.1-0",
   version: "0.16.1-0",
@@ -19,6 +13,8 @@ const release = {
   npmTag: "latest",
   prerelease: false,
   notes: "Approved notes\n",
+  ciSkipped: false,
+  releaseProfile: resolveInstallerProfile({ eventName: "push" }),
 };
 
 function fixture() {
@@ -30,15 +26,24 @@ function fixture() {
     status: "completed",
   };
   const jobs = {
-    jobs: targets.map((target) => ({
-      name: `Build ${target}`,
+    jobs: [
+      ...targets.map((target) => `Build ${target}`),
+      "Build Signed Android APK",
+      "Build Relay v2 Linux binaries",
+    ].map((name) => ({
+      name,
       status: "completed",
       conclusion: "success",
     })),
-    total_count: 8,
+    total_count: 6,
   };
   const artifacts = {
-    artifacts: [...targets.map((target) => `codexhost-${target}`), "release-notes"].map((name) => ({
+    artifacts: [
+      ...targets.map((target) => `codexhost-${target}`),
+      "release-notes",
+      "codexhost-android-apk",
+      "codexhost-relay-v2-binaries",
+    ].map((name) => ({
       name,
       expired: false,
       size_in_bytes: 100,
@@ -63,7 +68,7 @@ function fixture() {
 }
 
 describe("original release artifact recovery", () => {
-  it("accepts only an original completed tag run with six successful builds and retained artifacts", async () => {
+  it("accepts only the original profile's successful builds including Android/Relay and retained artifacts", async () => {
     expect(await validateRecoveryRun(fixture().options)).toBe("123");
   });
   it.each([
@@ -80,7 +85,7 @@ describe("original release artifact recovery", () => {
   it("rejects failed builds, expired artifacts, and invalid run IDs", async () => {
     const f = fixture();
     f.jobs.jobs[0].conclusion = "failure";
-    await expect(validateRecoveryRun(f.options)).rejects.toThrow("successful Build macos-arm64");
+    await expect(validateRecoveryRun(f.options)).rejects.toThrow("successful Build windows-x64");
     f.jobs.jobs[0].conclusion = "success";
     f.artifacts.artifacts[0].expired = true;
     await expect(validateRecoveryRun(f.options)).rejects.toThrow("expired recovery artifact");

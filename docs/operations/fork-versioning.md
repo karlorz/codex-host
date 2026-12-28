@@ -1,5 +1,11 @@
 # Fork versioning (`karlorz/codex-host`)
 
+The owner-approved [GitHub installer-only profile](installer-release-profile.md)
+is a bounded exception to the paired npm/latest release guidance below. It retains
+Android, makes both Mac architectures opt-in, excludes npm/mirror publication and
+does not promote GitHub latest. Read that profile before selecting release inputs.
+
+
 This checkout tracks [BytePioneer-AI/codex-host](https://github.com/BytePioneer-AI/codex-host) as `upstream` and publishes only to the fork [karlorz/codex-host](https://github.com/karlorz/codex-host). It does not define upstream BytePioneer release policy.
 
 Package identity follows the same fork-scope rule as other karlorz forks: a permanent `@karlorz/` rename, not a publish-time override, and not `@codexhost/*`.

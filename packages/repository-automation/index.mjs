@@ -10,3 +10,11 @@ export {
   validateReleaseVersion,
 } from "./src/release.mjs";
 export { validateRecoveryRun, verifyRecoveryEvidence } from "./src/release-recovery.mjs";
+export {
+  resolveInstallerProfile,
+  assertInstallerProfile,
+  installerMatrix,
+  expectedInstallerAssets,
+  assertInstallerJobResults,
+  validateInstallerAssets,
+} from "./src/release-profile.mjs";
