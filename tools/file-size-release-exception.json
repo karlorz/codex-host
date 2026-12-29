@@ -1,0 +1,172 @@
+{
+  "schema": 2,
+  "source_sha": "9deaa00f9bbf69c471fdfd32fb66643b4016ed40",
+  "tree": "65fbafedaac3e3e470bab9ec0e0c93f436eefc17",
+  "checker_sha256": "7c70becb04743f99b067146bf1eff83500cb6d5b13a163a32b721c82a1bfc1a3",
+  "baseline_sha256": "ae92cb64544c1bfa7f2a23083999f8f6498e931cb4e492fab9730ec45c7c871b",
+  "duration_seconds": 604800,
+  "entries": [
+    {
+      "file": "crates/launcher/src/desktop_attachment.rs",
+      "lines": 1734,
+      "allowed": 1500,
+      "kind": "exceeded-ceiling",
+      "blob": "64f709096ee0ae3a9b0974577e241842d2d3de2d",
+      "sha256": "675d9106e4d9264054fb773ca50d82bf8b60952ece6616e517845a8d5e855d7f"
+    },
+    {
+      "file": "crates/launcher/src/main.rs",
+      "lines": 4328,
+      "allowed": 4096,
+      "kind": "exceeded-baseline",
+      "blob": "ee3128104731dc490d2775b8e3019a501c288be6",
+      "sha256": "58702926dca7f6a657d4615eb4c74782f76c9bb59a125b2c84ddd15b48784fff"
+    },
+    {
+      "file": "crates/platform/src/installation.rs",
+      "lines": 2051,
+      "allowed": 1998,
+      "kind": "exceeded-baseline",
+      "blob": "d369913e5f84e9bc0754ce4ebcba698523169410",
+      "sha256": "038a53546c530131df1d11609d54b547d2212deb7c1b657c762d68d3bce53c08"
+    },
+    {
+      "file": "packages/adapters/claude-code/src/claude-code-adapter.ts",
+      "lines": 4510,
+      "allowed": 4500,
+      "kind": "exceeded-baseline",
+      "blob": "8bcafc4a71548a6dbb0ce7372fe19a403cda3c3e",
+      "sha256": "739727e9eed12f0a2e031e0b638aa186582f7c8e53975ea18147ac812599820d"
+    },
+    {
+      "file": "packages/adapters/grok/src/acp-transport.ts",
+      "lines": 1525,
+      "allowed": 1500,
+      "kind": "exceeded-ceiling",
+      "blob": "8488d48a40c9f9e66fe3820321e2f323c6c11fd0",
+      "sha256": "7f24f5522fb86f1e47794afc0ec58415385cd87bc7186d0481ccc596b443dee3"
+    },
+    {
+      "file": "packages/adapters/grok/src/grok-adapter.ts",
+      "lines": 3356,
+      "allowed": 2175,
+      "kind": "exceeded-baseline",
+      "blob": "83cc24f3cba8420561018837bd15c1d5e0ae214f",
+      "sha256": "a4be1dd88d74dd37dfc62d284549de377c932378912e0ba98b13ad1eb65097e0"
+    },
+    {
+      "file": "packages/adapters/kiro-cli/src/kiro-adapter.ts",
+      "lines": 2073,
+      "allowed": 2063,
+      "kind": "exceeded-baseline",
+      "blob": "ac44a76962f913f43abaee2ac938e0f9ce5da379",
+      "sha256": "82e7ebc828e5ef627fd22692162141ed1a7d4b2e74a88723cc3d2c4a6c6ecfa7"
+    },
+    {
+      "file": "packages/adapters/omp/src/omp-adapter.ts",
+      "lines": 3679,
+      "allowed": 3669,
+      "kind": "exceeded-baseline",
+      "blob": "812ffeaa4e3dced5767e4466daa0a0f96265e369",
+      "sha256": "5ba696597448b02d3a5f84beaad4e00e256fd0434f9c674763d330304e51a102"
+    },
+    {
+      "file": "packages/adapters/opencode/src/opencode-adapter.ts",
+      "lines": 1927,
+      "allowed": 1917,
+      "kind": "exceeded-baseline",
+      "blob": "18dd4fad71a54160c866bc70c9809f8399f4eb95",
+      "sha256": "e85f78fcf7b4fb218aae42879cd23a683d445cd34f6e99146d726a93df78504b"
+    },
+    {
+      "file": "packages/adapters/pi/src/pi-adapter.ts",
+      "lines": 3125,
+      "allowed": 3115,
+      "kind": "exceeded-baseline",
+      "blob": "fdf4f53592607f1c6431e55dad51d76af347c3f2",
+      "sha256": "bb9fdc4d7cc46722029ac73dd1e20c77a7374c99a41d36eeedd1a37cfd86f5de"
+    },
+    {
+      "file": "packages/host-runtime/src/app-server-host.ts",
+      "lines": 16650,
+      "allowed": 15678,
+      "kind": "exceeded-baseline",
+      "blob": "ee1e123acc69d6bda66de6c5f9eb54b9b92b3354",
+      "sha256": "9ee073d297fb66887b7ca03adbf9a18047427562bf96806009311db691888a2d"
+    },
+    {
+      "file": "packages/host-runtime/src/delegation-watch.ts",
+      "lines": 2275,
+      "allowed": 2201,
+      "kind": "exceeded-baseline",
+      "blob": "14baa840f9e5f349a371ab13546db9c9e6331520",
+      "sha256": "f9e3ba77fa45876e8dc2e23a27916ceffda57000015025b7177ca01c90240785"
+    },
+    {
+      "file": "packages/host-runtime/src/external-thread-repository.ts",
+      "lines": 1575,
+      "allowed": 1500,
+      "kind": "exceeded-ceiling",
+      "blob": "62493034776defb3bf48f13968542df23056a26e",
+      "sha256": "d78a78cd79ce1ce37d69b128f5c13b095aa8730d708e9020b8b812a9301219c9"
+    },
+    {
+      "file": "packages/host-runtime/src/harness-delegation-coordinator.ts",
+      "lines": 1513,
+      "allowed": 1500,
+      "kind": "exceeded-ceiling",
+      "blob": "1283ecb98f8235a717cd6656ccfea8e1063821e8",
+      "sha256": "61adae3906b46947a2bd8fd9f3b04afb6971c97c6d28e8a8dac08eed0ddd0aeb"
+    },
+    {
+      "file": "packages/mapping-store/src/mapping-store.ts",
+      "lines": 3093,
+      "allowed": 3083,
+      "kind": "exceeded-baseline",
+      "blob": "0ef61ad50fbab714af94387bccfed7d6eb4ee265",
+      "sha256": "34c4a265195e2424557f1954845204ba6235efb593823d651cb3852ff8bd0be2"
+    },
+    {
+      "file": "packages/protocol-core/src/codex-ui-projector.ts",
+      "lines": 2159,
+      "allowed": 2087,
+      "kind": "exceeded-baseline",
+      "blob": "d0c28506c69f8db55cb23c637ad23fb7ef77e797",
+      "sha256": "6209879f8e948b72f04b1ade38b0dc14613e450896f9da113272cb2c07b5ac74"
+    },
+    {
+      "file": "packages/renderer-extension/src/renderer-binding-probe.ts",
+      "lines": 5932,
+      "allowed": 5787,
+      "kind": "exceeded-baseline",
+      "blob": "59309296baca22ace0a35c6dcfbe1cf5a5f90f31",
+      "sha256": "73e498406e28f0916d3dedb93468a15a0f6a80cdb3b6273412bb51ecbbab04af"
+    },
+    {
+      "file": "packages/renderer-extension/src/renderer-model-client.ts",
+      "lines": 1668,
+      "allowed": 1663,
+      "kind": "exceeded-baseline",
+      "blob": "573941bb288ac6db31af0160a6172b5a6086c82c",
+      "sha256": "92b0b4763461369cbe50de084dc0c2c636139b1f990b70b2bc35ee84dc9a9aac"
+    },
+    {
+      "file": "packages/renderer-extension/src/settings/connections-page.ts",
+      "lines": 1794,
+      "allowed": 1780,
+      "kind": "exceeded-baseline",
+      "blob": "4962ba288b78c7a0d70aa8a01cbe95c8ed3bd33d",
+      "sha256": "36a918f3c65157eab3f6c4cfc82642d57fa2a9fa4fe60b61c5132eca2bb13955"
+    },
+    {
+      "file": "packages/web-server/src/ch-thread-view.ts",
+      "lines": 1736,
+      "allowed": 1731,
+      "kind": "exceeded-baseline",
+      "blob": "b58848571769952d00f01084dd247342fa4ce8f4",
+      "sha256": "6de421d2243e41a42f96515038e93d8c91bc928d01f040a5f548c969f6bec92e"
+    }
+  ],
+  "scan_roots": ["packages", "apps/web-ui/packages", "apps/desktop-shell/src-tauri/src", "crates"],
+  "integrated_checker_sha256": "9b922d911ef340a04d0f6a31104572b391bdbd0fdd51e65ee7f857451ec295d9"
+}

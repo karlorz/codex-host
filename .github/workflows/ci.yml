@@ -3,6 +3,11 @@ name: CI
 on:
   workflow_dispatch:
     inputs:
+      file_size_exception_receipt:
+        description: Nonsecret owner-approved exact file-size receipt JSON (attended dispatch only)
+        type: string
+        required: false
+        default: ""
       platform:
         description: Platform to check
         type: choice
@@ -168,7 +173,14 @@ jobs:
         run: npx prettier --check .
 
       - name: Lint
+        if: github.event_name != 'workflow_dispatch' || inputs.file_size_exception_receipt == ''
         run: npm run lint
+
+      - name: Lint with explicit file-size receipt
+        if: github.event_name == 'workflow_dispatch' && inputs.file_size_exception_receipt != ''
+        env:
+          FILE_SIZE_EXCEPTION_RECEIPT_JSON: ${{ inputs.file_size_exception_receipt }}
+        run: node tools/run-release-lint.mjs
 
       - name: Typecheck
         run: npm run typecheck

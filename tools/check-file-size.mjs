@@ -6,6 +6,7 @@
 // baselined files to lower limits and drop entries that are deleted or <= DEFAULT_MAX_LINES.
 // Standard `--update` never raises a limit or adds unlisted files; pass `--update --seed` only
 // when intentionally re-seeding the baseline.
+import { applyReleaseException } from "./file-size-release-exception.mjs";
 import { realpathSync } from "node:fs";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, extname, relative, resolve, sep } from "node:path";
@@ -137,7 +138,12 @@ export function compareToBaseline(current, baseline, maxLines = DEFAULT_MAX_LINE
         stale.push({ file, lines, allowed, reason: "shrunk" });
       }
     } else if (lines > maxLines) {
-      regressions.push({ file, lines, allowed: maxLines, kind: "exceeded-ceiling" });
+      regressions.push({
+        file,
+        lines,
+        allowed: maxLines,
+        kind: "exceeded-ceiling",
+      });
     }
   }
 
@@ -212,7 +218,11 @@ export async function runFileSizeCheck({
   maxLines,
   update = false,
   seed = false,
+  releaseExceptionReceipt,
+  releaseExceptionReadGit,
 } = {}) {
+  if (releaseExceptionReceipt && (update || seed))
+    throw new Error("Exception cannot update or seed a baseline");
   const baseline = await readBaseline(baselinePath);
   const ceiling = maxLines ?? baseline.maxLines;
   const current = await scanRepositoryFiles({ rootDir, scanRoots });
@@ -227,6 +237,27 @@ export async function runFileSizeCheck({
   }
 
   const { regressions, stale } = compareToBaseline(current, baseline.files, ceiling);
+  if (releaseExceptionReceipt) {
+    const exception = await applyReleaseException({
+      rootDir,
+      baselinePath,
+      scanRoots,
+      ceiling,
+      current,
+      regressions,
+      receiptPath: releaseExceptionReceipt,
+      readGit: releaseExceptionReadGit,
+    });
+    return {
+      updated: false,
+      ceiling,
+      files: baseline.files,
+      regressions: exception.regressions,
+      originalRegressions: regressions,
+      stale,
+      exception,
+    };
+  }
   return { updated: false, ceiling, files: baseline.files, regressions, stale };
 }
 
@@ -248,7 +279,27 @@ function formatRegressionMessages(regressions) {
 async function main() {
   const update = process.argv.includes("--update");
   const seed = process.argv.includes("--seed");
-  const result = await runFileSizeCheck({ update, seed });
+  const flag = "--release-exception-receipt";
+  const positions = process.argv.flatMap((arg, index) => (arg === flag ? [index] : []));
+  if (
+    positions.length > 1 ||
+    (positions.length &&
+      (!process.argv[positions[0] + 1] || process.argv[positions[0] + 1].startsWith("--")))
+  ) {
+    throw new Error("Exactly one receipt path is required");
+  }
+  const releaseExceptionReceipt = positions.length ? process.argv[positions[0] + 1] : undefined;
+  const result = await runFileSizeCheck({
+    update,
+    seed,
+    releaseExceptionReceipt,
+  });
+  if (result.exception) {
+    console.warn(
+      `File-size exception: ${result.exception.state}${result.exception.reason ? ` (${result.exception.reason})` : ""}; original violations: ${result.originalRegressions.length}`,
+    );
+    if (result.exception.state !== "APPROVED_EXCEPTION") process.exitCode = 1;
+  }
   const baselineRel = relative(repositoryRoot, defaultBaselinePath).split(sep).join("/");
 
   if (result.updated) {
