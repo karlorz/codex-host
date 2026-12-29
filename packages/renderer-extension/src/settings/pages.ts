@@ -67,12 +67,6 @@ import {
   createMcpClientsSettingsPage,
   type RendererExternalClientsClient,
 } from "./mcp-clients-page.js";
-import { RendererRequestTransportError } from "../renderer-request-sender.js";
-import {
-  RendererUpdateRequestTimeoutError,
-  runBoundedRendererUpdateRequest,
-} from "./update-request.js";
-import { createRendererUpdateStatusPoll } from "./update-status-poll.js";
 
 export type {
   RendererConnectionAgentSnapshot,

@@ -46,7 +46,6 @@ import {
   harnessIdSchema,
   harnessPermissionModeIdSchema,
   hostItemIdSchema,
-  nativeTurnRefSchema,
   sameHarnessModelRef,
 } from "@codexhost/shared-contracts";
 import {
@@ -56,7 +55,6 @@ import {
   cursorCurrentPermissionModeId,
   cursorHostPermissionModes,
   cursorModes,
-  cursorModelSelection,
   cursorNativeModeIsWritable,
   cursorRunnableNativeModeId,
   cursorUsesNativeSessionModes,
@@ -93,7 +91,6 @@ import {
 } from "./thinking.js";
 import {
   CURSOR_COMMAND_CATALOG,
-  cursorCommands,
   cursorSessionCatalog,
   cursorCommandPrompt,
 } from "./slash-commands.js";
