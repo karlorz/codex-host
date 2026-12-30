@@ -271,6 +271,8 @@ export interface RendererSettingsMessages {
   readonly close: string;
   readonly starOnGitHub: string;
   readonly sectionsLabel: string;
+  readonly scrollSectionsLeft: string;
+  readonly scrollSectionsRight: string;
   readonly generalSection: string;
   readonly pluginsSection: string;
   readonly otherSection: string;
@@ -436,6 +438,15 @@ export interface RendererSettingsMessages {
   readonly connectionStatus: string;
   readonly connectionHostsScrollLeft: string;
   readonly connectionHostsScrollRight: string;
+  readonly dshLaunchPathLabel: string;
+  readonly dshLaunchPathPlaceholder: string;
+  readonly dshLaunchPathHelp: string;
+  readonly dshLaunchPathReset: string;
+  readonly dshAdvancedSettings: string;
+  readonly dshCustomPath: string;
+  readonly dshDefaultPath: string;
+  readonly dshVerificationHistory: string;
+  readonly dshWebProviderHint: string;
   readonly launchPathLabel: string;
   readonly launchPathPlaceholder: string;
   readonly launchPathWorkbuddyHelp: string;
@@ -478,7 +489,6 @@ export interface RendererSettingsMessages {
   readonly grokComputerUseApplyFailed: string;
   readonly connectionOfficialWebsite: string;
   readonly connectionOpenHarnessWeb: string;
-  readonly connectionDeepSeekTestedVersions: string;
   readonly connectionInstall: string;
   readonly connectionInstallDescription: string;
   readonly connectionInstallRunning: string;
@@ -506,6 +516,13 @@ export interface RendererSettingsMessages {
   readonly harnessVersionUpToDate: string;
   readonly harnessVersionUpdated: string;
   readonly harnessVersionFailed: string;
+  readonly harnessVersionErrorTimeout: string;
+  readonly harnessVersionErrorCommandFailed: string;
+  readonly harnessVersionErrorNotInstalled: string;
+  readonly harnessVersionErrorVersionUnconfirmed: string;
+  readonly harnessVersionManualUpdateHint: string;
+  readonly harnessVersionCopyCommand: string;
+  readonly harnessVersionCommandCopied: string;
   readonly harnessVersionUnsupported: string;
   readonly harnessVersionManual: string;
   readonly harnessVersionNote: string;
@@ -555,13 +572,47 @@ export interface RendererSettingsMessages {
   readonly updateBackgroundDownloading: string;
   readonly updateBackgroundFailedTitle: string;
   readonly updateBackgroundFailedHint: string;
+  readonly updatePreferencesGroup: string;
+  readonly updateBackgroundStagingTitle: string;
+  readonly updateBackgroundStagingDescription: string;
+  readonly updatePreferencesSaveFailed: string;
   readonly updateNpmDownloadProgress: string;
   readonly updateAndRestart: string;
   readonly updateRestartToUpdate: string;
   readonly updateConfirmRunningTitle: string;
   readonly updateConfirmRunningDetail: string;
+  readonly updateConfirmAllFinishedTitle: string;
+  readonly updateConfirmAllFinishedDetail: string;
+  readonly updateConfirmUntitledSession: string;
+  readonly updateConfirmSubagentBadge: string;
+  readonly updateConfirmNotWaitableBadge: string;
+  readonly updateConfirmFallbackCountRow: string;
+  readonly updateConfirmBackgroundNote: string;
+  readonly updateConfirmAutoResumeLabel: string;
+  readonly updateConfirmAutoResumeHint: string;
   readonly updateConfirmCancel: string;
+  readonly updateConfirmRestartWhenIdle: string;
+  readonly updateConfirmRestartNow: string;
   readonly updateConfirmProceed: string;
+  readonly updateWaitingForIdleTitle: string;
+  readonly updateWaitingForIdleZeroTitle: string;
+  readonly updateWaitingForIdleDetail: string;
+  readonly updateWaitingForIdleDetailWithVersion: string;
+  readonly updateWaitingCancel: string;
+  readonly updateWaitingRestartNow: string;
+  readonly updateWaitingAutoResumeOn: string;
+  readonly updateRecoveryResumingTitle: string;
+  readonly updateRecoveryResumedTitle: string;
+  readonly updateRecoveryInterruptedTitle: string;
+  readonly updateRecoveryShowDetails: string;
+  readonly updateRecoveryHideDetails: string;
+  readonly updateRecoveryDismiss: string;
+  readonly updateRecoveryOpenSession: string;
+  readonly updateRecoveryStatusPending: string;
+  readonly updateRecoveryStatusResuming: string;
+  readonly updateRecoveryStatusResumed: string;
+  readonly updateRecoveryStatusFailed: string;
+  readonly updateRecoveryStatusManual: string;
   readonly updateChecking: string;
   readonly updatesDescription: string;
   readonly updateCheckAction: string;
@@ -572,6 +623,7 @@ export interface RendererSettingsMessages {
   readonly updateInstalling: string;
   readonly updateInstallingNpm: string;
   readonly updateRequestTimeout: string;
+  readonly updateCheckTimeoutRetained: string;
   readonly updateServiceUnavailable: string;
   readonly updateReconnecting: string;
   readonly updateResultUnavailable: string;
@@ -731,6 +783,8 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   close: "Close settings",
   starOnGitHub: "Star to support",
   sectionsLabel: "Settings sections",
+  scrollSectionsLeft: "Show previous sections",
+  scrollSectionsRight: "Show more sections",
   generalSection: "General",
   pluginsSection: "Plugin Pages",
   otherSection: "Other",
@@ -934,6 +988,17 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatus: "Status",
   connectionHostsScrollLeft: "Show previous Hosts",
   connectionHostsScrollRight: "Show more Hosts",
+  dshLaunchPathLabel: "DSH launch path",
+  dshLaunchPathPlaceholder: "Desktop folder or dsh CLI",
+  dshLaunchPathHelp:
+    "Use an absolute path to fix detection or switch installations. Restart CodexHost to apply.",
+  dshLaunchPathReset: "Reset path",
+  dshAdvancedSettings: "Advanced settings",
+  dshCustomPath: "Advanced settings · Custom path",
+  dshDefaultPath: "Advanced settings · No override",
+  dshVerificationHistory: "View verification history",
+  dshWebProviderHint:
+    "Desktop and Web use separate provider settings. If models are missing, configure them in Web.",
   launchPathLabel: "Installed application path",
   launchPathPlaceholder: "Installation folder, e.g. D:\\program\\WorkBuddy",
   launchPathWorkbuddyHelp:
@@ -990,8 +1055,6 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   grokComputerUseApplyFailed: "Could not apply the saved setting to Grok config.",
   connectionOfficialWebsite: "Visit official website",
   connectionOpenHarnessWeb: "Open DeepSeek Harness Web",
-  connectionDeepSeekTestedVersions:
-    "Supported DSH versions: 0.1.7-rc.1, 0.1.7-rc.2, 0.2.0-rc.1, 0.2.0-rc.2, 0.2.1-rc.1, 0.2.1-rc.2, 0.2.1-rc.3, 0.2.1-rc.4, 0.2.1-rc.5, 0.2.2-rc.1, 0.2.2-rc.2, 0.2.2-rc.3, 0.2.2-rc.4, 0.2.2-rc.5, 0.3.0-rc.1, 0.3.0-rc.2 and 0.3.0-rc.3. Versions newer than 0.3.0-rc.3 can be tried, but compatibility may be limited; versions older than 0.1.7-rc.1 must be upgraded first.",
   connectionInstall: "Install",
   connectionInstallDescription: "This Harness was not detected.",
   connectionInstallRunning:
@@ -1023,6 +1086,13 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     "Update verified. New sessions that reuse a running Harness process may still use the old version until that process restarts.",
   harnessVersionFailed:
     "Could not complete the operation. Check the network connection or native installation.",
+  harnessVersionErrorTimeout: "An update command timed out.",
+  harnessVersionErrorCommandFailed: "Update command failed.",
+  harnessVersionErrorNotInstalled: "CLI not installed.",
+  harnessVersionErrorVersionUnconfirmed: "New version could not be confirmed after update.",
+  harnessVersionManualUpdateHint: "You can also update manually in your terminal:",
+  harnessVersionCopyCommand: "Copy",
+  harnessVersionCommandCopied: "Copied",
   harnessVersionUnsupported: "This Host or plugin does not support CLI version management.",
   harnessVersionManual: "Use the original installer to update this installation.",
   harnessVersionNote:
@@ -1079,14 +1149,55 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateBackgroundFailedTitle: "New version v{version} found, but background download failed.",
   updateBackgroundFailedHint:
     "You can retry automatic update, or install manually using the command or GitHub Release link below.",
+  updatePreferencesGroup: "Update preferences",
+  updateBackgroundStagingTitle: "Download updates in the background",
+  updateBackgroundStagingDescription:
+    "When off, CodexHost still checks for updates and notifies you, but downloads the package only when you start an update.",
+  updatePreferencesSaveFailed: "Could not save update preference. Please try again.",
   updateNpmDownloadProgress: "Downloading npm packages ({completed}/{total} · {percent}%)",
   updateAndRestart: "Update",
   updateRestartToUpdate: "Restart to update",
-  updateConfirmRunningTitle: "Restart with running sessions?",
+  updateConfirmRunningTitle: "Sessions are still running",
   updateConfirmRunningDetail:
-    "{count} session(s) are currently running. Restarting to update will interrupt them. Chat history is preserved, and interrupted tasks will not resume automatically.",
+    "{count} session(s) are currently running. Wait for them to finish or restart now.",
+  updateConfirmAllFinishedTitle: "Ready to restart",
+  updateConfirmAllFinishedDetail:
+    "All running sessions have finished. You can restart to update now.",
+  updateConfirmUntitledSession: "Untitled session",
+  updateConfirmSubagentBadge: "Subagent",
+  updateConfirmNotWaitableBadge: "Won’t wait",
+  updateConfirmFallbackCountRow: "{count} active session(s) running",
+  updateConfirmBackgroundNote:
+    "Background terminals and long-running commands are not waited for and will stop on restart.",
+  updateConfirmAutoResumeLabel:
+    "Auto-resume these sessions and keep queued messages after immediate restart",
+  updateConfirmAutoResumeHint: "If unchecked, queued follow-ups are kept and paused by default.",
   updateConfirmCancel: "Cancel",
-  updateConfirmProceed: "Restart and update",
+  updateConfirmRestartWhenIdle: "Restart when done",
+  updateConfirmRestartNow: "Restart now",
+  updateConfirmProceed: "Restart now",
+  updateWaitingForIdleTitle: "Waiting for {count} session(s) to finish before restarting…",
+  updateWaitingForIdleZeroTitle: "All sessions finished, preparing to restart…",
+  updateWaitingForIdleDetail:
+    "CodexHost will install the update and restart automatically once active sessions finish.",
+  updateWaitingForIdleDetailWithVersion:
+    "Target v{version} · Will install and restart automatically once active sessions finish.",
+  updateWaitingCancel: "Cancel waiting",
+  updateWaitingRestartNow: "Restart now",
+  updateWaitingAutoResumeOn: "Auto-resume enabled if restarted early",
+  updateRecoveryResumingTitle: "Updated to v{version} · Auto-resuming {count} session(s)",
+  updateRecoveryResumedTitle: "Updated to v{version} · Auto-resumed {count} session(s)",
+  updateRecoveryInterruptedTitle:
+    "Updated to v{version} · {count} session(s) interrupted on restart",
+  updateRecoveryShowDetails: "Details",
+  updateRecoveryHideDetails: "Hide",
+  updateRecoveryDismiss: "Dismiss",
+  updateRecoveryOpenSession: "Open",
+  updateRecoveryStatusPending: "Queued",
+  updateRecoveryStatusResuming: "Resuming",
+  updateRecoveryStatusResumed: "Resumed",
+  updateRecoveryStatusFailed: "Failed",
+  updateRecoveryStatusManual: "Needs action",
   updateChecking: "Checking for updates...",
   updatesDescription: "Check for new releases, review changelogs, and manage installation.",
   updateCheckAction: "Check for updates",
@@ -1098,6 +1209,7 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstallingNpm: "Installing update through npm...",
   updateRequestTimeout:
     "The update service did not respond. Download the latest version from GitHub Releases below.",
+  updateCheckTimeoutRetained: "Update check timed out. Showing the last known update status.",
   updateServiceUnavailable:
     "Automatic updates are unavailable right now. Download the latest version from GitHub Releases below.",
   updateReconnecting: "Waiting for the update service to reconnect...",
@@ -1339,7 +1451,6 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
     "usage-statistics": "Usage statistics",
     updates: "Updates",
     about: "About",
-    sponsor: "Sponsor",
   }),
 });
 
@@ -1355,6 +1466,8 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   close: "关闭设置",
   starOnGitHub: "Star 支持",
   sectionsLabel: "设置分类",
+  scrollSectionsLeft: "查看前面的分类",
+  scrollSectionsRight: "查看更多分类",
   generalSection: "通用",
   pluginsSection: "插件页面",
   otherSection: "其他",
@@ -1551,6 +1664,15 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatus: "状态",
   connectionHostsScrollLeft: "查看前面的 Host",
   connectionHostsScrollRight: "查看更多 Host",
+  dshLaunchPathLabel: "DSH 启动路径",
+  dshLaunchPathPlaceholder: "桌面端安装目录或 dsh 命令的绝对路径",
+  dshLaunchPathHelp: "自动发现失败或切换安装版本时填写。修改后重启 CodexHost 生效。",
+  dshLaunchPathReset: "恢复默认路径",
+  dshAdvancedSettings: "高级设置",
+  dshCustomPath: "高级设置 · 自定义路径",
+  dshDefaultPath: "高级设置 · 未指定路径",
+  dshVerificationHistory: "查看完整验证记录",
+  dshWebProviderHint: "桌面端与 Web 的模型服务配置相互独立。缺少模型时，请在 Web 中配置。",
   launchPathLabel: "应用安装路径",
   launchPathPlaceholder: "填写安装目录，例如 D:\\program\\WorkBuddy",
   launchPathWorkbuddyHelp:
@@ -1599,8 +1721,6 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   grokComputerUseApplyFailed: "无法将已保存的设置写入 Grok 配置。",
   connectionOfficialWebsite: "访问官网",
   connectionOpenHarnessWeb: "打开 DeepSeek Harness Web",
-  connectionDeepSeekTestedVersions:
-    "支持 DSH 版本：0.1.7-rc.1、0.1.7-rc.2、0.2.0-rc.1、0.2.0-rc.2、0.2.1-rc.1、0.2.1-rc.2、0.2.1-rc.3、0.2.1-rc.4、0.2.1-rc.5、0.2.2-rc.1、0.2.2-rc.2、0.2.2-rc.3、0.2.2-rc.4、0.2.2-rc.5、0.3.0-rc.1、0.3.0-rc.2 和 0.3.0-rc.3。高于 0.3.0-rc.3 的版本可以尝试连接，但适配度可能有限；低于 0.1.7-rc.1 的版本需要先升级。",
   connectionInstall: "安装",
   connectionInstallDescription: "尚未检测到该 Harness。",
   connectionInstallRunning: "正在所选 Host 上安装，离开页面不会中断。安装后可能仍需登录或配置。",
@@ -1630,6 +1750,13 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   harnessVersionUpdated:
     "已确认更新成功。若新会话复用运行中的 Harness 进程，可能要等该进程重启后才能使用新版本。",
   harnessVersionFailed: "操作未完成，请检查网络连接或原生安装。",
+  harnessVersionErrorTimeout: "更新相关命令执行超时。",
+  harnessVersionErrorCommandFailed: "更新命令执行失败。",
+  harnessVersionErrorNotInstalled: "未检测到已安装的 CLI。",
+  harnessVersionErrorVersionUnconfirmed: "更新后未检测到新版本，请检查本机安装。",
+  harnessVersionManualUpdateHint: "也可以在终端手动运行以下命令更新：",
+  harnessVersionCopyCommand: "复制",
+  harnessVersionCommandCopied: "已复制",
   harnessVersionUnsupported: "当前 Host 或插件不支持 CLI 版本管理。",
   harnessVersionManual: "请使用原安装方式更新此 Harness。",
   harnessVersionNote:
@@ -1683,14 +1810,48 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateBackgroundFailedTitle: "已发现新版本 v{version}，后台自动下载失败",
   updateBackgroundFailedHint:
     "你可以点击重试，或直接使用下方的手动更新命令与 GitHub Release 下载链接安装。",
+  updatePreferencesGroup: "更新偏好",
+  updateBackgroundStagingTitle: "后台自动预下载更新",
+  updateBackgroundStagingDescription:
+    "关闭后仍会自动检查更新并提醒，仅在你手动点击更新时再下载安装包。",
+  updatePreferencesSaveFailed: "无法保存更新偏好，请重试。",
   updateNpmDownloadProgress: "正在下载 npm 安装包（{completed}/{total} · {percent}%）",
   updateAndRestart: "更新",
   updateRestartToUpdate: "重启以更新",
-  updateConfirmRunningTitle: "确认中断运行中的会话并重启？",
-  updateConfirmRunningDetail:
-    "当前有 {count} 个会话正在运行。重启以应用更新将中断这些任务；聊天记录会保留，中断的任务不会自动续跑。",
+  updateConfirmRunningTitle: "有会话正在运行",
+  updateConfirmRunningDetail: "当前有 {count} 个会话正在运行，可等待完成后重启，或立即更新。",
+  updateConfirmAllFinishedTitle: "可以立即重启更新",
+  updateConfirmAllFinishedDetail: "所有运行中会话已完成，现在可以直接重启以应用更新。",
+  updateConfirmUntitledSession: "未命名会话",
+  updateConfirmSubagentBadge: "子会话",
+  updateConfirmNotWaitableBadge: "不可等待",
+  updateConfirmFallbackCountRow: "当前有 {count} 个会话正在运行",
+  updateConfirmBackgroundNote: "后台终端与常驻命令不会等待，重启时会停止。",
+  updateConfirmAutoResumeLabel: "立即重启后自动续跑上述会话，并保留排队消息",
+  updateConfirmAutoResumeHint: "取消勾选时，排队中的追问将保留并默认暂停。",
   updateConfirmCancel: "取消",
-  updateConfirmProceed: "确认重启并更新",
+  updateConfirmRestartWhenIdle: "完成后重启",
+  updateConfirmRestartNow: "立即重启",
+  updateConfirmProceed: "立即重启",
+  updateWaitingForIdleTitle: "等待 {count} 个会话完成后自动重启…",
+  updateWaitingForIdleZeroTitle: "会话已完成，正在准备重启更新…",
+  updateWaitingForIdleDetail: "活跃会话全部结束后，将自动安装更新并重启。",
+  updateWaitingForIdleDetailWithVersion: "目标版本 v{version} · 活跃会话结束后自动安装并重启。",
+  updateWaitingCancel: "取消等待",
+  updateWaitingRestartNow: "立即重启",
+  updateWaitingAutoResumeOn: "若提前立即重启，将自动续跑上述会话",
+  updateRecoveryResumingTitle: "已更新至 v{version}，正在后台自动续跑 {count} 个会话",
+  updateRecoveryResumedTitle: "已更新至 v{version}，已自动续跑 {count} 个会话",
+  updateRecoveryInterruptedTitle: "已更新至 v{version}，有 {count} 个会话在重启时中断",
+  updateRecoveryShowDetails: "查看会话",
+  updateRecoveryHideDetails: "收起",
+  updateRecoveryDismiss: "关闭",
+  updateRecoveryOpenSession: "打开",
+  updateRecoveryStatusPending: "等待续跑",
+  updateRecoveryStatusResuming: "续跑中",
+  updateRecoveryStatusResumed: "已续跑",
+  updateRecoveryStatusFailed: "续跑失败",
+  updateRecoveryStatusManual: "待继续",
   updateChecking: "正在检查更新...",
   updatesDescription: "检查版本更新、查看更新日志并管理安装方式。",
   updateCheckAction: "检查更新",
@@ -1701,6 +1862,7 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   updateInstalling: "正在安装更新...",
   updateInstallingNpm: "正在通过 npm 安装...",
   updateRequestTimeout: "更新服务未响应，请通过下方 GitHub Releases 手动下载最新版本。",
+  updateCheckTimeoutRetained: "本次检查更新超时，当前仍保留上次获取的更新状态。",
   updateServiceUnavailable: "暂时无法自动更新，请通过下方 GitHub Releases 手动下载最新版本。",
   updateReconnecting: "正在等待更新服务重新连接...",
   updateResultUnavailable: "暂时无法确认更新结果，请稍后重新打开更新页面查看。",
@@ -1933,7 +2095,6 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
     "usage-statistics": "用量统计",
     updates: "更新",
     about: "关于",
-    sponsor: "赞助",
   }),
 });
 

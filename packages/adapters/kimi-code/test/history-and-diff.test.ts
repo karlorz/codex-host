@@ -14,6 +14,7 @@ import {
   readKimiSessionSnapshot,
   readKimiSessionUsage,
 } from "../src/history.js";
+import { parseKimiUsage } from "../src/projection.js";
 
 describe("Kimi Code History & Diff", () => {
   let tempDir: string;
@@ -164,7 +165,6 @@ describe("Kimi Code History & Diff", () => {
           turnId: 1,
           promptId: "notification",
           trigger: "notify",
-          origin: { kind: "task", taskId: "background-1" },
           input: [{ type: "text", text: "Background task finished" }],
         },
         { type: "turn.cancel", turnId: 1 },
@@ -183,6 +183,7 @@ describe("Kimi Code History & Diff", () => {
       );
       expect(completed.at(-1)).toMatchObject({
         nativeTurnRef: { nativeTurnKey: "turn:1" },
+        input: [],
         items: [{ item: { type: "agentMessage", text: "The task is done." } }],
         outcome: { status: "succeeded" },
       });
@@ -330,6 +331,38 @@ describe("Kimi Code History & Diff", () => {
       if (turn.outcome.status === "cancelled") {
         expect(turn.outcome.reason).toContain("cancelled");
       }
+    });
+
+    it("preserves pasted notification text and replays a task wake without user input", async () => {
+      const input = [
+        { type: "text", text: '<notification type="task.completed">done</notification>' },
+      ];
+      const prompt = { type: "turn.prompt", agentId: "main", input };
+      const records = [
+        { ...prompt, turnId: 1, origin: { kind: "user" } },
+        { type: "turn.ended", turnId: 1, reason: "completed" },
+        {
+          ...prompt,
+          turnId: 2,
+          origin: { kind: "task", taskId: "job", status: "completed", notificationId: "n1" },
+        },
+        {
+          type: "context.append_loop_event",
+          event: { type: "content.part", turnId: 2, part: { type: "text", text: "handled" } },
+        },
+        { type: "turn.ended", turnId: 2, reason: "completed" },
+      ];
+      const wire = records.map((record) => JSON.stringify(record)).join("\n");
+      expect(await parseKimiWireLog(wire, "session-task")).toMatchObject([
+        { input },
+        {
+          nativeTurnRef: { nativeTurnKey: "turn:2" },
+          checkpoint: { checkpointId: "turn:2" },
+          input: [],
+          items: [{ item: { type: "agentMessage", text: "handled" } }],
+          outcome: { status: "succeeded" },
+        },
+      ]);
     });
 
     it("handles multiple turns in sequence", async () => {
@@ -543,6 +576,28 @@ describe("Kimi Code History & Diff", () => {
     it("returns null when wire log contains no usage records", () => {
       expect(extractKimiUsageFromWireLog("", 200_000)).toBeNull();
       expect(extractKimiUsageFromWireLog('{"type":"metadata"}', 200_000)).toBeNull();
+    });
+
+    it("omits contextWindowTokens when wire log or usage update has no context token count", () => {
+      const outputOnlyWire = JSON.stringify({
+        type: "usage.record",
+        turnId: 0,
+        usage: { output: 42 },
+      });
+      const wireUsage = extractKimiUsageFromWireLog(outputOnlyWire, 200_000);
+      expect(wireUsage).toEqual({
+        inputTokens: 0,
+        outputTokens: 42,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        totalTokens: 42,
+      });
+
+      expect(parseKimiUsage({}, 200_000)).toBeNull();
+      expect(parseKimiUsage({ output: 42 }, 200_000)).toEqual({
+        outputTokens: 42,
+        totalTokens: 42,
+      });
     });
 
     it("reads usage for a located session via readKimiSessionUsage", async () => {

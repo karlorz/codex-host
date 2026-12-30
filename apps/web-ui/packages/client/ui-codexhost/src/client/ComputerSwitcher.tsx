@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChevronsUpDown, Plus } from "lucide-react";
+import { AddIcon, ChevronsUpDownIcon } from "@solar-icons/react/linear";
 import type { ConnectionHandle } from "@deepseek-ai/dsh-client-connection/client";
 import type { CodexhostRelayV2Global } from "@deepseek-ai/dsh-client-store";
 import type {} from "@deepseek-ai/dsh-client-ui-sidebar/client";
@@ -11,6 +11,7 @@ import {
   Toast,
   Tooltip,
   type MenuEntry,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { remotePeersApi } from "./api.ts";
 import { DotGridLoader } from "./DotGridLoader.tsx";
@@ -36,13 +37,18 @@ interface DesktopHostSwitchState {
   readonly homeName?: string | null;
   readonly homePlatform?: string | null;
   readonly homeOrigin?: string | null;
+  readonly homeNodeId?: string | null;
 }
 
 interface DesktopHostSwitcherBridge {
   getState?: () => Promise<DesktopHostSwitchState>;
   navigate?: (
     url: string,
-    homeMeta?: { readonly homeName?: string; readonly homePlatform?: string },
+    homeMeta?: {
+      readonly homeName?: string;
+      readonly homePlatform?: string;
+      readonly homeNodeId?: string;
+    },
   ) => Promise<void>;
   returnHome?: () => Promise<void>;
 }
@@ -56,6 +62,7 @@ declare global {
   }
 }
 
+export const COMPUTER_SWITCHER_PEERS_INITIAL_DELAY_MS = 1_200;
 export const HOST_SWITCH_FAILED_EVENT = "codexhost:host-switch-failed";
 export const HOST_SWITCH_INDICATOR_DELAY_MS = 150;
 export const HOST_SWITCH_SLOW_LABEL_MS = 1500;
@@ -408,7 +415,17 @@ export function ComputerSwitcher({
     };
   }, [desktopBridge]);
 
+  const initialPeersTimerRef = useRef<number | null>(null);
+
+  const cancelInitialPeersTimer = useCallback(() => {
+    if (initialPeersTimerRef.current !== null) {
+      window.clearTimeout(initialPeersTimerRef.current);
+      initialPeersTimerRef.current = null;
+    }
+  }, []);
+
   const refreshPeers = useCallback(() => {
+    cancelInitialPeersTimer();
     const generation = ++fetchGenerationRef.current;
     void remotePeersApi
       .list()
@@ -418,19 +435,25 @@ export function ComputerSwitcher({
         }
       })
       .catch(() => undefined);
-  }, []);
+  }, [cancelInitialPeersTimer]);
 
   useEffect(() => {
     if (!connected) return;
-    refreshPeers();
+    initialPeersTimerRef.current = window.setTimeout(() => {
+      initialPeersTimerRef.current = null;
+      refreshPeers();
+    }, COMPUTER_SWITCHER_PEERS_INITIAL_DELAY_MS);
     const onChanged = (): void => refreshPeers();
     window.addEventListener(REMOTE_PEERS_SERVER_CHANGED_EVENT, onChanged);
     window.addEventListener(REMOTE_PEERS_UPDATED_EVENT, onChanged);
     return () => {
+      cancelInitialPeersTimer();
       window.removeEventListener(REMOTE_PEERS_SERVER_CHANGED_EVENT, onChanged);
       window.removeEventListener(REMOTE_PEERS_UPDATED_EVENT, onChanged);
     };
-  }, [connected, refreshPeers]);
+  }, [cancelInitialPeersTimer, connected, refreshPeers]);
+
+  const isDesktopRemoteLocked = desktopBridge !== undefined && desktopBridge.navigate === undefined;
 
   const isRemoteContext = Boolean(
     desktopState?.isRemote ||
@@ -544,10 +567,19 @@ export function ComputerSwitcher({
     const activeRelayHostId =
       relayBridge?.hostId?.trim() || relayBridge?.getState?.()?.hostId?.trim() || "";
     const seenRelayKeys = new Set<string>();
-    const enabledPeers = (peerList?.peers ?? []).filter((peer) => peer.enabled);
+    const enabledPeers = isDesktopRemoteLocked
+      ? []
+      : (peerList?.peers ?? []).filter((peer) => peer.enabled);
 
+    const homeNodeId =
+      desktopState?.isRemote && desktopBridge?.returnHome ? desktopState.homeNodeId : undefined;
     for (const peer of enabledPeers) {
-      if (homeOrigin !== null && peerMatchesOrigin(peer, homeOrigin)) continue;
+      // A reverse SSH peer can reach home through a different loopback port.
+      const isHome =
+        homeNodeId && peer.nodeId
+          ? peer.nodeId === homeNodeId
+          : peerMatchesOrigin(peer, homeOrigin);
+      if (isHome) continue;
       if (peer.relayV2) {
         if (activeRelayHostId && peer.relayV2.hostId === activeRelayHostId) continue;
         seenRelayKeys.add(`${peer.relayV2.hostId}@${normalizeRelayUrl(peer.relayV2.relayUrl)}`);
@@ -609,6 +641,7 @@ export function ComputerSwitcher({
     currentPlatform,
     desktopBridge,
     desktopState,
+    isDesktopRemoteLocked,
     isRemoteContext,
     peerList,
     pendingKey,
@@ -623,7 +656,7 @@ export function ComputerSwitcher({
       {
         id: "add-computer",
         label: t("computerSwitcher.addComputer"),
-        icon: <Plus size={14} strokeWidth={1.7} />,
+        icon: <UiIcon icon={AddIcon} size={14} />,
       },
     ],
     [t],
@@ -750,6 +783,11 @@ export function ComputerSwitcher({
       if (action.kind === "peer" && action.peer) {
         const peer = action.peer;
         setMenuOpen(false);
+        if (desktopBridge !== undefined && desktopBridge.navigate === undefined) {
+          resetPendingSwitch({ abort: false });
+          showError(t("computerSwitcher.switchFailed"));
+          return;
+        }
         const { attemptId, signal } = beginSwitch(
           {
             key: id,
@@ -780,9 +818,16 @@ export function ComputerSwitcher({
               return;
             }
             if (!markNavigating(attemptId)) return;
-            if (desktopBridge?.navigate !== undefined) {
-              await desktopBridge.navigate(result.url, {
+            const activeDesktopBridge = window.__codexhostDesktopHostSwitcher ?? desktopBridge;
+            if (activeDesktopBridge !== undefined) {
+              if (activeDesktopBridge.navigate === undefined) {
+                resetPendingSwitch({ abort: false });
+                showError(t("computerSwitcher.switchFailed"));
+                return;
+              }
+              await activeDesktopBridge.navigate(result.url, {
                 homeName: currentName,
+                ...(peerList?.localNodeId ? { homeNodeId: peerList.localNodeId } : {}),
                 ...(currentPlatform ? { homePlatform: currentPlatform } : {}),
               });
               return;
@@ -815,6 +860,7 @@ export function ComputerSwitcher({
       desktopBridge,
       markNavigating,
       openConnectDevices,
+      peerList?.localNodeId,
       relayBridge,
       resetPendingSwitch,
       showError,
@@ -882,7 +928,7 @@ export function ComputerSwitcher({
               {isSwitching ? (
                 <DotGridLoader className={css.triggerDotGrid} />
               ) : (
-                <ChevronsUpDown size={14} strokeWidth={1.7} className={css.triggerChevron} />
+                <UiIcon icon={ChevronsUpDownIcon} size={14} className={css.triggerChevron} />
               )}
             </span>
           </>

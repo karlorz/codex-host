@@ -17,25 +17,24 @@ import {
 } from "react";
 import clsx from "clsx";
 import {
-  Activity,
-  AlertTriangle,
-  ArrowUpRight,
-  CalendarClock,
-  FileText,
-  GitPullRequest,
-  History,
-  MoreHorizontal,
-  Pencil,
-  Play,
-  Plus,
-  RotateCcw,
-  Search,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-  Users,
-  X,
-} from "lucide-react";
+  AddIcon,
+  ArrowRightUpIcon,
+  ClockCircleIcon,
+  CloseIcon,
+  DangerTriangleIcon,
+  FileIcon,
+  GitPullRequestIcon,
+  MagnifierIcon,
+  MenuDotsIcon,
+  Pen2Icon,
+  PlayIcon,
+  PulseIcon,
+  RotateAnticlockwiseIcon,
+  ShieldCheckIcon,
+  SparklesIcon,
+  TrashBinTrashIcon,
+  UsersGroupRoundedIcon,
+} from "@solar-icons/react/linear";
 import type { SessionListState } from "@deepseek-ai/dsh-api-session-controller/client";
 import type { HostObservable, PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
 import {
@@ -56,6 +55,7 @@ import {
   Tooltip,
   type MenuEntry,
   type TagTone,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { workspaceTitleOf } from "@deepseek-ai/dsh-util-workspace-path";
 import type { ScheduleRecord, ScheduleStatus } from "@codexhost/shared-contracts/schedules";
@@ -68,6 +68,7 @@ import { RoleHarnessIcon } from "../roles/RoleHarnessIcon.tsx";
 import {
   canResetScheduleBinding,
   detectLocalTimezone,
+  formatNextRunTime,
   formatScheduleTimestamp,
   formatTriggerSummary,
 } from "./format.ts";
@@ -412,17 +413,17 @@ export function SchedulesPage({
   const renderTemplateIcon = (icon: ScheduleTemplateIconId): ReactNode => {
     switch (icon) {
       case "changes":
-        return <GitPullRequest size={18} strokeWidth={1.7} aria-hidden="true" />;
+        return <UiIcon icon={GitPullRequestIcon} size={18} />;
       case "health":
-        return <ShieldCheck size={18} strokeWidth={1.7} aria-hidden="true" />;
+        return <UiIcon icon={ShieldCheckIcon} size={18} />;
       case "standup":
-        return <Users size={18} strokeWidth={1.7} aria-hidden="true" />;
+        return <UiIcon icon={UsersGroupRoundedIcon} size={18} />;
       case "dailyReport":
-        return <FileText size={18} strokeWidth={1.7} aria-hidden="true" />;
+        return <UiIcon icon={FileIcon} size={18} />;
       case "weeklyReview":
-        return <Sparkles size={18} strokeWidth={1.7} aria-hidden="true" />;
+        return <UiIcon icon={SparklesIcon} size={18} />;
       case "watch":
-        return <Activity size={18} strokeWidth={1.7} aria-hidden="true" />;
+        return <UiIcon icon={PulseIcon} size={18} />;
     }
   };
 
@@ -443,7 +444,7 @@ export function SchedulesPage({
       if (room) {
         return <GroupAvatarStack members={room.members} avatar={room.avatar} size="xs" />;
       }
-      return <Users size={16} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={UsersGroupRoundedIcon} size={16} />;
     }
 
     const sessionId = target.kind === "thread" ? target.threadId : target.boundThreadId;
@@ -499,7 +500,7 @@ export function SchedulesPage({
   return (
     <div className={css.page} data-schedules-page="">
       <div className={css.inner}>
-        <header className={css.header}>
+        <header className={css.header} data-window-drag>
           <div className={css.titleGroup}>
             <div className={css.titleRow}>
               <h1 className={css.title}>{t("page.title")}</h1>
@@ -514,7 +515,7 @@ export function SchedulesPage({
               disabled={state.status === "unsupported"}
               onClick={() => schedulesStore.openCreateEditor()}
             >
-              <Plus size={14} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={AddIcon} size={14} />
               <span>{t("page.new")}</span>
             </Button>
             {onClose && <PanelCloseButton label={t("panel.close")} onClose={onClose} />}
@@ -555,7 +556,7 @@ export function SchedulesPage({
               )}
             </div>
             <label className={css.searchBox}>
-              <Search size={14} strokeWidth={1.7} className={css.searchIcon} aria-hidden="true" />
+              <UiIcon icon={MagnifierIcon} size={14} className={css.searchIcon} />
               <input
                 type="text"
                 value={searchQuery}
@@ -571,7 +572,7 @@ export function SchedulesPage({
                   aria-label={t("editor.close")}
                   onClick={() => setSearchQuery("")}
                 >
-                  <X size={13} strokeWidth={1.7} aria-hidden="true" />
+                  <UiIcon icon={CloseIcon} size={13} />
                 </button>
               )}
             </label>
@@ -592,7 +593,7 @@ export function SchedulesPage({
         {state.status === "unsupported" && (
           <section className={css.emptyCard} data-schedules-unsupported="">
             <div className={css.emptyGlyph}>
-              <CalendarClock size={26} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={ClockCircleIcon} size={26} />
             </div>
             <h2 className={css.emptyTitle}>{t("page.unsupported.title")}</h2>
             <p className={css.emptyBody}>{t("page.unsupported.body")}</p>
@@ -603,7 +604,7 @@ export function SchedulesPage({
         {state.status === "error" && state.schedules.length === 0 && (
           <section className={css.emptyCard} role="alert">
             <div className={clsx(css.emptyGlyph, css.emptyGlyphWarn)}>
-              <AlertTriangle size={24} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={DangerTriangleIcon} size={24} />
             </div>
             <h2 className={css.emptyTitle}>{t("page.error.title")}</h2>
             {state.error && <p className={css.emptyBody}>{state.error}</p>}
@@ -655,7 +656,7 @@ export function SchedulesPage({
             </div>
 
             <Button variant="ghost" onClick={() => schedulesStore.openCreateEditor()}>
-              <Plus size={14} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={AddIcon} size={14} />
               <span>{t("page.empty.cta")}</span>
             </Button>
           </section>
@@ -683,7 +684,7 @@ export function SchedulesPage({
             </section>
           )}
 
-        {/* Schedule Rows: single-line Kettu x Orca hairline layout */}
+        {/* Schedule Rows: single-line hairline layout */}
         {filtered.length > 0 && (
           <div className={css.listSurface} data-schedules-list="">
             {filtered.map(({ schedule, targetInfo }) => {
@@ -691,7 +692,7 @@ export function SchedulesPage({
               const resettable = canResetScheduleBinding(schedule);
               const switchChecked = schedule.enabled && schedule.status === "active";
               const triggerText = formatTriggerSummary(schedule.trigger, t, activeLocale);
-              const nextRunLabel =
+              const nextRunTooltipLabel =
                 schedule.nextRunAt !== null
                   ? t("card.nextRun", {
                       time: formatScheduleTimestamp(schedule.nextRunAt, {
@@ -700,11 +701,24 @@ export function SchedulesPage({
                       }),
                     })
                   : null;
+              const rowScheduleLabel =
+                schedule.nextRunAt !== null
+                  ? t("card.nextRun", {
+                      time: formatNextRunTime(schedule.nextRunAt, t, {
+                        timezone: schedule.trigger.timezone,
+                        locale: activeLocale,
+                      }),
+                    })
+                  : schedule.status === "paused"
+                    ? t("status.paused")
+                    : schedule.status === "auto_paused" || schedule.status === "completed"
+                      ? null
+                      : t("card.nextRunNone");
               const lastRunFailed =
                 schedule.lastRunStatus === "failed" || schedule.lastRunStatus === "interrupted";
               const scheduleTooltipParts = [
                 `${triggerText} (${schedule.trigger.timezone})`,
-                nextRunLabel ?? t("card.nextRunNone"),
+                nextRunTooltipLabel ?? t("card.nextRunNone"),
                 ...(schedule.lastRunAt !== undefined
                   ? [
                       `${t("card.lastRun", {
@@ -729,14 +743,14 @@ export function SchedulesPage({
                       {
                         id: "reset",
                         label: t("card.resetBinding"),
-                        icon: <RotateCcw size={14} strokeWidth={1.7} aria-hidden="true" />,
+                        icon: <UiIcon icon={RotateAnticlockwiseIcon} size={14} />,
                       },
                     ]
                   : []),
                 {
                   id: "delete",
                   label: t("card.delete"),
-                  icon: <Trash2 size={14} strokeWidth={1.7} aria-hidden="true" />,
+                  icon: <UiIcon icon={TrashBinTrashIcon} size={14} />,
                   danger: true,
                 },
               ];
@@ -796,7 +810,7 @@ export function SchedulesPage({
                           {!sameTargetTitle && (
                             <span className={css.targetLinkText}>{targetInfo.displayTitle}</span>
                           )}
-                          <ArrowUpRight size={12} strokeWidth={1.7} aria-hidden="true" />
+                          <UiIcon icon={ArrowRightUpIcon} size={12} />
                         </button>
                       ) : !sameTargetTitle ? (
                         <span
@@ -825,17 +839,11 @@ export function SchedulesPage({
                     </div>
 
                     <div className={css.rowRight}>
-                      <span className={css.rowSchedule} title={scheduleTooltipParts.join(" · ")}>
-                        <span>{triggerText}</span>
-                        {nextRunLabel && (
-                          <>
-                            <span className={css.metaDot} aria-hidden="true">
-                              ·
-                            </span>
-                            <span>{nextRunLabel}</span>
-                          </>
-                        )}
-                      </span>
+                      {rowScheduleLabel !== null && (
+                        <span className={css.rowSchedule} title={scheduleTooltipParts.join(" · ")}>
+                          {rowScheduleLabel}
+                        </span>
+                      )}
 
                       <div className={css.rowControls}>
                         <div className={css.rowQuickActions}>
@@ -849,7 +857,7 @@ export function SchedulesPage({
                                 void handleRunNow(schedule);
                               }}
                             >
-                              <Play size={14} strokeWidth={1.7} aria-hidden="true" />
+                              <UiIcon icon={PlayIcon} size={14} />
                             </button>
                           </Tooltip>
 
@@ -860,7 +868,7 @@ export function SchedulesPage({
                               aria-label={t("card.runs")}
                               onClick={() => schedulesStore.openRunsDrawer(schedule.id)}
                             >
-                              <History size={14} strokeWidth={1.7} aria-hidden="true" />
+                              <UiIcon icon={ClockCircleIcon} size={14} />
                             </button>
                           </Tooltip>
 
@@ -872,7 +880,7 @@ export function SchedulesPage({
                               disabled={busy}
                               onClick={() => schedulesStore.openEditEditor(schedule)}
                             >
-                              <Pencil size={14} strokeWidth={1.7} aria-hidden="true" />
+                              <UiIcon icon={Pen2Icon} size={14} />
                             </button>
                           </Tooltip>
                         </div>
@@ -908,7 +916,7 @@ export function SchedulesPage({
                                   )
                                 }
                               >
-                                <MoreHorizontal size={15} strokeWidth={1.7} aria-hidden="true" />
+                                <UiIcon icon={MenuDotsIcon} size={15} />
                               </button>
                             </Tooltip>
                           }
@@ -931,7 +939,7 @@ export function SchedulesPage({
                   {schedule.status === "auto_paused" && (
                     <div className={css.autoPauseBanner} role="alert">
                       <div className={css.autoPauseInfo}>
-                        <AlertTriangle size={14} strokeWidth={1.7} aria-hidden="true" />
+                        <UiIcon icon={DangerTriangleIcon} size={14} />
                         <span>
                           {schedule.autoPauseReason
                             ? t("card.autoPauseBanner", { reason: schedule.autoPauseReason })
@@ -958,7 +966,7 @@ export function SchedulesPage({
                               void handleResetBinding(schedule);
                             }}
                           >
-                            <RotateCcw size={12} strokeWidth={1.7} aria-hidden="true" />
+                            <UiIcon icon={RotateAnticlockwiseIcon} size={12} />
                             <span>{t("card.resetBinding")}</span>
                           </Button>
                         )}
@@ -1011,7 +1019,7 @@ export function SchedulesPage({
           text={toast.message}
           {...(toast.tone === "default"
             ? { tone: "success" as const }
-            : { icon: <AlertTriangle size={15} strokeWidth={1.7} aria-hidden="true" /> })}
+            : { icon: <UiIcon icon={DangerTriangleIcon} size={15} /> })}
           onDone={() => setToast(null)}
         />
       )}

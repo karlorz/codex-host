@@ -32,6 +32,26 @@
       "types": "./dist/realtime-call-core.d.ts",
       "import": "./dist/realtime-call-core.js"
     },
+    "./artifacts": {
+      "types": "./dist/artifacts-pure.d.ts",
+      "import": "./dist/artifacts-pure.js"
+    },
+    "./artifact-jsx": {
+      "types": "./dist/artifact-jsx-transpiler.d.ts",
+      "import": "./dist/artifact-jsx-transpiler.js"
+    },
+    "./chrome-extension-browser": {
+      "types": "./dist/chrome-extension-browser.d.ts",
+      "import": "./dist/chrome-extension-browser.js"
+    },
+    "./browser-annotation": {
+      "types": "./dist/browser-annotation.d.ts",
+      "import": "./dist/browser-annotation.js"
+    },
+    "./browser-annotation-engine": {
+      "types": "./dist/browser-annotation-engine.d.ts",
+      "import": "./dist/browser-annotation-engine.js"
+    },
     "./constants": {
       "types": "./dist/constants.d.ts",
       "import": "./dist/constants.js"

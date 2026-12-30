@@ -539,7 +539,7 @@ it("enforces strict validation, active-task protection, and idempotency on /api/
           throw new Error("unused");
         },
         respond: async () => ({ resolved: true }),
-        request: async <T>(method: string): Promise<T> => {
+        request: async <T>(method: string, params?: unknown): Promise<T> => {
           if (method === "codexhost/update/status") {
             return { status: activeStatus } as T;
           }
@@ -558,6 +558,7 @@ it("enforces strict validation, active-task protection, and idempotency on /api/
             } as T;
           }
           if (method === "codexhost/update/start") {
+            assert.deepEqual(params, { restartTarget: "web" });
             startCount += 1;
             activeStatus = {
               version: "0.38.0",

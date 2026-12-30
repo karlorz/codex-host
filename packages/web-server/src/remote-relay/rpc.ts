@@ -121,9 +121,19 @@ export function registerRelayRpc(
     return relay.state;
   });
 
-  rpc.register("codexhost/relayProbeV2Nodes", async () => {
+  rpc.register("codexhost/relayProbeV2Nodes", async (args) => {
     managedAccessTokens(tokens);
-    return relay.probeV2Nodes();
+    const parsed = z
+      .object({ force: z.boolean().optional() })
+      .strict()
+      .optional()
+      .parse(args ?? {});
+    return relay.probeV2Nodes({ force: parsed?.force === true });
+  });
+
+  rpc.register("codexhost/relayUpdateSelfHosted", async () => {
+    managedAccessTokens(tokens);
+    return relay.updateSelfHostedV2();
   });
 
   rpc.register(RELAY_MIGRATE_TO_V2_METHOD, async (args, context) => {

@@ -3,11 +3,12 @@ import { homedir } from "node:os";
 import path from "node:path";
 import {
   createInstallationManager,
+  DEFAULT_INSTALLATION_UPDATE_TIMEOUT_MS,
   fetchInstallationText,
+  formatManualUpdateCommand,
   installationVersion,
   newerInstallationVersion,
   npmInstallation,
-  readLauncherScript,
   runInstallationCommand,
   versionFromOutput,
 } from "@codexhost/harness-discovery";
@@ -33,33 +34,15 @@ async function readSettings(file: string): Promise<UpdateSettings> {
 
 export function createClaudeInstallation(environment: NodeJS.ProcessEnv, command?: string) {
   let update: () => Promise<void>;
+  let selectedExecutable: string | undefined;
+  let selectedNpmPrefix: string | undefined;
   return createInstallationManager({
     async check() {
       const executable = resolveClaudeCodeExecutable({
         environment,
         ...(command ? { command } : {}),
       });
-      const launcherScript = await readLauncherScript(executable);
-      if (launcherScript.includes("CLAWGOD_CLI=")) {
-        return {
-          currentVersion: versionFromOutput(
-            await runInstallationCommand(executable, ["--version"], {
-              ...environment,
-              DISABLE_AUTOUPDATER: "1",
-            }),
-          ),
-          latestVersion: "Unknown",
-          latestVersionKind: "unknown" as const,
-          updateAvailable: false,
-          canUpdate: false,
-          messageCode: "original-installer",
-          notice: {
-            en: "Managed by clawgod. Use clawgod's updater or installer to preserve the installed patches. The latest patched version is not checked here.",
-            "zh-CN":
-              "此安装由 clawgod 管理。请使用 clawgod 的更新程序或安装程序保留补丁；此处不检查最新补丁版本。",
-          },
-        };
-      }
+      selectedExecutable = executable;
       const home = environment.HOME ?? environment.USERPROFILE ?? homedir();
       const config = environment.CLAUDE_CONFIG_DIR
         ? path.resolve(home, environment.CLAUDE_CONFIG_DIR)
@@ -91,6 +74,7 @@ export function createClaudeInstallation(environment: NodeJS.ProcessEnv, command
         await fetchInstallationText(`https://downloads.claude.ai/claude-code-releases/${channel}`),
       );
       const npm = await npmInstallation(executable, ["@anthropic-ai/claude-code"], env);
+      selectedNpmPrefix = npm?.prefix;
       const launcher = path.join(
         home,
         ".local",
@@ -117,7 +101,12 @@ export function createClaudeInstallation(environment: NodeJS.ProcessEnv, command
         const updateEnv = npm
           ? { ...env, npm_config_prefix: npm.prefix, NPM_CONFIG_PREFIX: npm.prefix }
           : env;
-        await runInstallationCommand(executable, ["update"], updateEnv, 300_000);
+        await runInstallationCommand(
+          executable,
+          ["update"],
+          updateEnv,
+          DEFAULT_INSTALLATION_UPDATE_TIMEOUT_MS,
+        );
       };
       return {
         currentVersion,
@@ -142,6 +131,16 @@ export function createClaudeInstallation(environment: NodeJS.ProcessEnv, command
           : {}),
       };
     },
+    manualUpdateCommand: () =>
+      selectedExecutable
+        ? formatManualUpdateCommand(
+            selectedExecutable,
+            ["update"],
+            selectedNpmPrefix
+              ? { npm_config_prefix: selectedNpmPrefix, NPM_CONFIG_PREFIX: selectedNpmPrefix }
+              : undefined,
+          )
+        : undefined,
     async update() {
       await update();
     },

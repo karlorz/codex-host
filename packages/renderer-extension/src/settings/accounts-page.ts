@@ -1,6 +1,5 @@
 import {
   CODEX_RESET_CREDITS_ERROR_CODES,
-  codexAccountPlanTypeSchema,
   harnessIdSchema,
   type CodexAccountChanged,
   type CodexAccountListResult,
@@ -27,18 +26,12 @@ import {
   type AccountsPopoverHandle,
   type AddAccountDialogHandle,
 } from "./accounts-auth-overlays.js";
-import {
-  codexAccountProbeKey,
-  externalAccountProbeKey,
-  readAccountsPageSnapshot,
-  readPausedAccountProbes,
-  writeAccountsPageSnapshot,
-  writePausedAccountProbes,
-  type CachedCodexUsageEntry,
-} from "./accounts-cache.js";
+import * as accountsCache from "./accounts-cache.js";
+import { createAccountGroupDisclosure } from "./accounts-group-disclosure.js";
 import {
   accountListFocusRestorer,
   accountPlanLabel,
+  buildCodexStandbyRows,
   createAccountsListContainer,
   renderCodexAccountGroup,
   renderCodexAccountRow,
@@ -50,17 +43,23 @@ import {
 import { mountAccountResetCountdowns } from "./accounts-reset-time.js";
 import { preserveAccountListScroll } from "./accounts-scroll-anchor.js";
 import type { AccountUsageDisplay, AccountUsageViewState } from "./accounts-usage.js";
-import type {
-  RendererConnectionAgentSnapshot,
-  RendererConnectionDiagnostics,
-} from "./connections-page.js";
+import type { RendererConnectionDiagnostics } from "./connections-page.js";
 import type { RendererSettingsPageDefinition, RendererSettingsPageMountContext } from "./core.js";
 import {
   mountCredentialImports,
   type RendererCredentialImportClient,
 } from "./credential-imports.js";
 import { accountDisplayText } from "./account-privacy.js";
-import { createHarnessAccounts, type RendererHarnessAccountClient } from "./harness-accounts.js";
+import {
+  CODEX_HARNESS_ID,
+  accountDiagnostics,
+  accountPickerCandidates,
+  installedAccountCandidates,
+  isExcludedAvailability,
+  isAccountsPageEligibleRow,
+} from "./accounts-eligibility.js";
+import * as harnessTelemetry from "./harness-accounts.js";
+import type { RendererHarnessAccountClient } from "./harness-accounts.js";
 import {
   formatHarnessAuthError,
   isHarnessAuthExternalConflictError,
@@ -90,36 +89,8 @@ export interface AccountsSettingsPageOptions {
   readonly onCodexLiveAccountMutated?: () => void;
 }
 
-const CODEX_HARNESS_ID = "codex" as HarnessId;
-
-function formatCodexSlotPlan(plan: string | undefined): string | null {
-  if (!plan) return null;
-  const parsed = codexAccountPlanTypeSchema.safeParse(plan.toLowerCase());
-  if (parsed.success) return accountPlanLabel(parsed.data);
-  return plan;
-}
-
 function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error && error.message ? error.message : fallback;
-}
-
-function isExcludedAvailability(
-  availability: RendererConnectionAgentSnapshot["availability"],
-): boolean {
-  return availability === "notInstalled" || (availability as string) === "disabled";
-}
-
-function isAccountsPageEligibleHarness(
-  status: HarnessAuthStatus | undefined,
-  hasAccountSource: boolean,
-): boolean {
-  if (status?.mode === "external-app") return false;
-  return (
-    hasAccountSource ||
-    !!status?.methods.some(
-      ({ primitive }) => primitive !== "secret-form" && primitive !== "external-app-handoff",
-    )
-  );
 }
 
 function createResetCreditIdempotencyKey(): string {
@@ -290,8 +261,9 @@ export function createAccountsSettingsPage(
         updateDisplay,
       } = createAccountsListContainer(document, messages);
 
-      const cachedSnapshot = readAccountsPageSnapshot(document);
-      const pausedProbes = readPausedAccountProbes(document);
+      const cachedSnapshot = accountsCache.readAccountsPageSnapshot(document);
+      const freshFlags = accountsCache.resolveFreshAccountsSnapshotFlags(cachedSnapshot);
+      const pausedProbes = accountsCache.readPausedAccountProbes(document);
       let plugins: readonly HarnessPluginDescriptor[] = cachedSnapshot?.plugins ?? [];
       const pluginFor = (id: string) => plugins.find((plugin) => plugin.id === id);
 
@@ -301,7 +273,7 @@ export function createAccountsSettingsPage(
       }
       const probedHarnesses = new Set<HarnessId>();
       const unavailableHarnesses = new Set<HarnessId>();
-      const busyHarnesses = new Set<HarnessId>();
+      const pendingActions = new Map<HarnessId, HarnessAuthParams>();
       const authGenerationByHarness = new Map<HarnessId, number>();
       const authGenerationFor = (harnessId: HarnessId): number =>
         authGenerationByHarness.get(harnessId) ?? 0;
@@ -332,32 +304,63 @@ export function createAccountsSettingsPage(
         usageByAccountId.set(accountId, {
           status: "ready",
           credits: entry.credits,
-          freshness: "cached",
+          freshness: freshFlags.codexUsage ? entry.freshness : "cached",
           observedAt: entry.observedAt ?? null,
         });
-        staleCachedUsageIds.add(accountId);
+        if (!freshFlags.codexUsage) staleCachedUsageIds.add(accountId);
       }
       const usageRefreshTokens = new Map<string, number>();
       const refreshingUsageIds = new Set<string>();
       let nextUsageRefreshToken = 0;
       let usageDisplay: AccountUsageDisplay = "remaining";
-      let codexSlotsCollapsed = false;
+      const groupDisclosure = createAccountGroupDisclosure(document, () => render());
       const expandedResetAccounts = new Set<string>();
       const initialClient = getClient();
-      let codexLoadSettled = !initialClient?.listCodexAccounts;
-      let harnessLoadSettled = !(
-        initialClient?.listHarnessAccountSources || initialClient?.listHarnessAccounts
-      );
-      let pluginsLoadSettled = !initialClient?.listHarnessPlugins;
+      let codexLoadSettled = !initialClient?.listCodexAccounts || freshFlags.codex;
+      let harnessLoadSettled =
+        !(initialClient?.listHarnessAccountSources || initialClient?.listHarnessAccounts) ||
+        freshFlags.harnessAccounts;
+      let pluginsLoadSettled = !initialClient?.listHarnessPlugins || freshFlags.plugins;
+      let skipInitialAuthProbe = freshFlags.auth;
+      let authProbedOnce = freshFlags.auth;
       let authInFlightCount = 0;
+      let authBatchHadFailure = false;
       let hasLiveUpdate = false;
+      let codexSettledAt: number | undefined = freshFlags.codex
+        ? (cachedSnapshot?.settledAt?.codex ?? cachedSnapshot?.savedAt)
+        : undefined;
+      let codexUsageSettledAt: number | undefined = freshFlags.codexUsage
+        ? (cachedSnapshot?.settledAt?.codexUsage ?? cachedSnapshot?.savedAt)
+        : undefined;
+      let harnessSettledAt: number | undefined = freshFlags.harnessAccounts
+        ? (cachedSnapshot?.settledAt?.harnessAccounts ?? cachedSnapshot?.savedAt)
+        : undefined;
+      let authSettledAt: number | undefined = freshFlags.auth
+        ? (cachedSnapshot?.settledAt?.auth ?? cachedSnapshot?.savedAt)
+        : undefined;
+      let pluginsSettledAt: number | undefined = freshFlags.plugins
+        ? (cachedSnapshot?.settledAt?.plugins ?? cachedSnapshot?.savedAt)
+        : undefined;
+
+      const allNonPausedCodexUsageSettled = (list: readonly CodexAccountSummary[]): boolean => {
+        const active = list.filter(
+          (account) => !pausedProbes.has(accountsCache.codexAccountProbeKey(account.accountId)),
+        );
+        if (active.length === 0) return true;
+        return active.every((account) => {
+          if (refreshingUsageIds.has(account.accountId)) return false;
+          if (staleCachedUsageIds.has(account.accountId)) return false;
+          const entry = usageByAccountId.get(account.accountId);
+          return entry?.status === "ready" || entry?.status === "empty";
+        });
+      };
 
       const isInitialLoading = (): boolean =>
         !codexLoadSettled || !harnessLoadSettled || !pluginsLoadSettled || authInFlightCount > 0;
 
       const persistSnapshot = (): void => {
         if (!hasLiveUpdate || context.signal.aborted) return;
-        const codexUsage: Record<string, CachedCodexUsageEntry> = {};
+        const codexUsage: Record<string, accountsCache.CachedCodexUsageEntry> = {};
         for (const [accountId, entry] of usageByAccountId) {
           if (entry.status !== "ready") continue;
           codexUsage[accountId] = {
@@ -366,7 +369,14 @@ export function createAccountsSettingsPage(
             ...(entry.observedAt ? { observedAt: entry.observedAt } : {}),
           };
         }
-        writeAccountsPageSnapshot(document, {
+        const settledAt: accountsCache.AccountsPageSettledTimestamps = {
+          ...(codexSettledAt !== undefined ? { codex: codexSettledAt } : {}),
+          ...(codexUsageSettledAt !== undefined ? { codexUsage: codexUsageSettledAt } : {}),
+          ...(harnessSettledAt !== undefined ? { harnessAccounts: harnessSettledAt } : {}),
+          ...(authSettledAt !== undefined ? { auth: authSettledAt } : {}),
+          ...(pluginsSettledAt !== undefined ? { plugins: pluginsSettledAt } : {}),
+        };
+        accountsCache.writeAccountsPageSnapshot(document, {
           codex: {
             accounts,
             currentAccountId,
@@ -377,6 +387,18 @@ export function createAccountsSettingsPage(
           sourceHarnessIds: [...harnessAccounts.sourceHarnessIds],
           authByHarness: [...authByHarness.values()],
           plugins,
+          settled: {
+            codex: codexLoadSettled && codexSettledAt !== undefined,
+            harnessAccounts: harnessLoadSettled && harnessSettledAt !== undefined,
+            auth:
+              authProbedOnce &&
+              authSettledAt !== undefined &&
+              pluginsLoadSettled &&
+              harnessLoadSettled &&
+              authInFlightCount === 0,
+            plugins: pluginsLoadSettled && pluginsSettledAt !== undefined,
+          },
+          ...(Object.keys(settledAt).length > 0 ? { settledAt } : {}),
         });
       };
 
@@ -385,17 +407,7 @@ export function createAccountsSettingsPage(
         openPopover = null;
       };
 
-      const diagnosticsAgents = (): Map<HarnessId, RendererConnectionAgentSnapshot> => {
-        const snapshot = getDiagnostics()?.snapshot?.();
-        const localHost =
-          snapshot?.hosts.find((host) => host.hostId === "local") ?? snapshot?.hosts[0] ?? null;
-        const map = new Map<HarnessId, RendererConnectionAgentSnapshot>();
-        for (const agent of localHost?.agents ?? []) {
-          const parsed = harnessIdSchema.safeParse(agent.agent);
-          if (parsed.success) map.set(parsed.data, agent);
-        }
-        return map;
-      };
+      const diagnosticsAgents = () => accountDiagnostics(getDiagnostics()?.snapshot?.()).agents;
 
       const isHarnessDisabled = (harnessId: HarnessId): boolean => {
         const snap = diagnosticsAgents().get(harnessId);
@@ -403,7 +415,7 @@ export function createAccountsSettingsPage(
       };
 
       const probeKeyForExternalRow = (item: UnifiedExternalAccountRow): string =>
-        externalAccountProbeKey(
+        accountsCache.externalAccountProbeKey(
           item.harnessId,
           item.accountId,
           item.telemetry?.email ?? item.telemetry?.label ?? item.displayName,
@@ -417,14 +429,14 @@ export function createAccountsSettingsPage(
               (account) => account.active || account.id === authStatus.activeAccountId,
             ) ?? authStatus.accounts[0];
           if (active) {
-            return pausedProbes.has(externalAccountProbeKey(harnessId, active.id));
+            return pausedProbes.has(accountsCache.externalAccountProbeKey(harnessId, active.id));
           }
         }
         const telemetryRows = harnessAccounts.accounts.filter((row) => row.harnessId === harnessId);
         if (telemetryRows.length > 0) {
           return telemetryRows.every((row) =>
             pausedProbes.has(
-              externalAccountProbeKey(
+              accountsCache.externalAccountProbeKey(
                 harnessId,
                 undefined,
                 row.email ?? row.label ?? row.harnessName,
@@ -432,27 +444,31 @@ export function createAccountsSettingsPage(
             ),
           );
         }
-        return pausedProbes.has(externalAccountProbeKey(harnessId, undefined, harnessId));
+        return pausedProbes.has(
+          accountsCache.externalAccountProbeKey(harnessId, undefined, harnessId),
+        );
       };
 
       const pausedSlotIdsForHarness = (harnessId: HarnessId): string[] => {
         const authStatus = authByHarness.get(harnessId);
         if (!authStatus) return [];
         return authStatus.accounts
-          .filter((account) => pausedProbes.has(externalAccountProbeKey(harnessId, account.id)))
+          .filter((account) =>
+            pausedProbes.has(accountsCache.externalAccountProbeKey(harnessId, account.id)),
+          )
           .map((account) => account.id);
       };
 
       const toggleCodexQuotaProbe = (account: CodexAccountSummary): void => {
-        const key = codexAccountProbeKey(account.accountId);
+        const key = accountsCache.codexAccountProbeKey(account.accountId);
         if (pausedProbes.has(key)) {
           pausedProbes.delete(key);
-          writePausedAccountProbes(document, pausedProbes);
+          accountsCache.writePausedAccountProbes(document, pausedProbes);
           staleCachedUsageIds.add(account.accountId);
           loadUsage(accounts);
         } else {
           pausedProbes.add(key);
-          writePausedAccountProbes(document, pausedProbes);
+          accountsCache.writePausedAccountProbes(document, pausedProbes);
           staleCachedUsageIds.delete(account.accountId);
           refreshingUsageIds.delete(account.accountId);
           usageRefreshTokens.delete(account.accountId);
@@ -467,7 +483,7 @@ export function createAccountsSettingsPage(
         const key = probeKeyForExternalRow(item);
         if (pausedProbes.has(key)) {
           pausedProbes.delete(key);
-          writePausedAccountProbes(document, pausedProbes);
+          accountsCache.writePausedAccountProbes(document, pausedProbes);
           render();
           if (item.isSecondarySlot && item.authStatus?.mode === "single-slot" && item.accountId) {
             void runHarnessAuthAction(item.harnessId, {
@@ -477,114 +493,45 @@ export function createAccountsSettingsPage(
               accountId: item.accountId,
             });
           } else {
-            void harnessAccounts.refreshHarness(item.harnessId, true).then(() => {
+            void harnessAccounts.refreshHarness(item.harnessId, true).then((ok) => {
+              if (!ok || context.signal.aborted) return;
               hasLiveUpdate = true;
               persistSnapshot();
-              if (!context.signal.aborted) render();
+              render();
             });
           }
         } else {
           pausedProbes.add(key);
-          writePausedAccountProbes(document, pausedProbes);
+          accountsCache.writePausedAccountProbes(document, pausedProbes);
           render();
         }
       };
 
       const resolveHarnessName = (harnessId: HarnessId, fallback?: string): string => {
         if (fallback) return fallback;
-        const telemetryName = harnessAccounts.accounts.find(
-          (row) => row.harnessId === harnessId && row.harnessName,
-        )?.harnessName;
+        const telemetryName =
+          harnessAccounts.accounts.find((row) => row.harnessId === harnessId && row.harnessName)
+            ?.harnessName ?? harnessAccounts.sourceName(harnessId);
         if (telemetryName) return telemetryName;
         const diag = diagnosticsAgents().get(harnessId);
         const plugin = pluginFor(harnessId) ?? diag?.plugin;
         return rendererAgentLabel(harnessId, plugin);
       };
 
-      const installedCandidates = (): {
-        id: HarnessId;
-        name: string;
-        plugin?: HarnessPluginDescriptor;
-      }[] => {
-        const snapshot = getDiagnostics()?.snapshot?.();
-        const localHost =
-          snapshot?.hosts.find((host) => host.hostId === "local") ?? snapshot?.hosts[0] ?? null;
-        const diagMap = diagnosticsAgents();
-        const hasDiagnostics = diagMap.size > 0;
-        const byId = new Map<
-          HarnessId,
-          { id: HarnessId; name: string; plugin?: HarnessPluginDescriptor }
-        >();
+      const installedCandidates = () =>
+        installedAccountCandidates(
+          getDiagnostics()?.snapshot?.(),
+          plugins,
+          harnessAccounts.accounts,
+        );
 
-        if (!localHost?.codex || !isExcludedAvailability(localHost.codex.availability)) {
-          byId.set(CODEX_HARNESS_ID, {
-            id: CODEX_HARNESS_ID,
-            name: rendererAgentLabel(CODEX_HARNESS_ID),
-          });
-        }
-
-        if (hasDiagnostics) {
-          for (const [id, snap] of diagMap) {
-            if (isExcludedAvailability(snap.availability)) continue;
-            const plugin = pluginFor(id) ?? snap.plugin;
-            if (plugin?.kind === "usage") continue;
-            byId.set(id, {
-              id,
-              name: rendererAgentLabel(id, plugin),
-              ...(plugin ? { plugin } : {}),
-            });
-          }
-        }
-
-        for (const account of harnessAccounts.accounts) {
-          const parsed = harnessIdSchema.safeParse(account.harnessId);
-          if (!parsed.success || byId.has(parsed.data)) continue;
-          const snap = diagMap.get(parsed.data);
-          if (hasDiagnostics && snap && isExcludedAvailability(snap.availability)) continue;
-          const plugin = pluginFor(parsed.data) ?? snap?.plugin;
-          byId.set(parsed.data, {
-            id: parsed.data,
-            name: account.harnessName || rendererAgentLabel(parsed.data, plugin),
-            ...(plugin ? { plugin } : {}),
-          });
-        }
-
-        if (!hasDiagnostics) {
-          for (const plugin of plugins) {
-            if (plugin.kind === "usage" || byId.has(plugin.id)) continue;
-            byId.set(plugin.id, {
-              id: plugin.id,
-              name: rendererAgentLabel(plugin.id, plugin),
-              plugin,
-            });
-          }
-        }
-
-        return [...byId.values()].sort((a, b) => {
-          if (a.id === CODEX_HARNESS_ID && b.id !== CODEX_HARNESS_ID) return -1;
-          if (b.id === CODEX_HARNESS_ID && a.id !== CODEX_HARNESS_ID) return 1;
-          return a.name.localeCompare(b.name);
-        });
-      };
-
-      const pickerCandidates = (): AccountsAuthPickerCandidate[] => {
-        const result: AccountsAuthPickerCandidate[] = [];
-        for (const candidate of installedCandidates()) {
-          const authStatus = authByHarness.get(candidate.id);
-          if (!authStatus?.methods.length) continue;
-          const hasSource =
-            harnessAccounts.sourceHarnessIds.has(candidate.id) ||
-            harnessAccounts.accounts.some((row) => row.harnessId === candidate.id);
-          if (!isAccountsPageEligibleHarness(authStatus, hasSource)) continue;
-          result.push({
-            id: candidate.id,
-            name: candidate.name,
-            ...(candidate.plugin ? { plugin: candidate.plugin } : {}),
-            status: authStatus,
-          });
-        }
-        return result;
-      };
+      const pickerCandidates = () =>
+        accountPickerCandidates(
+          installedCandidates(),
+          authByHarness,
+          harnessAccounts.accounts,
+          harnessAccounts.sourceHarnessIds,
+        );
 
       const probeAuthCandidates = async (
         mode: "initial" | "resync" | "refresh" = "initial",
@@ -592,21 +539,30 @@ export function createAccountsSettingsPage(
         const activeClient = getClient();
         if (!activeClient?.harnessAuth || context.signal.aborted) return;
         const candidates = installedCandidates();
-        const targets =
-          mode === "initial"
-            ? candidates.filter(
-                (candidate) =>
-                  !probedHarnesses.has(candidate.id) && !unavailableHarnesses.has(candidate.id),
-              )
-            : candidates;
+        if (mode !== "initial") skipInitialAuthProbe = false;
+        const targets = accountsCache.selectAuthProbeTargets(candidates, {
+          mode,
+          skipInitial: skipInitialAuthProbe,
+          probed: probedHarnesses,
+          unavailable: unavailableHarnesses,
+          hasPendingLogin: (id) =>
+            isHarnessAuthLoginPending(
+              readHarnessAuthCachedStatus(document, "local", id)?.activeLogin,
+            ),
+        });
         if (targets.length === 0) return;
 
+        for (const candidate of targets) probedHarnesses.add(candidate.id);
+        if (authInFlightCount === 0) authBatchHadFailure = false;
         authInFlightCount += 1;
         let changed = false;
+        let batchSettled = false;
         try {
-          await Promise.all(
-            targets.map(async (candidate) => {
-              probedHarnesses.add(candidate.id);
+          await accountsCache.runWithConcurrencyLimit(
+            targets,
+            accountsCache.ACCOUNTS_PROBE_CONCURRENCY,
+            async (candidate) => {
+              if (context.signal.aborted) return;
               const generation = bumpAuthGeneration(candidate.id);
               try {
                 const cached = readHarnessAuthCachedStatus(document, "local", candidate.id);
@@ -632,6 +588,7 @@ export function createAccountsSettingsPage(
                   return;
                 }
                 if (next.harnessId !== candidate.id) {
+                  authBatchHadFailure = true;
                   return;
                 }
                 unavailableHarnesses.delete(candidate.id);
@@ -653,14 +610,27 @@ export function createAccountsSettingsPage(
                   const availablePicker = pickerCandidates();
                   addAccountBtn.hidden = !getClient()?.harnessAuth || availablePicker.length === 0;
                   openDialog?.updateCandidates(availablePicker);
+                } else {
+                  authBatchHadFailure = true;
                 }
               }
-            }),
+            },
+            () => context.signal.aborted,
           );
         } finally {
           authInFlightCount = Math.max(0, authInFlightCount - 1);
+          if (authInFlightCount === 0) {
+            if (authBatchHadFailure) {
+              authProbedOnce = false;
+              authSettledAt = undefined;
+            } else {
+              authProbedOnce = true;
+              authSettledAt = Date.now();
+              batchSettled = true;
+            }
+          }
         }
-        if (changed && !context.signal.aborted) {
+        if ((changed || batchSettled) && !context.signal.aborted) {
           hasLiveUpdate = true;
           persistSnapshot();
         }
@@ -670,6 +640,8 @@ export function createAccountsSettingsPage(
       };
 
       const notifyCodexLiveAccountMutated = (): void => {
+        codexSettledAt = undefined;
+        codexUsageSettledAt = undefined;
         usageByAccountId.clear();
         staleCachedUsageIds.clear();
         refreshingUsageIds.clear();
@@ -686,16 +658,32 @@ export function createAccountsSettingsPage(
         load({ preserveInfoMessage: true });
       };
 
+      const syncExternalAuthChange = (harnessId: HarnessId, liveChanged: boolean): void => {
+        if (liveChanged) harnessSettledAt = undefined;
+        void harnessAccounts.refreshAfterAuthChange(harnessId, liveChanged).then((outcome) => {
+          if (context.signal.aborted || outcome === "skipped") return;
+          harnessLoadSettled = true;
+          if (outcome === "ok") {
+            if (!liveChanged) harnessSettledAt = Date.now();
+            hasLiveUpdate = true;
+            persistSnapshot();
+          } else {
+            harnessSettledAt = undefined;
+          }
+          render();
+        });
+      };
+
       const runHarnessAuthAction = async (
         harnessId: HarnessId,
         params: HarnessAuthParams,
       ): Promise<void> => {
         const activeClient = getClient();
-        if (!activeClient?.harnessAuth || busyHarnesses.has(harnessId) || context.signal.aborted) {
+        if (!activeClient?.harnessAuth || pendingActions.has(harnessId) || context.signal.aborted) {
           return;
         }
         const prevStatus = authByHarness.get(harnessId);
-        busyHarnesses.add(harnessId);
+        pendingActions.set(harnessId, params);
         bumpAuthGeneration(harnessId);
         loadMessage = null;
         loadMessageTone = "error";
@@ -705,30 +693,25 @@ export function createAccountsSettingsPage(
         render();
         try {
           const next = await activeClient.harnessAuth(params);
-          let codexLiveMutated = false;
-          if (harnessId === CODEX_HARNESS_ID && !next.error) {
-            const prevActiveId = prevStatus?.activeAccountId ?? null;
-            const prevAuthenticated = prevStatus?.authenticated ?? false;
-            const nextActiveId = next.activeAccountId ?? null;
-            const nextAuthenticated = next.authenticated;
-            const liveChanged =
-              nextAuthenticated !== prevAuthenticated || nextActiveId !== prevActiveId;
-            const isActiveSwitch = params.action === "switchAccount" && liveChanged;
-            const isActiveLogout =
-              params.action === "logout" &&
-              (!params.accountId || params.accountId === prevActiveId) &&
-              liveChanged;
-            codexLiveMutated = isActiveSwitch || isActiveLogout;
-          }
+          const prevActiveId = prevStatus?.activeAccountId ?? null;
+          const liveChanged = harnessTelemetry.hasHarnessActiveIdentityChanged(prevStatus, next);
+          const codexLiveMutated =
+            harnessId === CODEX_HARNESS_ID &&
+            liveChanged &&
+            (params.action === "switchAccount" ||
+              (params.action === "logout" &&
+                (!params.accountId || params.accountId === prevActiveId)));
           if (context.signal.aborted) {
-            if (codexLiveMutated) {
-              options?.onCodexLiveAccountMutated?.();
-            }
+            if (codexLiveMutated) options?.onCodexLiveAccountMutated?.();
             return;
           }
           bumpAuthGeneration(harnessId);
           authByHarness.set(harnessId, next);
           writeHarnessAuthCachedStatus(document, "local", harnessId, next, false);
+          // A standby quota refresh with unchanged identity already returned the needed snapshot.
+          if (harnessTelemetry.shouldSyncExternalAuth(params, prevStatus, next)) {
+            syncExternalAuthChange(harnessId, liveChanged);
+          }
           hasLiveUpdate = true;
           persistSnapshot();
           if (next.error) {
@@ -756,13 +739,7 @@ export function createAccountsSettingsPage(
               loadMessageTone = "info";
             }
           }
-          if (harnessId === CODEX_HARNESS_ID) {
-            if (codexLiveMutated) {
-              notifyCodexLiveAccountMutated();
-            }
-          } else {
-            void refreshHarnessAccounts(true);
-          }
+          if (codexLiveMutated) notifyCodexLiveAccountMutated();
         } catch (error) {
           if (context.signal.aborted) return;
           if (
@@ -783,8 +760,33 @@ export function createAccountsSettingsPage(
             );
             loadMessageTone = "error";
           }
+          if (
+            harnessId === CODEX_HARNESS_ID &&
+            (params.action === "switchAccount" || params.action === "logout")
+          ) {
+            codexSettledAt = undefined;
+            codexUsageSettledAt = undefined;
+            load({ preserveErrorMessage: true });
+            const resyncGeneration = bumpAuthGeneration(CODEX_HARNESS_ID);
+            void activeClient
+              .harnessAuth({ harnessId: CODEX_HARNESS_ID, action: "status" })
+              .then((fresh) => {
+                if (
+                  context.signal.aborted ||
+                  authGenerationFor(CODEX_HARNESS_ID) !== resyncGeneration
+                ) {
+                  return;
+                }
+                authByHarness.set(CODEX_HARNESS_ID, fresh);
+                writeHarnessAuthCachedStatus(document, "local", CODEX_HARNESS_ID, fresh, false);
+                hasLiveUpdate = true;
+                persistSnapshot();
+                render();
+              })
+              .catch(() => undefined);
+          }
         } finally {
-          busyHarnesses.delete(harnessId);
+          pendingActions.delete(harnessId);
           if (!context.signal.aborted) render();
         }
       };
@@ -813,31 +815,21 @@ export function createAccountsSettingsPage(
             : {}),
           onAuthChanged: (harnessId, next, authContext) => {
             const prevStatus = authByHarness.get(harnessId);
+            const settled = !next.error && !isHarnessAuthLoginPending(next.activeLogin);
+            const liveMutated =
+              settled &&
+              (harnessTelemetry.hasHarnessActiveIdentityChanged(prevStatus, next) ||
+                (authContext?.authMode === "relogin" &&
+                  authContext.addAsNewSlot !== true &&
+                  next.authenticated &&
+                  next.activeLogin?.state === "succeeded"));
             bumpAuthGeneration(harnessId);
             authByHarness.set(harnessId, next);
             writeHarnessAuthCachedStatus(document, "local", harnessId, next, false);
+            if (harnessId !== CODEX_HARNESS_ID) syncExternalAuthChange(harnessId, liveMutated);
             hasLiveUpdate = true;
             persistSnapshot();
-            if (harnessId === CODEX_HARNESS_ID) {
-              if (!next.error && !isHarnessAuthLoginPending(next.activeLogin)) {
-                const prevActiveId = prevStatus?.activeAccountId ?? null;
-                const prevAuthenticated = prevStatus?.authenticated ?? false;
-                const nextActiveId = next.activeAccountId ?? null;
-                const nextAuthenticated = next.authenticated;
-                const liveIdentityChanged =
-                  nextAuthenticated !== prevAuthenticated || nextActiveId !== prevActiveId;
-                const isReloginOverwrite =
-                  authContext?.authMode === "relogin" &&
-                  authContext.addAsNewSlot !== true &&
-                  nextAuthenticated &&
-                  next.activeLogin?.state === "succeeded";
-                if (liveIdentityChanged || isReloginOverwrite) {
-                  notifyCodexLiveAccountMutated();
-                }
-              }
-            } else {
-              void refreshHarnessAccounts(true);
-            }
+            if (harnessId === CODEX_HARNESS_ID && liveMutated) notifyCodexLiveAccountMutated();
             render();
           },
           onClose: () => {
@@ -845,41 +837,6 @@ export function createAccountsSettingsPage(
             render();
           },
         });
-      };
-
-      const buildCodexStandbyRows = (
-        codexAuthStatus: HarnessAuthStatus | undefined,
-        hasLiveCodexAccount: boolean,
-      ): UnifiedExternalAccountRow[] => {
-        if (!codexAuthStatus || codexAuthStatus.accounts.length === 0) return [];
-        const slots = hasLiveCodexAccount
-          ? codexAuthStatus.accounts.filter(
-              (account) => !(account.active || account.id === codexAuthStatus.activeAccountId),
-            )
-          : [...codexAuthStatus.accounts];
-        return slots.map((account) => ({
-          key: `codex:auth:${account.id}`,
-          harnessId: CODEX_HARNESS_ID,
-          harnessName: "Codex",
-          authStatus: codexAuthStatus,
-          accountId: account.id,
-          displayName: account.email ?? account.label,
-          plan: formatCodexSlotPlan(account.plan),
-          provider: null,
-          authKind: account.authKind,
-          isCurrent: false,
-          isSecondarySlot: true,
-          canSwitch: account.switchable !== false,
-          canRemove: account.removable !== false,
-          showOverflowMenu: false,
-          cachedQuotaSummary: account.cachedQuotaSummary ?? null,
-          ...(account.cachedCredits ? { cachedCredits: account.cachedCredits } : {}),
-          ...(account.cachedBalance ? { cachedBalance: account.cachedBalance } : {}),
-          ...(account.cachedQuotaUpdatedAt
-            ? { cachedQuotaUpdatedAt: account.cachedQuotaUpdatedAt }
-            : {}),
-          importLookupLabel: account.email ?? account.label,
-        }));
       };
 
       const buildExternalRows = (): UnifiedExternalAccountRow[] => {
@@ -917,7 +874,7 @@ export function createAccountsSettingsPage(
           if (snap && isExcludedAvailability(snap.availability)) continue;
           const hasSource =
             harnessAccounts.sourceHarnessIds.has(harnessId) || telemetryRows.length > 0;
-          if (!isAccountsPageEligibleHarness(authStatus, hasSource)) continue;
+          if (!isAccountsPageEligibleRow(authStatus, hasSource, telemetryRows)) continue;
           const plugin = pluginFor(harnessId) ?? snap?.plugin;
           const orderedAuthAccounts = authStatus
             ? [...authStatus.accounts].sort((a, b) => {
@@ -1156,6 +1113,7 @@ export function createAccountsSettingsPage(
 
       refreshUsage.addEventListener("click", () => {
         loadUsage(accounts, { force: true });
+        if (freshFlags.codex && getClient()?.listCodexAccounts) load();
         void refreshHarnessAccounts(true);
         void probeAuthCandidates("refresh");
         void credentialImports.refresh();
@@ -1193,7 +1151,7 @@ export function createAccountsSettingsPage(
         forceBtn.type = "button";
         forceBtn.className = "settings-account-banner-btn settings-account-banner-btn--warn";
         forceBtn.dataset.accountsForceAction = pending.params.action;
-        forceBtn.disabled = busyHarnesses.has(pending.harnessId);
+        forceBtn.disabled = pendingActions.has(pending.harnessId);
         forceBtn.textContent =
           pending.params.action === "logout"
             ? messages.harnessAuth.forceSignOutAction
@@ -1336,6 +1294,9 @@ export function createAccountsSettingsPage(
                 observedAt: result.observedAt ?? null,
               });
               staleCachedUsageIds.delete(account.accountId);
+              if (allNonPausedCodexUsageSettled(accounts)) {
+                codexUsageSettledAt = Date.now();
+              }
               hasLiveUpdate = true;
               persistSnapshot();
             } else {
@@ -1484,7 +1445,11 @@ export function createAccountsSettingsPage(
         const nextBodyChildren: Node[] = [];
 
         const codexAuthStatus = authByHarness.get(CODEX_HARNESS_ID);
-        const codexStandbyRows = buildCodexStandbyRows(codexAuthStatus, accounts.length > 0);
+        const codexStandbyRows = buildCodexStandbyRows(
+          CODEX_HARNESS_ID,
+          codexAuthStatus,
+          accounts.length > 0,
+        );
         const allExternalRows = buildExternalRows();
         const availablePicker = pickerCandidates();
         addAccountBtn.hidden = !getClient()?.harnessAuth || availablePicker.length === 0;
@@ -1543,7 +1508,7 @@ export function createAccountsSettingsPage(
           nextBodyChildren.push(empty);
         }
 
-        const codexBusy = busyHarnesses.has(CODEX_HARNESS_ID);
+        const codexBusy = pendingActions.has(CODEX_HARNESS_ID);
         const activeCodexSlot = codexAuthStatus?.accounts.find(
           (slot) => slot.active || slot.id === codexAuthStatus.activeAccountId,
         );
@@ -1636,7 +1601,7 @@ export function createAccountsSettingsPage(
           grouped: boolean,
           includeSingleRowOverflow: boolean,
         ): HTMLElement => {
-          const probeKey = codexAccountProbeKey(account.accountId);
+          const probeKey = accountsCache.codexAccountProbeKey(account.accountId);
           const isCurrent = accountPhase === "ready" && account.accountId === currentAccountId;
           const accountUsage = usageByAccountId.get(account.accountId);
           const availableResetCards =
@@ -1690,8 +1655,8 @@ export function createAccountsSettingsPage(
           nextBodyChildren.push(
             renderCodexAccountGroup(document, messages, {
               totalCount: visibleCodexTotal,
-              collapsed: query ? false : codexSlotsCollapsed,
-              busy: codexBusy,
+              ...groupDisclosure(CODEX_HARNESS_ID, Boolean(query)),
+              pendingAction: pendingActions.get(CODEX_HARNESS_ID),
               notice: codexNotice,
               activeRows: visibleAccounts.map((account) => buildCodexRow(account, true, false)),
               standbyItems: visibleCodexStandbyRows,
@@ -1700,10 +1665,6 @@ export function createAccountsSettingsPage(
               isQuotaProbePaused: (item) => pausedProbes.has(probeKeyForExternalRow(item)),
               probeKeyFor: (item) => probeKeyForExternalRow(item),
               onToggleQuotaProbe: (item) => toggleExternalQuotaProbe(item),
-              onToggleCollapsed: () => {
-                codexSlotsCollapsed = !codexSlotsCollapsed;
-                render();
-              },
               onRefreshAccount: refreshCodexStandbyAccount,
               onSwitchAccount: switchCodexAccount,
               onRemoveAccount: removeCodexAccount,
@@ -1726,7 +1687,7 @@ export function createAccountsSettingsPage(
               renderCodexAccountGroup(document, messages, {
                 totalCount: 1,
                 collapsed: false,
-                busy: codexBusy,
+                pendingAction: pendingActions.get(CODEX_HARNESS_ID),
                 notice: codexNotice,
                 activeRows: [],
                 standbyItems: [standbyOnly],
@@ -1755,7 +1716,7 @@ export function createAccountsSettingsPage(
                 {
                   display: usageDisplay,
                   hideEmails,
-                  busy: codexBusy,
+                  pendingAction: pendingActions.get(CODEX_HARNESS_ID),
                   isSibling: false,
                   grouped: false,
                   quotaProbePaused: pausedProbes.has(probeKeyForExternalRow(standbyOnly)),
@@ -1791,7 +1752,7 @@ export function createAccountsSettingsPage(
 
         const buildAuthHandlers = (lead: UnifiedExternalAccountRow, singleRow: boolean) => {
           const authStatus = lead.authStatus;
-          const isBusy = busyHarnesses.has(lead.harnessId);
+          const isBusy = pendingActions.has(lead.harnessId);
           if (!authStatus) return {};
           return {
             onRefreshAccount: (accountId: string) => {
@@ -1872,15 +1833,15 @@ export function createAccountsSettingsPage(
 
         for (const chunk of externalChunks) {
           const lead = chunk[0]!;
-          const isBusy = busyHarnesses.has(lead.harnessId);
           const singleRow = chunk.length === 1;
           const authHandlers = buildAuthHandlers(lead, singleRow);
           if (!singleRow) {
             nextBodyChildren.push(
               renderExternalAccountGroup(document, chunk, messages, {
+                ...groupDisclosure(lead.harnessId, Boolean(query)),
                 display: usageDisplay,
                 hideEmails,
-                busy: isBusy,
+                pendingAction: pendingActions.get(lead.harnessId),
                 importActionFor: (item, index) =>
                   index === 0
                     ? credentialImports.button(item.harnessId, item.importLookupLabel)
@@ -1897,7 +1858,7 @@ export function createAccountsSettingsPage(
               renderExternalAccountRow(document, lead, messages, {
                 display: usageDisplay,
                 hideEmails,
-                busy: isBusy,
+                pendingAction: pendingActions.get(lead.harnessId),
                 isSibling: false,
                 quotaProbePaused: pausedProbes.has(leadProbeKey),
                 probeKey: leadProbeKey,
@@ -1937,7 +1898,7 @@ export function createAccountsSettingsPage(
         const force = options?.force === true;
         const pending = saved.filter(
           (account) =>
-            !pausedProbes.has(codexAccountProbeKey(account.accountId)) &&
+            !pausedProbes.has(accountsCache.codexAccountProbeKey(account.accountId)) &&
             (force ||
               !usageByAccountId.has(account.accountId) ||
               staleCachedUsageIds.has(account.accountId)),
@@ -1946,6 +1907,7 @@ export function createAccountsSettingsPage(
           render();
           return;
         }
+        codexUsageSettledAt = undefined;
         const requests = pending.map((account) => {
           staleCachedUsageIds.delete(account.accountId);
           const token = ++nextUsageRefreshToken;
@@ -1958,8 +1920,11 @@ export function createAccountsSettingsPage(
           return { account, token, hadReady };
         });
         render();
-        void Promise.all(
-          requests.map(async ({ account, token, hadReady }) => {
+        void accountsCache.runWithConcurrencyLimit(
+          requests,
+          accountsCache.ACCOUNTS_PROBE_CONCURRENCY,
+          async ({ account, token, hadReady }) => {
+            if (context.signal.aborted) return;
             try {
               const result = await inspect(
                 force
@@ -1969,6 +1934,7 @@ export function createAccountsSettingsPage(
               if (context.signal.aborted || usageRefreshTokens.get(account.accountId) !== token) {
                 return;
               }
+              refreshingUsageIds.delete(account.accountId);
               usageByAccountId.set(
                 account.accountId,
                 result.accountCredits
@@ -1980,12 +1946,16 @@ export function createAccountsSettingsPage(
                     }
                   : { status: "empty" },
               );
+              if (allNonPausedCodexUsageSettled(saved)) {
+                codexUsageSettledAt = Date.now();
+              }
               hasLiveUpdate = true;
               persistSnapshot();
             } catch {
               if (context.signal.aborted || usageRefreshTokens.get(account.accountId) !== token) {
                 return;
               }
+              codexUsageSettledAt = undefined;
               if (!hadReady) {
                 usageByAccountId.set(account.accountId, { status: "error" });
               }
@@ -1995,7 +1965,8 @@ export function createAccountsSettingsPage(
               }
             }
             if (!context.signal.aborted) render();
-          }),
+          },
+          () => context.signal.aborted,
         );
       };
 
@@ -2012,6 +1983,7 @@ export function createAccountsSettingsPage(
         }
         hasAccountSnapshot = true;
         codexLoadSettled = true;
+        codexSettledAt = Date.now();
         hasLiveUpdate = true;
         accounts = result.accounts;
         currentAccountId = result.currentAccountId;
@@ -2042,10 +2014,15 @@ export function createAccountsSettingsPage(
         );
       };
 
-      const load = (loadOptions?: { readonly preserveInfoMessage?: boolean }): void => {
+      const load = (loadOptions?: {
+        readonly preserveInfoMessage?: boolean;
+        readonly preserveErrorMessage?: boolean;
+      }): void => {
         void context.runLatest(() => client().listCodexAccounts(), {
           success(result) {
-            if (!loadOptions?.preserveInfoMessage || loadMessageTone !== "info") {
+            const keepInfo = loadOptions?.preserveInfoMessage && loadMessageTone === "info";
+            const keepError = loadOptions?.preserveErrorMessage && loadMessageTone === "error";
+            if (!keepInfo && !keepError) {
               loadMessage = null;
             }
             setAccounts(result);
@@ -2053,7 +2030,14 @@ export function createAccountsSettingsPage(
           },
           failure(error) {
             codexLoadSettled = true;
-            loadMessage = errorMessage(error, messages.accountLoadFailed);
+            if (!(
+              loadOptions?.preserveErrorMessage &&
+              loadMessage &&
+              loadMessageTone === "error"
+            )) {
+              loadMessage = errorMessage(error, messages.accountLoadFailed);
+              loadMessageTone = "error";
+            }
             render();
           },
         });
@@ -2072,7 +2056,7 @@ export function createAccountsSettingsPage(
         // The page remains usable through list and refresh.
       }
 
-      const harnessAccounts = createHarnessAccounts(
+      const harnessAccounts = harnessTelemetry.createHarnessAccounts(
         context.signal,
         getClient,
         () => {
@@ -2094,11 +2078,17 @@ export function createAccountsSettingsPage(
         force = false,
         options?: { silent?: boolean },
       ): Promise<void> =>
-        harnessAccounts.refresh(force, options).finally(() => {
+        harnessAccounts.refresh(force, options).then((outcome) => {
+          if (context.signal.aborted || outcome === "skipped") return;
           harnessLoadSettled = true;
-          hasLiveUpdate = true;
-          persistSnapshot();
-          if (!context.signal.aborted) render();
+          if (outcome === "ok") {
+            harnessSettledAt = Date.now();
+            hasLiveUpdate = true;
+            persistSnapshot();
+          } else {
+            harnessSettledAt = undefined;
+          }
+          render();
         });
 
       try {
@@ -2122,29 +2112,34 @@ export function createAccountsSettingsPage(
         // Diagnostics subscription is optional.
       }
 
-      const directoryClient = getClient();
-      void directoryClient
-        ?.listHarnessPlugins?.()
-        .then(({ plugins: next }) => {
-          if (context.signal.aborted || getClient() !== directoryClient) return;
-          plugins = next;
-          pluginsLoadSettled = true;
-          hasLiveUpdate = true;
-          persistSnapshot();
-          void probeAuthCandidates("initial");
-          render();
-          void credentialImports.refresh();
-        })
-        .catch(() => {
-          pluginsLoadSettled = true;
-          if (!context.signal.aborted) render();
-        });
+      if (!freshFlags.plugins) {
+        const directoryClient = getClient();
+        void directoryClient
+          ?.listHarnessPlugins?.()
+          .then(({ plugins: next }) => {
+            if (context.signal.aborted || getClient() !== directoryClient) return;
+            plugins = next;
+            pluginsLoadSettled = true;
+            pluginsSettledAt = Date.now();
+            hasLiveUpdate = true;
+            persistSnapshot();
+            void probeAuthCandidates("initial");
+            render();
+            void credentialImports.refresh();
+          })
+          .catch(() => {
+            pluginsLoadSettled = true;
+            pluginsSettledAt = undefined;
+            if (!context.signal.aborted) render();
+          });
+      }
 
       render();
       void probeAuthCandidates("initial");
-      void refreshHarnessAccounts();
+      if (!freshFlags.harnessAccounts) void refreshHarnessAccounts();
       void credentialImports.refresh();
-      load();
+      if (!freshFlags.codex) load();
+      else if (!freshFlags.codexUsage) loadUsage(accounts);
 
       return () => {
         detachBodyPointerGuards();

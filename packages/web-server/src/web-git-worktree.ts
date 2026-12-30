@@ -15,6 +15,7 @@ import {
   type GitRepoDescriptor,
   type WebGitReposResult,
 } from "@codexhost/shared-contracts";
+import { invalidateSessionWorktreeCache } from "./ch-worktree.ts";
 import { RpcError } from "./transport.ts";
 
 export interface WebGitWorktreeStorageClient {
@@ -405,10 +406,14 @@ export async function removeManagedWorktree(
     );
   }
   const cleanResult = parsedClean.data;
-  const targetItem =
-    cleanResult.items.find((item) => normalizePathKey(item.path) === targetKey) ??
-    cleanResult.items[0];
-  if (targetItem?.status === "skipped") {
+  const targetItem = cleanResult.items.find((item) => normalizePathKey(item.path) === targetKey);
+  if (!targetItem) {
+    throw new RpcError(
+      WEB_GIT_ERROR_CODES.commandFailed,
+      "Host did not report a cleanup result for the requested Git worktree.",
+    );
+  }
+  if (targetItem.status === "skipped") {
     if (targetItem.reason === "active") {
       throw new RpcError(
         WEB_GIT_ERROR_CODES.invalidRequest,
@@ -425,8 +430,8 @@ export async function removeManagedWorktree(
         : "Worktree cleanup was skipped.",
     );
   }
-  if (targetItem?.status === "failed" || cleanResult.removedCount === 0) {
-    const reason = sanitizeGitOutput(targetItem?.reason ?? "", 800);
+  if (targetItem.status === "failed" || cleanResult.removedCount === 0) {
+    const reason = sanitizeGitOutput(targetItem.reason ?? "", 800);
     if (
       !params.force &&
       /contains modified or untracked files|--force|use -f|submodules/iu.test(reason)
@@ -442,5 +447,6 @@ export async function removeManagedWorktree(
     );
   }
 
+  invalidateSessionWorktreeCache(targetCanonical);
   return deps.onRemoved(ws.workspaceRoot);
 }

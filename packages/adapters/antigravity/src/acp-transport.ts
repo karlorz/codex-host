@@ -10,10 +10,18 @@ import {
   type JsonRpcId,
 } from "@agentclientprotocol/sdk";
 import { sanitizeDiagnosticTail } from "@codexhost/harness-adapter";
-import { commandInvocation as antigravityInvocation } from "@codexhost/harness-discovery";
+import {
+  commandInvocation as antigravityInvocation,
+  terminateWindowsProcessTree,
+  terminateWindowsProcessTreeSync,
+} from "@codexhost/harness-discovery";
 
 import { projectAcpSessionUpdate } from "./acp-projection.js";
 import { resolveAntigravityExecutable } from "./command.js";
+import {
+  ANTIGRAVITY_DESKTOP_APP_DATA_DIR,
+  assertAntigravityAppDataDir,
+} from "./native-app-data.js";
 import {
   AntigravityTransportError,
   type AntigravityAcpConfigOption,
@@ -104,13 +112,18 @@ async function sweepPosixProcessGroup(pid: number, timeoutMs: number): Promise<v
 }
 
 const ACTIVE_ACP_CHILDREN = new Set<ChildProcessWithoutNullStreams>();
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
+// agy acp lazily boots its embedded backend on the first session/new or session/resume
+// and may block up to 30s on its post-sign-in experiment poll before falling back.
+const DEFAULT_OPEN_SESSION_TIMEOUT_MS = 45_000;
 let parentExitHookInstalled = false;
 
 function cleanupActiveAcpChildrenOnParentExit(): void {
   for (const child of ACTIVE_ACP_CHILDREN) {
     if (child.exitCode === null && child.signalCode === null) {
       try {
-        signalProcessGroup(child, "SIGTERM");
+        if (process.platform === "win32") terminateWindowsProcessTreeSync(child.pid);
+        else signalProcessGroup(child, "SIGTERM");
       } catch {
         // Best-effort orphan prevention during synchronous process exit.
       }
@@ -192,9 +205,20 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
       const executable = resolveAntigravityExecutable(this.options);
       if (!executable)
         throw new AntigravityTransportError("notInstalled", "Antigravity CLI was not found");
+      const appDataDir = this.options.appDataDir
+        ? assertAntigravityAppDataDir(this.options.appDataDir)
+        : undefined;
       const invocation = antigravityInvocation(
         executable,
-        this.skipPermissions ? ["acp", "--dangerously-skip-permissions"] : ["acp"],
+        [
+          "acp",
+          ...(appDataDir === ANTIGRAVITY_DESKTOP_APP_DATA_DIR
+            ? ["--app-data-dir", appDataDir]
+            : []),
+          ...(this.options.agent ? ["--agent", this.options.agent] : []),
+          ...(this.options.logFile ? ["--log-file", this.options.logFile] : []),
+          ...(this.skipPermissions ? ["--dangerously-skip-permissions"] : []),
+        ],
         this.options.environment ?? process.env,
       );
       const child = spawn(invocation.command, invocation.arguments, {
@@ -364,7 +388,9 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
           clientCapabilities: { elicitation: { form: {} } },
         }),
         "initialize",
-        this.options.initializeTimeoutMs ?? this.options.commandTimeoutMs ?? 30_000,
+        this.options.initializeTimeoutMs ??
+          this.options.commandTimeoutMs ??
+          DEFAULT_COMMAND_TIMEOUT_MS,
       );
       if (response.protocolVersion !== 1)
         throw new AntigravityTransportError(
@@ -417,6 +443,9 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
       const result = await this.#request(
         request,
         `session/${input.kind === "create" ? "new" : input.kind}`,
+        this.options.openSessionTimeoutMs ??
+          this.options.commandTimeoutMs ??
+          DEFAULT_OPEN_SESSION_TIMEOUT_MS,
       );
       const raw = result as unknown as Omit<AntigravityAcpSessionOpenResult, "sessionId"> & {
         sessionId?: string;
@@ -671,14 +700,42 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
             // Shutdown timers must not throw uncaught exceptions if signaling fails.
           }
         };
-        const term = setTimeout(() => signalSafely("SIGTERM"), Math.max(1, timeout / 2));
-        const kill = setTimeout(() => signalSafely("SIGKILL"), Math.max(2, timeout));
-        child.stdin.end();
-        try {
-          await exited;
-        } finally {
-          clearTimeout(term);
-          clearTimeout(kill);
+        if (process.platform === "win32") {
+          child.stdin.end();
+          let graceTimer: ReturnType<typeof setTimeout> | undefined;
+          const exitedGracefully = await Promise.race([
+            exited.then(() => true),
+            new Promise<boolean>((resolve) => {
+              graceTimer = setTimeout(() => resolve(false), Math.max(1, Math.floor(timeout / 2)));
+            }),
+          ]).finally(() => clearTimeout(graceTimer));
+          if (!exitedGracefully && child.exitCode === null && child.signalCode === null) {
+            await terminateWindowsProcessTree(pid, {
+              exited,
+              hasExited: () => child.exitCode !== null || child.signalCode !== null,
+              timeoutMs: Math.max(timeout, 5_000),
+            });
+            if (child.exitCode === null && child.signalCode === null) {
+              signalSafely("SIGKILL");
+              let killTimer: ReturnType<typeof setTimeout> | undefined;
+              await Promise.race([
+                exited,
+                new Promise<void>((resolve) => {
+                  killTimer = setTimeout(resolve, Math.max(1, timeout));
+                }),
+              ]).finally(() => clearTimeout(killTimer));
+            }
+          }
+        } else {
+          const term = setTimeout(() => signalSafely("SIGTERM"), Math.max(1, timeout / 2));
+          const kill = setTimeout(() => signalSafely("SIGKILL"), Math.max(2, timeout));
+          child.stdin.end();
+          try {
+            await exited;
+          } finally {
+            clearTimeout(term);
+            clearTimeout(kill);
+          }
         }
       }
       await this.#sweepProcessGroupOnce(pid, timeout);
@@ -762,7 +819,7 @@ export class AntigravityAcpTransport implements AntigravityAcpTransportLike {
   async #request<T>(
     promise: Promise<T>,
     operation: string,
-    timeoutMs: number | null = this.options.commandTimeoutMs ?? 30_000,
+    timeoutMs: number | null = this.options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<T> {
     let timer: NodeJS.Timeout | undefined;

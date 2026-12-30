@@ -8,16 +8,16 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } fro
 import { createPortal } from "react-dom";
 import clsx from "clsx";
 import {
-  ArrowUpRight,
-  CheckCircle2,
-  Clock,
-  PauseCircle,
-  Play,
-  RefreshCw,
-  SkipForward,
-  X,
-  XCircle,
-} from "lucide-react";
+  ArrowRightUpIcon,
+  CheckCircleIcon,
+  ClockCircleIcon,
+  CloseCircleIcon,
+  CloseIcon,
+  PauseCircleIcon,
+  PlayIcon,
+  RefreshIcon,
+  SkipNextIcon,
+} from "@solar-icons/react/linear";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
   BottomSheet,
@@ -28,6 +28,7 @@ import {
   useModalLayer,
   usePortalContainer,
   usePresenceExit,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type {
   ScheduleRecord,
@@ -40,7 +41,7 @@ import type { SchedulesStore } from "./store.ts";
 import css from "./ScheduleRunsDrawer.module.css";
 
 const MOBILE_QUERY = "(max-width: 720px)";
-const DRAWER_EXIT_MS = 200;
+const DRAWER_EXIT_MS = 140;
 
 function useIsMobileViewport(): boolean {
   const [matches, setMatches] = useState<boolean>(() => {
@@ -85,20 +86,20 @@ function RunStatusIcon({ status }: { readonly status: ScheduleRunStatus }): Reac
   switch (status) {
     case "completed":
     case "completed_silent":
-      return <CheckCircle2 size={14} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={CheckCircleIcon} size={14} />;
     case "failed":
     case "interrupted":
-      return <XCircle size={14} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={CloseCircleIcon} size={14} />;
     case "running":
-      return <Play size={13} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={PlayIcon} size={13} />;
     case "queued":
-      return <Clock size={14} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={ClockCircleIcon} size={14} />;
     case "skipped_missed":
     case "skipped_busy":
     case "skipped_target_gone":
-      return <SkipForward size={14} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={SkipNextIcon} size={14} />;
     default:
-      return <PauseCircle size={14} strokeWidth={1.7} aria-hidden="true" />;
+      return <UiIcon icon={PauseCircleIcon} size={14} />;
   }
 }
 
@@ -128,7 +129,7 @@ export function ScheduleRunsDrawer({
     schedulesStore.store.subscribe,
     schedulesStore.store.getSnapshot,
   );
-  const drawerRef = useRef<HTMLElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const { mounted, leaving } = usePresenceExit(open && !isMobile, DRAWER_EXIT_MS);
   const [lastSchedule, setLastSchedule] = useState<ScheduleRecord | null>(schedule);
 
@@ -194,7 +195,7 @@ export function ScheduleRunsDrawer({
     if (runs.length === 0) {
       return (
         <div className={css.stateBox}>
-          <Clock size={22} strokeWidth={1.7} className={css.emptyIcon} aria-hidden="true" />
+          <UiIcon icon={ClockCircleIcon} size={22} className={css.emptyIcon} />
           <p className={css.stateText}>{t("runs.empty")}</p>
         </div>
       );
@@ -247,7 +248,7 @@ export function ScheduleRunsDrawer({
                   {clickable && (
                     <span className={css.jumpHint}>
                       <span>{jumpLabel}</span>
-                      <ArrowUpRight size={13} strokeWidth={1.7} aria-hidden="true" />
+                      <UiIcon icon={ArrowRightUpIcon} size={13} />
                     </span>
                   )}
                 </div>
@@ -325,11 +326,10 @@ export function ScheduleRunsDrawer({
                   void schedulesStore.loadRuns(activeSchedule.id).catch(() => undefined);
                 }}
               >
-                <RefreshCw
+                <UiIcon
+                  icon={RefreshIcon}
                   size={15}
-                  strokeWidth={1.7}
                   className={refreshing ? css.spinning : undefined}
-                  aria-hidden="true"
                 />
               </Button>
             </div>
@@ -346,12 +346,14 @@ export function ScheduleRunsDrawer({
   return createPortal(
     <div
       className={clsx(css.backdrop, leaving && css.backdropExiting)}
+      inert={leaving || undefined}
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget && !leaving) onClose();
       }}
     >
-      <aside
+      <div
         ref={drawerRef}
+        tabIndex={-1}
         className={clsx(css.drawer, leaving && css.drawerExiting)}
         role="dialog"
         aria-modal="true"
@@ -373,25 +375,26 @@ export function ScheduleRunsDrawer({
                 void schedulesStore.loadRuns(activeSchedule.id).catch(() => undefined);
               }}
             >
-              <RefreshCw
+              <UiIcon
+                icon={RefreshIcon}
                 size={15}
-                strokeWidth={1.7}
                 className={refreshing ? css.spinning : undefined}
-                aria-hidden="true"
               />
             </button>
             <button
               type="button"
               className={css.iconBtn}
               aria-label={t("runs.close")}
-              onClick={onClose}
+              onClick={() => {
+                if (!leaving) onClose();
+              }}
             >
-              <X size={16} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={CloseIcon} size={16} />
             </button>
           </div>
         </header>
         <div className={css.drawerBody}>{renderContent()}</div>
-      </aside>
+      </div>
     </div>,
     portalContainer,
   );

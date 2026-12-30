@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import {
@@ -369,6 +369,55 @@ test("stage, unstage, discard (tracked + untracked), commit, and amend mutate re
   }
 });
 
+test("file actions and diffs treat brackets in a path literally", async () => {
+  const repo = await initTempRepo();
+  try {
+    const route = "app/[slug]/page.tsx";
+    const sibling = "app/u/page.tsx"; // matched by the pattern app/[slug]/page.tsx
+    for (const path of [route, sibling]) {
+      await mkdir(dirname(join(repo, path)), { recursive: true });
+      await writeFile(join(repo, path), "base\n", "utf8");
+    }
+    await runGit(repo, ["add", "-A"]);
+    await runGit(repo, ["commit", "-m", "initial"]);
+    for (const path of [route, sibling]) {
+      await writeFile(join(repo, path), `edited ${path}\n`, "utf8");
+    }
+
+    const { call } = createHarness({ s1: repo });
+    const changed = () => runGit(repo, ["diff", "--name-only"]);
+    const staged = () => runGit(repo, ["diff", "--cached", "--name-only"]);
+
+    const diffRes = await call(WEB_GIT_METHODS.diff, {
+      sessionId: "s1",
+      path: route,
+      scope: "unstaged",
+    });
+    assert.equal(diffRes.ok, true);
+    const { patch } = webGitDiffResultSchema.parse(diffRes.value);
+    assert.match(patch, /app\/\[slug\]\/page\.tsx/u);
+    assert.doesNotMatch(patch, /app\/u\/page/u);
+
+    await call(WEB_GIT_METHODS.stage, { sessionId: "s1", paths: [route] });
+    assert.equal(await staged(), route);
+
+    await runGit(repo, ["add", "-A"]);
+    await call(WEB_GIT_METHODS.unstage, { sessionId: "s1", paths: [route] });
+    assert.equal(await staged(), sibling);
+
+    await runGit(repo, ["reset", "-q"]);
+    await call(WEB_GIT_METHODS.discard, { sessionId: "s1", paths: [route] });
+    assert.equal(await readFile(join(repo, route), "utf8"), "base\n");
+    assert.equal(await readFile(join(repo, sibling), "utf8"), `edited ${sibling}\n`);
+
+    await writeFile(join(repo, route), "edited again\n", "utf8");
+    await call(WEB_GIT_METHODS.stashPush, { sessionId: "s1", paths: [route] });
+    assert.equal(await changed(), sibling);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
 test("log pagination, merge parents, ref tags, and commitFiles (root and merge)", async () => {
   const repo = await initTempRepo();
   try {
@@ -460,6 +509,46 @@ test("log pagination, merge parents, ref tags, and commitFiles (root and merge)"
     assert.equal(
       mergeFiles.files.some((f) => f.path === "side.txt"),
       true,
+    );
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+});
+
+test("log and commitFiles ignore log.showSignature output for signed commits", async () => {
+  const repo = await initTempRepo();
+  try {
+    await writeFile(join(repo, "file.txt"), "v1\n", "utf8");
+    await runGit(repo, ["add", "file.txt"]);
+    await runGit(repo, ["commit", "-m", "root commit"]);
+    const rootSha = await runGit(repo, ["rev-parse", "HEAD"]);
+
+    // Git reports on any signature, valid or not, so the test needs no key.
+    const signature = "-----BEGIN SSH SIGNATURE-----\n AAAA\n -----END SSH SIGNATURE-----";
+    const raw = await runGit(repo, ["cat-file", "commit", "HEAD"]);
+    await writeFile(join(repo, "signed"), raw.replace("\n\n", `\ngpgsig ${signature}\n\n`), "utf8");
+    const signedSha = await runGit(repo, ["hash-object", "-t", "commit", "-w", "signed"]);
+    await rm(join(repo, "signed"));
+    assert.notEqual(signedSha, rootSha);
+    await runGit(repo, ["update-ref", "HEAD", signedSha]);
+    await runGit(repo, ["config", "log.showSignature", "true"]);
+
+    const { call } = createHarness({ s1: repo });
+    const logRes = await call(WEB_GIT_METHODS.log, { sessionId: "s1" });
+    assert.equal(logRes.ok, true);
+    const { commits } = webGitLogResultSchema.parse(logRes.value);
+    assert.deepEqual(
+      commits.map(({ sha, subject }) => ({ sha, subject })),
+      [{ sha: signedSha, subject: "root commit" }],
+    );
+
+    const filesRes = await call(WEB_GIT_METHODS.commitFiles, { sessionId: "s1", sha: signedSha });
+    assert.equal(filesRes.ok, true);
+    const files = webGitCommitFilesResultSchema.parse(filesRes.value);
+    assert.equal(files.sha, signedSha);
+    assert.deepEqual(
+      files.files.map((f) => f.path),
+      ["file.txt"],
     );
   } finally {
     await rm(repo, { recursive: true, force: true });
@@ -1496,4 +1585,177 @@ test("disabledReadHooksPath uses NUL on win32 and /dev/null on POSIX platforms",
   assert.equal(disabledReadHooksPath("win32"), "NUL");
   assert.equal(disabledReadHooksPath("darwin"), "/dev/null");
   assert.equal(disabledReadHooksPath("linux"), "/dev/null");
+});
+
+test("discovers Git repositories across multiple workspace source folders", async () => {
+  const repoA = await initTempRepo("ch-web-git-multi-a-");
+  const repoB = await initTempRepo("ch-web-git-multi-b-");
+  try {
+    await writeFile(join(repoA, "web.ts"), "export const a = 1;\n", "utf8");
+    await runGit(repoA, ["add", "-A"]);
+    await runGit(repoA, ["commit", "-m", "init a"]);
+    await writeFile(join(repoA, "web.ts"), "export const a = 2;\n", "utf8");
+
+    await writeFile(join(repoB, "api.ts"), "export const b = 1;\n", "utf8");
+    await runGit(repoB, ["add", "-A"]);
+    await runGit(repoB, ["commit", "-m", "init b"]);
+    await writeFile(join(repoB, "api.ts"), "export const b = 2;\n", "utf8");
+
+    // Nested subrepo inside secondary root B must also be discovered.
+    const nestedC = join(repoB, "nested-sub");
+    await mkdir(nestedC, { recursive: true });
+    await runGit(nestedC, ["init", "-b", "main"]);
+    await runGit(nestedC, ["config", "user.name", "Test Author"]);
+    await runGit(nestedC, ["config", "user.email", "test@example.com"]);
+    await writeFile(join(nestedC, "c.ts"), "export const c = 1;\n", "utf8");
+    await runGit(nestedC, ["add", "-A"]);
+    await runGit(nestedC, ["commit", "-m", "init c"]);
+
+    let currentRoots = [repoA, repoB];
+    const rpc = new RpcRegistry();
+    const git = new WebGit({
+      fileWorkspaceRoot: (id) => (id === "multi" ? repoA : undefined),
+      fileWorkspaceRoots: (id) => (id === "multi" ? currentRoots : []),
+      ensureLocalWorkspaceRoot: async (id) => (id === "multi" ? repoA : undefined),
+    });
+    git.register(rpc);
+
+    const reposRes = await rpc.dispatch(WEB_GIT_METHODS.repos, { args: { sessionId: "multi" } });
+    assert.equal(reposRes.ok, true);
+    const parsedRepos = webGitReposResultSchema.parse(reposRes.value);
+    const discovered = new Set(
+      await Promise.all(parsedRepos.repos.map((entry) => realpath(entry.repoRoot))),
+    );
+    assert.ok(discovered.has(await realpath(repoA)));
+    assert.ok(discovered.has(await realpath(repoB)));
+    assert.ok(discovered.has(await realpath(nestedC)));
+
+    const statusB = await rpc.dispatch(WEB_GIT_METHODS.status, {
+      args: { sessionId: "multi", repoPath: repoB },
+    });
+    assert.equal(statusB.ok, true);
+    const parsedB = webGitStatusResultSchema.parse(statusB.value);
+    assert.equal(parsedB.isGitRepo, true);
+    assert.ok(parsedB.unstaged.some((entry) => entry.path === "api.ts"));
+
+    // Removing repoB from workspace roots immediately invalidates the 3s allowed-repo cache.
+    const ordinarySubdir = join(repoB, "selected");
+    await mkdir(ordinarySubdir);
+    currentRoots = [repoA, ordinarySubdir];
+    const narrowed = await rpc.dispatch(WEB_GIT_METHODS.repos, { args: { sessionId: "multi" } });
+    assert.equal(narrowed.ok, true);
+    const narrowedRepos = webGitReposResultSchema.parse(narrowed.value);
+    const canonicalB = await realpath(repoB);
+    assert.ok(!narrowedRepos.repos.some((entry) => entry.repoRoot === canonicalB));
+    currentRoots = [repoA, repoB];
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const racingGit = new WebGit({
+      fileWorkspaceRoot: () => undefined,
+      fileWorkspaceRoots: () => currentRoots,
+      ensureLocalWorkspaceRoot: async () => {
+        entered.resolve();
+        await resume.promise;
+        return repoA;
+      },
+    });
+    const pending = racingGit.discoverRepos("multi");
+    await entered.promise;
+    currentRoots = [repoA];
+    resume.resolve();
+    const fresh = await pending;
+    assert.ok(!fresh.repos.some((entry) => entry.repoRoot === canonicalB));
+
+    // A write already waiting on discovery must also reject the obsolete permission.
+    currentRoots = [repoA, repoB];
+    const writeEntered = Promise.withResolvers<void>();
+    const writeResume = Promise.withResolvers<void>();
+    let workspaceLookups = 0;
+    const writeGit = new WebGit({
+      fileWorkspaceRoot: () => undefined,
+      fileWorkspaceRoots: () => currentRoots,
+      ensureLocalWorkspaceRoot: async () => {
+        if (++workspaceLookups === 2) {
+          writeEntered.resolve();
+          await writeResume.promise;
+        }
+        return repoA;
+      },
+    });
+    const pendingDiscard = writeGit.discard({
+      sessionId: "multi",
+      repoPath: repoB,
+      paths: ["api.ts"],
+    });
+    await writeEntered.promise;
+    currentRoots = [repoA];
+    writeResume.resolve();
+    await assert.rejects(pendingDiscard, { code: WEB_GIT_ERROR_CODES.invalidPath });
+    assert.equal(await readFile(join(repoB, "api.ts"), "utf8"), "export const b = 2;\n");
+
+    const revokedStatus = await rpc.dispatch(WEB_GIT_METHODS.status, {
+      args: { sessionId: "multi", repoPath: repoB },
+    });
+    assert.equal(revokedStatus.ok, false);
+    assert.equal(revokedStatus.error.code, WEB_GIT_ERROR_CODES.invalidPath);
+  } finally {
+    await rm(repoA, { recursive: true, force: true });
+    await rm(repoB, { recursive: true, force: true });
+  }
+});
+
+test("status refcounts caller AbortSignals so aborting one caller keeps sibling alive and aborting all aborts flight", async () => {
+  const repo = await initTempRepo("ch-web-git-signal-");
+  try {
+    const releaseFirst = Promise.withResolvers<void>();
+    const releaseSecond = Promise.withResolvers<void>();
+    let resolveCalls = 0;
+    const observedSignals: Array<AbortSignal | undefined> = [];
+    const git = new WebGit({
+      fileWorkspaceRoot: () => undefined,
+      ensureLocalWorkspaceRoot: async () => {
+        resolveCalls += 1;
+        if (resolveCalls === 1) await releaseFirst.promise;
+        else if (resolveCalls === 2) await releaseSecond.promise;
+        return repo;
+      },
+    });
+    const originalCompute = (
+      git as unknown as {
+        computeStatus: (root: string, signal?: AbortSignal) => Promise<WebGitStatusResult>;
+      }
+    ).computeStatus.bind(git);
+    (
+      git as unknown as {
+        computeStatus: (root: string, signal?: AbortSignal) => Promise<WebGitStatusResult>;
+      }
+    ).computeStatus = (root, signal) => {
+      observedSignals.push(signal);
+      return originalCompute(root, signal);
+    };
+
+    const callerA = new AbortController();
+    const callerB = new AbortController();
+    const firstA = git.status("s1", callerA.signal);
+    const firstB = git.status("s1", callerB.signal);
+    callerA.abort();
+    await assert.rejects(firstA, /Abort/iu);
+    releaseFirst.resolve();
+    const statusB = await firstB;
+    assert.equal(statusB.isGitRepo, true);
+    assert.equal(resolveCalls, 1);
+    assert.equal(observedSignals[0]?.aborted, false);
+
+    // When the sole caller aborts, the shared flight clears and a subsequent call starts fresh.
+    const sole = new AbortController();
+    const abortedCall = git.status("s1", sole.signal);
+    sole.abort();
+    await assert.rejects(abortedCall, /Abort/iu);
+    releaseSecond.resolve();
+    const recovered = await git.status("s1");
+    assert.equal(recovered.isGitRepo, true);
+    assert.equal(resolveCalls, 3);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
 });

@@ -35,10 +35,6 @@
       "radius": 1,
       "font-size": 1
     },
-    "apps/web-ui/packages/client/ui-chat/src/client/chat/ChangesDock.module.css": {
-      "radius": 2,
-      "duration": 2
-    },
     "apps/web-ui/packages/client/ui-chat/src/client/chat/ChatGroupSeat.module.css": {
       "duration": 2
     },
@@ -975,9 +971,6 @@
       "color": 14,
       "radius": 2,
       "shadow": 5
-    },
-    "apps/web-ui/packages/client/ui-sidebar/src/client/NavigationVisibilityRow.tsx": {
-      "inline-svg": 1
     },
     "apps/web-ui/packages/client/ui-sidebar/src/client/SidebarRoot.module.css": {
       "color": 8,

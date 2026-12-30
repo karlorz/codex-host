@@ -20,12 +20,12 @@ import { GROUPS_CHANGED_EVENT } from "@codexhost/shared-contracts/group-chat";
 import {
   RELAY_MIGRATION_PROGRESS_EVENT,
   RELAY_V2_READY_EVENT,
-  REMOTE_PEERS_CHANGED_EVENT,
 } from "@codexhost/shared-contracts/remote-peers";
 import {
   HARNESS_ACCOUNTS_CHANGED_METHOD,
   RELATED_THREADS_CHANGED_EVENT,
   WATCH_SETS_CHANGED_EVENT,
+  WEB_RELAY_STATE_CHANGED_EVENT,
 } from "@codexhost/shared-contracts/constants";
 import type {
   AgentRole,
@@ -55,7 +55,7 @@ import { ROLES_PANEL_ID, RolesAction, type RolesActionFace } from "./roles/Roles
 import type { RolesPageFace } from "./roles/RolesPage.tsx";
 import { LazyRolesPage } from "./roles/LazyRolesPage.tsx";
 import { registerRoleMentionDiscovery } from "./roles/role-mention-discovery.tsx";
-import { en as rolesEn, zh as rolesZh, type RolesLocaleKey } from "./roles/locales.ts";
+import { loaders as rolesLoaders, type RolesLocaleKey } from "./roles/locales.ts";
 import { groupsApi, hasCustomGroupRpcTransport } from "./groups/api.ts";
 import { GroupStoreCore } from "./groups/store-core.ts";
 import { startGroupListRecovery } from "./groups/recovery.ts";
@@ -76,7 +76,13 @@ import {
 } from "./groups/ReturnToGroupBanner.tsx";
 import type { GroupOverlaysFace } from "./groups/GroupOverlays.tsx";
 import { LazyGroupOverlays } from "./groups/LazyGroupOverlays.tsx";
-import { en as groupsEn, zh as groupsZh, type GroupsLocaleKey } from "./groups/locales.ts";
+import { loaders as groupsLoaders, type GroupsLocaleKey } from "./groups/locales.ts";
+import {
+  buildAccountSyncSectionKeywords,
+  buildConnectDevicesSectionKeywords,
+  buildHostSettingsPageKeywords,
+  HOST_SETTINGS_PAGE_SPECS,
+} from "./host-settings-pages.ts";
 import {
   registerSchedules,
   SCHEDULES_NS,
@@ -101,17 +107,20 @@ import {
   type DesktopScreenshotFace,
 } from "./DesktopScreenshotButton.tsx";
 import { LazyDesktopScreenshotPreview } from "./LazyDesktopScreenshotPreview.tsx";
+import { registerRealtimeVoice } from "./codex-realtime-voice/register-realtime-voice.ts";
+import { RealtimeVoice } from "./codex-realtime-voice/realtime-voice.ts";
 import { LazyVoiceInput } from "./voice-input-loader.ts";
 import {
+  canFinishVoiceClip,
   groupVoiceKey,
+  parentIdFromSideChatVoiceKey,
   refreshCachedVoiceStatus,
   roomIdFromGroupVoiceKey,
   watchVoiceStatusLifecycle,
   VoiceTray,
 } from "./voice-status-store.ts";
-import type { VoiceActivityFace, VoiceFace } from "./VoiceInput.tsx";
+import type { VoiceFace } from "./VoiceInput.tsx";
 import {
-  LazyVoiceActivity,
   LazyVoiceInputButton,
   LazyVoiceNotice,
   type VoiceButtonFace,
@@ -129,16 +138,14 @@ import {
   parseRelatedDeepLink,
 } from "./related-threads/related-threads-deeplink.ts";
 import {
-  en as relatedThreadsEn,
+  loaders as relatedThreadsLoaders,
   RELATED_THREADS_LOCALE_NS,
-  zh as relatedThreadsZh,
 } from "./related-threads/related-threads-locales.ts";
 import { RelatedThreadsStore } from "./related-threads/related-threads-store.ts";
 import { parseWatchSetsChangedEvent } from "./watch-sets/watch-sets-api.ts";
 import {
-  en as watchSetsEn,
+  loaders as watchSetsLoaders,
   WATCH_SETS_LOCALE_NS,
-  zh as watchSetsZh,
 } from "./watch-sets/watch-sets-locales.ts";
 import { bindWatchSetsReconnect, WatchSetsStore } from "./watch-sets/watch-sets-store.ts";
 import {
@@ -146,26 +153,26 @@ import {
   type WatchSetProgressDockInjected,
 } from "./watch-sets/WatchSetProgressDock.tsx";
 import { chatFileMentions } from "./file-mentions.ts";
-import {
-  LazyDocumentDownloadAction,
-  LazyDocumentOpenWith,
-  type LazyDocumentDownloadActionFace,
-  type LazyDocumentOpenWithFace,
-} from "./LazyDocumentActions.tsx";
-import { LazyDownloadTray, type LazyDownloadTrayFace } from "./LazyDownloadTray.tsx";
-import { LazyWorkspaceDownloadManager } from "./workspace-downloads-loader.ts";
+import { registerWorkspaceDownloads } from "./register-workspace-downloads.ts";
 import { RemoteAccessAction, type RemoteAccessActionFace } from "./RemoteAccessAction.tsx";
 import { watchLocalRemoteAccessShortcut } from "./local-web-access.ts";
 import type {} from "@deepseek-ai/dsh-api-session-controller/client";
 import { SessionHarnessIcon, SessionRoleBadge } from "./SessionHarnessIcon.tsx";
 import { NativeGoalBar } from "./NativeGoalBar.tsx";
+import { registerComposerSuggestion } from "./register-composer-suggestion.ts";
+import { registerUiCards } from "./ui-cards/register-ui-cards.ts";
+import { registerArtifacts } from "./artifacts/register-artifacts.ts";
 import {
   dispatchRelayMigrationProgress,
+  dispatchRelayStateChanged,
   dispatchRelayV2Ready,
   parseRelayMigrationProgressPayload,
   parseRelayV2ReadyPayload,
 } from "./relay-migration-events.ts";
 import { SessionOpeningOverlayNotice } from "./SessionOpeningNotice.tsx";
+import { handleBoundDraftSession } from "./bind-draft-session.ts";
+import { artifactCommentsStore } from "./artifacts/annotations/artifact-comments-store.ts";
+import { parseArtifactSessionIdentity } from "./artifacts/session-binding.ts";
 import { registerConversationHeaderNotices } from "./register-header-notices.ts";
 import { HostUsageDock } from "./HostUsageDock.tsx";
 import type {
@@ -173,17 +180,17 @@ import type {
   ConversationController,
 } from "@deepseek-ai/dsh-client-ui-conversation/client";
 import type {} from "@deepseek-ai/dsh-client-ui-input-trigger/client";
-import {
-  THREAD_LINK_PATTERN,
-  localThreadId,
-  resolveThreadLinkSessionId,
-  threadReferenceOf,
-  threadReferenceUri,
-} from "@deepseek-ai/dsh-client-ui-conversation/thread-reference";
+import { createChatLinks, createSessionCatalogLookup } from "./chat-links.ts";
 import type {} from "@deepseek-ai/dsh-client-ui-chat/client";
 import type {} from "@deepseek-ai/dsh-api-remotes/client";
 import { setConnectDevicesTab } from "./connect-devices-tab.ts";
 import { LazyConnectDevicesSection } from "./LazyConnectDevicesSection.tsx";
+import { LazyAccountSettingsSection } from "./LazyAccountSettingsSection.tsx";
+import {
+  ACCOUNT_DEVICE_PAIR_CHANGED_EVENT,
+  dispatchDevicePairChangedEvent,
+  normalizeDevicePairStatus,
+} from "./account-api.ts";
 import {
   createRemoteWorkspaceDialogFace,
   RemoteWorkspaceDialogController,
@@ -203,27 +210,25 @@ import {
   RemoteSessionChip,
   type RemoteSessionBannerFace,
 } from "./RemoteSessionBanner.tsx";
+import { bindRemotePeerIconAvailability } from "./remote-peer-icon-availability.ts";
 import {
-  dispatchRemotePeersServerChanged,
-  OPEN_ADD_REMOTE_WORKSPACE_EVENT,
+  dispatchRemotePeersUpdated,
   OPEN_REMOTE_PEERS_SETTINGS_EVENT,
-  type OpenAddRemoteWorkspaceDetail,
 } from "./remote-peers-events.ts";
 import type { PluginsSectionFace } from "./PluginsSection.tsx";
 import { LazyPluginsSection } from "./LazyPluginsSection.tsx";
 import { PluginsAction, type PluginsActionFace } from "./PluginsIcon.tsx";
-import { hostUpdateBadge } from "./update-badge-store.ts";
+import { hostUpdateBadge, selfHostedRelayUpdateBadge } from "./update-badge-store.ts";
 import { createPluginsNavigation, PLUGINS_PANEL_ID } from "./plugins-navigation.ts";
 import { webExtensionAppearance } from "./native-extensions/appearance.ts";
 import { watchAuthentication } from "./auth-watch.ts";
-import { watchReleaseAnnouncement } from "./release-announcement.ts";
+import { openWebAnnualReport, watchStartupPrompts } from "./annual-report-prompt.ts";
 import {
   ensureServiceWorker,
   isViewingNotificationTarget,
   resubmitNotifications,
 } from "./notifications.ts";
 import type {} from "@deepseek-ai/dsh-client-web";
-import type { PwaInstallFace } from "./PwaInstallRow.tsx";
 import {
   acknowledgeShellBadge,
   isMainViewCoveredByPanel,
@@ -235,12 +240,17 @@ import {
 } from "./shell-badge.ts";
 import {
   createAndroidNotificationBridge,
+  deliverShellNotificationMessage,
   getAndroidNotificationPort,
   getMobileNotificationsBridge,
   getShellNotificationBridge,
   isNativeShell,
   listenServiceWorkerSessionOpen,
-  type AndroidNotificationReceipt,
+  openMobileNotificationTarget,
+  resolveShellHandoffViewingTarget,
+  watchShellNotificationHandoff,
+  type MobileNotificationClickHandlers,
+  type MobileNotificationReceipt,
   type ShellNotificationClickPayload,
 } from "./shell-notifications.ts";
 import {
@@ -261,14 +271,14 @@ import {
   ShellZoomController,
 } from "./shell-zoom.ts";
 import type { ShellZoomFace } from "./ShellZoomRow.tsx";
+import { registerShellMenuBarIconSetting } from "./shell-menu-bar-setting.ts";
 import { installMenuCommands } from "./menu-commands.ts";
 import type { ImportPageFace } from "./ImportPage.tsx";
 import { LazyImportPage } from "./LazyImportPage.tsx";
 import type { HostSettingsSectionFace } from "./host-settings-loader.ts";
 import { LazyHostSettingsSection } from "./LazyHostSettingsSection.tsx";
 import { SettingsLauncher, type SettingsLauncherFace } from "./SettingsLauncher.tsx";
-import type { QuotaFloatingOrbFace } from "./QuotaFloatingOrb.tsx";
-import { LazyQuotaFloatingOrb } from "./LazyQuotaFloatingOrb.tsx";
+import * as quotaOrb from "./LazyQuotaFloatingOrb.tsx";
 import { ComputerSwitcher, type ComputerSwitcherFace } from "./ComputerSwitcher.tsx";
 import { SidebarStarCard, type SidebarStarCardFace } from "./SidebarStarCard.tsx";
 import { getCodexDesktopBridge, type CodexDesktopRowFace } from "./codex-desktop-bridge.ts";
@@ -279,7 +289,6 @@ import {
   LazyNotificationsRow,
   LazyOpsPreferencesRow,
   LazyProjectlessWorkspaceRow,
-  LazyPwaInstallRow,
   LazyShellZoomRow,
   LazyVoiceSettingsRow,
   LazyWallpaperRow,
@@ -290,7 +299,7 @@ import type {} from "@deepseek-ai/dsh-client-ui-theme/client";
 import type {} from "@deepseek-ai/dsh-client-shortcuts/client";
 import { registerCommandPalette } from "./command-palette/register-command-palette.ts";
 import type { CommandPaletteLocaleKey } from "./command-palette/locales.ts";
-import { en, zh, type ImportLocaleKey } from "./locales.ts";
+import { coreLoaders, deferredLoaders, type ImportLocaleKey } from "./locales.ts";
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {
   interface LocaleNamespaceMap {
@@ -348,81 +357,31 @@ export const inject = [
   "connection",
 ];
 
-/** Console settings pages shown in Web settings, grouped and ordered with dedicated icons. */
-const HOST_SETTINGS_PAGES = [
-  {
-    pageId: "connections",
-    label: "settings.connections",
-    order: 10,
-    group: "agents",
-    icon: "agents",
-  },
-  {
-    pageId: "delegation",
-    label: "settings.delegation",
-    order: 11,
-    group: "agents",
-    icon: "delegation",
-  },
-  {
-    pageId: "accounts",
-    label: "settings.accounts",
-    order: 12,
-    group: "agents",
-    icon: "accounts",
-  },
-  {
-    pageId: "usage-statistics",
-    label: "settings.usage",
-    order: 13,
-    group: "agents",
-    icon: "usage",
-  },
-  {
-    pageId: "resources",
-    label: "settings.resources",
-    order: 14,
-    group: "agents",
-    icon: "resources",
-  },
-  {
-    pageId: "updates",
-    label: "settings.updates",
-    order: 30,
-    group: "system",
-    icon: "updates",
-    badge: hostUpdateBadge,
-  },
-  {
-    pageId: "about",
-    label: "settings.about",
-    order: 31,
-    group: "system",
-    icon: "about",
-  },
-  {
-    pageId: "sponsor",
-    label: "settings.sponsor",
-    order: 32,
-    group: "system",
-    icon: "sponsor",
-  },
-] as const;
+/** Console settings pages shown in Web settings, with update badge wired onto the updates page. */
+const HOST_SETTINGS_PAGES = HOST_SETTINGS_PAGE_SPECS.map((entry) =>
+  entry.hasUpdateBadge ? { ...entry, badge: hostUpdateBadge } : entry,
+);
 
 /**
  * Contribute the sidebar entry and its main-column page.
  * @param ctx - the browser plugin context.
  */
 export function apply(ctx: ClientContext): void {
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), "ui-codexhost: dictionaries");
   ctx.effect(
-    () => ctx.locale.register(ROLES_NS, { zh: rolesZh, en: rolesEn }),
+    () => ctx.locale.registerTieredLazy(NS, { core: coreLoaders, deferred: deferredLoaders }),
+    "ui-codexhost: dictionaries",
+  );
+  ctx.effect(
+    () => ctx.locale.registerLazy(ROLES_NS, rolesLoaders, { defer: "post-paint" }),
     "ui-codexhost: roles dictionaries",
   );
   ctx.effect(
-    () => ctx.locale.register(GROUPS_NS, { zh: groupsZh, en: groupsEn }),
+    () => ctx.locale.registerLazy(GROUPS_NS, groupsLoaders, { defer: "post-paint" }),
     "ui-codexhost: groups dictionaries",
   );
+  registerComposerSuggestion(ctx, NS);
+  registerUiCards(ctx, NS);
+  registerArtifacts(ctx);
   const t = ctx.locale.bind(NS);
   const schedules = registerSchedules(ctx);
   registerMediaPreview(ctx);
@@ -432,67 +391,7 @@ export function apply(ctx: ClientContext): void {
     schedulesPanelId: SCHEDULES_PANEL_ID,
     importPanelId: PANEL_ID,
   });
-  const downloads = new LazyWorkspaceDownloadManager();
-  ctx.effect(() => () => downloads.dispose(), "ui-codexhost: workspace downloads");
-  ctx.slots.inject("shell.overlay", () =>
-    ctx.slots.register(
-      {
-        name: "shell.overlay",
-        id: "codexhost.download-tray",
-        locale: NS,
-        inject: (): LazyDownloadTrayFace => ({ downloads }),
-      },
-      LazyDownloadTray,
-    ),
-  );
-  ctx.slots.inject("sidebar.right.tab.document.actions", () =>
-    ctx.slots.register(
-      {
-        name: "sidebar.right.tab.document.actions",
-        id: "codexhost-open-with",
-        locale: NS,
-        inject: (): LazyDocumentOpenWithFace => ({
-          downloads,
-          listApplications: (path, signal) =>
-            ctx.remote.session.workspacePathApplications({ path }, signal),
-          openPath: async ({ sessionId, ...request }) => {
-            await allowNativeForegroundHandoff();
-            return ctx.remote.session.openWorkspacePath({
-              sessionId: sessionId as SessionId,
-              ...request,
-            });
-          },
-        }),
-      },
-      LazyDocumentOpenWith,
-    ),
-  );
-  ctx.slots.inject("sidebar.right.tab.document.unpreviewable", () =>
-    ctx.slots.register(
-      {
-        name: "sidebar.right.tab.document.unpreviewable",
-        id: "codexhost-download-action",
-        locale: NS,
-        inject: (): LazyDocumentDownloadActionFace => ({ downloads }),
-      },
-      LazyDocumentDownloadAction,
-    ),
-  );
-  const installation = ctx.get("pwaInstall");
-  if (installation !== undefined && !isNativeShell()) {
-    ctx.slots.inject("settings.general.item", () =>
-      ctx.slots.register(
-        {
-          name: "settings.general.item",
-          id: "codexhost.pwa-install",
-          order: 90,
-          locale: NS,
-          inject: (): PwaInstallFace => ({ installation }),
-        },
-        LazyPwaInstallRow,
-      ),
-    );
-  }
+  const downloads = registerWorkspaceDownloads(ctx, NS);
   const wallpaper = new LazyWallpaperController();
   ctx.effect(() => () => wallpaper.dispose(), "ui-codexhost: wallpaper");
   ctx.slots.inject("settings.general.item", () =>
@@ -539,6 +438,7 @@ export function apply(ctx: ClientContext): void {
       );
     });
   }
+  registerShellMenuBarIconSetting(ctx, NS);
   ctx.inject(["shortcuts"], (scope) => {
     scope.effect(
       () => installMenuCommands(window, (commandId) => scope.shortcuts.invokeCommand(commandId)),
@@ -552,10 +452,13 @@ export function apply(ctx: ClientContext): void {
   ctx.provide("queueMessageEditing", queueMessageEditApi);
   ctx.provide("chatTurnDiffs", turnDiffsApi);
   let activeGroupStore: GroupStoreCore | undefined;
+  const realtimeVoice = new RealtimeVoice();
   const voice = new LazyVoiceInput(voiceApi.transcribe, {
+    onRecordingStart: voiceApi.prepare,
+    isMicrophoneReserved: realtimeVoice.hasActiveCall,
     retainSession: (sessionId) => {
       if (roomIdFromGroupVoiceKey(sessionId) !== undefined) return undefined;
-      const id = sessionId as SessionId;
+      const id = (parentIdFromSideChatVoiceKey(sessionId) ?? sessionId) as SessionId;
       const target = ctx.sessions.subagentAddress(id) ?? id;
       return ctx.sessions.retain(target, { source: "controllerOperation" });
     },
@@ -569,7 +472,8 @@ export function apply(ctx: ClientContext): void {
         }
         return true;
       }
-      const id = sessionId as SessionId;
+      // A Side Chat recording lives only as long as its parent Session.
+      const id = (parentIdFromSideChatVoiceKey(sessionId) ?? sessionId) as SessionId;
       if (ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id)) return false;
       const binding = ctx.sessions.binding(id);
       if (binding?.session.getSnapshot().removed) return false;
@@ -580,6 +484,7 @@ export function apply(ctx: ClientContext): void {
       return true;
     },
     isSessionLocked: (sessionId) => {
+      if (parentIdFromSideChatVoiceKey(sessionId) !== undefined) return false;
       if (roomIdFromGroupVoiceKey(sessionId) !== undefined) return false;
       const id = sessionId as SessionId;
       if (ctx.get("conversation")?.blocks.storeFor(id).getSnapshot() !== undefined) return true;
@@ -611,6 +516,11 @@ export function apply(ctx: ClientContext): void {
   );
   ctx.effect(() => () => voice.dispose(), "ui-codexhost: release microphone");
   const activeVoiceSessionId = (): string | undefined => {
+    const focusedVoiceKey =
+      document.activeElement instanceof Element
+        ? document.activeElement.closest<HTMLElement>("[data-voice-key]")?.dataset.voiceKey
+        : undefined;
+    if (focusedVoiceKey) return voice.resolveActiveSessionId(focusedVoiceKey);
     if (ctx.layout.panelInfo.getSnapshot().activePanelId === GROUP_CHAT_PANEL_ID) {
       const snap = activeGroupStore?.store.getSnapshot();
       const activeRoomId = snap?.activeRoomId ?? snap?.rooms[0]?.roomId;
@@ -636,7 +546,7 @@ export function apply(ctx: ClientContext): void {
       const sessionId = activeVoiceSessionId();
       if (!sessionId) return;
       const { phase } = voice.getSnapshot(sessionId);
-      if (event.key === "Escape" && (phase === "recording" || phase === "transcribing")) {
+      if (event.key === "Escape" && (canFinishVoiceClip(phase) || phase === "transcribing")) {
         event.preventDefault();
         voice.cancel(sessionId);
       } else if (
@@ -717,11 +627,7 @@ export function apply(ctx: ClientContext): void {
   ctx.effect(() => () => gitStore.dispose(), "ui-codexhost: git workbench store");
   const relatedStore = new RelatedThreadsStore();
   ctx.effect(
-    () =>
-      ctx.locale.register(RELATED_THREADS_LOCALE_NS, {
-        zh: relatedThreadsZh,
-        en: relatedThreadsEn,
-      }),
+    () => ctx.locale.registerLazy(RELATED_THREADS_LOCALE_NS, relatedThreadsLoaders),
     "ui-codexhost: related-threads early dictionaries",
   );
   const relatedLifetime = new AbortController();
@@ -764,11 +670,7 @@ export function apply(ctx: ClientContext): void {
   );
   const watchSetsStore = new WatchSetsStore();
   ctx.effect(
-    () =>
-      ctx.locale.register(WATCH_SETS_LOCALE_NS, {
-        zh: watchSetsZh,
-        en: watchSetsEn,
-      }),
+    () => ctx.locale.registerLazy(WATCH_SETS_LOCALE_NS, watchSetsLoaders),
     "ui-codexhost: watch-sets dictionaries",
   );
   ctx.effect(() => () => watchSetsStore.dispose(), "ui-codexhost: watch-sets store");
@@ -835,7 +737,7 @@ export function apply(ctx: ClientContext): void {
     input: string | RelatedThreadTarget,
     navigation = ctx.layout.beginNavigation(),
     onUnavailable?: (offline?: { message: string }) => void,
-    receipt?: (result: AndroidNotificationReceipt) => void,
+    receipt?: (result: MobileNotificationReceipt) => void,
     retryOffline = true,
   ): void => {
     const signal = AbortSignal.any([navigation, relatedLifetime.signal]);
@@ -913,9 +815,11 @@ export function apply(ctx: ClientContext): void {
   registerOpenInNewWindowSidebarAction(ctx);
   registerDetachThreadParentAction(ctx);
   registerPreviewFloatingChat(ctx);
+  const quotaOrbRightSidebar = quotaOrb.createRightSidebarMirror();
   ctx.inject(["sidebarRight", "sidebarRightTabs"], (scope) => {
+    scope.effect(() => quotaOrbRightSidebar.bind(scope.sidebarRight.expanded));
     registerGitSidebar(scope, gitStore);
-    relatedController = registerRelatedThreads(scope, relatedStore);
+    relatedController = registerRelatedThreads(scope, relatedStore, { voice, voiceT: t });
     pendingRelatedAside?.(relatedController);
     if (typeof scope.uiWorkspace.setRelatedThreadRedirect === "function") {
       scope.effect(
@@ -1017,6 +921,7 @@ export function apply(ctx: ClientContext): void {
         DesktopScreenshotButton,
       ),
     );
+    registerRealtimeVoice(scope, realtimeVoice, voice, tray);
     scope.slots.inject("conversation.input.notice", () =>
       scope.slots.register(
         {
@@ -1036,22 +941,13 @@ export function apply(ctx: ClientContext): void {
           locale: NS,
           inject: (): VoiceButtonFace => ({
             voice,
+            realtimeVoice,
             blocks: scope.conversation.blocks,
             tray,
             registerSource,
           }),
         },
         LazyVoiceInputButton,
-      ),
-    );
-    scope.slots.inject("conversation.input.activity", () =>
-      scope.slots.register(
-        {
-          name: "conversation.input.activity",
-          locale: NS,
-          inject: (): VoiceActivityFace => ({ voice, tray }),
-        },
-        LazyVoiceActivity,
       ),
     );
     scope.slots.inject("conversation.input.notice", () =>
@@ -1153,8 +1049,17 @@ export function apply(ctx: ClientContext): void {
       closeGroupPanelIfActive: () => {
         scope.layout.selectPanel(null);
       },
-      openNativeThread: (threadId) => {
-        scope.uiWorkspace.openSession(threadId as SessionId);
+      openNativeThread: (threadId, fallbackThreadId, onOpened) => {
+        const options =
+          fallbackThreadId === undefined && onOpened === undefined
+            ? undefined
+            : {
+                ...(fallbackThreadId === undefined
+                  ? {}
+                  : { fallbackSessionId: fallbackThreadId as SessionId }),
+                ...(onOpened === undefined ? {} : { onOpened }),
+              };
+        scope.uiWorkspace.openSession(threadId as SessionId, undefined, options);
       },
       isGroupPanelActive: () =>
         scope.layout.panelInfo.getSnapshot().activePanelId === GROUP_CHAT_PANEL_ID,
@@ -1493,7 +1398,12 @@ export function apply(ctx: ClientContext): void {
       "ui-codexhost: default group right sidebar to minimum width",
     );
     scope.inject(["sidebarRight", "sidebarRightTabs"], (rightScope) => {
-      registerGroupMemorySidebar(rightScope, groupStore, GROUPS_NS);
+      registerGroupMemorySidebar(
+        rightScope,
+        groupStore,
+        GROUPS_NS,
+        createSessionCatalogLookup(scope.sessions.list, scope.workspaces.list),
+      );
       rightScope.effect(
         () =>
           rightScope.sidebarRight.registerPanelSession(GROUP_CHAT_PANEL_ID, groupSidebarSession),
@@ -1641,11 +1551,7 @@ export function apply(ctx: ClientContext): void {
       });
     };
 
-    const loadGroupModelCatalog = async () => {
-      const response = await scope.remote.session.modelCatalog(undefined);
-      if (!response.ok) throw new Error(response.error.message);
-      return response.value;
-    };
+    const loadGroupModelCatalog = async () => scope.modelDirectories.loadCatalog();
     const handoffGroupMember: NonNullable<GroupChatPageFace["handoffMember"]> = async ({
       roomId,
       member,
@@ -1787,90 +1693,19 @@ export function apply(ctx: ClientContext): void {
     );
     pendingOpenRoom?.();
   });
-  const hostIdOfSession = (sessionId: SessionId): string => {
-    const row = ctx.sessions.list.getSnapshot().byId[sessionId];
-    const fromRow =
-      row?.projectionValues?.threadReference?.hostId ?? row?.projectionValues?.remoteHost?.hostId;
-    if (fromRow) return fromRow;
-    const raw = String(sessionId);
-    if (raw.startsWith("web-remote:")) {
-      try {
-        const base64 = raw.slice("web-remote:".length).replaceAll("-", "+").replaceAll("_", "/");
-        const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
-        const bytes = Uint8Array.from(atob(padded), (char) => char.charCodeAt(0));
-        const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-        if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0]) {
-          return parsed[0];
-        }
-      } catch {
-        // Malformed remote SessionId falls back to local.
-      }
-    }
-    return "local";
-  };
-  const localTarget = (href: string) => {
-    const threadId = localThreadId(href);
-    if (threadId === undefined) return;
-    const sessionId = threadId as SessionId;
-    const row = ctx.sessions.list.getSnapshot().byId[sessionId];
-    const reference = row === undefined ? undefined : threadReferenceOf(row);
-    if (reference === undefined) return;
-    return { sessionId, title: reference.title };
-  };
-  const makeChatLinkResolver = (defaultHostId: () => string) =>
-    Object.assign(
-      (href: string) => {
-        const threadId = resolveThreadLinkSessionId(href, defaultHostId());
-        if (threadId === undefined) return;
-        const sessionId = threadId as SessionId;
-        const destination = new URL(window.location.href);
-        destination.searchParams.set("session", sessionId);
-        return {
-          href: destination.href,
-          open: () => ctx.uiWorkspace.openSession(sessionId),
-        };
+  ctx.provide(
+    "chatLinks",
+    createChatLinks({
+      sessions: ctx.sessions,
+      workspaces: ctx.workspaces,
+      openSession: (sessionId, continuation, options) =>
+        ctx.uiWorkspace.openSession(sessionId, continuation, options),
+      saveAs: async (sessionId, filePath) => {
+        const manager = downloads.peek() ?? (await downloads.load());
+        manager?.start({ sessionId, filePath, saveAs: true });
       },
-      {
-        autoLinkPattern: THREAD_LINK_PATTERN,
-        subscribe: (listener: () => void) => ctx.sessions.list.subscribe(listener),
-      },
-    );
-  const defaultChatLinkResolver = makeChatLinkResolver(() => "local");
-  ctx.provide("chatLinks", {
-    saveAs: async (sessionId, filePath) => {
-      const manager = downloads.peek() ?? (await downloads.load());
-      manager?.start({ sessionId, filePath, saveAs: true });
-    },
-    describe: (href) => {
-      const target = localTarget(href);
-      if (target === undefined) return;
-      return {
-        title: target.title,
-        icon: createElement(SessionHarnessIcon, {
-          sessionId: target.sessionId,
-          list: ctx.sessions.list,
-        }),
-      };
-    },
-    watchTarget: (sessionId, threadId, explicitHostId) => {
-      const hostId = explicitHostId || hostIdOfSession(sessionId);
-      const href = threadReferenceUri({ threadId, hostId, title: "" });
-      const resolved = localThreadId(href);
-      if (resolved === undefined) return;
-      const targetSessionId = resolved as SessionId;
-      const destination = new URL(window.location.href);
-      destination.searchParams.set("session", targetSessionId);
-      return {
-        href,
-        sessionUrl: destination.href,
-        open: () => {
-          ctx.uiWorkspace.openSession(targetSessionId);
-        },
-      };
-    },
-    resolve: defaultChatLinkResolver,
-    resolveForSession: (sessionId) => makeChatLinkResolver(() => hostIdOfSession(sessionId)),
-  });
+    }),
+  );
   registerThreadReferenceDiscovery(ctx);
   registerDroppedFolders(ctx);
   const face = {
@@ -1962,6 +1797,7 @@ export function apply(ctx: ClientContext): void {
           inject: (): SettingsLauncherFace => ({
             connection: scope.get("connection") as ConnectionHandle,
             openSection: (id) => scope.settingsNavigation.openSection(id),
+            openAnnualReport: () => openWebAnnualReport({ locale, colorScheme }),
           }),
         },
         SettingsLauncher,
@@ -1973,14 +1809,15 @@ export function apply(ctx: ClientContext): void {
           name: "shell.overlay",
           id: "codexhost.quota-floating-orb",
           locale: NS,
-          inject: (): QuotaFloatingOrbFace => ({
-            connection: scope.get("connection") as ConnectionHandle,
-            openSection: (id) => scope.settingsNavigation.openSection(id),
-            subscribeHarnessAccountsChanged: (listener) =>
-              scope.remote.$on(HARNESS_ACCOUNTS_CHANGED_METHOD, listener),
-          }),
+          inject: () =>
+            quotaOrb.createQuotaOrbFace(
+              scope.get("connection") as ConnectionHandle,
+              (id) => scope.settingsNavigation.openSection(id),
+              (listener) => scope.remote.$on(HARNESS_ACCOUNTS_CHANGED_METHOD, listener),
+              quotaOrbRightSidebar,
+            ),
         },
-        LazyQuotaFloatingOrb,
+        quotaOrb.LazyQuotaFloatingOrb,
       ),
     );
     scope.slots.inject("settings.general.item", () =>
@@ -2034,21 +1871,10 @@ export function apply(ctx: ClientContext): void {
     }, "ui-codexhost: open remote peers settings event");
   });
   const remoteWorkspaceDialog = new RemoteWorkspaceDialogController();
-  ctx.effect(() => {
-    const onOpenAddRemoteWorkspace = (event: Event): void => {
-      event.preventDefault();
-      const detail = (event as CustomEvent<OpenAddRemoteWorkspaceDetail | undefined>).detail;
-      remoteWorkspaceDialog.open({
-        ...(detail?.hostId === undefined ? {} : { hostId: detail.hostId }),
-        ...(detail?.preferRemote === undefined ? {} : { preferRemote: detail.preferRemote }),
-        ...(detail?.sectionId === undefined ? {} : { sectionId: detail.sectionId }),
-      });
-    };
-    window.addEventListener(OPEN_ADD_REMOTE_WORKSPACE_EVENT, onOpenAddRemoteWorkspace);
-    return () => {
-      window.removeEventListener(OPEN_ADD_REMOTE_WORKSPACE_EVENT, onOpenAddRemoteWorkspace);
-    };
-  }, "ui-codexhost: open remote workspace dialog event");
+  ctx.effect(
+    () => remoteWorkspaceDialog.bindWindowEvents(),
+    "ui-codexhost: open workspace create and settings dialog events",
+  );
   ctx.slots.inject("shell.overlay", () =>
     ctx.slots.register(
       {
@@ -2062,11 +1888,22 @@ export function apply(ctx: ClientContext): void {
   );
   const sshAuthController = new RemotePeerSshAuthController();
   ctx.effect(
-    () =>
-      ctx.remote.$on(REMOTE_PEERS_CHANGED_EVENT, () => {
-        dispatchRemotePeersServerChanged();
-      }),
+    () => bindRemotePeerIconAvailability(ctx),
     "ui-codexhost: remote peers server changed",
+  );
+  ctx.effect(
+    () =>
+      ctx.remote.$on(ACCOUNT_DEVICE_PAIR_CHANGED_EVENT, (payload) => {
+        const status = normalizeDevicePairStatus(payload);
+        dispatchDevicePairChangedEvent(status);
+        if (
+          status.outgoing?.status === "completed" ||
+          status.incoming.some((item) => item.status === "completed")
+        ) {
+          dispatchRemotePeersUpdated();
+        }
+      }),
+    "ui-codexhost: account device pair changed",
   );
   ctx.effect(
     () =>
@@ -2083,6 +1920,13 @@ export function apply(ctx: ClientContext): void {
         if (parsed !== null) dispatchRelayV2Ready(parsed);
       }),
     "ui-codexhost: relay v2 ready notification",
+  );
+  ctx.effect(
+    () =>
+      ctx.remote.$on(WEB_RELAY_STATE_CHANGED_EVENT, () => {
+        dispatchRelayStateChanged();
+      }),
+    "ui-codexhost: relay state changed notification",
   );
   ctx.effect(
     () =>
@@ -2257,10 +2101,27 @@ export function apply(ctx: ClientContext): void {
         order: 20,
         group: "connectivity",
         icon: "remote",
+        badge: selfHostedRelayUpdateBadge,
         label: () => t("remoteAccess"),
+        keywords: () => buildConnectDevicesSectionKeywords(t),
         locale: NS,
       },
       LazyConnectDevicesSection,
+    ),
+  );
+  ctx.slots.inject("settings.section", () =>
+    ctx.slots.register(
+      {
+        name: "settings.section",
+        id: "codexhost-account-sync",
+        order: 21,
+        group: "connectivity",
+        icon: "accounts",
+        label: () => t("settings.accountSync"),
+        keywords: () => buildAccountSyncSectionKeywords(t),
+        locale: NS,
+      },
+      LazyAccountSettingsSection,
     ),
   );
   HOST_SETTINGS_PAGES.forEach((entry) => {
@@ -2274,6 +2135,7 @@ export function apply(ctx: ClientContext): void {
           icon: entry.icon,
           ...("badge" in entry ? { badge: entry.badge } : {}),
           label: () => t(entry.label),
+          keywords: () => buildHostSettingsPageKeywords(entry, t),
           locale: NS,
           inject: (): HostSettingsSectionFace => ({
             pageId: entry.pageId,
@@ -2281,7 +2143,9 @@ export function apply(ctx: ClientContext): void {
             colorScheme,
             navigateToPage: (targetPageId) => {
               if (!openHostSettingsSection) return false;
-              openHostSettingsSection(`codexhost-${targetPageId}`);
+              openHostSettingsSection(
+                targetPageId === "sponsor" ? "codexhost-sponsor" : `codexhost-${targetPageId}`,
+              );
               return true;
             },
           }),
@@ -2294,7 +2158,6 @@ export function apply(ctx: ClientContext): void {
   for (const [name, roleSize] of [
     ["sidebar.session.row.identity", 22],
     ["workspace.recent.shortcut.identity", 22],
-    ["workspace.hero.recent.identity", 20],
   ] as const) {
     ctx.slots.inject(name, () =>
       ctx.slots.register(
@@ -2391,14 +2254,25 @@ export function apply(ctx: ClientContext): void {
     ),
   );
 
+  const boundDraftDeps = {
+    sessions: ctx.sessions,
+    bindVoice: (draftId: SessionId, threadId: SessionId) =>
+      realtimeVoice.bindSession(draftId, threadId),
+    bindArtifactComments: (draftId: SessionId, threadId: SessionId) => {
+      const draftIdentity = parseArtifactSessionIdentity(draftId);
+      const canonicalIdentity = parseArtifactSessionIdentity(threadId);
+      artifactCommentsStore.rebindDraftThread(
+        draftIdentity?.originThreadId ?? draftId,
+        canonicalIdentity?.originThreadId ?? threadId,
+      );
+    },
+    getConversation: () => ctx.get("conversation"),
+    openSession: (sessionId: SessionId) => ctx.uiWorkspace.openSession(sessionId),
+  };
   ctx.effect(
     () =>
       ctx.remote.$on("codexhost/session-bound", (draftId, threadId) => {
-        ctx.sessions.handoffSubmissions(draftId as SessionId, threadId as SessionId);
-        if (
-          (ctx.sessions.list.getSnapshot().byId[draftId as SessionId]?.retainedBy.mainView ?? 0) > 0
-        )
-          ctx.uiWorkspace.openSession(threadId as SessionId);
+        handleBoundDraftSession(boundDraftDeps, draftId as SessionId, threadId as SessionId);
       }),
     "ui-codexhost: canonical CH identity",
   );
@@ -2479,43 +2353,40 @@ export function apply(ctx: ClientContext): void {
         };
       }, "ui-codexhost: application badge window focus");
     });
-    ctx.effect(
-      () =>
-        ctx.remote.$on("codexhost/notification", (message) => {
-          void (async () => {
-            const state = await shellNotifications.getState().catch(() => undefined);
-            if (state === undefined || !state.enabled) return;
-            const viewingTarget = isViewingNotificationTarget({
+    ctx.effect(() => {
+      const offDelivery = ctx.remote.$on("codexhost/notification", (message) => {
+        void deliverShellNotificationMessage({
+          bridge: shellNotifications,
+          message,
+          recordBadgeNotification: recordShellBadgeNotification,
+          isViewingTarget: () =>
+            isViewingNotificationTarget({
               visibilityState: document.visibilityState,
               hasFocus: document.hasFocus(),
               ...(message.sessionId === undefined ? {} : { sessionId: message.sessionId }),
               ...(message.roomId === undefined ? {} : { roomId: message.roomId }),
-              // The badge tracker relies on the same predicate: a covered main view is not seen.
               isSessionInMainView: (sessionId) => isViewingMainSession(mainViewSource, sessionId),
               isRoomInMainView: (roomId) => activeGroupStore?.isViewingRoom(roomId) === true,
-            });
-            if (viewingTarget) return;
-            // Dock badge counting does not require banner permission; record before gating banners.
-            recordShellBadgeNotification(message.sessionId);
-            if (state.permission !== "granted") return;
-            await shellNotifications
-              .send({
-                kind: message.kind,
-                title: message.title,
-                body: message.body,
-                ...(message.tag === undefined ? {} : { tag: message.tag }),
-                ...(message.sessionId === undefined ? {} : { sessionId: message.sessionId }),
-                ...(message.roomId === undefined ? {} : { roomId: message.roomId }),
-              })
-              .catch(() => undefined);
-          })();
-        }),
-      "ui-codexhost: shell notifications delivery",
-    );
-    ctx.effect(
-      () => shellNotifications.onClick(openNotification),
-      "ui-codexhost: shell notification clicks",
-    );
+            }),
+        });
+      });
+      const offHandoff = watchShellNotificationHandoff(
+        shellNotifications,
+        (ctx.get("connection") as ConnectionHandle).state,
+        () =>
+          resolveShellHandoffViewingTarget({
+            isMainViewCovered: mainViewSource.isMainViewCovered,
+            sessionsById: () => ctx.sessions.list.getSnapshot().byId,
+            groupStore: activeGroupStore,
+          }),
+      );
+      const offClick = shellNotifications.onClick(openNotification);
+      return () => {
+        offDelivery();
+        offHandoff();
+        offClick();
+      };
+    }, "ui-codexhost: shell notifications delivery and handoff");
   }
   ctx.effect(
     () => watchAuthentication((ctx.get("connection") as ConnectionHandle).state),
@@ -2523,13 +2394,19 @@ export function apply(ctx: ClientContext): void {
   );
   ctx.effect(
     () =>
-      watchReleaseAnnouncement({
-        connection: ctx.get("connection") as ConnectionHandle,
-        locale,
-        colorScheme,
-      }),
-    "ui-codexhost: release announcement",
+      watchStartupPrompts(ctx.get("connection") as ConnectionHandle, locale, colorScheme, () =>
+        t("annualReport.revisitHint"),
+      ),
+    "ui-codexhost: startup prompts",
   );
+  const mobileClickHandlers: MobileNotificationClickHandlers = {
+    lifetimeSignal: relatedLifetime.signal,
+    beginNavigation: () => ctx.layout.beginNavigation(),
+    openRoom: openGroupRoom,
+    navigateSession: (sessionId, navigation, receipt) =>
+      navigateRelated(sessionId, navigation, undefined, receipt),
+    openLegacyNotification: openNotification,
+  };
   const mobileNotifications = getMobileNotificationsBridge();
   if (mobileNotifications !== undefined) {
     ctx.inject(["uiSession", "layout"], (scope) => {
@@ -2538,7 +2415,11 @@ export function apply(ctx: ClientContext): void {
           startMobileNotificationsBridge({
             bridge: mobileNotifications,
             connection: (ctx.get("connection") as ConnectionHandle).state,
-            openNotification,
+            openNotification: (payload, receipt) => {
+              if (receipt)
+                openMobileNotificationTarget(mobileClickHandlers, payload, receipt, true);
+              else openNotification(payload);
+            },
             getForegroundCopy: () => ({
               needsYou: t("notifications.mobile.needsAttention"),
               running: t("notifications.mobile.running"),
@@ -2559,14 +2440,7 @@ export function apply(ctx: ClientContext): void {
       );
     });
   }
-  const androidNotifications = createAndroidNotificationBridge({
-    lifetimeSignal: relatedLifetime.signal,
-    beginNavigation: () => ctx.layout.beginNavigation(),
-    openRoom: openGroupRoom,
-    navigateSession: (sessionId, navigation, receipt) =>
-      navigateRelated(sessionId, navigation, undefined, receipt),
-    openLegacyNotification: openNotification,
-  });
+  const androidNotifications = createAndroidNotificationBridge(mobileClickHandlers);
   const openFromUrl = (): void => {
     const url = new URL(window.location.href);
     const parsed = parseRelatedDeepLink(url, isNativeShell());

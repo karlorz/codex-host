@@ -11,6 +11,8 @@ import type {
   ApnsRegistrationSyncPayload,
   MobileForegroundState,
   MobileNotificationsBridge,
+  MobileNotificationReceipt,
+  ShellNotificationClickPayload,
 } from "./shell-notifications.ts";
 
 export interface MobileConnectionState {
@@ -59,7 +61,10 @@ export interface MobileForegroundCopy {
 export interface MobileNotificationsBridgeOptions {
   readonly bridge: MobileNotificationsBridge;
   readonly connection: MobileConnectionState;
-  readonly openNotification: (payload: { sessionId?: string; roomId?: string }) => void;
+  readonly openNotification: (
+    payload: ShellNotificationClickPayload,
+    receipt?: (result: MobileNotificationReceipt) => void,
+  ) => void;
   readonly api?: MobileNotificationsApi;
   readonly foregroundSource?: MobileForegroundSource;
   readonly getForegroundCopy?: () => MobileForegroundCopy;
@@ -215,10 +220,17 @@ export function startMobileNotificationsBridge(
   let registrationSeq = 0;
   let lastSyncedSeq = 0;
   let syncInFlight = false;
+  let activeSyncPromise: Promise<void> | undefined;
   let pendingSyncForce = false;
   let pendingSyncQueued = false;
   let wasConnected = connection.getSnapshot() === "connected";
-  let pendingClick: { sessionId?: string; roomId?: string } | undefined;
+  let connectionEpoch = 0;
+  type PendingClick = {
+    payload: ShellNotificationClickPayload;
+    confirm?: (result: "opened" | "cancelled") => void;
+    state: "queued" | "opening" | "received" | "retry";
+  };
+  let pendingClick: PendingClick | undefined;
 
   const isConnected = (): boolean => connection.getSnapshot() === "connected";
 
@@ -232,22 +244,33 @@ export function startMobileNotificationsBridge(
     const seq = registrationSeq;
     if (!force && lastSyncedSeq === seq) return;
     const payload = latestRegistration;
+    const action: "register" | "unregister" = isUnregisterPayload(payload)
+      ? "unregister"
+      : "register";
+    const requestId =
+      typeof payload.requestId === "string" && payload.requestId.trim().length > 0
+        ? payload.requestId.trim()
+        : undefined;
     syncInFlight = true;
-    const run = isUnregisterPayload(payload)
-      ? api.unregister(payload.deviceId)
-      : api.register({
-          deviceId: payload.deviceId,
-          ...(payload.alertToken === undefined ? {} : { alertToken: payload.alertToken }),
-          ...(payload.pushToStartToken === undefined
-            ? {}
-            : { pushToStartToken: payload.pushToStartToken }),
-          ...(payload.activityToken === undefined ? {} : { activityToken: payload.activityToken }),
-          environment: payload.environment!,
-          ...(payload.gatewayUrl === undefined ? {} : { gatewayUrl: payload.gatewayUrl }),
-          preferences: payload.preferences!,
-        });
+    const run =
+      action === "unregister"
+        ? api.unregister(payload.deviceId)
+        : api.register({
+            deviceId: payload.deviceId,
+            ...(payload.alertToken === undefined ? {} : { alertToken: payload.alertToken }),
+            ...(payload.pushToStartToken === undefined
+              ? {}
+              : { pushToStartToken: payload.pushToStartToken }),
+            ...(payload.activityToken === undefined
+              ? {}
+              : { activityToken: payload.activityToken }),
+            environment: payload.environment!,
+            ...(payload.gatewayUrl === undefined ? {} : { gatewayUrl: payload.gatewayUrl }),
+            preferences: payload.preferences!,
+          });
     const finish = (): void => {
       syncInFlight = false;
+      activeSyncPromise = undefined;
       if (disposed) return;
       if (pendingSyncQueued) {
         const nextForce = pendingSyncForce;
@@ -258,25 +281,88 @@ export function startMobileNotificationsBridge(
         syncRegistration(true);
       }
     };
-    void run.then(
-      () => {
-        if (!disposed && seq > lastSyncedSeq) {
-          lastSyncedSeq = seq;
+    activeSyncPromise = run.then(
+      (result) => {
+        if (!disposed) {
+          if (seq > lastSyncedSeq) {
+            lastSyncedSeq = seq;
+          }
+          const serverHostId =
+            result &&
+            typeof result === "object" &&
+            "hostId" in result &&
+            typeof result.hostId === "string" &&
+            result.hostId.trim().length > 0
+              ? result.hostId.trim()
+              : undefined;
+          bridge.reportRegistrationSync?.({
+            ok: true,
+            action,
+            ...(requestId === undefined ? {} : { requestId }),
+            ...(serverHostId === undefined ? {} : { hostId: serverHostId }),
+          });
         }
         finish();
       },
-      () => {
+      (error: unknown) => {
         // Leave `lastSyncedSeq` behind `registrationSeq` so the next reconnect retries.
+        if (!disposed) {
+          bridge.reportRegistrationSync?.({
+            ok: false,
+            action,
+            ...(requestId === undefined ? {} : { requestId }),
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
         finish();
       },
     );
   };
 
-  const flushPendingClick = (): void => {
-    if (disposed || pendingClick === undefined || !isConnected()) return;
+  // A normal session is selected asynchronously. A related thread is confirmed
+  // by the sidebar itself, since the main view still shows its parent.
+  const confirmVisibleClick = (): void => {
     const click = pendingClick;
-    pendingClick = undefined;
-    openNotification(click);
+    if (click?.state !== "received" || !foregroundSource?.isVisible()) return;
+    const { roomId, sessionId } = click.payload;
+    const activeRoom = foregroundSource.activeRoomId();
+    const visible = roomId
+      ? activeRoom === roomId
+      : sessionId &&
+        activeRoom === null &&
+        !foregroundSource.isMainViewCovered() &&
+        (foregroundSource.sessions()[sessionId]?.retainedBy.mainView ?? 0) > 0;
+    if (visible) {
+      pendingClick = undefined;
+      click.confirm?.("opened");
+    }
+  };
+
+  const flushPendingClick = (): void => {
+    if (disposed || !pendingClick || pendingClick.state === "opening" || !isConnected()) return;
+    if (!pendingClick.confirm) {
+      const { payload } = pendingClick;
+      pendingClick = undefined;
+      openNotification(payload);
+      return;
+    }
+    // Replace the attempt before beginning navigation: aborting the previous
+    // navigation can synchronously send a cancellation for the previous attempt.
+    const click: PendingClick = { ...pendingClick, state: "opening" };
+    pendingClick = click;
+    const epoch = connectionEpoch;
+    openNotification(click.payload, (result) => {
+      if (disposed || pendingClick !== click) return;
+      if (result === "opened" || result === "cancelled") {
+        pendingClick = undefined;
+        click.confirm?.(result);
+        return;
+      }
+      click.state = result;
+      confirmVisibleClick();
+      // A probe can fail after the reconnect notification has already arrived.
+      if (pendingClick === click && epoch !== connectionEpoch) flushPendingClick();
+    });
   };
 
   const unsubscribeConnection = connection.subscribe(() => {
@@ -287,7 +373,11 @@ export function startMobileNotificationsBridge(
     if (!connected) return;
     // Replay latest registration whenever the connection (re)establishes, even if previously synced.
     syncRegistration(reconnected);
-    flushPendingClick();
+    if (reconnected) {
+      connectionEpoch++;
+      confirmVisibleClick();
+      flushPendingClick();
+    }
   });
 
   const unsubscribeRegistration = bridge.onRegistrationChange((payload) => {
@@ -299,35 +389,39 @@ export function startMobileNotificationsBridge(
 
   const unsubscribeTest = bridge.onTestRequest((req) => {
     if (disposed) return;
-    void api.test(req.deviceId).then(
-      (result) => {
-        if (disposed) return;
-        bridge.reportTestResult({
-          ok: result.sent > 0,
-          sent: result.sent,
-          ...(result.reason === undefined ? {} : { reason: result.reason }),
-        });
-      },
-      (error: unknown) => {
-        if (disposed) return;
-        bridge.reportTestResult({
-          ok: false,
-          sent: 0,
-          reason: error instanceof Error ? error.message : String(error),
-        });
-      },
-    );
-  });
-
-  const unsubscribeClick = bridge.onNotificationClick((payload) => {
-    if (disposed) return;
-    if (isConnected()) {
-      pendingClick = undefined;
-      openNotification(payload);
+    const runTest = (): void => {
+      if (disposed) return;
+      void api.test(req.deviceId).then(
+        (result) => {
+          if (disposed) return;
+          bridge.reportTestResult({
+            ok: result.sent > 0,
+            sent: result.sent,
+            ...(result.reason === undefined ? {} : { reason: result.reason }),
+          });
+        },
+        (error: unknown) => {
+          if (disposed) return;
+          bridge.reportTestResult({
+            ok: false,
+            sent: 0,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        },
+      );
+    };
+    if (activeSyncPromise !== undefined) {
+      void activeSyncPromise.finally(runTest);
     } else {
-      pendingClick = payload;
+      runTest();
     }
   });
+
+  const unsubscribeClick = bridge.onNotificationClick((payload, confirm) => {
+    if (disposed) return;
+    pendingClick = { payload, confirm, state: "queued" };
+    flushPendingClick();
+  }, "receipts:v2");
 
   let unsubscribeForeground: (() => void) | undefined;
   let unsubscribeLocale: (() => void) | undefined;
@@ -354,6 +448,7 @@ export function startMobileNotificationsBridge(
     };
     const scheduleForegroundState = (): void => {
       if (disposed) return;
+      confirmVisibleClick();
       const elapsed = Date.now() - lastEmittedAt;
       if (throttleMs <= 0 || elapsed >= throttleMs) {
         if (throttleTimer !== undefined) {

@@ -2,12 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import {
-  harnessIdSchema,
-  nativeSessionRefSchema,
-  nativeCheckpointRefSchema,
-} from "@codexhost/shared-contracts";
-import { describe, expect, it, vi } from "vitest";
+import { harnessIdSchema, nativeSessionRefSchema } from "@codexhost/shared-contracts";
+import { describe, expect, it } from "vitest";
+
 import { readGrokNativeHistory, type GrokTransportEvent } from "../src/acp-transport.js";
 import { mapGrokReplay } from "../src/grok-history.js";
 import {
@@ -15,7 +12,7 @@ import {
   GROK_REWIND_POINTS_METHOD,
   buildGrokRewindParams,
   parseGrokRewindResponse,
-  rewindGrokSession,
+  rewindGrokLastTurn,
 } from "../src/grok-rewind.js";
 import { writeUnifiedGrokSession } from "./unified-storage-fixture.js";
 
@@ -107,160 +104,114 @@ describe("Grok Rewind ACP envelope", () => {
   });
 });
 
-describe("Grok checkpoint rewind", () => {
+describe("rewindGrokLastTurn", () => {
   const harnessId = harnessIdSchema.parse("grok");
+  const cwd = "/workspace/rewind";
+  const sessionId = "01a0rewind-2000-7000-8000-000000000002";
   const sourceRef = nativeSessionRefSchema.parse({
     harnessId,
-    nativeSessionId: "session",
+    nativeSessionId: sessionId,
     formatVersion: 1,
   });
-  const history: GrokTransportEvent[] = [
-    { type: "user.text", text: "first", metadata: { eventId: "user-1" } },
-    { type: "agent.text", text: "answer one" },
+  const twoTurnHistory: GrokTransportEvent[] = [
+    { type: "user.text", text: "First", metadata: { eventId: "user-1" } },
+    { type: "agent.text", text: "Reply 1" },
     { type: "turn.completed", nativeTurnKey: "prompt-1", stopReason: "end_turn" },
-    {
-      type: "user.text",
-      text: "<system-reminder>native goal continuation</system-reminder>",
-      metadata: { eventId: "synthetic" },
-    },
-    { type: "user.text", text: "second", metadata: { eventId: "user-2" } },
-    { type: "agent.text", text: "answer two" },
+    { type: "user.text", text: "Second", metadata: { eventId: "user-2" } },
+    { type: "agent.text", text: "Reply 2" },
     { type: "turn.completed", nativeTurnKey: "prompt-2", stopReason: "end_turn" },
-    { type: "user.text", text: "third", metadata: { eventId: "user-3" } },
-    { type: "agent.text", text: "answer three" },
-    { type: "turn.completed", nativeTurnKey: "prompt-3", stopReason: "end_turn" },
   ];
 
-  it.each([0, 2])(
-    "rewinds directly to native prompt %i, including an empty prefix",
-    async (targetPromptIndex) => {
-      const events = [...history];
-      const rewindAndLoad = vi.fn(async () => {
-        events.push({ type: "rewind.marker", targetPromptIndex });
-        return { sessionId: "session" };
-      });
-      const result = await rewindGrokSession({
-        cwd: "/synthetic",
-        harnessId,
-        sourceRef,
-        checkpoint: nativeCheckpointRefSchema.parse({
-          harnessId,
-          nativeSessionId: "session",
-          checkpointId: String(targetPromptIndex),
-          formatVersion: 1,
-        }),
-        locateSource: async () => ({ cwd: "/synthetic" }),
-        readHistory: async () => events,
-        rewindAndLoad,
-      });
-      expect(result).toEqual({ ok: true, value: { sessionId: "session" } });
-      expect(rewindAndLoad).toHaveBeenCalledExactlyOnceWith({
-        sessionId: "session",
-        targetPromptIndex,
-        force: true,
-        mode: "conversation_only",
-      });
-    },
-  );
+  it("waits for native rewind_marker persistence when Grok flushes asynchronously after RPC response", async () => {
+    let history: GrokTransportEvent[] = twoTurnHistory;
+    let postRewindReads = 0;
+    let rewound = false;
 
-  it.each([0, 1, 2])(
-    "rewinds native background responses at checkpoint %i",
-    async (targetPromptIndex) => {
-      const events: GrokTransportEvent[] = [
-        { type: "user.text", text: "first", metadata: { promptIndex: 0 } },
-        { type: "turn.completed", nativeTurnKey: "first", stopReason: "end_turn" },
-        {
-          type: "user.text",
-          text: "<system-reminder>Watch</system-reminder>",
-          metadata: { promptIndex: 1 },
-        },
-        { type: "agent.text", text: "Observed" },
-        {
-          type: "turn.completed",
-          nativeTurnKey: "subagent-completed-child",
-          stopReason: "end_turn",
-        },
-        { type: "user.text", text: "last", metadata: { promptIndex: 2 } },
-        { type: "turn.completed", nativeTurnKey: "last", stopReason: "end_turn" },
-      ];
-      const result = await rewindGrokSession({
-        cwd: "/synthetic",
-        harnessId,
-        sourceRef,
-        checkpoint: nativeCheckpointRefSchema.parse({
-          harnessId,
-          nativeSessionId: "session",
-          checkpointId: String(targetPromptIndex),
-          formatVersion: 1,
-        }),
-        locateSource: async () => ({ cwd: "/synthetic" }),
-        readHistory: async () => events,
-        rewindAndLoad: async () => {
-          events.push({ type: "rewind.marker", targetPromptIndex });
-          return { sessionId: "session" };
-        },
-      });
-      expect(result).toMatchObject({ ok: true });
-      expect(
-        mapGrokReplay(events, harnessId, "session", "/synthetic").turns.map(
-          (t) => t.nativeTurnRef.nativeTurnKey,
-        ),
-      ).toEqual(["first", "subagent-completed-child"].slice(0, targetPromptIndex));
-    },
-  );
-
-  it.each(["another-session", "stale-checkpoint"])(
-    "rejects %s before native mutation",
-    async (invalid) => {
-      const rewindAndLoad = vi.fn();
-      const result = await rewindGrokSession({
-        cwd: "/synthetic",
-        harnessId,
-        sourceRef,
-        checkpoint: nativeCheckpointRefSchema.parse({
-          harnessId,
-          nativeSessionId: invalid === "another-session" ? invalid : "session",
-          checkpointId: invalid === "stale-checkpoint" ? "999" : "0",
-          formatVersion: 1,
-        }),
-        locateSource: async () => ({ cwd: "/synthetic" }),
-        readHistory: async () => history,
-        rewindAndLoad,
-      });
-      expect(result).toMatchObject({ ok: false, error: { code: "checkpointNotFound" } });
-      expect(rewindAndLoad).not.toHaveBeenCalled();
-    },
-  );
-
-  it("rejects legacy local controls before any native history mutation", async () => {
-    const rewindAndLoad = vi.fn();
-    const result = await rewindGrokSession({
-      cwd: "/synthetic",
+    const result = await rewindGrokLastTurn({
+      cwd,
       harnessId,
       sourceRef,
-      locateSource: async () => ({ cwd: "/synthetic" }),
-      readHistory: async () => [{ type: "user.text", text: "/goal status" }, ...history],
-      rewindAndLoad,
+      locateSource: async () => ({ cwd }),
+      readHistory: async () => {
+        if (rewound) {
+          postRewindReads += 1;
+          if (postRewindReads === 2) {
+            throw new Error("transient read during flush");
+          }
+          if (postRewindReads >= 3) {
+            history = [...twoTurnHistory, { type: "rewind.marker", targetPromptIndex: 1 }];
+          }
+        }
+        return history;
+      },
+      rewindAndLoad: async (params) => {
+        rewound = true;
+        return { sessionId: params.sessionId };
+      },
+      historySettleTimeoutMs: 500,
+      historyPollIntervalMs: 5,
     });
-    expect(result).toMatchObject({ ok: false, error: { code: "unsupported" } });
-    expect(rewindAndLoad).not.toHaveBeenCalled();
+
+    expect(result).toEqual({ ok: true, value: { sessionId } });
+    expect(postRewindReads).toBe(3);
   });
 
-  it("rejects native success if the retained history is not the selected prefix", async () => {
-    const result = await rewindGrokSession({
-      cwd: "/synthetic",
+  it("returns protocolError when native history stays unchanged past the settle timeout", async () => {
+    const result = await rewindGrokLastTurn({
+      cwd,
       harnessId,
       sourceRef,
-      checkpoint: nativeCheckpointRefSchema.parse({
-        harnessId,
-        nativeSessionId: "session",
-        checkpointId: "2",
-        formatVersion: 1,
-      }),
-      locateSource: async () => ({ cwd: "/synthetic" }),
-      readHistory: async () => history,
-      rewindAndLoad: async () => ({ sessionId: "session" }),
+      locateSource: async () => ({ cwd }),
+      readHistory: async () => twoTurnHistory,
+      rewindAndLoad: async (params) => ({ sessionId: params.sessionId }),
+      historySettleTimeoutMs: 30,
+      historyPollIntervalMs: 5,
     });
-    expect(result).toMatchObject({ ok: false, error: { code: "protocolError" } });
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: "protocolError",
+        message: "Grok Native Rewind history is invalid",
+        retryable: false,
+      },
+    });
+  });
+
+  it("fails immediately without polling when rewound history has mismatched turn keys", async () => {
+    let rewound = false;
+    let postRewindReads = 0;
+
+    const result = await rewindGrokLastTurn({
+      cwd,
+      harnessId,
+      sourceRef,
+      locateSource: async () => ({ cwd }),
+      readHistory: async () => {
+        if (!rewound) return twoTurnHistory;
+        postRewindReads += 1;
+        return [
+          { type: "user.text", text: "First", metadata: { eventId: "user-1" } },
+          { type: "agent.text", text: "Reply 1" },
+          { type: "turn.completed", nativeTurnKey: "unexpected-key", stopReason: "end_turn" },
+        ];
+      },
+      rewindAndLoad: async (params) => {
+        rewound = true;
+        return { sessionId: params.sessionId };
+      },
+      historySettleTimeoutMs: 500,
+      historyPollIntervalMs: 5,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      error: {
+        code: "protocolError",
+        message: "Grok Native Rewind history is invalid",
+        retryable: false,
+      },
+    });
+    expect(postRewindReads).toBe(1);
   });
 });

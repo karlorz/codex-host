@@ -20,7 +20,6 @@ import {
   type ScheduleRunStatus,
   type ScheduleRunTriggerKind,
   type ScheduleTarget,
-  type ScheduleTrigger,
   type SchedulesCreateParams,
   type SchedulesCreateResult,
   type SchedulesDeleteParams,
@@ -53,12 +52,30 @@ import {
   type ThreadSendResult,
 } from "./delegation-types.js";
 import type { PostScheduledGroupMessageInput } from "./group-room-schedules.js";
+import {
+  abortableDelay,
+  buildNewThreadTaskName,
+  completedRunsWhenEnabled,
+  countDeliveredRun,
+  errorMessage,
+  indexedRoomIdOf,
+  indexedThreadIdOf,
+  isBusyError,
+  isOnceSpent,
+  isStillDue,
+  isTargetGoneError,
+  newQueuedRun,
+  nextRunAfter,
+  normalizeTriggerForCreate,
+  targetAfterUpdate,
+  truncateSummary,
+  type ScheduleChange,
+} from "./schedule-engine-helpers.js";
 
 const DEFAULT_MAX_CONCURRENCY = 4;
 const DEFAULT_MAX_TIMER_STEP_MS = 30_000;
 const DEFAULT_TURN_POLL_INTERVAL_MS = 250;
 const SCHEDULE_CLIENT_ORIGIN = "client:schedule";
-const MAX_SUMMARY_LENGTH = 500;
 
 export interface ScheduleEngineStore {
   listSchedules(): Promise<ScheduleRecord[]>;
@@ -109,92 +126,6 @@ export interface ScheduleEngineOptions {
   readonly pollTurnIntervalMs?: number;
 }
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isTargetGoneError(error: unknown): boolean {
-  if (!(error instanceof DelegationControlError)) return false;
-  return (
-    error.code === "THREAD_NOT_FOUND" ||
-    error.code === "HARNESS_NOT_FOUND" ||
-    error.code === "ROLE_NOT_FOUND" ||
-    error.details?.readOnly === true ||
-    error.details?.targetGone === true
-  );
-}
-
-function isBusyError(error: unknown): boolean {
-  return error instanceof DelegationControlError && error.code === "THREAD_BUSY";
-}
-
-function truncateSummary(text: string): string | undefined {
-  const trimmed = text.trim();
-  if (!trimmed) return undefined;
-  return trimmed.length <= MAX_SUMMARY_LENGTH
-    ? trimmed
-    : `${trimmed.slice(0, MAX_SUMMARY_LENGTH - 1)}…`;
-}
-
-function normalizeTriggerForCreate(trigger: ScheduleTrigger, nowMs: number): ScheduleTrigger {
-  if (trigger.kind === "every" && trigger.anchorAt === undefined) {
-    return { ...trigger, anchorAt: nowMs };
-  }
-  return trigger;
-}
-
-/** Re-enabling a schedule that has used up `maxRuns` starts a new count. */
-function completedRunsWhenEnabled(current: ScheduleRecord, maxRuns: number | undefined): number {
-  const usedUp = maxRuns !== undefined && current.completedRuns >= maxRuns;
-  return usedUp && current.status !== "active" ? 0 : current.completedRuns;
-}
-
-function buildNewThreadTaskName(
-  schedule: ScheduleRecord,
-  target: Extract<ScheduleTarget, { kind: "new_thread" }>,
-  runNumber: number,
-): string {
-  const prefix = target.titlePrefix?.trim() || schedule.name.trim();
-  const base = target.sessionMode === "per_run" ? `${prefix} #${runNumber}` : prefix;
-  return base.slice(0, 120);
-}
-
-function indexedThreadIdOf(target: ScheduleTarget): string | undefined {
-  if (target.kind === "thread") return target.threadId;
-  if (target.kind === "new_thread") return target.boundThreadId;
-  return undefined;
-}
-
-function indexedRoomIdOf(target: ScheduleTarget): string | undefined {
-  return target.kind === "group" ? target.roomId : undefined;
-}
-
-function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref?.();
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/**
- * A one-time schedule is spent once its scheduled run ends. Dispatch clears `nextRunAt`, so a value
- * here means it was given a new time while that run was still going.
- */
-function isOnceSpent(schedule: ScheduleRecord, triggerKind: ScheduleRunTriggerKind): boolean {
-  return (
-    schedule.trigger.kind === "once" && triggerKind === "scheduled" && schedule.nextRunAt === null
-  );
-}
-
 interface SlotHandle {
   readonly holding: boolean;
   release(): void;
@@ -216,6 +147,9 @@ export class ScheduleEngine {
   readonly #byThreadId = new Map<string, Set<string>>();
   readonly #byRoomId = new Map<string, Set<string>>();
   readonly #activeScheduleIds = new Set<string>();
+  readonly #deleting = new Map<string, Promise<void>>();
+  readonly #pendingStoreWrites = new Map<string, Set<Promise<unknown>>>();
+  readonly #scheduleChanges = new Map<string, Promise<unknown>>();
   readonly #inFlightRuns = new Set<Promise<void>>();
   readonly #scheduleOriginatedThreads = new Map<string, number>();
   readonly #hiddenSidebarThreadIds = new Set<string>();
@@ -286,11 +220,15 @@ export class ScheduleEngine {
         (record.lastRunStatus === "running" || record.lastRunStatus === "queued");
       const stuckDispatchedOnce =
         record.trigger.kind === "once" && record.status === "active" && record.nextRunAt === null;
-      if (wasActiveInterrupted || stuckDispatchedOnce) {
+      const exhaustedActive =
+        record.status === "active" &&
+        record.maxRuns !== undefined &&
+        record.completedRuns >= record.maxRuns;
+      if (wasActiveInterrupted || stuckDispatchedOnce || exhaustedActive) {
         current = await this.#options.store.saveSchedule({
           ...record,
           ...(wasActiveInterrupted ? { lastRunStatus: "interrupted" as const } : {}),
-          ...(stuckDispatchedOnce
+          ...(stuckDispatchedOnce || exhaustedActive
             ? { status: "completed" as const, enabled: false, nextRunAt: null }
             : {}),
           updatedAt: nowMs,
@@ -419,14 +357,25 @@ export class ScheduleEngine {
       createdAt: nowMs,
       updatedAt: nowMs,
     };
-    const saved = await this.#persistSchedule(record);
+    const saved = await this.#options.store.saveSchedule(record);
+    this.#setInMemory(saved);
     this.#armTimer();
     this.#emitChanged(saved.id);
     return { schedule: structuredClone(saved) };
   }
 
   async update(params: SchedulesUpdateParams): Promise<SchedulesUpdateResult> {
-    const current = this.#requireSchedule(params.id);
+    this.#requireSchedule(params.id);
+    if (params.target?.kind === "new_thread") {
+      await this.#validateNewThreadCwd(params.target.cwd);
+    }
+    const saved = await this.#saveUpdatedOrThrow(params.id, (current) =>
+      this.#applyUpdate(current, params),
+    );
+    return { schedule: structuredClone(saved) };
+  }
+
+  #applyUpdate(current: ScheduleRecord, params: SchedulesUpdateParams): ScheduleRecord {
     const nowMs = this.#now();
     const prompt = params.prompt ?? current.prompt;
     this.#assertPromptWithinLimit(prompt);
@@ -438,11 +387,19 @@ export class ScheduleEngine {
     if (!check.ok) {
       throw new DelegationControlError("INVALID_ARGUMENT", check.message);
     }
-    if (params.target?.kind === "new_thread") {
-      await this.#validateNewThreadCwd(params.target.cwd);
-    }
-    const enabled = params.enabled ?? current.enabled;
-    const nextStatus = enabled ? "active" : "paused";
+    const requestedEnabled = params.enabled ?? current.enabled;
+    const maxRuns =
+      params.maxRuns === undefined
+        ? current.maxRuns
+        : params.maxRuns === null
+          ? undefined
+          : params.maxRuns;
+    const completedRuns = requestedEnabled
+      ? completedRunsWhenEnabled(current, maxRuns)
+      : current.completedRuns;
+    const reachedMaxRuns = requestedEnabled && maxRuns !== undefined && completedRuns >= maxRuns;
+    const enabled = requestedEnabled && !reachedMaxRuns;
+    const nextStatus = reachedMaxRuns ? "completed" : enabled ? "active" : "paused";
     if (nextStatus === "active") {
       this.#assertActiveLimit(current.id);
     }
@@ -453,38 +410,19 @@ export class ScheduleEngine {
         "Schedule trigger has no future occurrence after the current time",
       );
     }
-    const maxRuns =
-      params.maxRuns === undefined
-        ? current.maxRuns
-        : params.maxRuns === null
-          ? undefined
-          : params.maxRuns;
-
-    let nextTarget: ScheduleTarget = params.target ?? current.target;
-    if (
-      params.target?.kind === "new_thread" &&
-      current.target.kind === "new_thread" &&
-      params.target.boundThreadId !== undefined &&
-      params.target.boundThreadId === current.target.boundThreadId &&
-      !sameNewThreadCreationConfig(current.target, params.target)
-    ) {
-      const { boundThreadId: _staleBound, ...restTarget } = params.target;
-      void _staleBound;
-      nextTarget = restTarget;
-    }
 
     const updated: ScheduleRecord = {
       ...current,
       name: params.name !== undefined ? params.name.trim() : current.name,
       prompt,
       trigger,
-      target: nextTarget,
+      target: targetAfterUpdate(current.target, params.target),
       enabled,
       status: nextStatus,
       busyPolicy: params.busyPolicy ?? current.busyPolicy,
       misfirePolicy: params.misfirePolicy ?? current.misfirePolicy,
       silentNoReply: params.silentNoReply ?? current.silentNoReply,
-      completedRuns: enabled ? completedRunsWhenEnabled(current, maxRuns) : current.completedRuns,
+      completedRuns,
       consecutiveFailures: 0,
       checkedThrough: nowMs,
       nextRunAt,
@@ -497,97 +435,110 @@ export class ScheduleEngine {
     }
     delete (updated as { autoPauseReason?: string }).autoPauseReason;
 
-    const saved = await this.#persistSchedule(updated);
-    this.#armTimer();
-    this.#emitChanged(saved.id);
-    return { schedule: structuredClone(saved) };
+    return updated;
   }
 
   async delete(params: SchedulesDeleteParams): Promise<SchedulesDeleteResult> {
-    const deleted = await this.#options.store.deleteSchedule(params.id);
-    this.#deleteInMemory(params.id);
-    this.#armTimer();
-    if (deleted) this.#emitChanged(params.id);
-    return { deleted };
+    const { id } = params;
+    while (this.#deleting.has(id)) {
+      await this.#deleting.get(id);
+    }
+    const { promise: deleteGate, resolve: finishDelete } = Promise.withResolvers<void>();
+    this.#deleting.set(id, deleteGate);
+    try {
+      const pending = this.#pendingStoreWrites.get(id);
+      if (pending) await Promise.allSettled([...pending]);
+      const deleted = await this.#options.store.deleteSchedule(id);
+      this.#deleteInMemory(id);
+      this.#armTimer();
+      if (deleted) this.#emitChanged(id);
+      return { deleted };
+    } catch (error) {
+      this.#armTimer();
+      throw error;
+    } finally {
+      this.#deleting.delete(id);
+      finishDelete();
+    }
   }
 
   async pause(params: SchedulesPauseParams): Promise<SchedulesPauseResult> {
-    const current = this.#requireSchedule(params.id);
-    const nowMs = this.#now();
-    const updated: ScheduleRecord = {
-      ...current,
-      enabled: false,
-      status: "paused",
-      nextRunAt: null,
-      updatedAt: nowMs,
-    };
-    const saved = await this.#persistSchedule(updated);
-    this.#armTimer();
-    this.#emitChanged(saved.id);
+    this.#requireSchedule(params.id);
+    const saved = await this.#saveUpdatedOrThrow(params.id, (current) => {
+      const nowMs = this.#now();
+      const updated: ScheduleRecord = {
+        ...current,
+        enabled: false,
+        status: "paused",
+        nextRunAt: null,
+        updatedAt: nowMs,
+      };
+      return updated;
+    });
     return { schedule: structuredClone(saved) };
   }
 
   async resume(params: SchedulesResumeParams): Promise<SchedulesResumeResult> {
-    const current = this.#requireSchedule(params.id);
-    const nowMs = this.#now();
-    this.#assertActiveLimit(current.id);
-    const nextRunAt = computeNextScheduleRunAt(current.trigger, nowMs);
-    if (nextRunAt === null) {
-      throw new DelegationControlError(
-        "INVALID_ARGUMENT",
-        "Schedule trigger has no future occurrence after the current time",
-      );
-    }
-    const updated: ScheduleRecord = {
-      ...current,
-      enabled: true,
-      status: "active",
-      completedRuns: completedRunsWhenEnabled(current, current.maxRuns),
-      consecutiveFailures: 0,
-      checkedThrough: nowMs,
-      nextRunAt,
-      updatedAt: nowMs,
-    };
-    delete (updated as { autoPauseReason?: string }).autoPauseReason;
-    const saved = await this.#persistSchedule(updated);
-    this.#armTimer();
-    this.#emitChanged(saved.id);
+    this.#requireSchedule(params.id);
+    const saved = await this.#saveUpdatedOrThrow(params.id, (current) => {
+      const nowMs = this.#now();
+      this.#assertActiveLimit(current.id);
+      const nextRunAt = computeNextScheduleRunAt(current.trigger, nowMs);
+      if (nextRunAt === null) {
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          "Schedule trigger has no future occurrence after the current time",
+        );
+      }
+      const updated: ScheduleRecord = {
+        ...current,
+        enabled: true,
+        status: "active",
+        completedRuns: completedRunsWhenEnabled(current, current.maxRuns),
+        consecutiveFailures: 0,
+        checkedThrough: nowMs,
+        nextRunAt,
+        updatedAt: nowMs,
+      };
+      delete (updated as { autoPauseReason?: string }).autoPauseReason;
+      return updated;
+    });
     return { schedule: structuredClone(saved) };
   }
 
   async resetBinding(params: SchedulesResetBindingParams): Promise<SchedulesResetBindingResult> {
-    const current = this.#requireSchedule(params.id);
-    if (current.target.kind !== "new_thread" || current.target.sessionMode !== "reuse") {
-      throw new DelegationControlError(
-        "INVALID_ARGUMENT",
-        'reset-binding is only supported for new_thread schedules with sessionMode "reuse"',
-      );
-    }
-    const nowMs = this.#now();
-    const { boundThreadId: _removed, ...restTarget } = current.target;
-    void _removed;
-    const nextRunAt = computeNextScheduleRunAt(current.trigger, nowMs);
-    const activate = nextRunAt !== null;
-    if (activate) {
-      this.#assertActiveLimit(current.id);
-    }
-    const updated: ScheduleRecord = {
-      ...current,
-      target: restTarget,
-      enabled: activate,
-      status: activate ? "active" : "completed",
-      completedRuns: activate
-        ? completedRunsWhenEnabled(current, current.maxRuns)
-        : current.completedRuns,
-      consecutiveFailures: 0,
-      checkedThrough: nowMs,
-      nextRunAt,
-      updatedAt: nowMs,
-    };
-    delete (updated as { autoPauseReason?: string }).autoPauseReason;
-    const saved = await this.#persistSchedule(updated);
-    this.#armTimer();
-    this.#emitChanged(saved.id);
+    this.#requireSchedule(params.id);
+    const saved = await this.#saveUpdatedOrThrow(params.id, (current) => {
+      if (current.target.kind !== "new_thread" || current.target.sessionMode !== "reuse") {
+        throw new DelegationControlError(
+          "INVALID_ARGUMENT",
+          'reset-binding is only supported for new_thread schedules with sessionMode "reuse"',
+        );
+      }
+      const nowMs = this.#now();
+      const { boundThreadId: _removed, ...restTarget } = current.target;
+      void _removed;
+      const nextRunAt = computeNextScheduleRunAt(current.trigger, nowMs);
+      const activate = nextRunAt !== null;
+      if (activate) {
+        this.#assertActiveLimit(current.id);
+      }
+      const updated: ScheduleRecord = {
+        ...current,
+        target: restTarget,
+        enabled: activate,
+        status: activate ? "active" : "completed",
+        completedRuns: activate
+          ? completedRunsWhenEnabled(current, current.maxRuns)
+          : current.completedRuns,
+        consecutiveFailures: 0,
+        checkedThrough: nowMs,
+        nextRunAt,
+        updatedAt: nowMs,
+      };
+      delete (updated as { autoPauseReason?: string }).autoPauseReason;
+      return updated;
+    });
     return { schedule: structuredClone(saved) };
   }
 
@@ -601,33 +552,30 @@ export class ScheduleEngine {
     }
     const nowMs = this.#now();
     this.#activeScheduleIds.add(current.id);
-    const runId = randomUUID();
-    const runNumber = current.runNumber + 1;
-    const initialRun: ScheduleRunRecord = {
-      runId,
-      runNumber,
-      scheduleId: current.id,
-      triggerKind: "manual",
-      scheduledFor: nowMs,
-      startedAt: nowMs,
-      status: "queued",
-    };
+    let initialRun: ScheduleRunRecord;
     try {
-      await this.#persistSchedule({
-        ...current,
-        runNumber,
+      const saved = await this.#persistSchedule(current.id, (latest) => ({
+        ...latest,
+        runNumber: latest.runNumber + 1,
         lastRunAt: nowMs,
         lastRunStatus: "queued",
         updatedAt: nowMs,
-      });
-      await this.#options.store.appendScheduleRun(initialRun);
+      }));
+      const run = saved && newQueuedRun(saved, "manual", nowMs, nowMs);
+      if (
+        !run ||
+        !(await this.#writeRunIfLive(current.id, () => this.#options.store.appendScheduleRun(run)))
+      ) {
+        throw new DelegationControlError("THREAD_NOT_FOUND", `Schedule not found: ${current.id}`);
+      }
+      initialRun = run;
       this.#emitChanged(current.id);
     } catch (error) {
       this.#activeScheduleIds.delete(current.id);
       throw error;
     }
     this.#launchExecution(current.id, initialRun);
-    return { runId, runNumber, status: "queued" };
+    return { runId: initialRun.runId, runNumber: initialRun.runNumber, status: "queued" };
   }
 
   async listRuns(params: SchedulesRunsListParams): Promise<SchedulesRunsListResult> {
@@ -686,37 +634,34 @@ export class ScheduleEngine {
       }
       const scheduledFor = latest.nextRunAt;
       if (nowMs - scheduledFor > SCHEDULE_MISFIRE_GRACE_MS) {
-        await this.#recordMisfireSkip(latest, scheduledFor, nowMs);
+        await this.#recordMisfireSkip(latest.id, scheduledFor, nowMs);
         continue;
       }
 
       this.#activeScheduleIds.add(latest.id);
-      const runId = randomUUID();
-      const runNumber = latest.runNumber + 1;
-      const nextRunAt =
-        latest.trigger.kind === "once"
-          ? null
-          : computeNextScheduleRunAt(latest.trigger, Math.max(nowMs, scheduledFor));
-      const initialRun: ScheduleRunRecord = {
-        runId,
-        runNumber,
-        scheduleId: latest.id,
-        triggerKind: "scheduled",
-        scheduledFor,
-        startedAt: nowMs,
-        status: "queued",
-      };
+      let initialRun: ScheduleRunRecord;
       try {
-        await this.#persistSchedule({
-          ...latest,
-          runNumber,
-          checkedThrough: nowMs,
-          nextRunAt,
-          lastRunAt: nowMs,
-          lastRunStatus: "queued",
-          updatedAt: nowMs,
+        const saved = await this.#persistSchedule(latest.id, (current) => {
+          if (!isStillDue(current, scheduledFor)) return null;
+          return {
+            ...current,
+            runNumber: current.runNumber + 1,
+            checkedThrough: nowMs,
+            nextRunAt: nextRunAfter(current.trigger, Math.max(nowMs, scheduledFor)),
+            lastRunAt: nowMs,
+            lastRunStatus: "queued",
+            updatedAt: nowMs,
+          };
         });
-        await this.#options.store.appendScheduleRun(initialRun);
+        const run = saved && newQueuedRun(saved, "scheduled", scheduledFor, nowMs);
+        if (
+          !run ||
+          !(await this.#writeRunIfLive(latest.id, () => this.#options.store.appendScheduleRun(run)))
+        ) {
+          this.#activeScheduleIds.delete(latest.id);
+          continue;
+        }
+        initialRun = run;
         this.#emitChanged(latest.id);
       } catch (error) {
         this.#activeScheduleIds.delete(latest.id);
@@ -727,37 +672,37 @@ export class ScheduleEngine {
     }
   }
 
-  async #recordMisfireSkip(
-    schedule: ScheduleRecord,
-    scheduledFor: number,
-    nowMs: number,
-  ): Promise<void> {
-    const runNumber = schedule.runNumber + 1;
-    const isOnce = schedule.trigger.kind === "once";
-    const nextRunAt = isOnce ? null : computeNextScheduleRunAt(schedule.trigger, nowMs);
-    const updated: ScheduleRecord = {
-      ...schedule,
-      runNumber,
-      checkedThrough: nowMs,
-      nextRunAt,
-      ...(isOnce ? { status: "completed" as const, enabled: false } : {}),
-      lastRunAt: nowMs,
-      lastRunStatus: "skipped_missed",
-      updatedAt: nowMs,
-    };
-    await this.#options.store.appendOrCoalesceSkipScheduleRun({
-      runId: randomUUID(),
-      runNumber,
-      scheduleId: schedule.id,
-      triggerKind: "scheduled",
-      scheduledFor,
-      startedAt: nowMs,
-      finishedAt: nowMs,
-      status: "skipped_missed",
-      summary: "Missed scheduled run window",
+  async #recordMisfireSkip(id: string, scheduledFor: number, nowMs: number): Promise<void> {
+    await this.#persistAndEmit(id, async (current) => {
+      if (!isStillDue(current, scheduledFor)) return null;
+      const runNumber = current.runNumber + 1;
+      const skipped = await this.#writeRunIfLive(id, () =>
+        this.#options.store.appendOrCoalesceSkipScheduleRun({
+          runId: randomUUID(),
+          runNumber,
+          scheduleId: id,
+          triggerKind: "scheduled",
+          scheduledFor,
+          startedAt: nowMs,
+          finishedAt: nowMs,
+          status: "skipped_missed",
+          summary: "Missed scheduled run window",
+        }),
+      );
+      if (!skipped) return null;
+      return {
+        ...current,
+        ...(current.trigger.kind === "once"
+          ? { status: "completed" as const, enabled: false }
+          : {}),
+        runNumber,
+        checkedThrough: nowMs,
+        nextRunAt: nextRunAfter(current.trigger, nowMs),
+        lastRunAt: nowMs,
+        lastRunStatus: "skipped_missed",
+        updatedAt: nowMs,
+      };
     });
-    await this.#persistSchedule(updated);
-    this.#emitChanged(schedule.id);
   }
 
   #launchExecution(scheduleId: string, initialRun: ScheduleRunRecord): void {
@@ -806,8 +751,9 @@ export class ScheduleEngine {
     const slot = await this.#acquireSlot();
     if (!slot) return;
     try {
+      if (!(await this.#waitUntilNotDeleting(scheduleId))) return;
       const schedule = this.#schedules.get(scheduleId);
-      if (!schedule || this.#closed) return;
+      if (!schedule) return;
 
       if (schedule.target.kind === "group") {
         await this.#executeGroupRun(schedule, initialRun);
@@ -839,8 +785,13 @@ export class ScheduleEngine {
       status: "running",
       deliveryRef: { roomId: schedule.target.roomId },
     };
-    await this.#options.store.updateScheduleRun(runningRun);
+    const updatedRun = await this.#writeRunIfLive(schedule.id, () =>
+      this.#options.store.updateScheduleRun(runningRun),
+    );
+    if (!updatedRun) return;
     await this.#updateScheduleStatusOnly(schedule.id, { lastRunStatus: "running" });
+    while (this.#deleting.has(schedule.id)) await this.#deleting.get(schedule.id);
+    if (this.#closed || !this.#schedules.has(schedule.id)) return;
 
     try {
       const posted = await this.#options.postGroupMessage({
@@ -916,6 +867,8 @@ export class ScheduleEngine {
             );
             return;
           }
+          while (this.#deleting.has(schedule.id)) await this.#deleting.get(schedule.id);
+          if (this.#closed || !this.#schedules.has(schedule.id)) return;
           try {
             const mailed = await this.#options.mailDirectThread({
               threadId,
@@ -927,38 +880,27 @@ export class ScheduleEngine {
             });
             if (mailed.delivery === "mailbox") {
               const nowMs = this.#now();
-              await this.#options.store.updateScheduleRun({
-                ...initialRun,
-                status: "queued",
-                finishedAt: nowMs,
-                deliveryRef: {
-                  threadId,
-                  ...(mailed.coalesced ? { mailboxCoalesced: true } : {}),
-                },
-                summary: mailed.coalesced
-                  ? `Queued in busy thread mailbox (merged ${mailed.coalescedCount ?? 2} updates)`
-                  : "Queued in busy thread mailbox",
-              });
-              const latest = this.#schedules.get(schedule.id);
-              if (latest) {
-                const completedRuns = latest.completedRuns + (mailed.coalesced ? 0 : 1);
-                const reachedMaxRuns =
-                  latest.maxRuns !== undefined && completedRuns >= latest.maxRuns;
-                const finishedOnce = isOnceSpent(latest, initialRun.triggerKind);
-                const completeSchedule = reachedMaxRuns || finishedOnce;
-                await this.#persistSchedule({
-                  ...latest,
-                  completedRuns,
-                  consecutiveFailures: 0,
-                  ...(completeSchedule
-                    ? { status: "completed" as const, enabled: false, nextRunAt: null }
-                    : {}),
-                  lastRunAt: nowMs,
-                  lastRunStatus: "queued",
-                  updatedAt: nowMs,
-                });
-                this.#emitChanged(schedule.id);
-              }
+              const updatedRun = await this.#writeRunIfLive(schedule.id, () =>
+                this.#options.store.updateScheduleRun({
+                  ...initialRun,
+                  status: "queued",
+                  finishedAt: nowMs,
+                  deliveryRef: {
+                    threadId,
+                    ...(mailed.coalesced ? { mailboxCoalesced: true } : {}),
+                  },
+                  summary: mailed.coalesced
+                    ? `Queued in busy thread mailbox (merged ${mailed.coalescedCount ?? 2} updates)`
+                    : "Queued in busy thread mailbox",
+                }),
+              );
+              if (!updatedRun) return;
+              await this.#persistAndEmit(schedule.id, (latest) => ({
+                ...countDeliveredRun(latest, initialRun.triggerKind, mailed.coalesced ? 0 : 1),
+                lastRunAt: nowMs,
+                lastRunStatus: "queued",
+                updatedAt: nowMs,
+              }));
               return;
             }
             sendResult = mailed;
@@ -1053,21 +995,18 @@ export class ScheduleEngine {
     }
     try {
       if (target.sessionMode === "reuse") {
-        const latest = this.#schedules.get(schedule.id);
-        if (
-          latest &&
+        await this.#persistAndEmit(schedule.id, (latest) =>
           latest.target.kind === "new_thread" &&
           latest.target.sessionMode === "reuse" &&
           latest.target.boundThreadId === undefined &&
           sameNewThreadCreationConfig(latest.target, target)
-        ) {
-          await this.#persistSchedule({
-            ...latest,
-            target: { ...latest.target, boundThreadId: started.threadId },
-            updatedAt: this.#now(),
-          });
-          this.#emitChanged(schedule.id);
-        }
+            ? {
+                ...latest,
+                target: { ...latest.target, boundThreadId: started.threadId },
+                updatedAt: this.#now(),
+              }
+            : null,
+        );
       }
       await this.#trackRunningTurn(schedule, initialRun, started.threadId, started.turnId, slot);
     } finally {
@@ -1087,11 +1026,19 @@ export class ScheduleEngine {
       status: "running",
       deliveryRef: { threadId, turnId },
     };
-    await this.#options.store.updateScheduleRun(runningRun);
-    await this.#updateScheduleStatusOnly(schedule.id, { lastRunStatus: "running" });
+    try {
+      const updatedRun = await this.#writeRunIfLive(schedule.id, () =>
+        this.#options.store.updateScheduleRun(runningRun),
+      );
+      if (updatedRun) {
+        await this.#updateScheduleStatusOnly(schedule.id, { lastRunStatus: "running" });
+      }
+    } catch (error) {
+      this.#options.diagnose?.(error);
+    }
 
     const outcome = await this.#awaitTurnCompletion(threadId, turnId, slot);
-    if (this.#closed) return;
+    if (!(await this.#waitUntilNotDeleting(schedule.id))) return;
     const finishedAt = this.#now();
 
     if (outcome.status === "completed") {
@@ -1110,17 +1057,19 @@ export class ScheduleEngine {
       return;
     }
     if (outcome.status === "interrupted") {
-      await this.#options.store.updateScheduleRun({
-        ...runningRun,
-        status: "interrupted",
-        finishedAt,
-        error: outcome.error ?? "Turn was interrupted",
-      });
-      const current = this.#schedules.get(schedule.id);
-      if (current) {
+      const updatedRun = await this.#writeRunIfLive(schedule.id, () =>
+        this.#options.store.updateScheduleRun({
+          ...runningRun,
+          status: "interrupted",
+          finishedAt,
+          error: outcome.error ?? "Turn was interrupted",
+        }),
+      );
+      if (!updatedRun) return;
+      await this.#persistAndEmit(schedule.id, (current) => {
         const finalizeOnce =
           isOnceSpent(current, initialRun.triggerKind) && current.status === "active";
-        await this.#persistSchedule({
+        return {
           ...current,
           ...(finalizeOnce
             ? { status: "completed" as const, enabled: false, nextRunAt: null }
@@ -1128,9 +1077,8 @@ export class ScheduleEngine {
           lastRunAt: finishedAt,
           lastRunStatus: "interrupted",
           updatedAt: finishedAt,
-        });
-        this.#emitChanged(schedule.id);
-      }
+        };
+      });
       return;
     }
     if (outcome.targetGone) {
@@ -1209,27 +1157,17 @@ export class ScheduleEngine {
     completedRun: ScheduleRunRecord,
     triggerKind: ScheduleRunTriggerKind,
   ): Promise<void> {
-    await this.#options.store.updateScheduleRun(completedRun);
-    const current = this.#schedules.get(scheduleId);
-    if (!current) return;
+    const updatedRun = await this.#writeRunIfLive(scheduleId, () =>
+      this.#options.store.updateScheduleRun(completedRun),
+    );
+    if (!updatedRun) return;
     const nowMs = completedRun.finishedAt ?? this.#now();
-    const completedRuns = current.completedRuns + 1;
-    const reachedMaxRuns = current.maxRuns !== undefined && completedRuns >= current.maxRuns;
-    const finishedOnce = isOnceSpent(current, triggerKind);
-    const completeSchedule = reachedMaxRuns || finishedOnce;
-    const updated: ScheduleRecord = {
-      ...current,
-      completedRuns,
-      consecutiveFailures: 0,
-      ...(completeSchedule
-        ? { status: "completed" as const, enabled: false, nextRunAt: null }
-        : {}),
+    await this.#persistAndEmit(scheduleId, (current) => ({
+      ...countDeliveredRun(current, triggerKind, 1),
       lastRunAt: nowMs,
       lastRunStatus: completedRun.status,
       updatedAt: nowMs,
-    };
-    await this.#persistSchedule(updated);
-    this.#emitChanged(scheduleId);
+    }));
   }
 
   async #finishRunFailure(
@@ -1238,37 +1176,38 @@ export class ScheduleEngine {
     errorText: string,
   ): Promise<void> {
     const finishedAt = this.#now();
-    await this.#options.store.updateScheduleRun({
-      ...run,
-      status: "failed",
-      finishedAt,
-      error: errorText,
+    const updatedRun = await this.#writeRunIfLive(scheduleId, () =>
+      this.#options.store.updateScheduleRun({
+        ...run,
+        status: "failed",
+        finishedAt,
+        error: errorText,
+      }),
+    );
+    if (!updatedRun) return;
+    await this.#persistAndEmit(scheduleId, (current) => {
+      const consecutiveFailures = current.consecutiveFailures + 1;
+      const tripped = consecutiveFailures >= SCHEDULE_MAX_CONSECUTIVE_FAILURES;
+      const finalizeOnce =
+        !tripped && isOnceSpent(current, run.triggerKind) && current.status === "active";
+      return {
+        ...current,
+        consecutiveFailures,
+        ...(tripped
+          ? {
+              status: "auto_paused" as const,
+              enabled: false,
+              autoPauseReason: `Auto-paused after ${SCHEDULE_MAX_CONSECUTIVE_FAILURES} consecutive failures: ${errorText}`,
+              nextRunAt: null,
+            }
+          : finalizeOnce
+            ? { status: "completed" as const, enabled: false, nextRunAt: null }
+            : {}),
+        lastRunAt: finishedAt,
+        lastRunStatus: "failed",
+        updatedAt: finishedAt,
+      };
     });
-    const current = this.#schedules.get(scheduleId);
-    if (!current) return;
-    const consecutiveFailures = current.consecutiveFailures + 1;
-    const tripped = consecutiveFailures >= SCHEDULE_MAX_CONSECUTIVE_FAILURES;
-    const finalizeOnce =
-      !tripped && isOnceSpent(current, run.triggerKind) && current.status === "active";
-    const updated: ScheduleRecord = {
-      ...current,
-      consecutiveFailures,
-      ...(tripped
-        ? {
-            status: "auto_paused" as const,
-            enabled: false,
-            autoPauseReason: `Auto-paused after ${SCHEDULE_MAX_CONSECUTIVE_FAILURES} consecutive failures: ${errorText}`,
-            nextRunAt: null,
-          }
-        : finalizeOnce
-          ? { status: "completed" as const, enabled: false, nextRunAt: null }
-          : {}),
-      lastRunAt: finishedAt,
-      lastRunStatus: "failed",
-      updatedAt: finishedAt,
-    };
-    await this.#persistSchedule(updated);
-    this.#emitChanged(scheduleId);
   }
 
   async #finishRunBusySkip(
@@ -1277,26 +1216,30 @@ export class ScheduleEngine {
     threadId: string,
   ): Promise<void> {
     const finishedAt = this.#now();
-    // Replace the placeholder queued run with a coalesced skipped_busy entry.
-    await this.#replacePlaceholderWithCoalescedSkip(scheduleId, initialRun, {
-      ...initialRun,
-      status: "skipped_busy",
-      finishedAt,
-      deliveryRef: { threadId },
-      summary: "Skipped because target thread is busy",
+    const skipped = await this.#writeRunIfLive(scheduleId, () =>
+      this.#options.store.appendOrCoalesceSkipScheduleRun(
+        {
+          ...initialRun,
+          status: "skipped_busy",
+          finishedAt,
+          deliveryRef: { threadId },
+          summary: "Skipped because target thread is busy",
+        },
+        { replaceRunId: initialRun.runId },
+      ),
+    );
+    if (!skipped) return;
+    await this.#persistAndEmit(scheduleId, (current) => {
+      const finalizeOnce =
+        isOnceSpent(current, initialRun.triggerKind) && current.status === "active";
+      return {
+        ...current,
+        ...(finalizeOnce ? { status: "completed" as const, enabled: false, nextRunAt: null } : {}),
+        lastRunAt: finishedAt,
+        lastRunStatus: "skipped_busy",
+        updatedAt: finishedAt,
+      };
     });
-    const current = this.#schedules.get(scheduleId);
-    if (!current) return;
-    const finalizeOnce =
-      isOnceSpent(current, initialRun.triggerKind) && current.status === "active";
-    await this.#persistSchedule({
-      ...current,
-      ...(finalizeOnce ? { status: "completed" as const, enabled: false, nextRunAt: null } : {}),
-      lastRunAt: finishedAt,
-      lastRunStatus: "skipped_busy",
-      updatedAt: finishedAt,
-    });
-    this.#emitChanged(scheduleId);
   }
 
   async #finishRunTargetGone(
@@ -1305,34 +1248,24 @@ export class ScheduleEngine {
     reason: string,
   ): Promise<void> {
     const finishedAt = this.#now();
-    await this.#replacePlaceholderWithCoalescedSkip(scheduleId, initialRun, {
-      ...initialRun,
-      status: "skipped_target_gone",
-      finishedAt,
-      error: reason,
-    });
-    const current = this.#schedules.get(scheduleId);
-    if (!current) return;
-    await this.#persistSchedule({
-      ...current,
-      status: "auto_paused",
-      enabled: false,
-      autoPauseReason: reason,
-      nextRunAt: null,
-      lastRunAt: finishedAt,
-      lastRunStatus: "skipped_target_gone",
-      updatedAt: finishedAt,
-    });
-    this.#emitChanged(scheduleId);
-  }
-
-  async #replacePlaceholderWithCoalescedSkip(
-    _scheduleId: string,
-    placeholder: ScheduleRunRecord,
-    skipRun: ScheduleRunRecord,
-  ): Promise<void> {
-    await this.#options.store.appendOrCoalesceSkipScheduleRun(skipRun, {
-      replaceRunId: placeholder.runId,
+    const skipped = await this.#writeRunIfLive(scheduleId, () =>
+      this.#options.store.appendOrCoalesceSkipScheduleRun(
+        { ...initialRun, status: "skipped_target_gone", finishedAt, error: reason },
+        { replaceRunId: initialRun.runId },
+      ),
+    );
+    if (!skipped) return;
+    await this.#persistAndEmit(scheduleId, (current) => {
+      return {
+        ...current,
+        status: "auto_paused",
+        enabled: false,
+        autoPauseReason: reason,
+        nextRunAt: null,
+        lastRunAt: finishedAt,
+        lastRunStatus: "skipped_target_gone",
+        updatedAt: finishedAt,
+      };
     });
   }
 
@@ -1340,15 +1273,14 @@ export class ScheduleEngine {
     scheduleId: string,
     patch: { readonly lastRunAt?: number; readonly lastRunStatus?: ScheduleRunStatus },
   ): Promise<void> {
-    const current = this.#schedules.get(scheduleId);
-    if (!current) return;
-    await this.#persistSchedule({
-      ...current,
-      ...(patch.lastRunAt !== undefined ? { lastRunAt: patch.lastRunAt } : {}),
-      ...(patch.lastRunStatus !== undefined ? { lastRunStatus: patch.lastRunStatus } : {}),
-      updatedAt: this.#now(),
+    await this.#persistAndEmit(scheduleId, (current) => {
+      return {
+        ...current,
+        ...(patch.lastRunAt !== undefined ? { lastRunAt: patch.lastRunAt } : {}),
+        ...(patch.lastRunStatus !== undefined ? { lastRunStatus: patch.lastRunStatus } : {}),
+        updatedAt: this.#now(),
+      };
     });
-    this.#emitChanged(scheduleId);
   }
 
   #armTimer(): void {
@@ -1408,72 +1340,115 @@ export class ScheduleEngine {
     }
   }
 
+  async #waitUntilNotDeleting(id: string): Promise<boolean> {
+    while (this.#deleting.has(id)) {
+      await this.#deleting.get(id);
+    }
+    return !this.#closed && this.#schedules.has(id);
+  }
+
+  async #trackStoreWrite<T>(id: string, write: () => Promise<T>): Promise<T> {
+    const promise = write();
+    let pending = this.#pendingStoreWrites.get(id);
+    if (!pending) {
+      pending = new Set();
+      this.#pendingStoreWrites.set(id, pending);
+    }
+    pending.add(promise);
+    try {
+      return await promise;
+    } finally {
+      pending.delete(promise);
+      if (pending.size === 0) this.#pendingStoreWrites.delete(id);
+    }
+  }
+
+  async #writeRunIfLive(scheduleId: string, write: () => Promise<unknown>): Promise<boolean> {
+    while (this.#deleting.has(scheduleId)) await this.#deleting.get(scheduleId);
+    if (this.#closed || !this.#schedules.has(scheduleId)) return false;
+    await this.#trackStoreWrite(scheduleId, write);
+    return this.#waitUntilNotDeleting(scheduleId);
+  }
+
   #requireSchedule(id: string): ScheduleRecord {
     const record = this.#schedules.get(id);
-    if (!record) {
+    if (!record || this.#deleting.has(id)) {
       throw new DelegationControlError("THREAD_NOT_FOUND", `Schedule not found: ${id}`);
     }
     return record;
   }
 
-  async #persistSchedule(record: ScheduleRecord): Promise<ScheduleRecord> {
-    const saved = await this.#options.store.saveSchedule(record);
-    this.#setInMemory(saved);
+  async #saveUpdatedOrThrow(id: string, change: ScheduleChange): Promise<ScheduleRecord> {
+    const saved = await this.#persistAndEmit(id, change);
+    if (!saved) {
+      throw new DelegationControlError("THREAD_NOT_FOUND", `Schedule not found: ${id}`);
+    }
+    this.#armTimer();
     return saved;
+  }
+
+  async #persistAndEmit(id: string, change: ScheduleChange): Promise<ScheduleRecord | null> {
+    const saved = await this.#persistSchedule(id, change);
+    if (saved) this.#emitChanged(saved.id);
+    return saved;
+  }
+
+  /**
+   * Runs one change per schedule at a time, so each starts from the last saved record. A change
+   * must not wait for another change to the same schedule.
+   */
+  async #persistSchedule(id: string, change: ScheduleChange): Promise<ScheduleRecord | null> {
+    const earlier = this.#scheduleChanges.get(id);
+    const saving = (async () => {
+      await earlier?.catch(() => undefined);
+      if (!(await this.#waitUntilNotDeleting(id))) return null;
+      const next = await change(this.#requireSchedule(id));
+      if (!next || !(await this.#waitUntilNotDeleting(id))) return null;
+      const saved = await this.#trackStoreWrite(id, () => this.#options.store.saveSchedule(next));
+      if (!this.#schedules.has(id)) return null;
+      this.#setInMemory(saved);
+      return saved;
+    })();
+    this.#scheduleChanges.set(id, saving);
+    try {
+      return await saving;
+    } finally {
+      if (this.#scheduleChanges.get(id) === saving) this.#scheduleChanges.delete(id);
+    }
   }
 
   #setInMemory(record: ScheduleRecord): void {
     const previous = this.#schedules.get(record.id);
-    if (previous) {
-      this.#removeIndexEntries(previous);
-    }
+    if (previous) this.#updateIndex(previous, false);
     this.#schedules.set(record.id, record);
-    this.#addIndexEntries(record);
+    this.#updateIndex(record, true);
   }
 
   #deleteInMemory(id: string): void {
     const previous = this.#schedules.get(id);
     if (!previous) return;
-    this.#removeIndexEntries(previous);
+    this.#updateIndex(previous, false);
     this.#schedules.delete(id);
   }
 
-  #addIndexEntries(record: ScheduleRecord): void {
-    const threadId = indexedThreadIdOf(record.target);
-    if (threadId) {
-      let set = this.#byThreadId.get(threadId);
-      if (!set) {
-        set = new Set();
-        this.#byThreadId.set(threadId, set);
-      }
-      set.add(record.id);
-    }
-    const roomId = indexedRoomIdOf(record.target);
-    if (roomId) {
-      let set = this.#byRoomId.get(roomId);
-      if (!set) {
-        set = new Set();
-        this.#byRoomId.set(roomId, set);
-      }
-      set.add(record.id);
-    }
-  }
-
-  #removeIndexEntries(record: ScheduleRecord): void {
-    const threadId = indexedThreadIdOf(record.target);
-    if (threadId) {
-      const set = this.#byThreadId.get(threadId);
-      if (set) {
+  #updateIndex(record: ScheduleRecord, add: boolean): void {
+    for (const [map, key] of [
+      [this.#byThreadId, indexedThreadIdOf(record.target)],
+      [this.#byRoomId, indexedRoomIdOf(record.target)],
+    ] as const) {
+      if (!key) continue;
+      if (add) {
+        let set = map.get(key);
+        if (!set) {
+          set = new Set();
+          map.set(key, set);
+        }
+        set.add(record.id);
+      } else {
+        const set = map.get(key);
+        if (!set) continue;
         set.delete(record.id);
-        if (set.size === 0) this.#byThreadId.delete(threadId);
-      }
-    }
-    const roomId = indexedRoomIdOf(record.target);
-    if (roomId) {
-      const set = this.#byRoomId.get(roomId);
-      if (set) {
-        set.delete(record.id);
-        if (set.size === 0) this.#byRoomId.delete(roomId);
+        if (set.size === 0) map.delete(key);
       }
     }
   }

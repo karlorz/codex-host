@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import clsx from "clsx";
-import { CalendarClock, Clock, History, Pencil, Play, Plus } from "lucide-react";
+import { AddIcon, ClockCircleIcon, Pen2Icon, PlayIcon } from "@solar-icons/react/linear";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
   BottomSheet,
@@ -18,9 +18,10 @@ import {
   useAnchoredPosition,
   useDismissOnOutsidePointer,
   usePortalContainer,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { ScheduleRecord, ScheduleTarget } from "@codexhost/shared-contracts/schedules";
-import { formatScheduleTimestamp, formatTriggerSummary } from "./format.ts";
+import { formatNextRunTime, formatTriggerSummary } from "./format.ts";
 import type { SchedulesStore } from "./store.ts";
 import css from "./ScheduleQuickPopover.module.css";
 
@@ -165,7 +166,7 @@ export function ScheduleQuickPopover({
         <p className={css.emptyText}>{t("quick.unsupported")}</p>
       ) : schedules.length === 0 ? (
         <div className={css.emptyBox}>
-          <Clock size={18} strokeWidth={1.7} className={css.emptyIcon} aria-hidden="true" />
+          <UiIcon icon={ClockCircleIcon} size={18} className={css.emptyIcon} />
           <p className={css.emptyText}>{emptyText}</p>
         </div>
       ) : (
@@ -173,9 +174,26 @@ export function ScheduleQuickPopover({
           {schedules.map((schedule) => {
             const busy = state.busyIds.has(schedule.id);
             const checked = schedule.enabled && schedule.status === "active";
+            const triggerText = formatTriggerSummary(schedule.trigger, t, locale);
+            const metaTitle = `${triggerText} (${schedule.trigger.timezone})`;
+            const metaText =
+              schedule.nextRunAt !== null
+                ? t("card.nextRun", {
+                    time: formatNextRunTime(schedule.nextRunAt, t, {
+                      timezone: schedule.trigger.timezone,
+                      locale,
+                    }),
+                  })
+                : schedule.status === "paused"
+                  ? t("status.paused")
+                  : schedule.status === "completed"
+                    ? t("status.completed")
+                    : schedule.status === "auto_paused"
+                      ? null
+                      : t("card.nextRunNone");
             return (
               <li key={schedule.id} className={css.item}>
-                <div className={css.itemMain}>
+                <div className={css.itemMain} title={metaText === null ? metaTitle : undefined}>
                   <div className={css.itemTitleRow}>
                     <span className={css.itemName} title={schedule.name}>
                       {schedule.name}
@@ -184,17 +202,11 @@ export function ScheduleQuickPopover({
                       <Tag tone="warning">{t("status.auto_paused")}</Tag>
                     )}
                   </div>
-                  <div className={css.itemMeta}>
-                    <span>{formatTriggerSummary(schedule.trigger, t, locale)}</span>
-                    {schedule.nextRunAt !== null && (
-                      <span className={css.tabular}>
-                        {formatScheduleTimestamp(schedule.nextRunAt, {
-                          timezone: schedule.trigger.timezone,
-                          locale,
-                        })}
-                      </span>
-                    )}
-                  </div>
+                  {metaText !== null && (
+                    <div className={clsx(css.itemMeta, css.tabular)} title={metaTitle}>
+                      {metaText}
+                    </div>
+                  )}
                 </div>
                 <div className={css.itemControls}>
                   <Tooltip label={t("card.runNow")} side="top" portal>
@@ -205,7 +217,7 @@ export function ScheduleQuickPopover({
                       aria-label={t("card.runNow")}
                       onClick={() => handleRunNow(schedule)}
                     >
-                      <Play size={13} strokeWidth={1.7} aria-hidden="true" />
+                      <UiIcon icon={PlayIcon} size={13} />
                     </button>
                   </Tooltip>
                   <Tooltip label={t("card.runs")} side="top" portal>
@@ -218,7 +230,7 @@ export function ScheduleQuickPopover({
                         schedulesStore.openRunsDrawer(schedule.id);
                       }}
                     >
-                      <History size={13} strokeWidth={1.7} aria-hidden="true" />
+                      <UiIcon icon={ClockCircleIcon} size={13} />
                     </button>
                   </Tooltip>
                   <Tooltip label={t("card.edit")} side="top" portal>
@@ -231,7 +243,7 @@ export function ScheduleQuickPopover({
                         schedulesStore.openEditEditor(schedule);
                       }}
                     >
-                      <Pencil size={13} strokeWidth={1.7} aria-hidden="true" />
+                      <UiIcon icon={Pen2Icon} size={13} />
                     </button>
                   </Tooltip>
                   <Switch
@@ -249,12 +261,12 @@ export function ScheduleQuickPopover({
 
       <div className={css.footer}>
         {state.status !== "unsupported" && (
-          <Button variant="tinted" onClick={handleCreate}>
-            <Plus size={14} strokeWidth={1.7} aria-hidden="true" />
+          <Button variant="outline" size="sm" className={css.createBtn} onClick={handleCreate}>
+            <UiIcon icon={AddIcon} size={13} />
             <span>{newLabel}</span>
           </Button>
         )}
-        <Button variant="ghost" onClick={handleOpenAll}>
+        <Button variant="ghost" size="sm" className={css.manageAllBtn} onClick={handleOpenAll}>
           {t("quick.manageAll")}
         </Button>
       </div>
@@ -281,11 +293,7 @@ export function ScheduleQuickPopover({
           }}
         >
           <span className={css.iconWrap}>
-            <CalendarClock
-              size={variant === "group-header" ? 14 : 15}
-              strokeWidth={1.7}
-              aria-hidden="true"
-            />
+            <UiIcon icon={ClockCircleIcon} size={variant === "group-header" ? 14 : 15} />
             {hasAutoPaused && <span className={css.warnDot} aria-hidden="true" />}
           </span>
           {variant === "group-header" && (

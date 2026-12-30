@@ -109,6 +109,8 @@ export type HarnessExecutionPolicy = "default" | "unattended-full-access";
 export interface CreateSessionInput {
   kind: "create";
   cwd: string;
+  /** Additional local workspace roots granted alongside `cwd` for multi-root projects. */
+  additionalDirectories?: readonly string[];
   environment?: Record<string, string | undefined>;
   executionPolicy?: HarnessExecutionPolicy;
   /** Speculative draft creation, without an explicit request to run this Harness. */
@@ -128,6 +130,7 @@ export interface ResumeSessionInput {
   kind: "resume";
   nativeRef: NativeSessionRef;
   cwd: string;
+  additionalDirectories?: readonly string[];
   environment?: Record<string, string | undefined>;
   knownTurnRefs?: NativeTurnRef[];
   permissionModeId?: HarnessPermissionModeId;
@@ -139,6 +142,7 @@ export interface ForkSessionInput {
   checkpoint: NativeCheckpointRef;
   /** Execution cwd for the derived Native Session. */
   cwd: string;
+  additionalDirectories?: readonly string[];
   environment?: Record<string, string | undefined>;
 }
 
@@ -150,6 +154,7 @@ export interface RollbackLastTurnSessionInput {
   kind: "rollbackLastTurn";
   sourceRef: NativeSessionRef;
   cwd: string;
+  additionalDirectories?: readonly string[];
   environment?: Record<string, string | undefined>;
 }
 
@@ -187,6 +192,8 @@ export interface TurnStartCommand {
   type: "turn.start";
   turnId: HostTurnId;
   input: HostTextInput[];
+  /** Sent only to Sessions with the `composerSuggestions` capability. */
+  composerSuggestions?: boolean | undefined;
 }
 
 /**
@@ -245,6 +252,8 @@ export interface HostQuestionInteraction {
   itemId?: HostItemId;
   title?: string;
   questions: HostQuestion[];
+  /** Render through codexhost's shared question card instead of the native one. */
+  sharedCard?: boolean;
   expiresAt?: string;
   /** Display-only native deadline; the Harness owns expiry and its result. */
   autoResolution?: QuestionAutoResolution;
@@ -309,6 +318,8 @@ export interface HarnessCommandInvocation {
   turnId: HostTurnId;
   commandId: string;
   arguments?: JsonObject;
+  /** Same choice as {@link TurnStartCommand.composerSuggestions}. */
+  composerSuggestions?: boolean | undefined;
 }
 
 export interface HarnessCommandAccepted {
@@ -525,6 +536,8 @@ export type HostItem =
 
 export type HostItemUpdate =
   | { type: "text.append"; text: string }
+  /** Replaces append-only text when a durable snapshot is authoritative. */
+  | { type: "text.replace"; text: string }
   | { type: "output.append"; text: string }
   | { type: "output.replace"; output: HostToolOutput }
   | { type: "fileChanges.replace"; changes: HostFileChange[] }
@@ -562,6 +575,8 @@ export interface HostTurnSnapshot {
 
 export interface HostThreadSnapshot {
   turns: HostTurnSnapshot[];
+  /** Last concrete Model observed in this Subagent's own stored transcript. */
+  observedSubagentModel?: string;
   /** Current Native Session configuration observed with this history read. */
   state?: HarnessSessionState;
   /** True when this Harness's plan outlives a single Turn and should replay on read. */
@@ -674,6 +689,8 @@ export interface ItemDetachedEvent {
   type: "item.detached";
   turnId: HostTurnId;
   itemId: HostItemId;
+  /** The native command can run alongside later Turns. */
+  nonBlocking?: true;
 }
 
 /**
@@ -698,6 +715,13 @@ export interface TurnCompletedEvent {
   /** Native Turn likely committed asynchronously; retain live output and reconcile on next history read. */
   identityPending?: true | { submissionId: string };
   outcome: TurnOutcome;
+}
+
+/** Predicted next user message. Sent after its Turn completed; live only, never part of history. */
+export interface TurnSuggestionEvent {
+  type: "turn.suggestion";
+  turnId: HostTurnId;
+  text: string;
 }
 
 export interface InteractionClosedEvent {
@@ -738,10 +762,19 @@ export type HostEvent =
   | ItemBackgroundStartedEvent
   | InteractionClosedEvent
   | TurnCompletedEvent
+  | TurnSuggestionEvent
   | SessionFaultedEvent;
 
 export type HarnessOutput =
   { kind: "event"; event: HostEvent } | { kind: "interaction"; interaction: HostInteraction };
+
+/** One question to the Model outside the native conversation, which must not change or show it. */
+export interface HarnessSampleRequest {
+  instructions: string;
+  input: string;
+  /** Stops the native request. Its answer is no longer wanted. */
+  signal: AbortSignal;
+}
 
 export interface HarnessSession {
   readonly harnessId: HarnessId;
@@ -787,6 +820,8 @@ export interface HarnessSession {
    */
   modelCatalog?(): HarnessModelCatalog | undefined;
   refreshUsage?(): Promise<void>;
+  /** Answers a lightweight Model question without tools or durable history. */
+  sample?(request: HarnessSampleRequest): Promise<string>;
   /** Account quota attributed to this Session, rather than shared across the Adapter. */
   readAccountCredits?(): Promise<AccountCreditsSnapshot | null>;
   /** Native background work (e.g. a background command) is still running; the Session must not be released. */
@@ -905,6 +940,8 @@ export interface HarnessAdapter {
    * without them that they load after its first message.
    */
   readonly liveCommandCatalog?: boolean;
+  /** True when `open()` natively forwards `additionalDirectories` to the Harness runtime. */
+  readonly supportsAdditionalDirectories?: boolean;
   readonly sessionImport?: HarnessSessionImportCapability;
   /** Read-only local usage for the machine-wide statistics; never starts a native process. */
   readonly usageStatistics?: HarnessUsageStatisticsCapability;
@@ -951,6 +988,8 @@ export interface HarnessAdapter {
    */
   isModelUsable?(input: { model: HarnessModelRef; cwd?: string }): Promise<HarnessModelUsability>;
 
+  /** Answers a lightweight Model question without tools or durable history. */
+  sample?(request: HarnessSampleRequest): Promise<string>;
   inspect(input?: InspectHarnessInput): Promise<HarnessInspection>;
   /**
    * Optional stateless history read for an unloaded Native Session.

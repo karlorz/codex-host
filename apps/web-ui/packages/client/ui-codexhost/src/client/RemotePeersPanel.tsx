@@ -1,11 +1,11 @@
 /** Remote peer host management: pair, test, reconnect, edit, and remove remote CodexHost peers. */
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, Globe, Link2, Pencil, Terminal } from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { AltArrowDownIcon, Pen2Icon } from "@solar-icons/react/linear";
 import {
   Button,
   IconEditOutlineRegular,
   IconEllipsisOutlineRegular,
-  IconLoadingOutlineRegular,
+  IconLinkOutlineRegular,
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
   IconTrashOutlineRegular,
@@ -13,10 +13,12 @@ import {
   MenuItemButton,
   SettingsGroup,
   SettingsRow,
+  StateDot,
   Switch,
   Tag,
   Tooltip,
   settingsControlStyles,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import {
   REMOTE_PEER_COLORS,
@@ -33,6 +35,7 @@ import type {
   RemotePeerUpgradeState,
 } from "@codexhost/shared-contracts";
 import { remotePeersApi } from "./api.ts";
+import { AccountDevicesCard } from "./AccountDevicesCard.tsx";
 import {
   useConnectDevicesAdapter,
   type ConnectDevicesRemotePeersApi,
@@ -66,10 +69,12 @@ import {
   type RemotePeersTranslate as Translate,
 } from "./RemotePeerModals.tsx";
 import { PairingReportBanner, SyncMeshModal } from "./RemotePeerPairing.tsx";
+import { RemotePeerBindAccountModal } from "./RemotePeerBindAccountModal.tsx";
 import {
   ConfirmRunningTasksUpgradeModal,
   LegacyPeerUpgradeModal,
 } from "./RemotePeerUpgradeModals.tsx";
+import { RemotePeersEmptyState } from "./RemotePeersEmptyState.tsx";
 import { RemotePeersTopology, topologyEdgeKey } from "./RemotePeersTopology.tsx";
 import {
   formatPeerEndpointDisplay,
@@ -89,20 +94,7 @@ interface CachedPeerList {
 }
 
 type ListView =
-  | {
-      kind: "loading";
-    }
-  | {
-      kind: "ready";
-      peers: RemotePeerSummaryWithSsh[];
-      localHostname?: string;
-      localDefaultHostname?: string;
-      localCustomName?: string | null;
-      localPlatform?: string;
-      localVersion?: string;
-      latestVersion?: string | null;
-    }
-  | { kind: "failed"; message: string };
+  { kind: "loading" } | ({ kind: "ready" } & CachedPeerList) | { kind: "failed"; message: string };
 
 type LoadMode = "initial" | "background" | "silent";
 
@@ -271,10 +263,14 @@ export function resolveRemotePeerUpgradeDisplay(
 
 export function RemotePeersPanel({
   t,
+  localWeb,
+  onRefreshAccess,
   onOpenShareTab,
   onWebNotRunning,
 }: {
   t: Translate;
+  localWeb: boolean;
+  onRefreshAccess: () => void;
   onOpenShareTab?: () => void;
   onWebNotRunning?: () => void;
 }): ReactNode {
@@ -303,8 +299,20 @@ export function RemotePeersPanel({
       : { kind: "loading" },
   );
   const [refreshing, setRefreshing] = useState(false);
+  const [unpairedAccountDevices, setUnpairedAccountDevices] = useState(0);
+  const [accountService, setAccountService] = useState<string | null>(null);
+  const [bindingPeer, setBindingPeer] = useState<RemotePeerSummaryWithSsh | null>(null);
+  const handleServiceChange = useCallback((url: string | null) => {
+    setAccountService(url);
+    if (!url) setBindingPeer(null);
+  }, []);
   const [addModalTab, setAddModalTab] = useState<"standard" | "ssh" | null>(null);
   const [syncMeshOpen, setSyncMeshOpen] = useState(false);
+  const pairedNodeIds = useMemo(
+    () =>
+      new Set(view.kind === "ready" ? view.peers.flatMap((p) => (p.nodeId ? [p.nodeId] : [])) : []),
+    [view],
+  );
   const [topologyExpanded, setTopologyExpanded] = useState(false);
   const topologyPanelId = useId();
   const [openMenuPeerId, setOpenMenuPeerId] = useState<string | null>(null);
@@ -381,20 +389,7 @@ export function RemotePeersPanel({
       try {
         const result = await fetchRemotePeers(peersApi, force, refreshLatest);
         if (seq !== loadSeqRef.current) return;
-        setView({
-          kind: "ready",
-          peers: result.peers,
-          ...(result.localHostname !== undefined ? { localHostname: result.localHostname } : {}),
-          ...(result.localDefaultHostname !== undefined
-            ? { localDefaultHostname: result.localDefaultHostname }
-            : {}),
-          ...(result.localCustomName !== undefined
-            ? { localCustomName: result.localCustomName }
-            : {}),
-          ...(result.localPlatform ? { localPlatform: result.localPlatform } : {}),
-          ...(result.localVersion ? { localVersion: result.localVersion } : {}),
-          ...(result.latestVersion !== undefined ? { latestVersion: result.latestVersion } : {}),
-        });
+        setView({ kind: "ready", ...result });
       } catch (cause) {
         if (seq !== loadSeqRef.current) return;
         if (adapter.isWebNotRunningError(cause)) {
@@ -777,12 +772,13 @@ export function RemotePeersPanel({
               className={settingsControlStyles.iconButton}
               aria-label={t("remotePeers.refresh")}
               disabled={refreshing}
-              onClick={() => void loadPeers("background", true, true)}
+              onClick={() => {
+                onRefreshAccess();
+                void loadPeers("background", true, true);
+              }}
             >
               {refreshing ? (
-                <span className={css.spinner}>
-                  <IconLoadingOutlineRegular size={15} />
-                </span>
+                <StateDot state="ongoing" size={15} inheritColor />
               ) : (
                 <IconRefreshOutlineRegular size={15} />
               )}
@@ -927,37 +923,19 @@ export function RemotePeersPanel({
                         setEditingLocal(true);
                       }}
                     >
-                      <Pencil size={14} strokeWidth={1.7} />
+                      <UiIcon icon={Pen2Icon} size={14} />
                     </button>
                   </Tooltip>
                 }
               />
             );
           })()}
-          {view.peers.length === 0 ? (
-            <div className={css.emptyState}>
-              <Globe size={22} strokeWidth={1.7} className={css.emptyIcon} aria-hidden="true" />
-              <p className={css.emptyTitle}>{t("remotePeers.emptyTitle")}</p>
-              <p className={css.emptyDescription}>{t("remotePeers.emptyDescription")}</p>
-              <div className={css.emptyActions}>
-                <Button
-                  variant="tinted"
-                  className={settingsControlStyles.tintedAction}
-                  icon={<Link2 size={14} strokeWidth={1.7} />}
-                  onClick={() => setAddModalTab("standard")}
-                >
-                  {t("remotePeers.emptyAddLink")}
-                </Button>
-                <Button
-                  variant="outline"
-                  className={css.inlineAction}
-                  icon={<Terminal size={14} strokeWidth={1.7} />}
-                  onClick={() => setAddModalTab("ssh")}
-                >
-                  {t("remotePeers.emptyAddSsh")}
-                </Button>
-              </div>
-            </div>
+          {view.peers.length === 0 && unpairedAccountDevices === 0 ? (
+            <RemotePeersEmptyState
+              onAddStandard={() => setAddModalTab("standard")}
+              onAddSsh={() => setAddModalTab("ssh")}
+              t={t}
+            />
           ) : (
             view.peers.map((peer) => {
               const reconnecting = reconnectingIds.has(peer.peerId);
@@ -1169,9 +1147,7 @@ export function RemotePeersPanel({
                               role="status"
                               data-peer-upgrade-state={activeUpgradePhase ?? "starting"}
                             >
-                              <span className={css.spinner}>
-                                <IconLoadingOutlineRegular size={12} />
-                              </span>
+                              <StateDot state="ongoing" size={12} inheritColor />
                               <span className={css.updateStatusPillLabel}>
                                 {activeUpgradeLabel}
                               </span>
@@ -1288,13 +1264,23 @@ export function RemotePeersPanel({
                               {t("remotePeers.upgrade.menuAction", { version: latestVersion })}
                             </MenuItemButton>
                           )}
+                          {localWeb && accountService && connected && sshPeer && (
+                            <MenuItemButton
+                              icon={<IconLinkOutlineRegular size={14} />}
+                              disabled={toggling || reconnecting || upgrading}
+                              onSelect={() => {
+                                setOpenMenuPeerId(null);
+                                setBindingPeer(peer);
+                              }}
+                            >
+                              {t("remotePeers.action.bindAccount")}
+                            </MenuItemButton>
+                          )}
                           {canQuickPairBack && (
                             <MenuItemButton
                               icon={
                                 pairingBack ? (
-                                  <span className={css.spinner}>
-                                    <IconLoadingOutlineRegular size={14} />
-                                  </span>
+                                  <StateDot state="ongoing" size={14} inheritColor />
                                 ) : (
                                   <BidirectionalIcon size={14} />
                                 )
@@ -1315,9 +1301,7 @@ export function RemotePeersPanel({
                           <MenuItemButton
                             icon={
                               reconnecting ? (
-                                <span className={css.spinner}>
-                                  <IconLoadingOutlineRegular size={14} />
-                                </span>
+                                <StateDot state="ongoing" size={14} inheritColor />
                               ) : (
                                 <IconRefreshOutlineRegular size={14} />
                               )
@@ -1373,6 +1357,13 @@ export function RemotePeersPanel({
               );
             })
           )}
+          <AccountDevicesCard
+            t={t}
+            mode="inline-peers"
+            pairedNodeIds={pairedNodeIds}
+            onUnpairedCountChange={setUnpairedAccountDevices}
+            onSignedInServiceChange={handleServiceChange}
+          />
         </SettingsGroup>
       )}
 
@@ -1406,9 +1397,9 @@ export function RemotePeersPanel({
                   aria-label={t("remotePeers.topology.title")}
                   onClick={() => setTopologyExpanded((open) => !open)}
                 >
-                  <ChevronDown
+                  <UiIcon
+                    icon={AltArrowDownIcon}
                     size={15}
-                    strokeWidth={1.7}
                     className={
                       topologyExpanded
                         ? settingsControlStyles.chevronOpen
@@ -1433,6 +1424,15 @@ export function RemotePeersPanel({
           </SettingsGroup>
         ))}
 
+      {bindingPeer && accountService && (
+        <RemotePeerBindAccountModal
+          key={accountService}
+          peer={bindingPeer}
+          serviceUrl={accountService}
+          t={t}
+          onClose={() => setBindingPeer(null)}
+        />
+      )}
       {addModalTab !== null && (
         <AddPeerModal
           initialTab={addModalTab}

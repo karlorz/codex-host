@@ -1,3 +1,4 @@
+import { sendRendererThreadUsageInspect } from "./renderer-usage-control.js";
 import {
   EXTENSION_AUTO_STAR_GET_METHOD,
   EXTENSION_AUTO_STAR_SET_METHOD,
@@ -27,6 +28,7 @@ import {
   GROUP_ATTACHMENT_RPC_MAX_BASE64_LENGTH,
   GROUPS_CHANGED_EVENT,
   GROUPS_LIST_INTERACTIONS_METHOD,
+  GROUPS_LIST_METHOD,
   GROUPS_RESPOND_INTERACTION_METHOD,
   GROUPS_OPEN_LOCAL_FILE_METHOD,
   GROUPS_READ_ATTACHMENT_IMAGE_METHOD,
@@ -215,8 +217,6 @@ import {
   threadThinkingSelectParamsSchema,
   threadOwnershipListParamsSchema,
   threadOwnershipListResultSchema,
-  threadUsageInspectionParamsSchema,
-  threadUsageInspectionSchema,
   RELEASE_ANNOUNCEMENT_ACKNOWLEDGE_METHOD,
   RELEASE_ANNOUNCEMENT_GET_METHOD,
   releaseAnnouncementAcknowledgeParamsSchema,
@@ -279,6 +279,7 @@ import {
   createRendererSessionImportClient,
   type RendererSessionImportClient,
 } from "./renderer-session-import-client.js";
+import { subscribeUsageRefresh } from "./renderer-usage-refresh.js";
 
 export const HARNESS_INSPECT_METHOD = "codexhost/harness/inspect";
 export const HARNESS_PLUGIN_LIST_METHOD = "codexhost/harness/plugins/list";
@@ -331,13 +332,15 @@ const THREAD_USAGE_REFRESH_METHODS = [
 ] as const;
 export {
   UPDATE_CHECK_METHOD,
+  UPDATE_PREFERENCES_GET_METHOD,
+  UPDATE_PREFERENCES_SET_METHOD,
   UPDATE_RELEASES_METHOD,
   UPDATE_START_METHOD,
   UPDATE_STATUS_METHOD,
 } from "./renderer-update-client.js";
 import {
   createRendererUpdateRpcMethods,
-  type RendererUpdateRpcMethods,
+  type RendererModelUpdateMethods,
 } from "./renderer-update-client.js";
 export const CODEX_ACCOUNT_LIST_METHOD = "codexhost/account/list";
 export const CODEX_ACCOUNT_REFRESH_METHOD = "codexhost/account/refresh";
@@ -387,7 +390,7 @@ function notificationTarget(manager: RequestManagerCandidate): RequestManagerCan
 export type NativeInferenceTarget = ThreadInspectionParams | { cwd: string };
 
 export interface RendererModelClient
-  extends Partial<RendererSessionImportClient>, Partial<RendererUpdateRpcMethods> {
+  extends Partial<RendererSessionImportClient>, RendererModelUpdateMethods {
   watchThreadTree?(receive: (snapshot: ThreadTreeSnapshot) => void): () => void;
   hasDesktopThread?(id: string): Promise<boolean>;
   readDesktopThreadRoute?(
@@ -499,7 +502,13 @@ export interface RendererModelClient
   executeThreadCommand(input: ThreadCommandExecuteParams): Promise<ThreadCommandExecuteResult>;
   listThreadOwnership(input: ThreadOwnershipListParams): Promise<ThreadOwnershipListResult>;
   inspectThreadUsage(input: ThreadUsageInspectionParams): Promise<ThreadUsageInspection>;
-  subscribeThreadUsage?(listener: (update: ThreadUsageInspection) => void): () => void;
+  /** A Composer subscription can restrict reads to mounted Threads and defer them while its window is hidden. */
+  subscribeThreadUsage?(
+    listener: (update: ThreadUsageInspection) => void,
+    isInterested?: (threadId: HostThreadId) => boolean,
+    visibility?: Document,
+    shouldIncludeSubagents?: (threadId: HostThreadId) => boolean,
+  ): () => void;
   selectThreadModel(input: ThreadModelSelectParams): Promise<HarnessModelSelectionState>;
   selectThreadThinking(input: ThreadThinkingSelectParams): Promise<HarnessModelSelectionState>;
   selectThreadPermissionMode(
@@ -509,10 +518,6 @@ export interface RendererModelClient
   readDelegationThread?(input: DelegationReadParams): Promise<unknown>;
   runtimeStatus?(): Promise<RuntimeStatus>;
   updateRemote?(version: string): Promise<RuntimeStatus>;
-  checkUpdate: RendererUpdateRpcMethods["checkUpdate"];
-  listReleaseHistory?: RendererUpdateRpcMethods["listReleaseHistory"];
-  startUpdate: RendererUpdateRpcMethods["startUpdate"];
-  readUpdateStatus: RendererUpdateRpcMethods["readUpdateStatus"];
   getGitHubStarStatus?(): Promise<GitHubStarState>;
   starGitHubRepository?(): Promise<GitHubStarState>;
   getGitHubStarPrompt?(): Promise<GitHubStarPromptState>;
@@ -759,13 +764,8 @@ export function createRendererModelClient(
     const result = await manager.sendRequest(THREAD_COMMAND_EXECUTE_METHOD, params);
     return threadCommandExecuteResultSchema.parse(result);
   };
-  const inspectThreadUsage = async (
-    input: ThreadUsageInspectionParams,
-  ): Promise<ThreadUsageInspection> => {
-    const params = threadUsageInspectionParamsSchema.parse(input);
-    const result = await manager.sendRequest(THREAD_USAGE_INSPECT_METHOD, params);
-    return threadUsageInspectionSchema.parse(result);
-  };
+  const inspectThreadUsage = (input: ThreadUsageInspectionParams): Promise<ThreadUsageInspection> =>
+    sendRendererThreadUsageInspect(manager, THREAD_USAGE_INSPECT_METHOD, input);
   const selectThreadModel = async (
     input: ThreadModelSelectParams,
   ): Promise<HarnessModelSelectionState> => {
@@ -1142,57 +1142,32 @@ export function createRendererModelClient(
       return result;
     },
     inspectThreadUsage,
-    subscribeThreadUsage(listener: (update: ThreadUsageInspection) => void): () => void {
+    subscribeThreadUsage(
+      listener: (update: ThreadUsageInspection) => void,
+      isInterested: (threadId: HostThreadId) => boolean = () => true,
+      visibility?: Document,
+      shouldIncludeSubagents: (threadId: HostThreadId) => boolean = () => false,
+    ): () => void {
       const notifications = notificationTarget(source);
       if (!notifications?.addNotificationCallback) {
         throw new Error("Renderer Usage notification callback is unavailable");
       }
-      let disposed = false;
-      const states = new Map<
-        ThreadUsageInspectionParams["threadId"],
-        { inFlight: boolean; pending: boolean }
-      >();
-      const drain = (threadId: ThreadUsageInspectionParams["threadId"]): void => {
-        if (disposed) return;
-        const state = states.get(threadId);
-        if (!state || state.inFlight || !state.pending) return;
-        state.inFlight = true;
-        state.pending = false;
-        void inspectThreadUsage({ threadId })
-          .then((update) => {
-            if (!disposed && states.get(threadId) === state) listener(update);
-          })
-          .catch(() => undefined)
-          .finally(() => {
-            if (disposed || states.get(threadId) !== state) return;
-            state.inFlight = false;
-            if (state.pending) {
-              drain(threadId);
-            } else {
-              states.delete(threadId);
-            }
-          });
-      };
-      const removeNotificationCallback = notifications.addNotificationCallback(
-        THREAD_USAGE_REFRESH_METHODS,
-        (notification) => {
-          const threadId = notifiedThreadId(notification);
-          if (!threadId) return;
-          let state = states.get(threadId);
-          if (!state) {
-            state = { inFlight: false, pending: false };
-            states.set(threadId, state);
-          }
-          state.pending = true;
-          drain(threadId);
-        },
+      const subscribe = notifications.addNotificationCallback.bind(notifications);
+      return subscribeUsageRefresh(
+        (notify) =>
+          subscribe(THREAD_USAGE_REFRESH_METHODS, (notification) => {
+            const threadId = notifiedThreadId(notification);
+            if (threadId) notify(threadId);
+          }),
+        (params) =>
+          inspectThreadUsage({
+            ...params,
+            ...(shouldIncludeSubagents(params.threadId) ? { includeSubagents: true } : {}),
+          }),
+        listener,
+        isInterested,
+        visibility,
       );
-      return () => {
-        if (disposed) return;
-        disposed = true;
-        states.clear();
-        removeNotificationCallback();
-      };
     },
     selectThreadModel,
     selectThreadThinking,
@@ -1585,7 +1560,14 @@ export function createRendererModelClient(
       ) {
         throw new Error("Group attachment payload exceeds the 10 MiB RPC limit");
       }
-      return (await manager.sendRequest(method, params)) as T;
+      try {
+        return (await manager.sendRequest(method, params)) as T;
+      } catch (error) {
+        if (method !== GROUPS_LIST_METHOD || !params.includeThreads || !isInvalidParams(error)) {
+          throw error;
+        }
+        return (await manager.sendRequest(method, {})) as T;
+      }
     },
     subscribeGroupsChanged(listener: (params: { roomId?: string }) => void): () => void {
       const notifications = notificationTarget(source);
@@ -1664,5 +1646,5 @@ const ALLOWED_DESKTOP_SURFACE_METHODS: ReadonlySet<string> = new Set([
 ]);
 
 function isInvalidParams(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === -32602;
+  return isRecord(error) && (error.code === -32602 || error.jsonRpcCode === -32602);
 }

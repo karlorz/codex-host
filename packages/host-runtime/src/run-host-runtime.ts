@@ -1,3 +1,6 @@
+import { EnrollmentAuthority } from "./client-enrollment-authority.js";
+import { createUnavailableEnrollmentConsent } from "./client-enrollment-consent.js";
+import { withExternalClientAccess } from "./external-client-access.js";
 import { sharedNativeBackend } from "./native-relay.js";
 import { RuntimeMaintenance } from "./runtime-maintenance.js";
 import { randomBytes } from "node:crypto";
@@ -26,15 +29,11 @@ import {
 } from "./delegation-watch-store.js";
 import { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
 import { startDelegationControlServer } from "./delegation-control-server.js";
-import { EnrollmentAuthority } from "./client-enrollment-authority.js";
-import { createUnavailableEnrollmentConsent } from "./client-enrollment-consent.js";
-import { retireCodexhostDesktopRules } from "./codexhost-desktop-rule.js";
 import {
   ExternalClientRegistry,
   codexhostDataDirectory,
   defaultExternalClientsPath,
 } from "./external-clients.js";
-import { withExternalClientAccess } from "./external-client-access.js";
 import { ClientEventLog, eventRetentionDays } from "./external-client-events.js";
 import { cliCredentialsPath } from "./cli-credentials.js";
 import { externalClientMcp } from "./external-client-mcp.js";
@@ -48,6 +47,9 @@ import {
   type ExternalClientServer,
 } from "./external-client-server.js";
 import { installDelegationSkills } from "./delegation-skill.js";
+import { installSidebarBrowserSkill } from "./sidebar-browser-skill.js";
+import { ensureUiCardsSkill } from "./ui-cards-skill.js";
+import { ensureArtifactsSkill } from "./artifacts/skill.js";
 import type { DelegationControlRegistration } from "./delegation-types.js";
 import { readRemoteDelegationThread } from "./remote-delegation-read.js";
 import { createRemotePeerDelegationClient } from "./remote-peer-delegation.js";
@@ -85,10 +87,13 @@ import { startConsoleControlServer } from "./console-control-server.js";
 import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js";
 import { createHostDesktopShellOpener } from "./desktop-shell-opener.js";
 import { createHostWebOpener } from "./web-opener.js";
+import type { UpdateRunningTask } from "@codexhost/shared-contracts";
 import { createHostUpdateCoordinator } from "./update-coordinator.js";
+import { readUpdateBackgroundStagingPreference } from "./update-rpc.js";
 import { HostReleaseAnnouncement } from "./release-announcement.js";
 import { HostProductTelemetry } from "./product-telemetry.js";
 import { ModelPriceCatalog, defaultModelPriceDirectory } from "./model-prices.js";
+import { AnnualReportService } from "./annual-report.js";
 import { UsageStatistics } from "./usage-statistics.js";
 import {
   connectLocalSharedExternalHost,
@@ -200,24 +205,6 @@ export function delegationCliEnvironment(
     ...(cliPath ? { [DELEGATION_CLI_PATH_ENV]: cliPath } : {}),
     ...(nodePath && path.isAbsolute(nodePath) ? { [DELEGATION_CLI_NODE_PATH_ENV]: nodePath } : {}),
   };
-}
-
-async function installManagedHomeFiles(
-  install: () => Promise<ReadonlyArray<{ status: string; path: string }>>,
-  label: string,
-): Promise<void> {
-  try {
-    const results = await install();
-    for (const result of results) {
-      if (result.status === "conflict") {
-        process.stderr.write(
-          `codexhost ${label} conflict: preserving user-managed file at ${result.path}\n`,
-        );
-      }
-    }
-  } catch (error) {
-    process.stderr.write(`codexhost ${label} installation failed: ${String(error)}\n`);
-  }
 }
 
 export async function prepareDelegationRuntime(input: {
@@ -337,11 +324,36 @@ export async function prepareDelegationRuntime(input: {
     [DELEGATION_RUNTIME_ENDPOINT_ENV]: server.endpoint,
     [DELEGATION_RUNTIME_TOKEN_ENV]: token,
   };
-  await installManagedHomeFiles(
-    () => installDelegationSkills({ environment: input.environment }),
-    "delegation Skill",
-  );
-  await installManagedHomeFiles(retireCodexhostDesktopRules, "Desktop rule retirement");
+  await installDelegationSkills({ environment: input.environment })
+    .then((results) => {
+      for (const result of results) {
+        if (result.status === "conflict") {
+          process.stderr.write(
+            `codexhost delegation Skill conflict: preserving user-managed file at ${result.path}\n`,
+          );
+        }
+      }
+    })
+    .catch((error) => {
+      process.stderr.write(`codexhost delegation Skill installation failed: ${String(error)}\n`);
+    });
+  await installSidebarBrowserSkill({ environment: input.environment })
+    .then((result) => {
+      if (result.status === "conflict") {
+        process.stderr.write(
+          `codexhost browser Skill conflict: preserving user-managed file at ${result.path}\n`,
+        );
+      }
+    })
+    .catch((error) => {
+      process.stderr.write(`codexhost browser Skill installation failed: ${String(error)}\n`);
+    });
+  await ensureUiCardsSkill({ environment: input.environment }).catch((error) => {
+    process.stderr.write(`codexhost ui Skill installation failed: ${String(error)}\n`);
+  });
+  await ensureArtifactsSkill({ environment: input.environment }).catch((error) => {
+    process.stderr.write(`codexhost artifacts Skill installation failed: ${String(error)}\n`);
+  });
   try {
     return await input.createHost(
       environment,
@@ -350,13 +362,10 @@ export async function prepareDelegationRuntime(input: {
       enrollment,
     );
   } finally {
-    try {
-      await registry.close();
-    } finally {
-      await enrollment.close();
-      await externalServer?.close();
-      await server.close();
-    }
+    await registry.close();
+    await enrollment.close();
+    await externalServer?.close();
+    await server.close();
   }
 }
 
@@ -452,8 +461,17 @@ export async function runFullHostRuntime(
   const usageStatistics = new UsageStatistics({
     directory: path.join(defaultModelPriceDirectory(input.environment), "usage-statistics"),
     prices: modelPrices,
+    staleAfterMs: 20_000,
     diagnose: (message) => process.stderr.write(`codexhost Host Runtime: ${message}\n`),
   });
+  const annualReport = new AnnualReportService({
+    usageStatistics,
+    dataDirectory: defaultModelPriceDirectory(input.environment),
+    diagnose: (message) => process.stderr.write(`codexhost Host Runtime: ${message}\n`),
+  });
+  usageStatistics.scheduleWarmup();
+  let readRunningTasks: () => readonly UpdateRunningTask[] = () => [];
+  let refreshRunningTasks: () => Promise<void> = () => Promise.resolve();
   const ownedUpdateCoordinator =
     !input.updateCoordinator &&
     hostRuntimePath &&
@@ -461,7 +479,11 @@ export async function runFullHostRuntime(
       ? createHostUpdateCoordinator({
           hostRuntimePath,
           environment: input.environment,
+          runningTasks: () => readRunningTasks(),
+          refreshRunningTasks: () => refreshRunningTasks(),
           background: { enabled: true },
+          readBackgroundStagingEnabled: () =>
+            readUpdateBackgroundStagingPreference(input.environment),
         })
       : undefined;
   const updateCoordinator = input.updateCoordinator ?? ownedUpdateCoordinator;
@@ -540,11 +562,11 @@ export async function runFullHostRuntime(
             );
             try {
               const host = new AppServerHost({
-                awaitNativeInitialize: true,
                 harnessEnablementWritable: process.platform === "win32",
                 ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                 modelPrices,
                 usageStatistics,
+                annualReport,
                 availabilityCache,
                 ...(process.platform !== "win32"
                   ? {
@@ -566,14 +588,16 @@ export async function runFullHostRuntime(
                   input.hostRuntimeUrl,
                 ),
                 watchRebindRegistry: registry,
-                onDelegationApi,
                 enrollment,
+                onDelegationApi,
                 ...announcementOptions,
                 ...(updateCoordinator ? { updateCoordinator } : {}),
                 ...(consoleOpener ? { consoleOpener } : {}),
                 ...(webOpener ? { webOpener } : {}),
                 ...(desktopShellOpener ? { desktopShellOpener } : {}),
               });
+              readRunningTasks = () => host.runningTasks();
+              refreshRunningTasks = () => host.refreshUnobservedActiveSubagents();
               void host.hostExtensions?.seedDefaultDesktopExtensions(
                 undefined,
                 delegationEnvironment,
@@ -612,7 +636,6 @@ export async function runFullHostRuntime(
               ...installedHarnessPluginOptions(delegationEnvironment, false, input.hostRuntimeUrl),
               mappingStore,
               closeMappingStoreOnExit: false,
-              enrollment,
               delegatedThreadActivity,
               ...announcementOptions,
               ...(updateCoordinator ? { updateCoordinator } : {}),
@@ -625,13 +648,14 @@ export async function runFullHostRuntime(
               ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
               modelPrices,
               usageStatistics,
+              annualReport,
               ...common,
               remoteControlGroupRooms: { locks: roomLocks, primary: true },
               arguments: input.arguments,
               // Every Remote Control client shares this backend and Mapping Store.
+              enrollment,
               onDelegationApi: (api, extras) =>
                 registry.register(api, { ...extras, harnessCatalog: true }),
-              enrollment,
             });
             listener = createRemoteAppServerWebSocketListener({
               socketPath: remoteControlPlan.pipePath,
@@ -641,14 +665,18 @@ export async function runFullHostRuntime(
                   ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
                   modelPrices,
                   usageStatistics,
+                  annualReport,
                   ...common,
                   remoteControlGroupRooms: { locks: roomLocks, primary: false },
                   sharedSchedules: host.schedules,
+                  sharedUiCards: host.uiCards,
+                  sharedArtifacts: host.artifacts,
                   hostExtensions: host.hostExtensions,
                   arguments: [],
                   desktopInput,
                   desktopOutput,
                   diagnosticOutput,
+                  enrollment,
                   onDelegationApi: (api, extras) => registry.register(api, extras),
                 }),
             });
@@ -741,6 +769,7 @@ export async function runFullHostRuntime(
           ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
           modelPrices,
           usageStatistics,
+          annualReport,
           availabilityCache,
           stockCodexPath,
           arguments: [],
@@ -784,8 +813,10 @@ export async function runFullHostRuntime(
               ...(runtimeMaintenance ? { runtimeMaintenance } : {}),
               modelPrices,
               usageStatistics,
+              annualReport,
               availabilityCache,
               ...(sharedDelegation ? { sharedDelegation } : {}),
+              sharedArtifacts: externalHost.artifacts,
               hostExtensions: externalHost.hostExtensions,
               sharedThreads: new SharedThreadBridge({
                 connect: async () => sharedOwner.connect(),
@@ -883,6 +914,7 @@ export async function runFullHostRuntime(
   try {
     return await runBody();
   } finally {
+    usageStatistics.close();
     ownedUpdateCoordinator?.dispose?.();
   }
 }

@@ -68,6 +68,21 @@ import {
   SCHEDULE_CLI_UPDATE,
   routeScheduleCliRequest,
 } from "./schedule-cli.js";
+import {
+  SIDEBAR_BROWSER_CONTROL_ROUTE,
+  SidebarBrowserBridgeClientError,
+  routeSidebarBrowserControlRequest,
+} from "./sidebar-browser-bridge-client.js";
+import {
+  isArtifactsControlPostRoute,
+  routeArtifactsPostRequest,
+} from "./artifacts/control-routes.js";
+import {
+  isUiCardsControlPostRoute,
+  parseUiCardsGetRoute,
+  routeUiCardsGetRequest,
+  routeUiCardsPostRequest,
+} from "./ui-cards-control-routes.js";
 import { readThreadResultFile } from "./thread-result-file.js";
 import { validateReadOptions } from "./delegation-snapshot.js";
 import { startWithDelegationWorktree } from "./delegation-worktree.js";
@@ -102,7 +117,7 @@ function annotateEnrollmentBusy(
 export function errorBody(error: unknown): {
   error: { code: string; message: string; details?: unknown };
 } {
-  if (error instanceof DelegationControlError) {
+  if (error instanceof DelegationControlError || error instanceof SidebarBrowserBridgeClientError) {
     return {
       error: {
         code: error.code,
@@ -384,8 +399,17 @@ export async function routeDelegationRequest(
   route: string | undefined,
   body: Record<string, unknown>,
   callerAuth?: DelegationCallerAuthContext,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   switch (route) {
+    case SIDEBAR_BROWSER_CONTROL_ROUTE:
+      return routeSidebarBrowserControlRequest({
+        api: handlers.api.sidebarBrowser,
+        body,
+        callerAuth,
+        environment: handlers.environment,
+        signal,
+      });
     case GROUP_CLI_LIST:
     case GROUP_CLI_CREATE:
     case GROUP_CLI_DELETE:
@@ -666,6 +690,12 @@ export async function routeDelegationRequest(
       return handlers.api.list(attachCallerAuth(body, callerAuth) as unknown as ThreadListInput);
     }
     default:
+      if (isUiCardsControlPostRoute(route)) {
+        return routeUiCardsPostRequest(handlers.api.uiCards, route!, body, callerAuth, signal);
+      }
+      if (isArtifactsControlPostRoute(route)) {
+        return routeArtifactsPostRequest(handlers.api.artifacts, route!, body, callerAuth);
+      }
       throw new DelegationControlError("INVALID_ARGUMENT", "Unknown Runtime control route");
   }
 }
@@ -690,8 +720,14 @@ interface DelegationControlServerInput {
 export function delegationControlHandler(input: DelegationControlServerInput) {
   return (request: IncomingMessage, response: ServerResponse): void => {
     let principal: EnrollmentPrincipal | undefined;
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!response.writableEnded) abortController.abort();
+    };
+    response.once("close", onClose);
     void (async () => {
-      if (request.method !== "POST") {
+      const uiCardsGet = request.method === "GET" ? parseUiCardsGetRoute(request.url) : null;
+      if (request.method !== "POST" && !uiCardsGet) {
         writeJson(response, 405, {
           error: { code: "INVALID_ARGUMENT", message: "POST is required" },
         });
@@ -746,6 +782,19 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
           : verified?.kind === "thread"
             ? { kind: "agent", boundThreadId: verified.threadId }
             : { kind: "agent" };
+      if (uiCardsGet) {
+        if (principal.kind === "enrollment")
+          throw new DelegationControlError(
+            "UNAUTHORIZED_TARGET",
+            "Enrollment cannot use UI card control routes",
+          );
+        writeJson(
+          response,
+          200,
+          await routeUiCardsGetRequest(input.api.uiCards, uiCardsGet, callerAuth),
+        );
+        return;
+      }
       const body = await jsonBody(request);
       if (request.url === ENROLLMENT_APPEND_ROUTE) {
         if (!input.enrollment || !input.externalWorkspaceOf) {
@@ -887,7 +936,13 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
         named && input.externalClients
           ? await withExternalClientAccess(
               async (_call, route, scopedBody) =>
-                routeDelegationRequest(input, route, scopedBody, callerAuth),
+                routeDelegationRequest(
+                  input,
+                  route,
+                  scopedBody,
+                  callerAuth,
+                  abortController.signal,
+                ),
               {
                 clients: input.externalClients,
                 ...(input.externalWorkspaceOf ? { workspaceOf: input.externalWorkspaceOf } : {}),
@@ -897,7 +952,13 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
               request.url ?? "",
               effectiveBody,
             )
-          : await routeDelegationRequest(input, request.url, effectiveBody, callerAuth);
+          : await routeDelegationRequest(
+              input,
+              request.url,
+              effectiveBody,
+              callerAuth,
+              abortController.signal,
+            );
       if (request.url === "/v1/thread/watches") {
         writeJson(
           response,
@@ -919,14 +980,22 @@ export function delegationControlHandler(input: DelegationControlServerInput) {
         return;
       }
       writeJson(response, 200, result);
-    })().catch((error) => {
-      const annotated = annotateEnrollmentBusy(error, principal);
-      writeJson(
-        response,
-        enrollmentHttpStatus(annotated, principal?.kind === "enrollment" ? request.url : undefined),
-        errorBody(annotated),
-      );
-    });
+    })()
+      .catch((error) => {
+        const annotated = annotateEnrollmentBusy(error, principal);
+        if (!response.writableEnded && !response.destroyed)
+          writeJson(
+            response,
+            annotated instanceof SidebarBrowserBridgeClientError
+              ? 400
+              : enrollmentHttpStatus(
+                  annotated,
+                  principal?.kind === "enrollment" ? request.url : undefined,
+                ),
+            errorBody(annotated),
+          );
+      })
+      .finally(() => response.off("close", onClose));
   };
 }
 

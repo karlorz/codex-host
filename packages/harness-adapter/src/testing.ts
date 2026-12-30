@@ -31,7 +31,6 @@ import type {
   HarnessAdapter,
   HarnessCommandCapability,
   HarnessError,
-  HarnessModelUsability,
   HarnessOutput,
   HarnessResult,
   HarnessSession,
@@ -74,13 +73,6 @@ import type {
   TurnSteerAccepted,
   TurnSteerCommand,
 } from "./text-session.js";
-
-interface FakeQuestionOptions {
-  itemId?: HostItemId;
-  title?: string;
-  expiresAt?: string;
-  autoResolution?: HostQuestionInteraction["autoResolution"];
-}
 
 interface ActiveFakeTurn {
   command: TurnStartCommand;
@@ -190,7 +182,7 @@ export class FakeHarnessSession implements HarnessSession {
   #nextApproval: { title: string; description?: string } | null = null;
   #nextQuestion: {
     question: HostQuestion;
-    options: FakeQuestionOptions;
+    options: { itemId?: HostItemId; title?: string; expiresAt?: string };
   } | null = null;
   #nextRejection: HarnessError | null = null;
   #state: HarnessSessionState;
@@ -369,7 +361,10 @@ export class FakeHarnessSession implements HarnessSession {
     this.#nextApproval = { title, ...(description ? { description } : {}) };
   }
 
-  askQuestionOnNextTurn(question: HostQuestion, options: FakeQuestionOptions = {}): void {
+  askQuestionOnNextTurn(
+    question: HostQuestion,
+    options: { itemId?: HostItemId; title?: string; expiresAt?: string } = {},
+  ): void {
     this.#nextQuestion = { question, options };
   }
 
@@ -665,19 +660,15 @@ export class FakeHarnessSession implements HarnessSession {
     return itemId;
   }
 
-  emitGeneratedImage(savedPath: string, revisedPrompt?: string): HostItemId {
-    const itemId = this.#nextItemId();
-    this.#startItem({
-      type: "generatedImage",
-      itemId,
-      savedPath,
-      ...(revisedPrompt ? { revisedPrompt } : {}),
-    });
-    this.completeItem(itemId, { status: "succeeded" });
-    return itemId;
-  }
-
-  askQuestion(question: HostQuestion, options: FakeQuestionOptions = {}): HostInteractionId {
+  askQuestion(
+    question: HostQuestion,
+    options: {
+      itemId?: HostItemId;
+      title?: string;
+      expiresAt?: string;
+      sharedCard?: boolean;
+    } = {},
+  ): HostInteractionId {
     const active = this.#requireActive();
     const interactionId = this.#nextInteractionId();
     const interaction: HostQuestionInteraction = {
@@ -688,7 +679,7 @@ export class FakeHarnessSession implements HarnessSession {
       ...(options.itemId ? { itemId: options.itemId } : {}),
       ...(options.title ? { title: options.title } : {}),
       ...(options.expiresAt ? { expiresAt: options.expiresAt } : {}),
-      ...(options.autoResolution ? { autoResolution: options.autoResolution } : {}),
+      ...(options.sharedCard ? { sharedCard: true } : {}),
     };
     active.interactions.set(interactionId, interaction);
     this.#channel.emit({ kind: "interaction", interaction });
@@ -1094,10 +1085,6 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   supportsSteer = false;
   readonly permissionModeScope: HarnessPermissionModeScope;
   inspectionCalls = 0;
-  /** Models that `isModelUsable` reports as unusable when `modelUsabilityChecked` is true. */
-  unusableModelIds = new Set<string>();
-  /** False when this Fake cannot confirm entitlement before spawn. */
-  modelUsabilityChecked = true;
   #closePromise: Promise<void> | null = null;
   #sessionOrdinal = 0;
   #sessionsByNativeId = new Map<string, FakeHarnessSession>();
@@ -1120,21 +1107,6 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     this.supportsForkAcrossCwd = supportsForkAcrossCwd;
     this.supportsRollbackLastTurn = supportsRollbackLastTurn;
     this.permissionModeScope = permissionModeScope;
-  }
-
-  async isModelUsable(input: {
-    model: HarnessModelRef;
-    cwd?: string;
-  }): Promise<HarnessModelUsability> {
-    void input.cwd;
-    if (this.unusableModelIds.has(input.model.id)) {
-      return {
-        usable: false,
-        checked: this.modelUsabilityChecked,
-        reason: `Fake Harness Model '${input.model.id}' is not usable`,
-      };
-    }
-    return { usable: true, checked: this.modelUsabilityChecked };
   }
 
   async inspect(input: InspectHarnessInput = {}): Promise<HarnessInspection> {
@@ -1172,15 +1144,6 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   }
 
   async open(input: OpenSessionInput): Promise<HarnessResult<HarnessSession>> {
-    if (input.kind === "rollbackToCheckpoint")
-      return {
-        ok: false,
-        error: {
-          code: "unsupported",
-          message: "Fake Adapter does not support checkpoint rollback",
-          retryable: false,
-        },
-      };
     if (this.#closePromise) return { ok: false, error: invalidStateError };
     if (input.cwd.length === 0) {
       return {

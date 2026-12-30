@@ -18,8 +18,13 @@ import {
   officialStartupReason,
   type StartupReason,
 } from "../official-process-lifecycle.js";
+import { isManagedOfficialDeveloperInstructions } from "../ui-cards-prompt.js";
+import type { OfficialRoleReplay, RoleInsertion } from "./official-role-replay.js";
 import { CodexRuntime, type CodexRuntimeOutput } from "./codex-runtime.js";
-import { canInheritOfficialForkModel } from "./native-thread-controls.js";
+import {
+  canInheritOfficialForkModel,
+  isUnconfiguredExternalModelList,
+} from "./native-thread-controls.js";
 import { OfficialAdmissionError, type OfficialWorkGate } from "./official-work-gate.js";
 import {
   bindDesktopAppTools,
@@ -40,13 +45,20 @@ export interface OfficialClientSession {
   configure(params: JsonObject): void;
   initialize(params: JsonObject): Promise<JsonObject>;
   hasProtocolInitialization(): boolean;
-  request(method: string, params: JsonObject, beforeSend?: () => void): Promise<JsonObject>;
+  request(
+    method: string,
+    params: JsonObject,
+    beforeSend?: () => void,
+    onRequestId?: (id: string) => void,
+    receipt?: RoleInsertion,
+  ): Promise<JsonObject>;
   unsubscribeIdleThread(threadId: string): Promise<JsonObject>;
   knowsThread(threadId: string): boolean;
-  send(value: JsonObject): Promise<void>;
+  send(value: JsonObject, receipt?: RoleInsertion): Promise<void>;
   close(): void;
 }
 interface PendingTurnStart {
+  receipt?: RoleInsertion;
   threadId: string;
   completedTurnIds: Set<string>;
 }
@@ -121,6 +133,7 @@ function pendingTurnStart(method: string, params: JsonObject): PendingTurnStart 
 
 /** One process owner, many native client connections; never a per-Account pool. */
 export class OfficialRuntimeOwner {
+  roleReplay?: OfficialRoleReplay;
   readonly gate: OfficialWorkGate;
   readonly #factory: () => OwnedOfficialBackend;
   readonly #diagnosticOutput: Writable;
@@ -200,6 +213,16 @@ export class OfficialRuntimeOwner {
 
   get activeThreadIds(): readonly string[] {
     return [...this.#activeTurns.keys()];
+  }
+
+  get pendingTurnStartThreadIds(): readonly string[] {
+    const ids = new Set<string>();
+    for (const client of this.#clients) {
+      for (const pending of client.pendingTurnStarts) {
+        ids.add(pending.threadId);
+      }
+    }
+    return [...ids];
   }
 
   get hasActiveWork(): boolean {
@@ -440,12 +463,20 @@ export class OfficialRuntimeOwner {
       configure: (params) => this.#configure(client, params),
       initialize: (params) => this.#initialize(client, params),
       hasProtocolInitialization: () => client.initialization !== undefined,
-      request: (method, params, beforeSend) =>
-        this.#request(client, method, structuredClone(params), beforeSend),
+      request: (method, params, beforeSend, onRequestId, receipt) =>
+        this.#request(
+          client,
+          method,
+          structuredClone(params),
+          beforeSend,
+          false,
+          onRequestId,
+          receipt,
+        ),
       unsubscribeIdleThread: (threadId) =>
         this.#request(client, "thread/unsubscribe", { threadId }, undefined, true),
       knowsThread: (threadId) => client.threads.has(threadId),
-      send: (value) => this.#send(client, structuredClone(value)),
+      send: (value, receipt) => this.#send(client, structuredClone(value), receipt),
       close: () => {
         this.#clients.delete(client);
         this.#removeObserver(client);
@@ -561,10 +592,13 @@ export class OfficialRuntimeOwner {
     params: JsonObject,
     beforeSend?: () => void,
     waitForReply = false,
+    onRequestId?: (id: string) => void,
+    receipt?: RoleInsertion,
   ): Promise<JsonObject> {
     this.#checkMethod(method);
     const finish = this.gate.admit();
     const turnStart = pendingTurnStart(method, params);
+    if (turnStart && receipt) turnStart.receipt = receipt;
     let response: JsonObject | undefined;
     try {
       const runtime = await this.#connection(client);
@@ -572,7 +606,7 @@ export class OfficialRuntimeOwner {
       const snapshotOrdinal = this.#snapshotOrdinal(method, params);
       beforeSend?.();
       if (turnStart) client.pendingTurnStarts.add(turnStart);
-      response = await runtime.request(method, forwarded, waitForReply);
+      response = await runtime.request(method, forwarded, waitForReply, onRequestId);
       if (
         !this.#clients.has(client) ||
         client.runtime !== runtime ||
@@ -582,6 +616,7 @@ export class OfficialRuntimeOwner {
         throw new OfficialAdmissionError("unavailable");
       const cleanup = this.#remember(client, method, params, response, turnStart, snapshotOrdinal);
       if (cleanup) await cleanup;
+      await this.roleReplay?.response(method, params, response, receipt);
       return response;
     } finally {
       if (turnStart) client.pendingTurnStarts.delete(turnStart);
@@ -589,7 +624,7 @@ export class OfficialRuntimeOwner {
     }
   }
 
-  async #send(client: Client, value: JsonObject): Promise<void> {
+  async #send(client: Client, value: JsonObject, receipt?: RoleInsertion): Promise<void> {
     if (typeof value.method !== "string") {
       const request =
         typeof value.id === "string" ? client.serverRequests.get(value.id) : undefined;
@@ -612,6 +647,7 @@ export class OfficialRuntimeOwner {
     this.#checkMethod(method);
     const finish = this.gate.admit();
     const turnStart = pendingTurnStart(method, params);
+    if (turnStart && receipt) turnStart.receipt = receipt;
     let pendingKey: string | undefined;
     try {
       const runtime = await this.#connection(client);
@@ -730,8 +766,7 @@ export class OfficialRuntimeOwner {
       return params;
     }
     if (
-      !instructions.startsWith("<codexhost_role ") ||
-      !instructions.endsWith("</codexhost_role>") ||
+      !isManagedOfficialDeveloperInstructions(instructions) ||
       (params.developerInstructions != null && params.developerInstructions !== instructions)
     )
       throw new OfficialThreadRestorationError("Could not restore native Role instructions");
@@ -770,7 +805,20 @@ export class OfficialRuntimeOwner {
       return;
     const value = event.value;
     if (!object(value)) return client.output(event);
+    let changed = false;
     if (object(value.params) && typeof value.params.threadId === "string") {
+      const threadId = value.params.threadId;
+      if (this.roleReplay && !("id" in value)) {
+        changed = await this.roleReplay.notification(value.method, value.params, (hash) => {
+          for (const observer of this.#clients) {
+            for (const start of observer.pendingTurnStarts) {
+              if (start.threadId === threadId && start.receipt?.sha256 === hash)
+                return start.receipt;
+            }
+          }
+          return undefined;
+        });
+      }
       if (value.method === "turn/started") {
         const turn = object(value.params.turn) ? value.params.turn : null;
         const turnId = turn && typeof turn.id === "string" ? turn.id : null;
@@ -818,7 +866,7 @@ export class OfficialRuntimeOwner {
       }
       if (value.method === "thread/settings/updated" && object(value.params.threadSettings)) {
         this.#rememberModelSettings(value.params.threadId, value.params.threadSettings);
-        this.#clearStaleResumeReasoningEffort(value.params.threadId);
+        this.#clearStaleResumeOverrides(value.params.threadId);
       }
     }
     if (value.method === "serverRequest/resolved" && object(value.params)) {
@@ -867,6 +915,13 @@ export class OfficialRuntimeOwner {
       }
       const pending = client.pending.get(requestKey(value.id));
       if (pending) {
+        if (this.roleReplay)
+          changed = await this.roleReplay.response(
+            pending.method,
+            pending.params,
+            value,
+            pending.turnStart?.receipt,
+          );
         if (pending.turnStart) client.pendingTurnStarts.delete(pending.turnStart);
         const cleanup = this.#remember(
           client,
@@ -879,9 +934,24 @@ export class OfficialRuntimeOwner {
         client.pending.delete(requestKey(value.id));
         if (cleanup) await cleanup;
         pending.finish();
+        if (
+          client.role === "task" &&
+          !("result" in value) &&
+          isUnconfiguredExternalModelList(pending.method, pending.params, value.error)
+        ) {
+          const projected: JsonObject = { ...value, result: { data: [], nextCursor: null } };
+          delete projected.error;
+          return client.output({
+            ...event,
+            value: projected,
+            frame: Buffer.from(`${JSON.stringify(projected)}\n`),
+          });
+        }
       }
     }
-    await client.output(event);
+    await client.output(
+      changed ? { ...event, frame: Buffer.from(JSON.stringify(value) + "\n") } : event,
+    );
   }
 
   #hasLiveObserver(observers: Set<Client>): boolean {
@@ -954,6 +1024,7 @@ export class OfficialRuntimeOwner {
     threadId: string,
     thread: JsonObject,
     snapshotOrdinal: number,
+    snapshotIncludesTurns: boolean,
   ): void {
     const active = this.#activeTurns.get(threadId);
     const newerStart = (this.#threadStartOrdinal.get(threadId) ?? 0) > snapshotOrdinal;
@@ -1023,12 +1094,19 @@ export class OfficialRuntimeOwner {
       if (startedAt < confirmedStart) snapshotActiveIds.delete(id);
     }
     const statusType = object(thread.status) ? thread.status.type : undefined;
+    const noActiveTurnsConfirmed = statusType !== "notLoaded" || snapshotIncludesTurns;
     if (
-      (statusType === "idle" || statusType === "notLoaded" || statusType === "systemError") &&
+      (statusType === "idle" ||
+        statusType === "systemError" ||
+        (statusType === "notLoaded" && noActiveTurnsConfirmed)) &&
       snapshotActiveIds.size === 0
     ) {
       // An idle read can still describe the previous Turn just after a start reply.
-      this.#clearThreadActiveTurns(threadId, statusType === "idle");
+      this.#clearThreadActiveTurns(
+        threadId,
+        statusType === "idle",
+        statusType === "idle" && !snapshotIncludesTurns,
+      );
       return;
     }
     if (statusType === "active" && reportedActive) {
@@ -1074,11 +1152,12 @@ export class OfficialRuntimeOwner {
     return this.#startingTurns.has(observers) && this.#hasLiveObserver(observers);
   }
 
-  #clearThreadActiveTurns(threadId: string, keepStarting = false): void {
+  #clearThreadActiveTurns(threadId: string, keepStarting = false, keepLive = false): void {
     const active = this.#activeTurns.get(threadId);
     if (!active) return;
     for (const [existingId, observers] of active) {
       if (keepStarting && this.#isStarting(observers)) continue;
+      if (keepLive && this.#hasLiveObserver(observers)) continue;
       if (existingId !== null) this.#rememberCompletedTurn(threadId, existingId);
       active.delete(existingId);
     }
@@ -1147,6 +1226,7 @@ export class OfficialRuntimeOwner {
           params.threadId,
           response.result.thread,
           snapshotOrdinal,
+          method === "thread/resume" ? params.excludeTurns !== true : params.includeTurns === true,
         );
       }
       if (
@@ -1162,6 +1242,7 @@ export class OfficialRuntimeOwner {
           params.threadId,
           { status: { type: "active" }, turns: response.result.data },
           snapshotOrdinal,
+          true,
         );
       }
     }
@@ -1227,17 +1308,29 @@ export class OfficialRuntimeOwner {
     this.#threadModelSettings.set(threadId, confirmed);
   }
 
-  #clearStaleResumeReasoningEffort(threadId: string): void {
+  #clearStaleResumeOverrides(threadId: string): void {
     for (const attached of this.#clients) {
       const subscription = attached.threads.get(threadId);
-      if (!subscription || !object(subscription.params.config)) continue;
-      if (!Object.hasOwn(subscription.params.config, "model_reasoning_effort")) continue;
-      const nextConfig: JsonObject = { ...subscription.params.config };
-      delete nextConfig.model_reasoning_effort;
-      if (Object.keys(nextConfig).length > 0) {
-        subscription.params.config = nextConfig;
-      } else {
-        delete subscription.params.config;
+      if (!subscription) continue;
+      if (
+        object(subscription.params.config) &&
+        Object.hasOwn(subscription.params.config, "model_reasoning_effort")
+      ) {
+        const nextConfig: JsonObject = { ...subscription.params.config };
+        delete nextConfig.model_reasoning_effort;
+        if (Object.keys(nextConfig).length > 0) {
+          subscription.params.config = nextConfig;
+        } else {
+          delete subscription.params.config;
+        }
+      }
+      for (const field of [
+        "permissions",
+        "approvalPolicy",
+        "approvalsReviewer",
+        "sandbox",
+      ] as const) {
+        delete subscription.params[field];
       }
     }
   }

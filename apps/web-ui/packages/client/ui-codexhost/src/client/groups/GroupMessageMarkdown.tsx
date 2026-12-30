@@ -9,12 +9,16 @@ import {
 } from "@deepseek-ai/dsh-util-workspace-path";
 import {
   THREAD_LINK_PATTERN,
-  resolveThreadLinkSessionId,
+  orderThreadLinkTargets,
+  resolveThreadLinkTargets,
 } from "@deepseek-ai/dsh-client-ui-conversation/thread-reference";
+import { sessionUrlFor, type SessionCatalogLookup } from "../chat-links.ts";
+import { composeArtifactLinkResolver } from "../artifacts/artifact-link-resolver.ts";
 import {
   classifyLinkPath,
   MarkdownDelegateProvider,
   MarkdownText,
+  normalizeGalleryFilePath,
   type ImageLightboxLabels,
   type MarkdownFileMentions,
   type MarkdownLabels,
@@ -31,7 +35,11 @@ export interface GroupMarkdownImageLabels extends ImageLightboxLabels {
   readonly failed: string;
 }
 import { isGroupAttachmentsEnabled, hasCustomGroupRpcTransport } from "./api.ts";
-import { useGroupMarkdownRpcImages, type GroupAttachmentImageSource } from "./attachment-images.ts";
+import {
+  loadGroupAttachmentOriginalImage,
+  useGroupMarkdownRpcImages,
+  type GroupAttachmentImageSource,
+} from "./attachment-images.ts";
 
 export interface GroupOpenFileOptions {
   readonly line?: number | undefined;
@@ -133,6 +141,7 @@ export function resolveGroupFileImageUrl(options: {
 export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
   content,
   streaming = false,
+  localImagePreviews = false,
   roomId,
   defaultCwd,
   isRemoteRoom,
@@ -152,9 +161,11 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
   onOpenFileLink,
   onOpenContextMenu,
   onJumpThread,
+  sessionCatalog,
 }: {
   readonly content: string;
   readonly streaming?: boolean | undefined;
+  readonly localImagePreviews?: boolean | undefined;
   readonly roomId?: string | undefined;
   readonly defaultCwd: string;
   readonly isRemoteRoom: boolean;
@@ -181,12 +192,14 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
     },
   ) => void;
   readonly onOpenContextMenu: (state: GroupLinkMenuState) => void;
-  readonly onJumpThread?: ((threadId: string) => void) | undefined;
+  readonly onJumpThread?: ((threadId: string, fallbackThreadId?: string) => void) | undefined;
+  readonly sessionCatalog?: SessionCatalogLookup | undefined;
 }): ReactNode {
   const useRpcLocalImages = hasCustomGroupRpcTransport() && !isRemoteRoom && roomId !== undefined;
   const resolveRpcLocalImage = useGroupMarkdownRpcImages(roomId, useRpcLocalImages);
   const fileImages = useMemo(
     () => ({
+      scopeKey: roomId,
       resolve: (rawPath: string) => {
         if (useRpcLocalImages) {
           if (!isInlinePreviewableImagePath(rawPath)) return undefined;
@@ -215,10 +228,23 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
           rawPath,
         });
       },
+      resolveGalleryTarget: (rawPath: string) => {
+        if (!useRpcLocalImages || roomId === undefined) return undefined;
+        if (!isInlinePreviewableImagePath(rawPath)) return undefined;
+        const resolved = resolveWorkspacePath(cwd || defaultCwd, rawPath);
+        if (!isSafeGroupFilePath(resolved)) return undefined;
+        const rpcSource: GroupAttachmentImageSource = { roomId, path: resolved };
+        return {
+          key: `group-path:${normalizeGalleryFilePath(resolved)}`,
+          filePath: resolved,
+          loadOriginal: () => loadGroupAttachmentOriginalImage(rpcSource),
+        };
+      },
       labels: imageLabels,
       onInsertAnnotatedImage: onInsertAnnotatedImage ?? null,
     }),
     [
+      roomId,
       useRpcLocalImages,
       resolveRpcLocalImage,
       defaultCwd,
@@ -310,28 +336,33 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
       "local",
     [threadId, remoteProxySessionId],
   );
-  const resolveThreadLink = useMemo<MarkdownLinkResolver | undefined>(() => {
-    if (onJumpThread === undefined) return undefined;
-    const resolver = (href: string) => {
-      const targetSessionId = resolveThreadLinkSessionId(href, senderHostId);
-      if (targetSessionId === undefined) return undefined;
-      const safeUrl =
-        typeof window !== "undefined"
-          ? (() => {
-              const url = new URL(window.location.href);
-              url.searchParams.set("session", targetSessionId);
-              return url.href;
-            })()
-          : `https://codexhost.local/threads/${encodeURIComponent(targetSessionId)}`;
-      return {
-        href: safeUrl,
-        open: () => {
-          onJumpThread(targetSessionId);
-        },
-      };
-    };
-    return Object.assign(resolver, { autoLinkPattern: THREAD_LINK_PATTERN });
-  }, [onJumpThread, senderHostId]);
+  const resolveThreadLink = useMemo<MarkdownLinkResolver>(() => {
+    const baseResolver: MarkdownLinkResolver | undefined =
+      onJumpThread === undefined
+        ? undefined
+        : Object.assign(
+            (href: string) => {
+              const rawTargets = resolveThreadLinkTargets(href, senderHostId);
+              if (rawTargets === undefined) return undefined;
+              const targets =
+                sessionCatalog === undefined
+                  ? rawTargets
+                  : orderThreadLinkTargets(rawTargets, sessionCatalog.isKnown);
+              const targetSessionId = targets.sessionId;
+              return {
+                href: sessionUrlFor(targetSessionId),
+                open: () => {
+                  onJumpThread(targetSessionId, targets.fallbackSessionId);
+                },
+              };
+            },
+            {
+              autoLinkPattern: THREAD_LINK_PATTERN,
+              ...(sessionCatalog === undefined ? {} : { subscribe: sessionCatalog.subscribe }),
+            },
+          );
+    return composeArtifactLinkResolver(baseResolver, { hostId: senderHostId });
+  }, [onJumpThread, senderHostId, sessionCatalog]);
 
   return (
     <MarkdownDelegateProvider
@@ -349,6 +380,7 @@ export const AgentMessageMarkdown = memo(function AgentMessageMarkdown({
         text={content}
         streaming={streaming}
         breaks
+        localImagePreviews={localImagePreviews && !streaming}
         labels={mdLabels}
         pathImages={pathImages}
         fileCitations={fileCitations}

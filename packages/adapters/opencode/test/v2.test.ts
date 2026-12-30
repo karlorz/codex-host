@@ -17,6 +17,7 @@ import {
   type HostEvent,
 } from "@codexhost/harness-adapter";
 import { CodexTurnProjector } from "@codexhost/protocol-core";
+import { projectTokenUsage } from "@codexhost/session-runtime/usage-projection";
 import {
   harnessThinkingOptionIdSchema,
   hostTurnIdSchema,
@@ -71,7 +72,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-function fixture() {
+function fixture(sessionInfo: SessionInfo = info) {
   const native = new HarnessOutputChannel<OpenCodeEvent>();
   const messages: SessionMessageInfo[] = [];
   const events: HarnessOutput[] = [];
@@ -92,7 +93,7 @@ function fixture() {
     },
     message: { list: vi.fn(async () => ({ data: structuredClone(messages), cursor: {} })) },
     session: {
-      get: vi.fn(async () => structuredClone(info)),
+      get: vi.fn(async () => structuredClone(sessionInfo)),
       active: vi.fn(async () => ({})),
       prompt,
       compact,
@@ -106,7 +107,7 @@ function fixture() {
   const session = new V2Session(
     client as unknown as OpenCodeClient,
     connection,
-    info,
+    sessionInfo,
     models,
     "default",
     64_000,
@@ -285,6 +286,44 @@ describe("OpenCode v2 native history", () => {
     expect(
       projectHistory(info, [user(), assistant("stop is not idle")], 100).turns[0]?.outcome.status,
     ).toBe("unknown");
+  });
+  it("preserves idle failure error.message and falls back when missing or blank", () => {
+    const failedIdle = (id: string, extra: Record<string, unknown> = {}): SessionMessageInfo =>
+      ({ ...idle("failed", id), ...extra }) as SessionMessageInfo;
+    const snapshot = projectHistory(
+      info,
+      [
+        user("u1", "turn-1"),
+        failedIdle("idle-1", { error: { type: "provider", message: "quota exceeded" } }),
+        user("u2", "turn-2"),
+        failedIdle("idle-2"),
+        user("u3", "turn-3"),
+        failedIdle("idle-3", { error: { type: "provider", message: "   " } }),
+      ],
+      100,
+    );
+    expect(snapshot.turns.map((turn) => turn.outcome)).toEqual([
+      {
+        status: "failed",
+        error: { code: "nativeFailure", message: "quota exceeded", retryable: true },
+      },
+      {
+        status: "failed",
+        error: {
+          code: "nativeFailure",
+          message: "OpenCode v2 execution failed",
+          retryable: true,
+        },
+      },
+      {
+        status: "failed",
+        error: {
+          code: "nativeFailure",
+          message: "OpenCode v2 execution failed",
+          retryable: true,
+        },
+      },
+    ]);
   });
   it("preserves a failed tool even when the execution succeeds and bounds its output", () => {
     const message = assistant("done");
@@ -556,6 +595,54 @@ describe("OpenCode v2 Session lifecycle", () => {
     },
   );
 
+  it("keeps a background wake after idle separate while the foreground Turn settles", async () => {
+    const f = fixture();
+    await f.start();
+    await f.turn();
+    const notice = {
+      type: "synthetic" as const,
+      id: "job",
+      text: "job completed",
+      time: { created: 4 },
+      metadata: { source: "shell", jobID: "j1" },
+    };
+    f.messages.push({ ...notice, id: "during" }, assistant("first"), idle(), notice);
+    f.client.session.active.mockResolvedValue({ session: { type: "running" } });
+    f.emit("session.execution.succeeded");
+    f.emit("session.execution.started");
+    f.emit("session.step.started", { assistantMessageID: "reply" });
+    f.emit("session.text.delta", { assistantMessageID: "reply", ordinal: 0, delta: "follow-up" });
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(f.session.hasBackgroundWork()).toBe(true);
+    expect(f.completed()[0]).toMatchObject({
+      event: { nativeTurnRef: { nativeTurnKey: "user" }, outcome: { status: "succeeded" } },
+    });
+    expect(
+      f.events.flatMap((output) =>
+        output.kind === "event" && output.event.type === "item.completed"
+          ? [output.event.snapshot.item]
+          : [],
+      ),
+    ).toMatchObject([{ type: "agentMessage", text: "first" }]);
+    f.messages.push({ ...assistant("follow-up"), id: "reply" }, idle("succeeded", "wake-idle"));
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.session.hasBackgroundWork()).toBe(false));
+    // A new execution can be active before its start event reaches the Adapter.
+    expect(await f.session.readBackgroundWork()).toBe(true);
+    f.client.session.active.mockResolvedValue({});
+    expect(await f.session.readBackgroundWork()).toBe(false);
+    const snapshot = await f.session.readSnapshot();
+    expect(snapshot.ok && snapshot.value.turns).toMatchObject([
+      { input: [{ text: "user" }], items: [{ item: { text: "first" } }] },
+      {
+        nativeTurnRef: { nativeTurnKey: "job" },
+        checkpoint: { checkpointId: "wake-idle" },
+        input: [],
+        items: [{ item: { type: "agentMessage", text: "follow-up" } }],
+      },
+    ]);
+  });
+
   it("keeps native cancellation when transient text was not committed", async () => {
     const f = fixture();
     await f.start();
@@ -625,6 +712,197 @@ describe("OpenCode v2 Session lifecycle", () => {
       f.events.filter((e) => e.kind === "event" && e.event.type === "item.updated"),
     ).toHaveLength(1);
   });
+  it("replaces streamed text and reasoning with authoritative durable history", async () => {
+    const f = fixture();
+    await f.start();
+    await f.turn();
+    f.emit("session.step.started", { assistantMessageID: "assistant" });
+    for (const [type, delta] of [
+      ["reasoning", "Draft thought"],
+      ["text", "Draft answer"],
+    ] as const)
+      f.emit(`session.${type}.delta`, {
+        assistantMessageID: "assistant",
+        ordinal: 0,
+        delta,
+      });
+    await vi.waitFor(() => expect(JSON.stringify(f.events)).toContain("Draft answer"));
+    const message = assistant("Final answer.");
+    message.content.unshift({ type: "reasoning", text: "Final thought." });
+    f.messages.push(message);
+    f.emit("session.reasoning.ended", {
+      assistantMessageID: "assistant",
+      ordinal: 0,
+      text: "Final thought.",
+    });
+    f.emit("session.text.ended", {
+      assistantMessageID: "assistant",
+      ordinal: 0,
+      text: "Final answer.",
+    });
+    await vi.waitFor(() =>
+      expect(f.events).toContainEqual(
+        expect.objectContaining({
+          kind: "event",
+          event: expect.objectContaining({
+            type: "item.updated",
+            update: { type: "text.replace", text: "Final answer." },
+          }),
+        }),
+      ),
+    );
+    expect(f.events).toContainEqual(
+      expect.objectContaining({
+        kind: "event",
+        event: expect.objectContaining({
+          type: "item.updated",
+          update: { type: "text.replace", text: "Final thought." },
+        }),
+      }),
+    );
+    f.messages.push(idle());
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(f.completed()[0]).toMatchObject({ event: { outcome: { status: "succeeded" } } });
+    expect(f.events.some((e) => e.kind === "event" && e.event.type === "session.faulted")).toBe(
+      false,
+    );
+
+    const ui = new CodexTurnProjector({
+      threadId: "thread",
+      turnId: hostTurnIdSchema.parse("host-turn"),
+      cwd: "/workspace",
+      startedAtMs: 1,
+    });
+    const wire: unknown[] = [];
+    let completedTurn: unknown;
+    for (const output of f.events) {
+      if (output.kind !== "event") continue;
+      const event = output.event;
+      if (
+        event.type === "turn.started" ||
+        event.type === "item.started" ||
+        event.type === "item.updated" ||
+        event.type === "item.completed" ||
+        event.type === "turn.completed"
+      ) {
+        const projected = ui.project(event);
+        wire.push(...projected.messages);
+        completedTurn = projected.completedTurn;
+      }
+    }
+    expect(ui.completed).toBe(true);
+    expect(completedTurn).toMatchObject({
+      status: "completed",
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          id: "assistant:text:0",
+          type: "agentMessage",
+          text: "Final answer.",
+        }),
+        expect.objectContaining({
+          id: "assistant:reasoning:0",
+          type: "commandExecution",
+          aggregatedOutput: "Final thought.",
+        }),
+      ]),
+    });
+    expect(wire).toContainEqual(
+      expect.objectContaining({
+        method: "item/completed",
+        params: expect.objectContaining({
+          item: expect.objectContaining({
+            id: "assistant:text:0",
+            text: "Final answer.",
+          }),
+        }),
+      }),
+    );
+  });
+  it("does not let missed-delta transient SSE events overwrite authoritative durable text", async () => {
+    const f = fixture();
+    await f.start();
+    await f.turn();
+    f.emit("session.step.started", { assistantMessageID: "assistant" });
+    // Receive the first delta, while a middle delta (" world") is dropped on the SSE stream.
+    f.emit("session.text.delta", { assistantMessageID: "assistant", ordinal: 0, delta: "Hello" });
+    await vi.waitFor(() => expect(JSON.stringify(f.events)).toContain("Hello"));
+
+    // Durable history catches up with the complete text including the dropped middle chunk.
+    const msg = assistant("Hello world");
+    f.messages.push(msg);
+    f.emit("session.step.started", { assistantMessageID: "assistant" });
+    await vi.waitFor(() =>
+      expect(f.events).toContainEqual(
+        expect.objectContaining({
+          kind: "event",
+          event: expect.objectContaining({
+            type: "item.updated",
+            update: { type: "text.append", text: " world" },
+          }),
+        }),
+      ),
+    );
+
+    // Subsequent transient delta produces a lagging/divergent fragment ("Hello!"); it must NOT
+    // emit text.replace and clobber the authoritative durable text ("Hello world").
+    f.emit("session.text.delta", { assistantMessageID: "assistant", ordinal: 0, delta: "!" });
+    expect(
+      f.events.some(
+        (e) =>
+          e.kind === "event" &&
+          e.event.type === "item.updated" &&
+          e.event.update.type === "text.replace",
+      ),
+    ).toBe(false);
+
+    // Next durable reconcile advances cleanly from "Hello world" to "Hello world!".
+    msg.content = [{ type: "text", text: "Hello world!" }];
+    f.emit("session.text.ended", {
+      assistantMessageID: "assistant",
+      ordinal: 0,
+      text: "Hello world!",
+    });
+    f.messages.push(idle());
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(f.completed()[0]).toMatchObject({ event: { outcome: { status: "succeeded" } } });
+    expect(f.events).toContainEqual(
+      expect.objectContaining({
+        kind: "event",
+        event: expect.objectContaining({
+          type: "item.updated",
+          update: { type: "text.append", text: "!" },
+        }),
+      }),
+    );
+    expect(f.events).toContainEqual(
+      expect.objectContaining({
+        kind: "event",
+        event: expect.objectContaining({
+          type: "item.completed",
+          snapshot: expect.objectContaining({
+            item: expect.objectContaining({
+              itemId: "assistant:text:0",
+              text: "Hello world!",
+            }),
+          }),
+        }),
+      }),
+    );
+    expect(
+      f.events.some(
+        (e) =>
+          e.kind === "event" &&
+          e.event.type === "item.updated" &&
+          e.event.update.type === "text.replace",
+      ),
+    ).toBe(false);
+    expect(f.events.some((e) => e.kind === "event" && e.event.type === "session.faulted")).toBe(
+      false,
+    );
+  });
+
   it("does not finish on interrupt acknowledgement and ignores late old-turn deltas", async () => {
     const f = fixture();
     await f.start();
@@ -642,13 +920,60 @@ describe("OpenCode v2 Session lifecycle", () => {
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(f.events).toHaveLength(length);
   });
+  it("publishes safely representable cumulative counts when their sum overflows", () => {
+    const f = fixture({
+      ...info,
+      tokens: {
+        input: Number.MAX_SAFE_INTEGER,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+    });
+    expect(f.session.initialUsage).toMatchObject({
+      inputTokens: Number.MAX_SAFE_INTEGER,
+      outputTokens: 1,
+      reasoningOutputTokens: 0,
+      cachedInputTokens: 0,
+      cacheWriteInputTokens: 0,
+    });
+    expect(f.session.initialUsage?.totalTokens).toBeUndefined();
+
+    const overflowingOutput = fixture({
+      ...info,
+      tokens: {
+        input: 1,
+        output: Number.MAX_SAFE_INTEGER,
+        reasoning: 1,
+        cache: { read: 0, write: 0 },
+      },
+    }).session.initialUsage;
+    expect(overflowingOutput?.outputTokens).toBeUndefined();
+    expect(overflowingOutput?.totalTokens).toBeUndefined();
+    expect(overflowingOutput).toMatchObject({ inputTokens: 1, reasoningOutputTokens: 1 });
+  });
   it("replays metered history on open and meters each finished step once", async () => {
-    const f = fixture();
+    const tokens = { input: 10, output: 4, reasoning: 2, cache: { read: 30, write: 5 } };
+    const f = fixture({ ...info, tokens });
+    expect(projectTokenUsage(f.session.initialUsage)).toEqual({
+      uncachedInputTokens: 10,
+      outputTokens: 6,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 5,
+    });
+    expect(f.session.initialUsage).toMatchObject({
+      inputTokens: 45,
+      outputTokens: 6,
+      reasoningOutputTokens: 2,
+      cachedInputTokens: 30,
+      cacheWriteInputTokens: 5,
+      totalTokens: 51,
+    });
     f.messages.push(user("earlier"), {
       ...assistant("earlier answer"),
       id: "assistant-earlier",
       time: { created: 2, streamed: 3, completed: 9 },
-      tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 30, write: 5 } },
+      tokens,
     });
     // An unfinished step has no Tokens and no usage.
     f.messages.push({ ...assistant("cut off"), id: "assistant-unfinished" });
@@ -690,10 +1015,40 @@ describe("OpenCode v2 Session lifecycle", () => {
       time: { created: beforeOutput - 5_000, streamed, completed },
       tokens: { input: 1, output: 8, reasoning: 0, cache: { read: 0, write: 0 } },
     });
+    f.client.session.get.mockResolvedValue({
+      ...info,
+      tokens: { ...tokens, input: 11, output: 12 },
+    });
     f.emit("session.step.ended", { assistantMessageID: "assistant-live" });
     f.messages.push(idle());
     f.emit("session.execution.succeeded");
     await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(f.events).toContainEqual(
+      expect.objectContaining({
+        event: expect.objectContaining({
+          type: "session.usage.changed",
+          usage: expect.objectContaining({
+            inputTokens: 46,
+            outputTokens: 14,
+            reasoningOutputTokens: 2,
+            cachedInputTokens: 30,
+            cacheWriteInputTokens: 5,
+            totalTokens: 60,
+          }),
+        }),
+      }),
+    );
+    const updated = f.events
+      .map((entry) => (entry.kind === "event" ? entry.event : null))
+      .findLast((event) => event?.type === "session.usage.changed");
+    expect(
+      projectTokenUsage(updated?.type === "session.usage.changed" ? updated.usage : null),
+    ).toEqual({
+      uncachedInputTokens: 11,
+      outputTokens: 14,
+      cacheReadTokens: 30,
+      cacheWriteTokens: 5,
+    });
     const live = f.usage.filter(
       (event) => event.type === "usage.request" && event.request.requestId === "assistant-live",
     );
@@ -1111,6 +1466,74 @@ describe("OpenCode v2 Session lifecycle", () => {
       "unknown",
       "succeeded",
     ]);
+  });
+
+  it("waits for structured tool arguments and completes the tool before the turn goes idle", async () => {
+    const f = fixture();
+    await f.start();
+    expect((await f.turn()).ok).toBe(true);
+    const message = assistant("Checking");
+    const tool = { type: "tool" as const, name: "webfetch", id: "fetch", time: { created: 2 } };
+    const input = { url: "https://example.org/" };
+    message.content.push({ ...tool, state: { status: "streaming", input: "" } });
+    f.messages.push(message);
+    f.emit("session.tool.input.started");
+    const starts = () =>
+      f.events.flatMap((o) =>
+        o.kind === "event" && o.event.type === "item.started" ? [o.event.item] : [],
+      );
+    const ends = () =>
+      f.events.flatMap((o) =>
+        o.kind === "event" && o.event.type === "item.completed" ? [o.event.snapshot] : [],
+      );
+    await vi.waitFor(() => expect(starts()).toMatchObject([{ type: "agentMessage" }]));
+
+    message.content[1] = { ...tool, state: { status: "running", input, metadata: {} } };
+    f.emit("session.tool.called");
+    await vi.waitFor(() =>
+      expect(starts()[1]).toMatchObject({
+        type: "toolExecution",
+        toolName: "webfetch",
+        arguments: input,
+      }),
+    );
+    expect(ends()).toHaveLength(0);
+
+    const result = { type: "text" as const, text: "response" };
+    message.content[1] = { ...tool, state: { status: "completed", input, content: [result] } };
+    f.emit("session.tool.success");
+    await vi.waitFor(() =>
+      expect(ends()).toMatchObject([
+        {
+          item: { itemId: "assistant:tool:fetch", arguments: input, output: { content: [result] } },
+          outcome: { status: "succeeded" },
+        },
+      ]),
+    );
+    // A fast parallel tool can already be terminal on its first observation.
+    message.content.push({
+      ...tool,
+      name: "shell",
+      id: "cmd",
+      state: {
+        status: "error",
+        input: { command: "false" },
+        error: { type: "tool", message: "exit 1" },
+      },
+    });
+    f.emit("session.tool.failed");
+    await vi.waitFor(() =>
+      expect(ends()[1]).toMatchObject({
+        item: { itemId: "assistant:tool:cmd" },
+        outcome: { status: "failed", error: { message: "exit 1" } },
+      }),
+    );
+    expect(starts()[2]).toMatchObject({ toolName: "shell", arguments: { command: "false" } });
+    expect(f.completed()).toHaveLength(0);
+    f.messages.push(idle());
+    f.emit("session.execution.succeeded");
+    await vi.waitFor(() => expect(f.completed()).toHaveLength(1));
+    expect(ends().filter(({ item }) => item.type === "toolExecution")).toHaveLength(2);
   });
 
   it("completes contextCompaction live once completed or failed while keeping running compactions open", async () => {

@@ -11,7 +11,7 @@ import {
 import {
   firstTurnText,
   isThreadNotCreatedError,
-  resolveRemoteProjectId,
+  remoteProjectAssignment,
   resolveRemoteProjectTarget,
 } from "./remote-projectless.ts";
 import { remoteApprovalPresentation } from "./remote-approval.ts";
@@ -22,14 +22,12 @@ import {
   DROPPED_FOLDER_RESOLVE_METHOD,
   harnessConfigurationStateSchema,
   harnessInspectParamsSchema,
-  harnessModelRefFromKey,
   hostThreadIdSchema,
   REMOTE_PEER_HOST_ID_PREFIX,
   RELATED_THREADS_FOLLOW_METHOD,
   RELATED_THREADS_LIST_METHOD,
   RELATED_THREADS_READ_METHOD,
   WATCH_SETS_LIST_METHOD,
-  remotePeerColorSchema,
   remotePeerPromptParamsSchema,
   remoteQueueSnapshotSchema,
   remoteSessionOperationSchema,
@@ -51,7 +49,6 @@ import {
   type SkillsListResult,
 } from "@codexhost/shared-contracts";
 import { permissionCommand } from "./ch-harness-commands.ts";
-import type { ModelSelection } from "./ch-harness-catalog.ts";
 import { ChInteractions, type ChInteractionsQuestionAnsweredEvent } from "./ch-interactions.ts";
 import { ChThreadHistory } from "./ch-thread-history.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
@@ -69,11 +66,21 @@ import {
 } from "./peer-history-recovery.ts";
 import { translateContentTextParts, translateThreadLinksForPeer } from "./peer-thread-links.ts";
 import { RemotePeerAttachments, type PeerAttachmentEndpoint } from "./remote-peer-attachments.ts";
+import { toBase64AttachmentResponse } from "./session-attachment-http.ts";
 import { isDesktopSshHost, type DesktopSshFiles } from "./desktop-ssh-files.ts";
 import { DesktopSshUploads } from "./desktop-ssh-uploads.ts";
 import type { WebFileRef } from "./web-files.ts";
 import { WEB_IMAGE_LIMITS } from "./web-images.ts";
 import { IDLE_VIEW_MS } from "./web-thread-state.ts";
+import {
+  createViewPressureDiagnostics,
+  evictViewsUnderBudget,
+  resolveViewMemoryBudget,
+  selectPressureEvictions,
+  type PressureEvictionResult,
+  type ViewMemoryBudgetOptions,
+  type ViewPressureDiagnostics,
+} from "./view-memory-budget.ts";
 import type { WireEvent } from "./session-log.ts";
 import {
   applyRemoteControls,
@@ -102,7 +109,6 @@ import {
   remotePromptText,
   type RemoteSessionCall,
 } from "./remote-session-delivery.ts";
-import { relatedThreadRequestOf } from "./related-threads-request.ts";
 import { WORKSPACE_FILE_WRITE_METHOD } from "./workspace-file-write.ts";
 import { pinnedMove } from "./ch-pinned-threads.ts";
 import { requestOf } from "./store.ts";
@@ -140,112 +146,26 @@ import {
   computeThreadTreeDescendantCounts,
   type ThreadTreeCountNode,
 } from "./thread-tree-counts.ts";
-import type { WebGroupsSidebarVisibility } from "./groups.ts";
+import type { WebGroupsSidebarVisibility } from "./group-sidebar-visibility.ts";
 
-const PREFIX = "web-remote:";
+import {
+  PROXY_NOT_FOUND_HEADERS,
+  REMOTE_SESSION_PREFIX as PREFIX,
+  assertLocalRelatedRoute,
+  hasContentPartType,
+  hasNonTextContentPart,
+  hostsSchema,
+  pageSchema,
+  peerThreadRow,
+  remoteSessionId,
+  remoteSessionIdentity,
+  shouldFetchRemoteUsage,
+} from "./remote-session-helpers.ts";
 
-function assertLocalRelatedRoute(args: Record<string, unknown>): void {
-  const { hostId, parentId, childId } = relatedThreadRequestOf(args);
-  if (
-    (typeof hostId === "string" && hostId !== "local") ||
-    (typeof parentId === "string" && parentId.startsWith(PREFIX)) ||
-    (typeof childId === "string" && childId.startsWith(PREFIX))
-  ) {
-    throw new RpcError(
-      "related-thread/unsupported-host",
-      "Related thread viewing is currently supported only on the local execution Host.",
-    );
-  }
-}
+export { remoteSessionId, remoteSessionIdentity };
+
 const PEER_CATALOG_REFRESH_MIN_INTERVAL_MS = 600;
-/** The Host reports an `expectedRevision` mismatch for Harness preferences with this JSON-RPC code. */
-const PREFERENCE_REVISION_CONFLICT_CODE = -32091;
-/** A Peer preference write is retried once past the edit that invalidated the read revision. */
-const PEER_PREFERENCE_WRITE_ATTEMPTS = 2;
 const PEER_CATALOG_REFRESH_MAX_COOLDOWN_MS = 10_000;
-const hostsSchema = z.array(
-  z.object({
-    hostId: z.string().min(1),
-    online: z.boolean(),
-    epoch: z.string().min(1).optional(),
-    displayName: z.string().optional(),
-    color: remotePeerColorSchema.optional(),
-    state: z.string().optional(),
-    projects: z
-      .array(
-        z.object({
-          id: z.string(),
-          name: z.string(),
-          path: z.string(),
-          threadIds: z.array(z.string()),
-        }),
-      )
-      .optional(),
-  }),
-);
-const pageSchema = z.object({
-  data: z.array(rowSchema),
-  nextCursor: z.string().nullable(),
-  loaded: z.array(z.string()).optional(),
-  epoch: z.string().optional(),
-});
-export function remoteSessionId(hostId: string, threadId: string): string {
-  return PREFIX + Buffer.from(JSON.stringify([hostId, threadId])).toString("base64url");
-}
-export function remoteSessionIdentity(
-  id: string,
-): { hostId: string; threadId: string } | undefined {
-  if (!id.startsWith(PREFIX)) return;
-  try {
-    const value: unknown = JSON.parse(Buffer.from(id.slice(PREFIX.length), "base64url").toString());
-    if (
-      Array.isArray(value) &&
-      value.length === 2 &&
-      value.every((item) => typeof item === "string" && item) &&
-      value[0] !== "local" &&
-      value[0] !== "durable" &&
-      remoteSessionId(value[0], value[1]) === id
-    )
-      return { hostId: value[0], threadId: value[1] };
-  } catch {
-    /* Reserved malformed identities never fall through to the local owner. */
-  }
-  throw new RpcError("remote/identity-invalid", "Invalid remote Thread identity");
-}
-const PROXY_NOT_FOUND_HEADERS = {
-  "Content-Type": "text/plain; charset=utf-8",
-  "Cache-Control": "private, no-store",
-  "X-Content-Type-Options": "nosniff",
-  "Content-Security-Policy": "sandbox; default-src 'none'",
-} as const;
-
-function hasContentPartType(content: unknown, type: string): boolean {
-  return (
-    Array.isArray(content) &&
-    content.some(
-      (part) =>
-        typeof part === "object" && part !== null && (part as { type?: unknown }).type === type,
-    )
-  );
-}
-
-function hasNonTextContentPart(content: unknown): boolean {
-  return (
-    Array.isArray(content) &&
-    content.some(
-      (part) =>
-        typeof part !== "object" || part === null || (part as { type?: unknown }).type !== "text",
-    )
-  );
-}
-
-/** A Peer rejected the write because another edit advanced the revision read for it. */
-function isPreferenceRevisionConflict(error: unknown): boolean {
-  return (
-    error instanceof RpcError &&
-    (error.details as { hostCode?: unknown }).hostCode === PREFERENCE_REVISION_CONFLICT_CODE
-  );
-}
 
 export interface RemotePeerProvider {
   source(hostId: string): PeerThreadSource | undefined;
@@ -285,6 +205,8 @@ interface Entry {
   peerReadDirty?: boolean;
   /** True once `followPeer` has warmed this live Peer view. */
   peerFollowedOnce?: boolean;
+  /** True once any browser follower has attached to this live remote view. */
+  followedOnce?: boolean;
   /** True while `reading` is a background SWR reconciliation for an already-loaded Peer view. */
   swrReading?: boolean;
   /** Last `api-session/status` running state published for this Thread. */
@@ -311,27 +233,6 @@ interface Entry {
     retryAt: number;
     pending: boolean;
     dirty?: boolean;
-  };
-}
-
-function peerThreadRow(row: ChThread, previous?: Entry, catalogRevision = Infinity): ChThread {
-  const { roleSnapshot, ...thread } = row;
-  const parsed = threadRoleSnapshotSchema.safeParse(roleSnapshot);
-  const confirmedRole = previous?.row.roleSnapshot;
-  const role =
-    previous && (previous.peerRoleRevision ?? 0) > catalogRevision
-      ? (confirmedRole ?? (parsed.success ? parsed.data : undefined))
-      : parsed.success
-        ? parsed.data
-        : confirmedRole;
-  return {
-    ...thread,
-    turns: [],
-    status:
-      previous && (previous.peerDetailRevision ?? 0) > catalogRevision
-        ? previous.row.status
-        : thread.status,
-    ...(role === undefined ? {} : { roleSnapshot: role }),
   };
 }
 
@@ -369,6 +270,9 @@ export class RemoteSessions {
   private readonly unfollowedSince = new WeakMap<ChThreadView, number>();
   /** Active `session/page` reads holding each view against idle eviction. */
   private readonly paging = new WeakMap<ChThreadView, number>();
+  private readonly viewCreatedAt = new WeakMap<ChThreadView, number>();
+  private readonly viewBudget: ReturnType<typeof resolveViewMemoryBudget>;
+  private readonly pressureDiagnostics = createViewPressureDiagnostics();
   private listing: Promise<void> | undefined;
   private archiveRevision = 0;
   private archiveWrites = 0;
@@ -411,7 +315,9 @@ export class RemoteSessions {
     private readonly peers?: RemotePeerProvider,
     private readonly attachments: RemotePeerAttachments = new RemotePeerAttachments(),
     private readonly sshFiles?: Pick<DesktopSshFiles, "connect" | "retain" | "close">,
+    viewBudget?: ViewMemoryBudgetOptions,
   ) {
+    this.viewBudget = resolveViewMemoryBudget(viewBudget);
     this.peerHandlers = {
       onThreadChanged: (hostId, threadId) => this.handlePeerThreadChanged(hostId, threadId),
       onThreadInteraction: (hostId, threadId) =>
@@ -442,7 +348,9 @@ export class RemoteSessions {
     }, 30_000);
     this.timer.unref();
     this.idleViewTimer = setInterval(() => {
-      this.discardIdleViews();
+      const now = Date.now();
+      this.discardIdleViews(now);
+      this.evictUnderPressure(now);
     }, 60_000);
     this.idleViewTimer.unref();
   }
@@ -937,6 +845,10 @@ export class RemoteSessions {
   peerClient(hostId: string): PeerAttachmentEndpoint | undefined {
     return this.peerEndpoint(hostId);
   }
+  isRemoteHostOffline(hostId: string): boolean {
+    const host = this.hosts.get(hostId);
+    return host !== undefined && !host.online;
+  }
   setHiddenGroupVisibilityProvider(provider: () => WebGroupsSidebarVisibility): void {
     this.hiddenGroupVisibilityProvider = provider;
   }
@@ -970,6 +882,41 @@ export class RemoteSessions {
       for (const [key, value] of Object.entries(summary.projections.values))
         if (!keys || keys.includes(key))
           sink.push({ type: "projection", sessionId: draft.id, key, value, seq: 0 });
+  }
+  async readAttachmentBytes(id: string, attachmentId: string) {
+    if (this.closed) throw new RpcError("remote/offline", "Remote session gateway is closed");
+    const draft = this.drafts.get(id);
+    if (draft) {
+      draft.lastUsed = Date.now();
+      if (!draft.canonicalId)
+        throw new RpcError("remote/unsupported", "This operation needs a submitted remote Thread.");
+      id = draft.canonicalId;
+    }
+    return this.readCanonicalAttachmentBytes(id, attachmentId);
+  }
+  private async readCanonicalAttachmentBytes(id: string, attachmentId: string) {
+    const identity = remoteSessionIdentity(id);
+    if (!identity) throw new RpcError("remote/identity-invalid", "Remote identity required");
+    if (
+      !identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX) &&
+      !this.usesSshFiles(identity.hostId)
+    ) {
+      throw new RpcError("remote/unsupported", "This operation is unavailable for remote Threads");
+    }
+    if (!attachmentId) {
+      throw new RpcError("session/attachment-not-found", "The referenced image is unavailable.");
+    }
+    const peer = await this.fileEndpoint(identity.hostId, identity.threadId);
+    if (!this.attachments.supported(peer)) {
+      throw new RpcError(
+        "remote/attachments-unsupported",
+        "Remote peer does not support attachments.",
+      );
+    }
+    const view = this.entries.get(id)?.view ?? (await this.read(id));
+    return this.trackPageRead(id, view, () =>
+      this.attachments.readAttachmentBytes(peer, view, identity.threadId, attachmentId),
+    );
   }
   async uploadFile(
     id: string,
@@ -1101,55 +1048,55 @@ export class RemoteSessions {
   ): RemoteDraftPermissionLoader | undefined {
     const peer = this.peers?.source(draft.target.hostId);
     if (!peer) return undefined;
-    return async (harnessId) => {
-      const [inspection, saved] = await Promise.all([
-        peer.catalog.inspect(harnessId, draft.target.cwd).catch(() => undefined),
-        peer.preferences.configuration(harnessId).catch(() => undefined),
-      ]);
+    const toDraftPermissions = (
+      harnessId: string,
+      inspection: Awaited<ReturnType<PeerThreadSource["catalog"]["inspect"]>> | undefined,
+      savedModeId: string | undefined,
+    ) => {
       if (!inspection) return null;
       const view = nativePermissionView(harnessId, inspection, false);
       if (!view.catalog?.modes.length) return null;
-      const modeId = saved?.permissionModeId;
       return {
         view,
-        ...(modeId && view.catalog.modes.some((mode) => mode.id === modeId) ? { modeId } : {}),
+        ...(savedModeId && view.catalog.modes.some((mode) => mode.id === savedModeId)
+          ? { modeId: savedModeId }
+          : {}),
       };
     };
-  }
-  /** Peer preferences replace the whole per-Harness entry. Keep the saved mode on Model
-   * changes and retry from the latest revision if another client saves first. */
-  private async rememberPeerSelection(
-    peerSource: PeerThreadSource,
-    selection: ModelSelection,
-    permissionModeId?: string,
-  ): Promise<void> {
-    const { provider, model, reasoningEffort } = selection;
-    const preferences = peerSource.preferences;
-    for (let attempt = 0; ; attempt++) {
-      const { revision, configuration } = await preferences.readForWrite(provider);
-      try {
-        const mode = permissionModeId ?? configuration?.permissionModeId;
-        await preferences.remember(
-          provider,
-          {
-            model: harnessModelRefFromKey(model),
-            thinkingOptionId: reasoningEffort,
-            ...(mode ? { permissionModeId: mode } : {}),
-          },
-          revision,
-        );
-        return;
-      } catch (error) {
-        if (attempt + 1 >= PEER_PREFERENCE_WRITE_ATTEMPTS || !isPreferenceRevisionConflict(error))
-          throw error;
+    return async (harnessId) => {
+      const lookup = peer.catalog.inspectPreferWarmed(harnessId, draft.target.cwd);
+      const [inspection, saved] = await Promise.all([
+        lookup.inspection.catch(() => undefined),
+        peer.preferences.configuration(harnessId).catch(() => undefined),
+      ]);
+      const baseline = toDraftPermissions(harnessId, inspection, saved?.permissionModeId);
+      if (lookup.recalibrate) {
+        const expectedModeId = baseline?.modeId;
+        const calibration = lookup.recalibrate
+          .then(async (fresh) => {
+            if (this.closed || draft.discarded || draft.canonicalId || fresh.status !== "ready")
+              return;
+            const latestSaved = await peer.preferences
+              .configuration(harnessId)
+              .catch(() => undefined);
+            const next = toDraftPermissions(harnessId, fresh, latestSaved?.permissionModeId);
+            if (draft.recalibratePermissions(harnessId, expectedModeId, next, true)) {
+              if (this.drafts.get(draft.id) === draft) {
+                this.publishDraft(draft, ["nativePermissions", "permissions"]);
+              }
+            }
+          })
+          .catch(() => undefined);
+        draft.setPermissionCalibration(harnessId, calibration);
       }
-    }
+      return baseline;
+    };
   }
   private async rememberDraftSelection(draft: RemoteProjectDraft, permissionModeId?: string) {
     const peer = this.peers?.source(draft.target.hostId);
     if (!peer || !draft.selection) return;
     try {
-      await this.rememberPeerSelection(peer, draft.selection, permissionModeId);
+      await peer.preferences.rememberSelection(draft.selection, permissionModeId);
       // The Peer's preference events stay on its own hub.
       for (const candidate of this.drafts.values()) {
         if (candidate.target.hostId === draft.target.hostId) candidate.invalidateCatalog();
@@ -1476,6 +1423,7 @@ export class RemoteSessions {
     }
     for (const [id, draft] of this.drafts) {
       if (draft.target.hostId.startsWith("remote-peer:") && !this.hosts.has(draft.target.hostId)) {
+        draft.markDiscarded();
         this.drafts.delete(id);
         if (!draft.canonicalId) this.events.emit("api-session/removed", id);
       }
@@ -2187,6 +2135,7 @@ export class RemoteSessions {
     // Ephemeral aliases also fence repeated first sends. Expired IDs cannot target a native Thread.
     for (const [key, old] of this.drafts) {
       if (Date.now() - old.lastUsed > 24 * 60 * 60 * 1000 && !old.sending) {
+        old.markDiscarded();
         this.drafts.delete(key);
         if (!old.canonicalId) this.events.emit("api-session/removed", key);
       }
@@ -2424,7 +2373,11 @@ export class RemoteSessions {
         sessionId,
         ...entry.identity,
         cwd: entry.row.cwd,
-        projectId: resolveRemoteProjectId(this.workspaces?.remoteProjectId(sessionId), entry.row),
+        ...remoteProjectAssignment(
+          entry.identity.hostId,
+          this.workspaces?.remoteProjectId(sessionId),
+          entry.row,
+        ),
       })),
       ...[...this.drafts.values()]
         .filter((d) => !d.canonicalId)
@@ -3242,6 +3195,7 @@ export class RemoteSessions {
         if (!current.view || current.viewHarnessId !== harnessId) {
           if (current.view) this.retireView(current);
           current.view = this.createView(row, harnessId, current.viewOrigin, identity);
+          this.viewCreatedAt.set(current.view, Date.now());
           current.viewHarnessId = harnessId;
         }
         try {
@@ -3254,6 +3208,7 @@ export class RemoteSessions {
             throw error;
           this.retireView(current);
           current.view = this.createView(row, harnessId, current.viewOrigin, identity);
+          this.viewCreatedAt.set(current.view, Date.now());
           current.viewHarnessId = harnessId;
           current.view.update(row);
         }
@@ -3302,6 +3257,7 @@ export class RemoteSessions {
           this.events.emit("api-session/status", id, summary.running);
         }
         current.historyReadAt = Date.now();
+        this.evictUnderPressure();
         return current.view;
       } catch (error) {
         requireCurrent();
@@ -3492,6 +3448,7 @@ export class RemoteSessions {
             if (current.row.status.type !== "active") delete current.peerInteractionsBootstrapped;
           }
           current.view = history;
+          if (!this.viewCreatedAt.has(history)) this.viewCreatedAt.set(history, Date.now());
           if (hadHistoryError) {
             history.log.setProjection("remoteHistoryError", null);
             const clearedSummary = this.summary(id, current);
@@ -3676,6 +3633,7 @@ export class RemoteSessions {
             passSwr = false;
             continue;
           }
+          this.evictUnderPressure();
           return history;
         }
       } catch (error) {
@@ -3742,7 +3700,9 @@ export class RemoteSessions {
         : undefined;
     if (cachedView) {
       entry!.historyReadAt = Date.now();
+      entry!.followedOnce = true;
       this.unfollowedSince.delete(cachedView);
+      this.trackFollowClose(sessionId, cachedView, sink);
       // Push cached Peer history immediately (SWR) and reconcile in the background so
       // switching back to a recently visited Peer thread renders on tick 0.
       cachedView.log.follow(toolOutputSink(cachedView.log, sink), request);
@@ -3789,7 +3749,11 @@ export class RemoteSessions {
         return;
       }
       const latestEntry = this.entries.get(sessionId);
-      if (latestEntry?.view === view) latestEntry.peerFollowedOnce = true;
+      if (latestEntry?.view === view) {
+        latestEntry.peerFollowedOnce = true;
+        latestEntry.followedOnce = true;
+      }
+      this.trackFollowClose(sessionId, view, sink);
       view.log.follow(toolOutputSink(view.log, sink), request);
     } catch (error) {
       release();
@@ -3969,16 +3933,9 @@ export class RemoteSessions {
   ): void {
     const updatedAt = view.thread.updatedAt;
     const lastTurnId = view.thread.turns.at(-1)?.id;
-    const previous = entry.usageRequest;
-    if (
-      previous?.view === view &&
-      (previous.pending ||
-        (!force &&
-          previous.updatedAt === updatedAt &&
-          previous.lastTurnId === lastTurnId &&
-          Date.now() < previous.retryAt))
-    ) {
-      if (force && previous.pending) previous.dirty = true;
+    const decision = shouldFetchRemoteUsage(entry, view, updatedAt, lastTurnId, force);
+    if (decision !== "fetch") {
+      if (decision === "defer" && entry.usageRequest) entry.usageRequest.dirty = true;
       return;
     }
     const request: NonNullable<Entry["usageRequest"]> = {
@@ -4065,7 +4022,7 @@ export class RemoteSessions {
       if (!view) continue;
       if (
         view.log.hasFollowers ||
-        (entry.reading && !entry.swrReading) ||
+        Boolean(entry.reading) ||
         (this.paging.get(view) ?? 0) > 0 ||
         this.isEntryActive(id, entry, view)
       ) {
@@ -4080,9 +4037,53 @@ export class RemoteSessions {
       }
     }
   }
+  private trackFollowClose(id: string, view: ChThreadView, sink: StreamSink): void {
+    sink.onClose(() => {
+      const current = this.entries.get(id);
+      if (current?.view === view) current.historyReadAt = Date.now();
+    });
+  }
+  viewPressureDiagnostics(): ViewPressureDiagnostics {
+    return { ...this.pressureDiagnostics };
+  }
+  /** Retire whole unprotected idle remote/Peer views oldest-`historyReadAt` first when over budget. */
+  evictUnderPressure(now = Date.now()): PressureEvictionResult {
+    if (this.closed) return selectPressureEvictions([], this.viewBudget);
+    return evictViewsUnderBudget(
+      this.entries,
+      (id, entry) => {
+        const { view } = entry;
+        if (!view) return undefined;
+        let createdAt = this.viewCreatedAt.get(view);
+        if (createdAt === undefined) this.viewCreatedAt.set(view, (createdAt = now));
+        const awaitingFirstFollow =
+          !entry.followedOnce &&
+          !entry.peerFollowedOnce &&
+          now - createdAt < this.viewBudget.openGraceMs;
+        return {
+          id,
+          bytes: view.estimatedBytes(),
+          lastAccessedAt: entry.historyReadAt ?? 0,
+          protected:
+            view.log.hasFollowers ||
+            Boolean(entry.reading) ||
+            (this.paging.get(view) ?? 0) > 0 ||
+            this.isEntryActive(id, entry, view) ||
+            awaitingFirstFollow,
+        };
+      },
+      (id) => {
+        const entry = this.entries.get(id);
+        if (entry?.view) this.retireView(entry);
+      },
+      this.viewBudget,
+      this.pressureDiagnostics,
+    );
+  }
   private retireView(entry: Entry, peerSource?: PeerThreadSource): void {
     if (!entry.view) return;
     this.unfollowedSince.delete(entry.view);
+    this.viewCreatedAt.delete(entry.view);
     entry.viewOrigin = Math.max(entry.viewOrigin ?? 0, entry.view.log.lastSeq + 2);
     entry.retiredCatalogProjections = captureCatalogFingerprints(entry.view.log.projections);
     if (typeof entry.view.log.projections.threadTreeParent === "string") {
@@ -4095,6 +4096,7 @@ export class RemoteSessions {
     delete entry.viewHarnessId;
     delete entry.historyReadAt;
     delete entry.peerFollowedOnce;
+    delete entry.followedOnce;
     delete entry.swrReading;
     delete entry.peerInspected;
     delete entry.usageRequest;
@@ -4511,6 +4513,7 @@ export class RemoteSessions {
           }
           case "workspace/deleteSession":
           case "session/delete": {
+            draft.markDiscarded();
             this.drafts.delete(id);
             this.events.emit("api-session/removed", id);
             return {};
@@ -4582,7 +4585,13 @@ export class RemoteSessions {
         requestOf(args),
         this.followLifetime.signal,
         () => this.entries.get(threadId)?.historyError,
-        (view) => this.entries.get(threadId)?.view === view,
+        (view) => {
+          const entry = this.entries.get(threadId);
+          if (entry?.view !== view) return false;
+          entry.followedOnce = true;
+          this.trackFollowClose(threadId, view, sink);
+          return true;
+        },
         (view) => {
           const entry = this.entries.get(threadId);
           if (entry?.view === view) this.loadQueue(threadId, entry);
@@ -4731,30 +4740,8 @@ export class RemoteSessions {
         : source.inspectThreadCommands(identity.threadId);
     }
     if (method === "session/attachment") {
-      const identity = remoteSessionIdentity(id);
-      if (!identity) throw new RpcError("remote/identity-invalid", "Remote identity required");
-      if (
-        !identity.hostId.startsWith(REMOTE_PEER_HOST_ID_PREFIX) &&
-        !this.usesSshFiles(identity.hostId)
-      ) {
-        throw new RpcError(
-          "remote/unsupported",
-          "This operation is unavailable for remote Threads",
-        );
-      }
       const attachmentId = typeof request.attachmentId === "string" ? request.attachmentId : "";
-      if (!attachmentId) {
-        throw new RpcError("session/attachment-not-found", "The referenced image is unavailable.");
-      }
-      const peer = await this.fileEndpoint(identity.hostId, identity.threadId);
-      if (!this.attachments.supported(peer)) {
-        throw new RpcError(
-          "remote/attachments-unsupported",
-          "Remote peer does not support attachments.",
-        );
-      }
-      const view = this.entries.get(id)?.view ?? (await this.read(id));
-      return this.attachments.readAttachment(peer, view, identity.threadId, attachmentId);
+      return toBase64AttachmentResponse(await this.readCanonicalAttachmentBytes(id, attachmentId));
     }
     if (method === "session/prompt") {
       const identity = remoteSessionIdentity(id);

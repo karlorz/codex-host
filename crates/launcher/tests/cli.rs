@@ -345,7 +345,7 @@ fn help_prints_usage_to_stdout_and_succeeds() {
         assert!(stdout.starts_with("usage:\n"), "{argument}");
         for command in [
             "codexhost --version",
-            "codexhost app [--onboarding]",
+            "codexhost app [--onboarding | --install-runtime [--force]]",
             "codexhost launch-prefs get --json",
             "codexhost desktop-screenshot",
             "codexhost host info|list ...",
@@ -373,7 +373,10 @@ fn native_subcommand_help_succeeds_without_starting_services() {
         (&["inspect"], "codexhost inspect [--json]"),
         (&["status"], "codexhost status"),
         (&["stop"], "codexhost stop ["),
-        (&["app"], "codexhost app [--onboarding]"),
+        (
+            &["app"],
+            "codexhost app [--onboarding | --install-runtime [--force]]",
+        ),
         (&["launch-prefs"], "codexhost launch-prefs get --json"),
         (&["autostart"], "codexhost autostart on|off|status"),
         (
@@ -729,6 +732,7 @@ fn internal_exec_disclaimed_validates_arguments_and_replaces_process_in_place() 
     }
 
     let mut child = Command::new(launcher_path())
+        .current_dir(std::env::temp_dir())
         .args([
             "internal",
             "exec-disclaimed",

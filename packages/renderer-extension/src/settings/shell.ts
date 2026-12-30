@@ -1,12 +1,13 @@
 import settingsCss from "./shell.css";
-import accountsCss from "./accounts.css";
 import enrollmentCss from "./enrollment.css";
+import accountsCss from "./accounts.css";
 import delegationCss from "./delegation.css";
 import sponsorEffectsCss from "./sponsor-effects.css";
 import aboutPageCss from "./about-page.css";
 import updatesPageCss from "./updates-page.css";
 import consoleComponentsCss from "../console/components.css";
 import receiptCss from "../console/receipt.css";
+import annualReportCss from "../console/annual-report/annual-report.css";
 import usageCss from "../console/usage/usage.css";
 import tailwindCss from "./tailwind.css";
 import coloredBrandCss from "../renderer-brand-mark.css";
@@ -28,8 +29,13 @@ import {
   DEFAULT_RENDERER_SETTINGS_MESSAGES,
   type RendererSettingsMessages,
 } from "./localization.js";
-import { CODEXHOST_GITHUB_REPOSITORY_URL, createDefaultRendererSettingsRegistry } from "./pages.js";
+import {
+  CODEXHOST_GITHUB_REPOSITORY_URL,
+  createDefaultRendererSettingsRegistry,
+  resolveLegacyRendererSettingsPageId,
+} from "./pages.js";
 import { RELEASE_ANNOUNCEMENT_DIALOG_ATTRIBUTE } from "./release-announcement-dialog.js";
+import { configureSettingsNavStrip, trapSettingsModalFocus } from "./shell-navigation.js";
 
 export const SETTINGS_SHELL_ATTRIBUTE = "data-codexhost-settings-shell";
 export const RENDERER_SETTINGS_COLOR_SCHEME = "inherit";
@@ -107,7 +113,7 @@ export function mountRendererSettingsShell(
   const shadow = root.attachShadow({ mode: "open" });
   const style = ownerDocument.createElement("style");
   // Tailwind declares the cascade layer order, so it must precede the unlayered settings CSS.
-  style.textContent = `${tailwindCss}\n${settingsCss}\n${accountsCss}\n${enrollmentCss}\n${delegationCss}\n${sponsorEffectsCss}\n${aboutPageCss}\n${updatesPageCss}\n${consoleComponentsCss}\n${usageCss}\n${receiptCss}\n${coloredBrandCss}`;
+  style.textContent = `${tailwindCss}\n${settingsCss}\n${enrollmentCss}\n${accountsCss}\n${delegationCss}\n${sponsorEffectsCss}\n${aboutPageCss}\n${updatesPageCss}\n${consoleComponentsCss}\n${usageCss}\n${receiptCss}\n${annualReportCss}\n${coloredBrandCss}`;
 
   const surface = ownerDocument.createElement("div");
   surface.className = "codexhost-settings-page";
@@ -157,6 +163,24 @@ export function mountRendererSettingsShell(
   const sidebar = ownerDocument.createElement("aside");
   sidebar.className = "settings-sidebar";
 
+  const navStrip = ownerDocument.createElement("div");
+  navStrip.className = "settings-nav-strip";
+  const createNavScrollButton = (direction: "prev" | "next"): HTMLButtonElement => {
+    const button = ownerDocument.createElement("button");
+    button.type = "button";
+    button.tabIndex = -1;
+    button.className = `settings-nav-scroll settings-nav-scroll--${direction}`;
+    const label = direction === "prev" ? messages.scrollSectionsLeft : messages.scrollSectionsRight;
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    button.append(
+      createRendererSettingsIcon(direction === "prev" ? "chevron-left" : "chevron-right", 15),
+    );
+    return button;
+  };
+  const navScrollPrev = createNavScrollButton("prev");
+  const navScrollNext = createNavScrollButton("next");
+
   const navigation = ownerDocument.createElement("nav");
   navigation.className = "settings-nav";
   navigation.setAttribute("aria-label", messages.sectionsLabel);
@@ -165,7 +189,8 @@ export function mountRendererSettingsShell(
   const pageContent = ownerDocument.createElement("div");
   pageContent.className = "settings-page__content";
   page.append(pageContent);
-  sidebar.append(navigation);
+  navStrip.append(navScrollPrev, navigation, navScrollNext);
+  sidebar.append(navStrip);
   layout.append(sidebar, page);
   frame.append(header, layout);
   frame.setAttribute("aria-labelledby", brandCopy.id);
@@ -177,6 +202,13 @@ export function mountRendererSettingsShell(
   const navigationState = new RendererSettingsNavigationState(resolvedRegistry);
   const navigationButtons = new Map<string, HTMLButtonElement>();
   const dynamicPagesById = new Map<string, RendererSettingsDynamicPageEntry>();
+  const navStripControl = configureSettingsNavStrip(
+    ownerDocument,
+    navStrip,
+    navigation,
+    navScrollPrev,
+    navScrollNext,
+  );
   let activePageId = navigationState.activePageId;
   let activePageDefinition: RendererSettingsPageDefinition | null = null;
   let activePageRevision: string | undefined;
@@ -188,6 +220,15 @@ export function mountRendererSettingsShell(
   let suppressBackdropClick = false;
   let lifecycleGeneration = 0;
   let disposed = false;
+
+  const resolveTargetPageId = (pageId: string): string | undefined => {
+    if (resolvedRegistry.getPage(pageId) || dynamicPagesById.has(pageId)) return pageId;
+    const mapped = resolveLegacyRendererSettingsPageId(pageId);
+    if (mapped !== pageId && (resolvedRegistry.getPage(mapped) || dynamicPagesById.has(mapped))) {
+      return mapped;
+    }
+    return undefined;
+  };
 
   const resolvePage = (pageId: string): RendererSettingsPageDefinition | undefined =>
     resolvedRegistry.getPage(pageId) ?? dynamicPagesById.get(pageId)?.definition;
@@ -216,8 +257,15 @@ export function mountRendererSettingsShell(
   };
 
   const navigateToPage = (pageId: string): boolean => {
-    if (disposed || !resolvePage(pageId)) return false;
-    activatePage(pageId);
+    if (disposed) return false;
+    const targetPageId = resolveTargetPageId(pageId);
+    if (!targetPageId) return false;
+    activatePage(targetPageId);
+    if (pageId === "sponsor" && targetPageId === "about") {
+      pageContent
+        .querySelector<HTMLElement>("[data-about-sponsor-section]")
+        ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    }
     if (!surface.hidden) focusActiveNavigation();
     return true;
   };
@@ -233,6 +281,7 @@ export function mountRendererSettingsShell(
     activePageDefinition = definition;
     activePageRevision = dynamicPagesById.get(pageId)?.revision;
     setActiveNavigation(navigationButtons, pageId);
+    navStripControl.ensureElementVisible(navigationButtons.get(pageId) ?? null);
     pageContent.dataset.page = pageId;
     pageContent.replaceChildren();
     const scope = new RendererSettingsPageScope();
@@ -353,6 +402,8 @@ export function mountRendererSettingsShell(
     nodes.push(starLink);
     navigation.replaceChildren(...nodes);
     setActiveNavigation(navigationButtons, activePageId);
+    navStripControl.update();
+    navStripControl.ensureElementVisible(navigationButtons.get(activePageId) ?? null);
   };
 
   renderNavigation();
@@ -476,6 +527,11 @@ export function mountRendererSettingsShell(
   };
   const onKeyDown = (event: KeyboardEvent): void => {
     if (event.defaultPrevented || event.isComposing) return;
+    if (event.key === "Tab") {
+      if (hasOpenNestedOverlay()) return;
+      trapSettingsModalFocus(frame, shadow, event);
+      return;
+    }
     const macBack =
       event.metaKey && !event.shiftKey && !event.ctrlKey && !event.altKey && event.key === "[";
     const altBack =
@@ -510,7 +566,8 @@ export function mountRendererSettingsShell(
     openSettings(nextOpener, pageId = resolvedRegistry.defaultPageId) {
       if (disposed || !supported) return false;
       renderNavigation();
-      if (!resolvePage(pageId)) return false;
+      const targetPageId = resolveTargetPageId(pageId);
+      if (!targetPageId) return false;
       lifecycleGeneration += 1;
       const wasHidden = surface.hidden;
       if (wasHidden) {
@@ -531,12 +588,22 @@ export function mountRendererSettingsShell(
       } else if (nextOpener?.isConnected) {
         opener = nextOpener;
       }
-      activatePage(pageId);
+      activatePage(targetPageId);
       if (wasHidden) {
         surface.hidden = false;
         onOpenChange?.(true);
       }
-      queueMicrotask(focusActiveNavigation);
+      if (pageId === "sponsor" && targetPageId === "about") {
+        pageContent
+          .querySelector<HTMLElement>("[data-about-sponsor-section]")
+          ?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      }
+      navStripControl.update();
+      queueMicrotask(() => {
+        navStripControl.update();
+        navStripControl.ensureElementVisible(navigationButtons.get(activePageId) ?? null);
+        focusActiveNavigation();
+      });
       return true;
     },
     navigateToPage,
@@ -550,6 +617,7 @@ export function mountRendererSettingsShell(
       sawPointerDown = false;
       suppressBackdropClick = false;
       unsubscribePluginPages?.();
+      navStripControl.dispose();
       navigation.removeEventListener("click", onNavigationClick);
       closeButton.removeEventListener("click", onCloseClick);
       surface.removeEventListener("click", onSurfaceClick);

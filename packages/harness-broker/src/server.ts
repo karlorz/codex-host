@@ -67,6 +67,7 @@ interface ServerSession {
   generation: number;
   owner: string;
   cwd: string;
+  additionalDirectories?: readonly string[];
   environment?: OpenSessionInput["environment"];
   nativeId?: string;
   nativeRef?: HarnessSession["initialState"]["nativeRef"];
@@ -343,6 +344,7 @@ function sessionMetadata(record: ServerSession, adapter: HarnessAdapter): object
     readCapabilities: true,
     acceptsSteerConfirmation: true,
     readBackgroundWork: record.session.hasBackgroundWork !== undefined,
+    stopBackgroundWork: record.session.stopBackgroundWork !== undefined,
     readAccountCredits: record.session.readAccountCredits !== undefined,
     supportsIndependentSnapshotRead:
       typeof adapter.readSnapshot === "function" &&
@@ -900,6 +902,9 @@ export async function startHarnessBrokerServer(input: {
                 kind: "resume",
                 nativeRef: recovery.nativeRef,
                 cwd: recovery.cwd,
+                ...(recovery.additionalDirectories?.length
+                  ? { additionalDirectories: recovery.additionalDirectories }
+                  : {}),
                 ...(recovery.environment ? { environment: recovery.environment } : {}),
               }
             : parsed
@@ -1033,11 +1038,13 @@ export async function startHarnessBrokerServer(input: {
             };
           }
           const delayedCreateIdentity = openInput.kind === "create" && !nativeKey;
+          const additionalDirectories = openInput.additionalDirectories;
           const record: ServerSession = {
             id: openReservation,
             generation: 1,
             owner: state.id,
             cwd: openInput.cwd,
+            ...(additionalDirectories?.length ? { additionalDirectories } : {}),
             ...(openInput.environment ? { environment: openInput.environment } : {}),
             ...(nativeId ? { nativeId } : {}),
             ...(opened.value.initialState.nativeRef
@@ -1189,6 +1196,20 @@ export async function startHarnessBrokerServer(input: {
       if (request.method === "session.readBackgroundWork") {
         return requireSession(request.params).session.hasBackgroundWork?.() ?? false;
       }
+      if (request.method === "session.stopBackgroundWork") {
+        const record = requireSession(request.params);
+        return record.session.stopBackgroundWork
+          ? record.session.stopBackgroundWork()
+          : {
+              ok: false,
+              error: {
+                code: "unsupported",
+                message: "Harness Session does not support stopping background work",
+                retryable: false,
+                stage: "harnessBroker",
+              },
+            };
+      }
       if (request.method === "session.readAccountCredits") {
         return parseHarnessAccountCredits(
           await requireSession(request.params).session.readAccountCredits?.(),
@@ -1220,6 +1241,7 @@ export async function startHarnessBrokerServer(input: {
               turnId: command.turnId,
               commandId: command.commandId,
               ...(command.arguments ? { arguments: command.arguments } : {}),
+              composerSuggestions: command.composerSuggestions,
             })
           : { ok: false, error: harnessError("Commands unavailable", false) };
       }
@@ -1248,6 +1270,9 @@ export async function startHarnessBrokerServer(input: {
         const reopened = await input.adapter.open({
           kind: "resume",
           cwd: record.cwd,
+          ...(record.additionalDirectories?.length
+            ? { additionalDirectories: record.additionalDirectories }
+            : {}),
           nativeRef,
           ...(record.environment ? { environment: record.environment } : {}),
         });
@@ -1347,7 +1372,12 @@ export async function startHarnessBrokerServer(input: {
                 kind: "response",
                 id: randomUUID(),
                 ok: true,
-                value: { ready: true, supportsRestoreSelection: true },
+                value: {
+                  ready: true,
+                  supportsRestoreSelection: true,
+                  supportsAdditionalDirectories: true,
+                  supportsCreatePrewarm: true,
+                },
               });
             })
             .finally(release)

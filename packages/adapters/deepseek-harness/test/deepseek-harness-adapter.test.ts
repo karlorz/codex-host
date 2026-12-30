@@ -1,3 +1,9 @@
+import { EventEmitter } from "node:events";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { PassThrough } from "node:stream";
+import type { ChildProcess } from "node:child_process";
 import { setImmediate as waitImmediate } from "node:timers/promises";
 
 import type {
@@ -15,6 +21,7 @@ import { DeepSeekHarnessAdapter } from "../src/deepseek-harness-adapter.js";
 import {
   classifyDeepSeekVersionOutput,
   DeepSeekGenerationProbeError,
+  probeDeepSeekExecutableGeneration,
   type DeepSeekExecutableGeneration,
 } from "../src/generation-selector.js";
 
@@ -36,6 +43,9 @@ const VERIFIED_VERSIONS = [
   "0.3.0-rc.1",
   "0.3.0-rc.2",
   "0.3.0-rc.3",
+  "0.3.0-rc.4",
+  "0.3.0-rc.5",
+  "0.4.0-rc.1",
 ] as const;
 
 const readyInspection: HarnessInspection = {
@@ -326,6 +336,130 @@ describe("DeepSeek public generation selector", () => {
     expect(probeExecutable).toHaveBeenCalledOnce();
     await adapter.close();
   });
+
+  it.each([
+    {
+      name: "timeout",
+      expectedProbeCode: "unavailable",
+      expectedMessagePart: "timed out",
+      runProbe: (command: string, deps: Parameters<typeof probeDeepSeekExecutableGeneration>[1]) =>
+        probeDeepSeekExecutableGeneration({ command, timeoutMs: 25, cleanupTimeoutMs: 50 }, deps),
+      trigger: () => undefined,
+    },
+    {
+      name: "output overflow",
+      expectedProbeCode: "protocolError",
+      expectedMessagePart: "output limit exceeded",
+      runProbe: (command: string, deps: Parameters<typeof probeDeepSeekExecutableGeneration>[1]) =>
+        probeDeepSeekExecutableGeneration(
+          { command, outputLimitBytes: 8, cleanupTimeoutMs: 50 },
+          deps,
+        ),
+      trigger: (child: PassThrough) => {
+        child.emit("data", "123456789");
+      },
+    },
+  ])(
+    "preserves $name probe and cleanup reason codes and refreshes cached terminal diagnostics",
+    async ({ expectedProbeCode, expectedMessagePart, runProbe, trigger }) => {
+      const directory = mkdtempSync(path.join(os.tmpdir(), "codexhost-dsh-3532-"));
+      const command = path.join(directory, "dsh.exe");
+      writeFileSync(command, "fixture");
+      chmodSync(command, 0o755);
+
+      let now = 1_000;
+      const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const probeExecutable = vi.fn(() => {
+        const child = new EventEmitter() as ChildProcess & {
+          stdout: PassThrough;
+          stderr: PassThrough;
+        };
+        Object.assign(child, {
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          exitCode: null,
+          signalCode: null,
+          kill: vi.fn(() => true),
+        });
+        const pending = runProbe(command, {
+          spawn: () => {
+            queueMicrotask(() => trigger(child.stdout));
+            return child;
+          },
+          terminateProcessTree: () => {
+            now = 22_344;
+            queueMicrotask(() => {
+              Object.assign(child, { exitCode: null, signalCode: "SIGKILL" });
+              child.emit("close", null, "SIGKILL");
+            });
+            throw Object.assign(
+              new Error("taskkill C:\\secret-path\\dsh.cmd stderr=raw-secret-canary"),
+              { code: "EPERM" },
+            );
+          },
+        });
+        return pending;
+      });
+      const adapter = new DeepSeekHarnessAdapter({}, { probeExecutable });
+      try {
+        const first = await adapter.inspect();
+        expect(first).toMatchObject({
+          status: "unavailable",
+          error: {
+            code: "processExited",
+            retryable: false,
+            stage: "version",
+            durationMs: 21_344,
+          },
+        });
+        if (first.status !== "unavailable") throw new Error("expected unavailable inspection");
+        expect(first.error.diagnostic).toBe(
+          `probe=${expectedProbeCode};cleanup=cleanupFailed:EPERM`,
+        );
+        expect(first.error.message).toContain(expectedProbeCode);
+        expect(first.error.message).toContain(expectedMessagePart);
+        expect(first.error.message).toContain("cleanup");
+        expect(JSON.stringify(first)).not.toContain("raw-secret-canary");
+        expect(JSON.stringify(first)).not.toContain("secret-path");
+
+        now = 30_000;
+        const refreshed = await adapter.inspect({ refresh: true });
+        expect(refreshed).toMatchObject({
+          status: "unavailable",
+          error: {
+            code: "processExited",
+            retryable: false,
+            stage: "version",
+            diagnostic: first.error.diagnostic,
+          },
+        });
+        if (refreshed.status !== "unavailable") throw new Error("expected unavailable inspection");
+        expect(refreshed.error.durationMs).toBe(0);
+        expect(refreshed.error.durationMs).not.toBe(21_344);
+        expect(refreshed.error.message).toMatch(/restart.*Host/iu);
+        expect(refreshed.error.message).toContain("重启 Host");
+
+        const refreshedAvailability = await adapter.inspect({
+          purpose: "availability",
+          refresh: true,
+        });
+        expect(refreshedAvailability).toMatchObject({
+          status: "unavailable",
+          error: {
+            code: "processExited",
+            stage: "version",
+            diagnostic: first.error.diagnostic,
+            durationMs: 0,
+          },
+        });
+        expect(probeExecutable).toHaveBeenCalledOnce();
+      } finally {
+        nowSpy.mockRestore();
+        await adapter.close();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("rejects an external bootstrap URL without probing or echoing its token", async () => {
     const probeExecutable = vi.fn();
@@ -854,7 +988,12 @@ describe("DeepSeek public generation selector", () => {
                 });
                 return Promise.resolve(inspection);
               },
-              () => Promise.reject(new Error("process tree survived")),
+              () =>
+                Promise.reject(
+                  new Error(
+                    `process tree survived; Authorization: Bearer fixture-secret ${"x".repeat(600)}`,
+                  ),
+                ),
             ),
         },
       );
@@ -862,10 +1001,16 @@ describe("DeepSeek public generation selector", () => {
         status: "unavailable",
         error: firstFault,
       });
-      await expect(adapter.inspect({ refresh: true })).resolves.toMatchObject({
+      const refreshed = await adapter.inspect({ refresh: true });
+      expect(refreshed).toMatchObject({
         status: "unavailable",
         error: { code: "internalError", stage: "cleanup", retryable: false },
       });
+      if (refreshed.status !== "unavailable") throw new Error("expected cleanup failure");
+      expect(refreshed.error.diagnostic).toContain("process tree survived");
+      expect(refreshed.error.diagnostic).not.toContain("fixture-secret");
+      expect(refreshed.error.diagnostic!.length).toBeLessThanOrEqual(400);
+      expect(refreshed.error.diagnostic!.endsWith("...")).toBe(true);
       await expect(adapter.close()).rejects.toThrow(
         "DeepSeek Harness Adapter cleanup did not complete",
       );
@@ -921,7 +1066,7 @@ describe("DeepSeek public generation selector", () => {
 
   it("blocks replacement and reports cleanup failure when a faulted delegate cannot stop", async () => {
     const first = new FakeAdapter(undefined, () =>
-      Promise.reject(new Error("process tree survived")),
+      Promise.reject(new Error("process tree survived; Authorization: Bearer fixture-secret")),
     );
     let firstOnFault: (() => void) | undefined;
     const createModernAdapter = vi.fn((options) => {
@@ -949,10 +1094,14 @@ describe("DeepSeek public generation selector", () => {
       await expect(adapter.inspect()).resolves.toBe(readyInspection);
 
       firstOnFault?.();
-      await expect(adapter.open({ kind: "create", cwd: "fixture" })).resolves.toMatchObject({
+      const openFailure = await adapter.open({ kind: "create", cwd: "fixture" });
+      expect(openFailure).toMatchObject({
         ok: false,
         error: { code: "internalError", retryable: false, stage: "cleanup" },
       });
+      if (openFailure.ok) throw new Error("expected cleanup failure");
+      expect(openFailure.error.diagnostic).toContain("process tree survived");
+      expect(openFailure.error.diagnostic).not.toContain("fixture-secret");
       await expect(adapter.inspect({ refresh: true })).resolves.toMatchObject({
         status: "unavailable",
         error: { code: "internalError", retryable: false, stage: "cleanup" },

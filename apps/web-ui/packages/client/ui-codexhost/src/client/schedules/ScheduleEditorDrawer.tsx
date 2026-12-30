@@ -3,9 +3,10 @@
  * - Target selector: Existing thread / New thread (reuse vs per_run) / Group chat
  * - Frequency builder: Once / Every / Daily / Weekly / Cron + IANA timezone
  * - Real-time validation (`validateScheduleTrigger`) & next-3-runs preview (`previewScheduleRuns`)
- * - Desktop right-side drawer & <=720px mobile BottomSheet parity with CJK IME guards
+ * - Desktop centered modal & <=720px mobile BottomSheet parity with CJK IME guards
  */
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -17,7 +18,13 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import clsx from "clsx";
-import { AlertCircle, CalendarClock, Check, ChevronDown, Clock, X } from "lucide-react";
+import {
+  AltArrowDownIcon,
+  CheckIcon,
+  ClockCircleIcon,
+  CloseIcon,
+  DangerCircleIcon,
+} from "@solar-icons/react/linear";
 import type { SessionListState } from "@deepseek-ai/dsh-api-session-controller/client";
 import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import type { HostObservable, TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
@@ -34,6 +41,7 @@ import {
   useModalLayer,
   usePortalContainer,
   usePresenceExit,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { workspaceTitleOf } from "@deepseek-ai/dsh-util-workspace-path";
 import {
@@ -69,10 +77,14 @@ import {
 import type { SchedulesLocaleKey } from "./locales.ts";
 import { ScheduleTimeInput } from "./ScheduleTimeInput.tsx";
 import type { ScheduleEditorRequest, SchedulesStore } from "./store.ts";
+import { buildScheduleThreadOptions } from "./thread-options.ts";
 import css from "./ScheduleEditorDrawer.module.css";
 
 const MOBILE_QUERY = "(max-width: 720px)";
-const DRAWER_EXIT_MS = 200;
+const DRAWER_EXIT_MS = 140;
+const MAX_VISIBLE_PICKER_OPTIONS = 50;
+const EMPTY_THREAD_OPTIONS: readonly SelectFieldOption<string>[] = [];
+const NOOP_UNSUBSCRIBE = (): void => {};
 const INTERVAL_PRESETS = [5, 15, 30, 60, 180] as const;
 const CRON_PRESETS = ["0 9 * * 1-5", "0 9 * * *", "*/30 * * * *"] as const;
 const WEEKDAY_ORDER = [1, 2, 3, 4, 5, 6, 0] as const;
@@ -308,8 +320,38 @@ function buildTriggerFromDraft(
   }
 }
 
-export function ScheduleEditorDrawer({
+export function ScheduleEditorDrawer(props: ScheduleEditorDrawerProps): ReactNode {
+  const open = props.request !== null;
+  const { mounted, leaving } = usePresenceExit(open, DRAWER_EXIT_MS);
+  const lastRequestRef = useRef<ScheduleEditorRequest | null>(props.request);
+  if (props.request !== null) {
+    lastRequestRef.current = props.request;
+  }
+  const activeRequest = props.request ?? lastRequestRef.current;
+
+  if (!mounted || activeRequest === null) return null;
+
+  return (
+    <ScheduleEditorDrawerContent
+      {...props}
+      open={open}
+      activeRequest={activeRequest}
+      leaving={leaving}
+    />
+  );
+}
+
+interface ScheduleEditorDrawerContentProps extends ScheduleEditorDrawerProps {
+  readonly open: boolean;
+  readonly activeRequest: ScheduleEditorRequest;
+  readonly leaving: boolean;
+}
+
+function ScheduleEditorDrawerContent({
   request,
+  open,
+  activeRequest,
+  leaving,
   schedulesStore,
   sessionsList,
   workspacesList,
@@ -320,38 +362,45 @@ export function ScheduleEditorDrawer({
   onSaved,
   onClose,
   t,
-}: ScheduleEditorDrawerProps): ReactNode {
-  const open = request !== null;
+}: ScheduleEditorDrawerContentProps): ReactNode {
   const formId = useId();
   const isMobile = useIsMobileViewport();
   const portalContainer = usePortalContainer();
-  const drawerRef = useRef<HTMLElement | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
   const cwdInputRef = useRef<HTMLInputElement | null>(null);
-  const { mounted, leaving } = usePresenceExit(open && !isMobile, DRAWER_EXIT_MS);
   const ime = useImeGuard(request);
 
-  const sessions = useSyncExternalStore(
-    (listener) => sessionsList.subscribe(listener),
-    () => sessionsList.getSnapshot(),
+  const subscribeWorkspaces = useCallback(
+    (listener: () => void) => workspacesList.subscribe(listener),
+    [workspacesList],
   );
-  const workspaces = useSyncExternalStore(
-    (listener) => workspacesList.subscribe(listener),
-    () => workspacesList.getSnapshot(),
+  const getWorkspacesSnapshot = useCallback(() => workspacesList.getSnapshot(), [workspacesList]);
+  const subscribeRoles = useCallback(
+    (listener: () => void) => rolesStore.subscribe(listener),
+    [rolesStore],
   );
-  const rolesState = useSyncExternalStore(
-    (listener) => rolesStore.subscribe(listener),
-    () => rolesStore.getSnapshot(),
+  const getRolesSnapshot = useCallback(() => rolesStore.getSnapshot(), [rolesStore]);
+  const subscribeCatalog = useCallback(
+    (listener: () => void) => harnessCatalog.subscribe(listener),
+    [harnessCatalog],
   );
-  const catalogState = useSyncExternalStore(
-    (listener) => harnessCatalog.subscribe(listener),
-    () => harnessCatalog.getSnapshot(),
+  const getCatalogSnapshot = useCallback(() => harnessCatalog.getSnapshot(), [harnessCatalog]);
+  const subscribeGroups = useCallback(
+    (listener: () => void) =>
+      groupStore ? groupStore.store.subscribe(listener) : NOOP_UNSUBSCRIBE,
+    [groupStore],
   );
-  const groupState = useSyncExternalStore(
-    (listener) => (groupStore ? groupStore.store.subscribe(listener) : () => {}),
+  const getGroupsSnapshot = useCallback(
     () => (groupStore ? groupStore.store.getSnapshot() : null),
+    [groupStore],
   );
+
+  const workspaces = useSyncExternalStore(subscribeWorkspaces, getWorkspacesSnapshot);
+  const rolesState = useSyncExternalStore(subscribeRoles, getRolesSnapshot);
+  const catalogState = useSyncExternalStore(subscribeCatalog, getCatalogSnapshot);
+  const groupState = useSyncExternalStore(subscribeGroups, getGroupsSnapshot);
 
   const localWorkspaces = useMemo(
     () =>
@@ -366,10 +415,20 @@ export function ScheduleEditorDrawer({
   const rooms: readonly GroupRoom[] = groupState?.rooms ?? [];
   const firstRoomId = rooms[0]?.roomId ?? "";
 
-  const [lastRequest, setLastRequest] = useState<ScheduleEditorRequest | null>(request);
   const [draft, setDraft] = useState<FormDraft>(() =>
-    createInitialDraft(request, defaultCwd, defaultHarnessId, firstRoomId),
+    createInitialDraft(activeRequest, defaultCwd, defaultHarnessId, firstRoomId),
   );
+  const needsSessions = draft.targetKind === "thread";
+  const subscribeSessions = useCallback(
+    (listener: () => void) =>
+      open && needsSessions ? sessionsList.subscribe(listener) : NOOP_UNSUBSCRIBE,
+    [open, needsSessions, sessionsList],
+  );
+  const getSessionsSnapshot = useCallback(
+    () => (needsSessions ? sessionsList.getSnapshot() : null),
+    [needsSessions, sessionsList],
+  );
+  const sessions = useSyncExternalStore(subscribeSessions, getSessionsSnapshot);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const submittingRef = useRef(false);
@@ -396,7 +455,6 @@ export function ScheduleEditorDrawer({
       defaultHarnessId: harnessDefault,
       firstRoomId: roomDefault,
     } = defaultsRef.current;
-    setLastRequest(request);
     setDraft(createInitialDraft(request, cwdDefault, harnessDefault, roomDefault));
     setErrorToast(null);
     setAdvancedOpen(
@@ -421,40 +479,34 @@ export function ScheduleEditorDrawer({
 
   useModalLayer(drawerRef, open && !isMobile, onClose);
 
-  const activeRequest = request ?? lastRequest;
-  const isEdit = activeRequest?.mode === "edit";
+  const isEdit = activeRequest.mode === "edit";
 
-  // Build selectable thread options (excluding blank & subagent sessions)
+  const selectedThreadTitleSnapshot =
+    activeRequest.mode === "edit" && activeRequest.schedule.target.kind === "thread"
+      ? activeRequest.schedule.target.threadTitleSnapshot
+      : activeRequest.mode === "create" && activeRequest.presetTarget?.kind === "thread"
+        ? activeRequest.presetTarget.threadTitleSnapshot
+        : undefined;
+
   const threadOptions = useMemo<readonly SelectFieldOption<string>[]>(() => {
-    const list = Object.values(sessions.byId)
-      .filter((item) => !item.blank && item.origin !== "subagent")
-      .sort((a, b) => b.updatedAt - a.updatedAt);
-    const options: SelectFieldOption<string>[] = [];
-    for (const item of list) {
-      const title = item.displayTitle?.trim() || item.title?.trim() || t("target.untitledThread");
-      const folder = item.cwd ? workspaceTitleOf(item.cwd) || item.cwd : undefined;
-      const remoteName = item.projectionValues?.remoteHost?.displayName;
-      const description = [remoteName, folder].filter(Boolean).join(" · ") || undefined;
-      options.push({
-        value: String(item.id),
-        label: title,
-        ...(description ? { description } : {}),
-      });
-    }
-    if (draft.threadId && !options.some((opt) => opt.value === draft.threadId)) {
-      const snapshotTitle =
-        activeRequest?.mode === "edit" && activeRequest.schedule.target.kind === "thread"
-          ? activeRequest.schedule.target.threadTitleSnapshot
-          : activeRequest?.mode === "create" && activeRequest.presetTarget?.kind === "thread"
-            ? activeRequest.presetTarget.threadTitleSnapshot
-            : undefined;
-      options.unshift({
-        value: draft.threadId,
-        label: snapshotTitle || draft.threadId,
-      });
-    }
-    return options;
-  }, [sessions.byId, draft.threadId, activeRequest, t]);
+    if (!needsSessions || sessions === null) return EMPTY_THREAD_OPTIONS;
+    return buildScheduleThreadOptions({
+      sessionsById: sessions.byId,
+      archivedSessionIds: workspaces.archivedSessionIds,
+      rooms,
+      selectedThreadId: draft.threadId,
+      selectedThreadTitleSnapshot,
+      untitledLabel: t("target.untitledThread"),
+    });
+  }, [
+    needsSessions,
+    sessions,
+    workspaces.archivedSessionIds,
+    rooms,
+    draft.threadId,
+    selectedThreadTitleSnapshot,
+    t,
+  ]);
 
   const roleOptions = useMemo<readonly SelectFieldOption<string>[]>(() => {
     const base: SelectFieldOption<string>[] = [
@@ -674,7 +726,8 @@ export function ScheduleEditorDrawer({
         showErrorToast(t("editor.validation.threadRequired"));
         return;
       }
-      const matched = sessions.byId[draft.threadId as keyof typeof sessions.byId];
+      const matched =
+        sessionsList.getSnapshot().byId[draft.threadId as keyof SessionListState["byId"]];
       const titleSnap = matched?.displayTitle?.trim() || matched?.title?.trim();
       target = {
         kind: "thread",
@@ -883,6 +936,10 @@ export function ScheduleEditorDrawer({
               value={draft.threadId}
               options={threadOptions}
               searchable
+              maxVisibleOptions={MAX_VISIBLE_PICKER_OPTIONS}
+              overflowHint={({ shown, total }) =>
+                t("editor.selectOverflowHint", { shown: String(shown), total: String(total) })
+              }
               searchPlaceholder={t("editor.threadPlaceholder")}
               searchEmptyMessage={t("editor.threadEmpty")}
               placeholder={
@@ -1062,7 +1119,7 @@ export function ScheduleEditorDrawer({
                           aria-pressed={active}
                           onClick={() => toggleMember(member.memberId)}
                         >
-                          {active && <Check size={13} strokeWidth={1.7} aria-hidden="true" />}
+                          {active && <UiIcon icon={CheckIcon} size={13} />}
                           <span>@{member.displayName}</span>
                         </button>
                       );
@@ -1223,9 +1280,9 @@ export function ScheduleEditorDrawer({
         >
           <div className={css.previewHeader}>
             {triggerAnalysis.error ? (
-              <AlertCircle size={14} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={DangerCircleIcon} size={14} />
             ) : (
-              <CalendarClock size={14} strokeWidth={1.7} aria-hidden="true" />
+              <UiIcon icon={ClockCircleIcon} size={14} />
             )}
             <span>{triggerAnalysis.error ? triggerAnalysis.error : t("editor.previewTitle")}</span>
             {!triggerAnalysis.error && <span className={css.previewTz}>{draft.timezone}</span>}
@@ -1236,7 +1293,7 @@ export function ScheduleEditorDrawer({
                 {triggerAnalysis.previews.map((ts, index) => (
                   <li key={ts} className={css.previewItem}>
                     <span className={css.previewIndex}>{String(index + 1)}.</span>
-                    <Clock size={12} strokeWidth={1.7} aria-hidden="true" />
+                    <UiIcon icon={ClockCircleIcon} size={12} />
                     <span className={css.previewTime}>
                       {formatScheduleTimestamp(ts, {
                         timezone: draft.timezone,
@@ -1262,11 +1319,10 @@ export function ScheduleEditorDrawer({
           onClick={() => setAdvancedOpen((prev) => !prev)}
         >
           <span>{t("editor.advancedToggle")}</span>
-          <ChevronDown
+          <UiIcon
+            icon={AltArrowDownIcon}
             size={14}
-            strokeWidth={1.7}
             className={clsx(css.advancedChevron, advancedOpen && css.advancedChevronOpen)}
-            aria-hidden="true"
           />
         </button>
 
@@ -1278,6 +1334,10 @@ export function ScheduleEditorDrawer({
                 value={draft.timezone}
                 options={timezoneOptions}
                 searchable
+                maxVisibleOptions={MAX_VISIBLE_PICKER_OPTIONS}
+                overflowHint={({ shown, total }) =>
+                  t("editor.selectOverflowHint", { shown: String(shown), total: String(total) })
+                }
                 searchPlaceholder={draft.timezone}
                 ariaLabel={t("editor.timezoneLabel")}
                 onChange={(value) => setDraft((prev) => ({ ...prev, timezone: value }))}
@@ -1322,7 +1382,7 @@ export function ScheduleEditorDrawer({
       <Toast
         key={errorToast.id}
         text={errorToast.message}
-        icon={<AlertCircle size={16} strokeWidth={1.7} aria-hidden="true" />}
+        icon={<UiIcon icon={DangerCircleIcon} size={16} />}
         anchor={isMobile ? null : drawerRef.current}
         holdMs={3500}
         onDone={() => setErrorToast(null)}
@@ -1355,19 +1415,19 @@ export function ScheduleEditorDrawer({
     );
   }
 
-  if (!mounted || !activeRequest) return null;
-
   return (
     <>
       {createPortal(
         <div
           className={clsx(css.backdrop, leaving && css.backdropExiting)}
+          inert={leaving || undefined}
           onClick={(event) => {
-            if (event.target === event.currentTarget && !saving) onClose();
+            if (event.target === event.currentTarget && !saving && !leaving) onClose();
           }}
         >
-          <aside
+          <div
             ref={drawerRef}
+            tabIndex={-1}
             className={clsx(css.drawer, leaving && css.drawerExiting)}
             role="dialog"
             aria-modal="true"
@@ -1383,14 +1443,16 @@ export function ScheduleEditorDrawer({
                 className={css.closeBtn}
                 aria-label={t("editor.close")}
                 disabled={saving}
-                onClick={onClose}
+                onClick={() => {
+                  if (!leaving) onClose();
+                }}
               >
-                <X size={16} strokeWidth={1.7} aria-hidden="true" />
+                <UiIcon icon={CloseIcon} size={16} />
               </button>
             </header>
             <div className={css.drawerBody}>{renderFormBody()}</div>
             {footerActions}
-          </aside>
+          </div>
         </div>,
         portalContainer,
       )}

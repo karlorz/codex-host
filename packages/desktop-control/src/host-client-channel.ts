@@ -13,9 +13,12 @@ import {
   AGENT_ROLES_CAPABILITY,
   GROUP_ROOMS_CAPABILITY,
   SCHEDULES_CAPABILITY,
+  UI_CARDS_CAPABILITY,
+  ARTIFACTS_CAPABILITY,
   GROUP_TURN_NOTIFICATIONS_CAPABILITY,
   HARNESS_ACCOUNTS_CHANGED_CAPABILITY,
   LIVE_DELTA_CAPABILITY,
+  COMPOSER_SUGGESTION_CAPABILITY,
   RELATED_THREADS_CHANGED_CAPABILITY,
   THREAD_SECTION_CAPABILITY,
   WATCH_SETS_CHANGED_CAPABILITY,
@@ -86,7 +89,10 @@ export class HostClientChannel {
   private history: Array<Exclude<ClientChannelEvent, { type: "hello" }>> = [];
   private controller: AbortController | undefined;
   private retry: ReturnType<typeof setTimeout> | undefined;
-  private listeners = new Map<(update: HostClientUpdate) => void, { liveDelta: boolean }>();
+  private listeners = new Map<
+    (update: HostClientUpdate) => void,
+    { liveDelta: boolean; composerSuggestion: boolean }
+  >();
   private stopped = false;
   private online = false;
   private generation = 0;
@@ -102,9 +108,10 @@ export class HostClientChannel {
   subscribe(
     listener: (update: HostClientUpdate) => void,
     after?: ClientChannelCursor,
-    options?: { liveDelta?: boolean },
+    options?: { liveDelta?: boolean; composerSuggestion?: boolean },
   ): () => void {
     const liveDelta = options?.liveDelta === true;
+    const composerSuggestion = options?.composerSuggestion === true;
     listener({ type: "connection", online: this.online });
     const cursor = this.cursor;
     if (this.online && cursor) {
@@ -116,16 +123,22 @@ export class HostClientChannel {
       listener({ type: "hello", version: 1, cursor, reset: !replay });
       if (replay)
         for (const event of this.history)
-          if (event.cursor.sequence > after.sequence && (event.type !== "item-delta" || liveDelta))
+          if (
+            event.cursor.sequence > after.sequence &&
+            (event.type !== "item-delta" || liveDelta) &&
+            (event.type !== "composer-suggestion" || composerSuggestion)
+          )
             listener(event);
     }
-    this.listeners.set(listener, { liveDelta });
+    this.listeners.set(listener, { liveDelta, composerSuggestion });
     return () => this.listeners.delete(listener);
   }
   private publish(update: HostClientUpdate) {
     const isDelta = update.type === "item-delta";
+    const isSuggestion = update.type === "composer-suggestion";
     for (const [listener, options] of this.listeners) {
       if (isDelta && !options.liveDelta) continue;
+      if (isSuggestion && !options.composerSuggestion) continue;
       try {
         listener(update);
       } catch {
@@ -180,12 +193,15 @@ export class HostClientChannel {
       url.searchParams.set(THREAD_SECTION_CAPABILITY, "1");
       url.searchParams.set(GROUP_ROOMS_CAPABILITY, "1");
       url.searchParams.set(SCHEDULES_CAPABILITY, "1");
+      url.searchParams.set(UI_CARDS_CAPABILITY, "1");
+      url.searchParams.set(ARTIFACTS_CAPABILITY, "1");
       url.searchParams.set(AGENT_ROLES_CAPABILITY, "1");
       url.searchParams.set(GROUP_TURN_NOTIFICATIONS_CAPABILITY, "1");
       url.searchParams.set(HARNESS_ACCOUNTS_CHANGED_CAPABILITY, "1");
       url.searchParams.set(RELATED_THREADS_CHANGED_CAPABILITY, "1");
       url.searchParams.set(WATCH_SETS_CHANGED_CAPABILITY, "1");
       url.searchParams.set(LIVE_DELTA_CAPABILITY, "1");
+      url.searchParams.set(COMPOSER_SUGGESTION_CAPABILITY, "1");
       if (this.cursor) {
         url.searchParams.set("epoch", this.cursor.epoch);
         url.searchParams.set("after", String(this.cursor.sequence));
@@ -230,7 +246,7 @@ export class HostClientChannel {
             this.ready.resolve(undefined);
             this.publish({ type: "connection", online: true });
             this.publish(event);
-          } else if (event.type === "item-delta") {
+          } else if (event.type === "item-delta" || event.type === "composer-suggestion") {
             if (
               !this.cursor ||
               event.cursor.epoch !== this.cursor.epoch ||
@@ -287,8 +303,15 @@ export class HostClientChannel {
     route: string,
     body: unknown,
     timeoutMs = 120_000,
-    bound?: { port: number; token: string },
+    options: { retryOnTransportError?: boolean; port?: number; token?: string } = {},
   ): Promise<T> {
+    const bound =
+      options.port === undefined && options.token === undefined
+        ? undefined
+        : {
+            port: options.port ?? this.descriptor.port,
+            token: options.token ?? this.descriptor.token,
+          };
     const connection = this.controller;
     if (!bound && (this.stopped || !this.online || !connection || connection.signal.aborted))
       throw Object.assign(
@@ -300,38 +323,63 @@ export class HostClientChannel {
     const generation = this.generation;
     const port = bound?.port ?? this.descriptor.port;
     const token = bound?.token ?? this.descriptor.token;
-    let response: Response;
-    let value: { result?: T; error?: { code?: number; message?: string } };
-    try {
-      response = await fetch(`http://127.0.0.1:${port}${route}`, {
-        redirect: "error",
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify(body),
-        signal: bound
-          ? AbortSignal.timeout(timeoutMs)
-          : AbortSignal.any([connection!.signal, AbortSignal.timeout(timeoutMs)]),
-      });
-      const parsed: unknown = await response.json();
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
-        throw new Error("Invalid Host reply");
-      value = parsed as typeof value;
-    } catch (error) {
-      if (bound)
-        throw Object.assign(new Error(RENDERER_VOICE_HOST_CLEANUP_UNCONFIRMED), {
-          code: -32093,
-          stage: "cancel",
+    const maxAttempts = !bound && options.retryOnTransportError === true ? 2 : 1;
+    let response!: Response;
+    let value!: { result?: T; error?: { code?: number; message?: string } };
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      try {
+        response = await fetch(`http://127.0.0.1:${port}${route}`, {
+          redirect: "error",
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(body),
+          signal: bound ? timeoutSignal : AbortSignal.any([connection!.signal, timeoutSignal]),
         });
-      if (error && typeof error === "object" && "stage" in error) throw error;
-      throw Object.assign(
-        new Error(
-          "CH connection lost; operation outcome may be unknown. Do not retry automatically.",
-        ),
-        { code: -32093 },
-      );
+        const parsed: unknown = await response.json();
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+          throw new Error("Invalid Host reply");
+        value = parsed as typeof value;
+        break;
+      } catch (error) {
+        if (bound)
+          throw Object.assign(new Error(RENDERER_VOICE_HOST_CLEANUP_UNCONFIRMED), {
+            code: -32093,
+            stage: "cancel",
+          });
+        const canRetry =
+          attempt < maxAttempts &&
+          !this.stopped &&
+          this.online &&
+          generation === this.generation &&
+          !connection!.signal.aborted &&
+          !timeoutSignal.aborted;
+        if (canRetry) continue;
+        if (error && typeof error === "object" && "stage" in error) throw error;
+        if (
+          timeoutSignal.aborted &&
+          !connection!.signal.aborted &&
+          !this.stopped &&
+          this.online &&
+          generation === this.generation
+        ) {
+          throw Object.assign(
+            new Error(
+              "CH request timed out; the Host is still connected. Operation outcome may be unknown; verify before retrying.",
+            ),
+            { code: -32093 },
+          );
+        }
+        throw Object.assign(
+          new Error(
+            "CH connection lost; operation outcome may be unknown. Do not retry automatically.",
+          ),
+          { code: -32093 },
+        );
+      }
     }
     if (!bound && (generation !== this.generation || !this.online || this.stopped))
       throw Object.assign(new Error("Obsolete Host reply; resynchronize after reconnecting"), {
@@ -348,6 +396,7 @@ export class HostClientChannel {
         throw Object.assign(new Error(error.data.message), {
           code: error.data.code,
           ...(stage ? { stage } : {}),
+          ...(error.data.data !== undefined ? { data: error.data.data } : {}),
         });
       }
     }
@@ -434,7 +483,9 @@ export class HostClientChannel {
   ): Promise<ClientThreadSnapshot> {
     const generation = this.generation;
     const snapshot = clientThreadSnapshotSchema.parse(
-      await this.post("/v1/snapshot", { ...options, threadId }),
+      await this.post("/v1/snapshot", { ...options, threadId }, 120_000, {
+        retryOnTransportError: true,
+      }),
     );
     if (
       snapshot.thread.id !== threadId ||

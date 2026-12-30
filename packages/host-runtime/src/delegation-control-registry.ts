@@ -1,4 +1,5 @@
 import { LOCAL_CLI_CLIENT_NAME } from "./external-clients.js";
+import type { UpdateRecoveryStatusProbe } from "./delegation-watch-notifications.js";
 import { watchSetRecord } from "./delegation-watch-set.js";
 import type { DelegationWatchSetStore } from "./delegation-watch-set-store.js";
 import { randomUUID } from "node:crypto";
@@ -64,6 +65,10 @@ import type { DelegationWatchStore } from "./delegation-watch-store.js";
 import { clientOrigin, isPeerOrigin, isSyntheticOrigin } from "./external-client-origin.js";
 import { interruptAndSend } from "./delegation-interrupt-send.js";
 import { threadRoleFields } from "./role-threads.js";
+import {
+  forwardPeerBrowserRequest,
+  type SidebarBrowserControlApi,
+} from "./sidebar-browser-bridge-client.js";
 import { validateThreadExportInput, type ThreadExportInput } from "./delegation-thread-export.js";
 import type { PeerStartIdempotencyStore } from "./peer-start-idempotency-store.js";
 import { mergeRefs, normalizeRefs, type ThreadRefsStore } from "./thread-refs.js";
@@ -592,6 +597,62 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
     return (
       this.#harnessCatalog?.schedules ??
       [...this.#registrations].find((registration) => registration.schedules)?.schedules
+    );
+  }
+
+  get sidebarBrowser(): SidebarBrowserControlApi {
+    const hasNativeTracking = [...this.#registrations].some(
+      (registration) => typeof registration.activeNativeThreadIds === "function",
+    );
+    return {
+      forwardRemote: (request, options) =>
+        forwardPeerBrowserRequest(this.#environment ?? process.env, request, options?.signal),
+      ...(hasNativeTracking
+        ? {
+            activeNativeThreadIds: async () => [
+              ...(await this.#collectActiveNativeThreadIds()).ids,
+            ],
+          }
+        : {}),
+      resolveThreadMetadata: async (threadId: string) => {
+        const ordered = this.#harnessCatalog
+          ? [
+              this.#harnessCatalog,
+              ...[...this.#registrations].filter((reg) => reg !== this.#harnessCatalog),
+            ]
+          : [...this.#registrations];
+        for (const registration of ordered) {
+          if (!registration.resolveSidebarBrowserThreadMetadata) continue;
+          const meta = await Promise.resolve(
+            registration.resolveSidebarBrowserThreadMetadata(threadId),
+          ).catch(() => null);
+          if (meta) return meta;
+        }
+        return null;
+      },
+      resolveExecutionHostId: (threadId: string) => {
+        for (const registration of this.#registrations) {
+          const hostId =
+            registration.executionHostId?.(threadId) ??
+            registration.nativeExecutionHostId?.(threadId);
+          if (hostId) return hostId;
+        }
+        return undefined;
+      },
+    };
+  }
+
+  get uiCards() {
+    return (
+      this.#harnessCatalog?.uiCards ??
+      [...this.#registrations].find((registration) => registration.uiCards)?.uiCards
+    );
+  }
+
+  get artifacts() {
+    return (
+      this.#harnessCatalog?.artifacts ??
+      [...this.#registrations].find((registration) => registration.artifacts)?.artifacts
     );
   }
 
@@ -1207,6 +1268,11 @@ export class DelegationControlRegistry implements DelegationControlApi, Delegati
   /** Clear tracked schedule-originated mailbox Turn state once a Turn finishes. */
   noteThreadTurnCompleted(threadId: string, turnId?: string): void {
     this.#watchService.noteThreadTurnCompleted(threadId, turnId);
+  }
+
+  /** Register a startup update-recovery probe so Watch defers premature interrupted notices. */
+  setUpdateRecoveryProbe(probe: UpdateRecoveryStatusProbe | undefined): void {
+    this.#watchService.setUpdateRecoveryProbe(probe);
   }
 
   /** Stops watching in this process; stored watches resume in the next Runtime. */

@@ -1,3 +1,4 @@
+import type { EnrollmentAuthority } from "./client-enrollment-authority.js";
 import type { IncomingMessage } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,7 +10,6 @@ import type { ExternalThreadStore } from "./external-thread-repository.js";
 import type { PreparedLocalCodex } from "./native-account-host.js";
 import { installedHarnessPluginOptions } from "./installed-harness-plugins.js";
 import type { RemoteAppServerSession, RemoteAppServerSessionStreams } from "./remote-app-server.js";
-import type { EnrollmentAuthority } from "./client-enrollment-authority.js";
 import type { DelegationControlRegistration } from "./delegation-types.js";
 import {
   DELEGATION_RUNTIME_ENDPOINT_ENV,
@@ -21,10 +21,13 @@ import { consoleEntrypoint, createHostConsoleOpener } from "./console-opener.js"
 import { createHostDesktopShellOpener } from "./desktop-shell-opener.js";
 import { createHostWebOpener } from "./web-opener.js";
 import type { HostUpdateCoordinator } from "./update-coordinator.js";
-import { parseDesktopAppToolsCapability } from "./desktop-app-tools-policy.js";
 import type { HostReleaseAnnouncement } from "./release-announcement.js";
 import type { HostProductTelemetry } from "./product-telemetry.js";
-import { isDesktopContextVariable, withoutDesktopContext } from "./desktop-context-environment.js";
+import {
+  isDesktopContextVariable,
+  isHostBootstrapDiscoveryVariable,
+  withoutDesktopContext,
+} from "./desktop-context-environment.js";
 import type { HarnessAvailabilityCache } from "./availability-cache.js";
 import type { HarnessAccountInspectionCache } from "./harness-accounts.js";
 
@@ -55,6 +58,7 @@ function desktopContext(
   for (const [key, entry] of Object.entries(envelope.environment)) {
     if (!isDesktopContextVariable(key) || typeof entry !== "string")
       throw new Error("Invalid Desktop runtime context field");
+    if (isHostBootstrapDiscoveryVariable(key)) continue;
     context[key] = entry;
   }
   return {
@@ -79,6 +83,7 @@ export function sharedHostDesktop(
     owner: SharedThreadOwner;
     sharedExternalStoreOwner?: AppServerHostOptions["sharedExternalStoreOwner"];
     delegatedThreadActivity?: AppServerHostOptions["delegatedThreadActivity"];
+    sharedArtifacts?: AppServerHostOptions["sharedArtifacts"];
     hostExtensions?: HostExtensionManager | undefined;
     store: ExternalThreadStore;
     prices: ModelPriceCatalog;
@@ -88,28 +93,21 @@ export function sharedHostDesktop(
     availabilityCache?: HarnessAvailabilityCache;
     accountInspections?: HarnessAccountInspectionCache;
     delegation(): DelegationControlRegistration | undefined;
+    enrollment: EnrollmentAuthority;
     register(
       api: DelegationControlRegistration,
       extras?: { createEnrollmentThread: (clientId: string) => Promise<string> },
     ): (() => void) | undefined;
-    enrollment: EnrollmentAuthority;
     connected: Set<AppServerHost>;
     running: Set<Promise<number>>;
+    onActiveWorkChanged?(): void;
   },
   streams: RemoteAppServerSessionStreams,
   request?: IncomingMessage,
 ): RemoteAppServerSession {
-  const { environment: desktopEnvironment, arguments: nativeArguments } = desktopContext(
-    options.environment,
-    request,
-  );
-  const desktopAppTools = parseDesktopAppToolsCapability(
-    desktopEnvironment.CODEXHOST_DESKTOP_APP_TOOLS,
-  );
-  const environment = { ...desktopEnvironment };
-  delete environment.CODEXHOST_DESKTOP_APP_TOOLS;
+  const { environment, arguments: nativeArguments } = desktopContext(options.environment, request);
   const stockCodexPath = environment.CODEXHOST_STOCK_CODEX_PATH ?? options.stockCodex;
-  if (nativeArguments && !path.isAbsolute(stockCodexPath))
+  if (nativeArguments && stockCodexPath && !path.isAbsolute(stockCodexPath))
     throw new Error("Desktop requires an absolute native Codex executable");
   const runtime = environment.CODEXHOST_HOST_RUNTIME_PATH;
   const runtimePath = runtime && path.isAbsolute(runtime) ? runtime : undefined;
@@ -122,7 +120,7 @@ export function sharedHostDesktop(
       stockCodexPath: options.stockCodex,
       arguments: [],
       environment,
-      ...(desktopAppTools ? { desktopAppTools } : {}),
+      ...(options.sharedArtifacts ? { sharedArtifacts: options.sharedArtifacts } : {}),
       hostExtensions: options.hostExtensions,
       desktopInput: streams.input,
       desktopOutput: streams.output,
@@ -178,6 +176,7 @@ export function sharedHostDesktop(
   return {
     run: async () => {
       let running: Promise<number> | undefined;
+      let unsubscribeActivity: (() => void) | undefined;
       try {
         if (nativeArguments) {
           await options.official.configureStartup(
@@ -189,14 +188,20 @@ export function sharedHostDesktop(
         options.productTelemetry?.recordSurface("codex-desktop");
         host = createHost();
         options.connected.add(host);
+        if (options.onActiveWorkChanged) {
+          unsubscribeActivity = host.subscribeActiveWorkChanged(options.onActiveWorkChanged);
+          options.onActiveWorkChanged();
+        }
         void options.hostExtensions?.seedDefaultDesktopExtensions(undefined, environment);
         running = host.run();
         options.running.add(running);
         return await running;
       } finally {
         attachment.abort();
+        unsubscribeActivity?.();
         if (host) options.connected.delete(host);
         if (running) options.running.delete(running);
+        options.onActiveWorkChanged?.();
       }
     },
     disconnect: () => {

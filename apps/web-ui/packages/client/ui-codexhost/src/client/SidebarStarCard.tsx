@@ -2,14 +2,12 @@ import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { ConnectionHandle } from "@deepseek-ai/dsh-client-connection/client";
 import type {} from "@deepseek-ai/dsh-client-ui-sidebar/client";
 import type { PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
-import { Tooltip } from "@deepseek-ai/dsh-client-ui-primitives";
-import {
-  CODEXHOST_GITHUB_REPOSITORY_SLUG as REPOSITORY_SLUG,
-  CODEXHOST_GITHUB_REPOSITORY_URL as REPOSITORY_URL,
-} from "@codexhost/shared-contracts";
+import { StateDot, Tooltip } from "@deepseek-ai/dsh-client-ui-primitives";
 import { githubStarApi } from "./api.ts";
 import css from "./SidebarStarCard.module.css";
 
+const REPOSITORY_SLUG = "BytePioneer-AI/codex-host";
+const REPOSITORY_URL = "https://github.com/BytePioneer-AI/codex-host";
 const REQUEST_TIMEOUT_MS = 12_000;
 const RECHECK_INTERVAL_MS = 120_000;
 const VISIBILITY_RECHECK_MIN_GAP_MS = 30_000;
@@ -275,7 +273,9 @@ export function SidebarStarCard({
           >
             <span className={css.starAnchor} aria-hidden="true">
               {busy ? (
-                <span className={css.spinner} />
+                <span className={css.spinner}>
+                  <StateDot state="ongoing" size={13} inheritColor />
+                </span>
               ) : (
                 <>
                   <span className={css.starGlyph} data-celebrate={celebrate ? "true" : undefined}>

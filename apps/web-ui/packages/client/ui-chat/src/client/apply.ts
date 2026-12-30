@@ -44,6 +44,7 @@ import type { ChatSnapshot } from "./contract/snapshot.ts";
 import { EMPTY_CHAT_SNAPSHOT } from "./contract/snapshot.ts";
 import { ApprovalCommand } from "./chat/ApprovalCommand.tsx";
 import { ChatView } from "./chat/ChatView.tsx";
+import { loadHandoffModelCatalog, registerSidebarHandoffAction } from "./chat/sidebar-handoff.tsx";
 import {
   ReadOnlyChatView,
   ReadOnlySessionPreview,
@@ -53,7 +54,7 @@ import {
 import { registerChatNodeRenderers } from "./chat/register-node-renderers.ts";
 import { registerConversationNodes } from "./conversation-nodes/register.ts";
 import { QuotaNoticeHost } from "./chat/QuotaNoticeHost.tsx";
-import { en, NS, zh } from "./locale.ts";
+import { NS, loaders as localeLoaders } from "./locale.ts";
 import {
   TranscriptViewRow,
   type TranscriptViewRowInjected,
@@ -81,6 +82,42 @@ const CHAT_NODE_INJECT: ChatNodeInjected = {
     disclosure: (_standard, { disclosureReset }) => bindDisclosure(disclosureReset),
   },
 };
+
+/** Maximum per-session chat scroll positions retained in memory. */
+export const MAX_CHAT_SCROLL_POSITIONS = 128;
+
+/** Bounded LRU store for per-session chat scroll positions (read/write refreshes recency). */
+export class ChatScrollPositionCache {
+  private readonly entries = new Map<SessionId, ChatScrollPosition>();
+
+  constructor(private readonly maxEntries = MAX_CHAT_SCROLL_POSITIONS) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(sessionId: SessionId): ChatScrollPosition | null {
+    const position = this.entries.get(sessionId);
+    if (position === undefined) return null;
+    this.entries.delete(sessionId);
+    this.entries.set(sessionId, position);
+    return position;
+  }
+
+  set(sessionId: SessionId, position: ChatScrollPosition | null): void {
+    if (position === null) {
+      this.entries.delete(sessionId);
+      return;
+    }
+    this.entries.delete(sessionId);
+    this.entries.set(sessionId, position);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done) break;
+      this.entries.delete(oldest.value);
+    }
+  }
+}
 
 /** Services required by the Chat target and its presentation registrations. */
 export const inject = [
@@ -119,6 +156,7 @@ export function apply(ctx: Context): void {
       });
     },
   });
+  const sidebarHandoff = registerSidebarHandoffAction(ctx);
   // Each hold is its own token, so a release can only drop the hold it was
   // issued for: one arriving after a dismissal or a later acquisition leaves
   // that newer hold alone.
@@ -171,10 +209,10 @@ export function apply(ctx: Context): void {
     resolve: (binding) => ({ hooks: { chat: chatSource(binding) } }),
   });
 
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), "ui-chat: dictionaries");
+  ctx.effect(() => ctx.locale.registerLazy(NS, localeLoaders), "ui-chat: dictionaries");
   const t = ctx.locale.bind(NS);
   const chatStore = createChatStore();
-  const chatScrollPositions = new Map<SessionId, ChatScrollPosition>();
+  const chatScrollPositions = new ChatScrollPositionCache();
   const chatSettings = ctx.configForms.get<ChatSettings>(CHAT_SETTINGS_NAMESPACE);
   const linkOpening = createSnapshotStore(
     chatSettings.getSnapshot().value?.linkOpening ?? DEFAULT_LINK_OPENING,
@@ -255,6 +293,10 @@ export function apply(ctx: Context): void {
       {
         peek: (attachment: ImageAttachmentRef) =>
           ctx.uiConversation.peekImageUrl(sessionId, attachment),
+        peekLease: (attachment: ImageAttachmentRef) =>
+          ctx.uiConversation.peekImageLease(sessionId, attachment),
+        acquireLease: (attachment: ImageAttachmentRef) =>
+          ctx.uiConversation.acquireImageLease(sessionId, attachment),
         dimensions: (attachment: ImageAttachmentRef) =>
           ctx.uiConversation.peekImageDimensions(sessionId, attachment),
         loadOriginal: (attachment: ImageAttachmentRef) =>
@@ -372,10 +414,9 @@ export function apply(ctx: Context): void {
             loadImage: sessionImages(sessionId),
             chatScroll: {
               save: (position) => {
-                if (position === null) chatScrollPositions.delete(sessionId);
-                else chatScrollPositions.set(sessionId, position);
+                chatScrollPositions.set(sessionId, position);
               },
-              read: () => chatScrollPositions.get(sessionId) ?? null,
+              read: () => chatScrollPositions.get(sessionId),
             },
             loadTurnDiffs: turnDiffs
               ? (turn, path) => turnDiffs.read(sessionId, turn, path)
@@ -383,7 +424,9 @@ export function apply(ctx: Context): void {
             editMessage: messageEditing
               ? (seq, text) => messageEditing.send(sessionId, seq, text)
               : undefined,
-            rewindMessage: canRewind ? (seq) => messageRewind.rewind(sessionId, seq) : undefined,
+            rewindMessage: canRewind
+              ? (seq, rangeId) => messageRewind.rewind(sessionId, seq, rangeId)
+              : undefined,
             restoreRewoundPrompt:
               canRewind && composerRestore !== undefined
                 ? (input) => composerRestore.restoreRewoundPrompt(sessionId, input)
@@ -421,13 +464,7 @@ export function apply(ctx: Context): void {
             clearMessageRevealRequest: (seq) => {
               ctx.get("conversation")?.clearMessageRevealRequest?.(seq);
             },
-            loadModelCatalog: canHandoff
-              ? async () => {
-                  const response = await ctx.remote.session.modelCatalog(undefined);
-                  if (!response.ok) throw new Error(response.error.message);
-                  return response.value;
-                }
-              : undefined,
+            loadModelCatalog: canHandoff ? () => loadHandoffModelCatalog(ctx) : undefined,
             loadHandoffRoles:
               canHandoff && chatHandoff.loadRoles !== undefined
                 ? () => chatHandoff.loadRoles!()
@@ -444,35 +481,7 @@ export function apply(ctx: Context): void {
                 ? () => chatHandoff.loadGroupMemberships!(sessionId)
                 : undefined,
             handoff: canHandoff
-              ? async ({
-                  atSeq,
-                  targetHarnessId,
-                  targetModel,
-                  targetThinkingOptionId,
-                  targetRoleSlug,
-                  rebindGroupMembers,
-                  rebindWatches,
-                  expectedGroupMember,
-                }) => {
-                  const result = await chatHandoff.handoff({
-                    sessionId,
-                    ...(atSeq === undefined ? {} : { atSeq }),
-                    targetHarnessId,
-                    ...(targetModel === undefined ? {} : { targetModel }),
-                    ...(targetThinkingOptionId === undefined ? {} : { targetThinkingOptionId }),
-                    ...(targetRoleSlug === undefined ? {} : { targetRoleSlug }),
-                    ...(rebindGroupMembers === undefined ? {} : { rebindGroupMembers }),
-                    ...(rebindWatches === undefined ? {} : { rebindWatches }),
-                    ...(expectedGroupMember === undefined ? {} : { expectedGroupMember }),
-                  });
-                  chatHandoff.onHandoffCompleted?.(sessionId, result);
-                  const targetId = result.sessionId as SessionId;
-                  if (ctx.uiWorkspace.continueSession !== undefined) {
-                    await ctx.uiWorkspace.continueSession(sessionId, targetId);
-                  } else {
-                    ctx.uiWorkspace.openSession(targetId);
-                  }
-                }
+              ? (input) => sidebarHandoff.runHandoff(sessionId, input)
               : undefined,
           };
         },
@@ -594,9 +603,11 @@ export function apply(ctx: Context): void {
     ),
   );
 
+  // Order before full-width dock cards (todo: 0, watch-set: 5, native-goal: 10, queue: 20)
+  // so the compact floating pill sits above them and its upward hover list never covers them.
   ctx.slots.inject("conversation.input.dock", () =>
     ctx.slots.register(
-      { name: "conversation.input.dock", id: "file-changes", order: 5, locale: NS },
+      { name: "conversation.input.dock", id: "file-changes", order: -10, locale: NS },
       ChangesDock,
     ),
   );

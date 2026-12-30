@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import {
+  MAX_WORKSPACE_ROOT_PATHS,
   harnessAuthParamsSchema,
   harnessConfigurationStateSchema,
   harnessInspectParamsSchema,
@@ -39,6 +40,8 @@ const createSchema = z
   .object({
     kind: z.literal("create"),
     cwd: cwdSchema,
+    additionalDirectories: z.array(cwdSchema).max(MAX_WORKSPACE_ROOT_PATHS).optional(),
+    prewarm: z.literal(true).optional(),
     executionPolicy: z.enum(["default", "unattended-full-access"]).optional(),
     environment: brokerEnvironmentSchema.optional(),
     model: harnessModelRefSchema.optional(),
@@ -56,6 +59,7 @@ const resumeSchema = z
     thinkingOptionId: harnessThinkingOptionIdSchema.optional(),
     nativeRef: nativeSessionRefSchema,
     cwd: cwdSchema,
+    additionalDirectories: z.array(cwdSchema).max(MAX_WORKSPACE_ROOT_PATHS).optional(),
     knownTurnRefs: z.array(nativeTurnRefSchema).max(100_000).optional(),
   })
   .strict();
@@ -66,6 +70,7 @@ const forkSchema = z
     sourceRef: nativeSessionRefSchema,
     checkpoint: nativeCheckpointRefSchema,
     cwd: cwdSchema,
+    additionalDirectories: z.array(cwdSchema).max(MAX_WORKSPACE_ROOT_PATHS).optional(),
   })
   .strict();
 const rollbackSchema = z
@@ -77,6 +82,7 @@ const rollbackSchema = z
     permissionModeId: harnessPermissionModeIdSchema.optional(),
     sourceRef: nativeSessionRefSchema,
     cwd: cwdSchema,
+    additionalDirectories: z.array(cwdSchema).max(MAX_WORKSPACE_ROOT_PATHS).optional(),
   })
   .strict();
 
@@ -152,6 +158,7 @@ const turnStartSchema = z
     type: z.literal("turn.start"),
     turnId: hostTurnIdSchema,
     input: z.array(textInputSchema),
+    composerSuggestions: z.boolean().optional(),
   })
   .strict();
 const turnSteerSchema = z
@@ -214,6 +221,7 @@ export const brokerCommandInvocationSchema = z
     turnId: hostTurnIdSchema,
     commandId: z.string().min(1).max(1_024),
     arguments: jsonObjectSchema.optional(),
+    composerSuggestions: z.boolean().optional(),
   })
   .strict();
 
@@ -324,19 +332,29 @@ const eventKeys = new Map<string, ReadonlySet<string>>([
   ["item.started", new Set(["type", "turnId", "item"])],
   ["item.updated", new Set(["type", "turnId", "itemId", "update"])],
   ["item.completed", new Set(["type", "turnId", "snapshot"])],
-  ["item.detached", new Set(["type", "turnId", "itemId"])],
+  ["item.detached", new Set(["type", "turnId", "itemId", "nonBlocking"])],
   ["item.background.started", new Set(["type", "turnId", "item"])],
   ["interaction.closed", new Set(["type", "interactionId", "turnId", "reason"])],
   [
     "turn.completed",
     new Set(["type", "turnId", "nativeTurnRef", "ephemeral", "identityPending", "outcome"]),
   ],
+  ["turn.suggestion", new Set(["type", "turnId", "text"])],
   ["session.faulted", new Set(["type", "error"])],
 ]);
 const interactionKeys = new Map<string, ReadonlySet<string>>([
   [
     "question",
-    new Set(["type", "interactionId", "turnId", "itemId", "title", "questions", "expiresAt"]),
+    new Set([
+      "type",
+      "interactionId",
+      "turnId",
+      "itemId",
+      "title",
+      "questions",
+      "sharedCard",
+      "expiresAt",
+    ]),
   ],
   [
     "approval",
@@ -394,9 +412,8 @@ const subagentStateSchema = z.strictObject({
   resultSummary: z.string().optional(),
 });
 const itemBase = { itemId: hostItemIdSchema };
-const toolFields = {
+const toolInvocationFields = {
   ...itemBase,
-  toolName: z.string(),
   arguments: jsonValueSchema,
   output: toolOutputSchema.optional(),
   durationMs: z.number().nonnegative().optional(),
@@ -426,12 +443,23 @@ const snapshotItemSchema = z.discriminatedUnion("type", [
     durationMs: z.number().nonnegative().optional(),
   }),
   z.strictObject({
-    ...toolFields,
+    ...toolInvocationFields,
     type: z.literal("toolExecution"),
+    toolName: z.string(),
     namespace: z.string().optional(),
   }),
-  z.strictObject({ ...toolFields, type: z.literal("mcpToolCall"), server: z.string() }),
-  z.strictObject({ ...itemBase, type: z.literal("webSearch"), query: z.string() }),
+  z.strictObject({
+    ...toolInvocationFields,
+    type: z.literal("mcpToolCall"),
+    server: z.string(),
+    tool: z.string(),
+  }),
+  z.strictObject({
+    ...itemBase,
+    type: z.literal("webSearch"),
+    query: z.string(),
+    output: toolOutputSchema.optional(),
+  }),
   z.strictObject({
     ...itemBase,
     type: z.literal("fileChange"),
@@ -519,10 +547,18 @@ export const harnessOutputSchema = z.custom<HarnessOutput>((value) => {
     if (event.type === "session.state.changed")
       return harnessSessionStateSchema.safeParse(event.state).success;
     if (event.type === "session.title.changed") return typeof event.title === "string";
+    if (event.type === "turn.suggestion")
+      return hostTurnIdSchema.safeParse(event.turnId).success && typeof event.text === "string";
     if (event.type === "item.completed") {
       const item = (event.snapshot as { item?: { type?: unknown } } | undefined)?.item;
       if (item?.type === "contextCompaction") return snapshotItemSchema.safeParse(item).success;
     }
+    if (event.type === "item.detached")
+      return (
+        hostTurnIdSchema.safeParse(event.turnId).success &&
+        hostItemIdSchema.safeParse(event.itemId).success &&
+        (event.nonBlocking === undefined || event.nonBlocking === true)
+      );
     if (event.type === "item.background.started")
       return (
         hostTurnIdSchema.safeParse(event.turnId).success &&
@@ -554,7 +590,10 @@ export const harnessOutputSchema = z.custom<HarnessOutput>((value) => {
   if (output.kind === "interaction") {
     if (Object.keys(output).some((key) => key !== "kind" && key !== "interaction")) return false;
     const interaction = output.interaction as Record<string, unknown> | undefined;
-    return strictKeys(interaction, interactionKeys.get(String(interaction?.type)));
+    if (!strictKeys(interaction, interactionKeys.get(String(interaction?.type)))) return false;
+    if (interaction.type === "question")
+      return interaction.sharedCard === undefined || typeof interaction.sharedCard === "boolean";
+    return true;
   }
   return false;
 });

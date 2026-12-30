@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
-import { ChevronDown, SlidersHorizontal } from "lucide-react";
+import { AltArrowDownIcon, Tuning2Icon } from "@solar-icons/react/linear";
 import { resolveRemotePeerColor } from "@codexhost/shared-contracts/remote-peers";
 import type { GroupMember, GroupMemberUsageSnapshot, GroupRoom } from "@codexhost/shared-contracts";
 import type { ModelCatalog } from "@deepseek-ai/dsh-api-remotes/client";
@@ -35,6 +35,7 @@ import {
   Modal,
   Toast,
   Tooltip,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import {
   canAccessGroupSharedMemory,
@@ -86,11 +87,14 @@ import {
   type GroupSenderFilterOption,
 } from "./sender-filter.ts";
 import type { GroupStore } from "./store.ts";
+import type { MemberOrder } from "./group-members.ts";
+import { SortableMemberList } from "./SortableMemberList.tsx";
 import css from "./GroupChatPage.module.css";
 
 export interface GroupChatHeaderProps {
   readonly preview?: MemberPreviewControl | undefined;
   readonly room: GroupRoom;
+  readonly memberOrder: MemberOrder;
   readonly sessionList: SessionListState;
   readonly sessionStatuses: SessionStatusSnapshot;
   readonly groupStore: GroupStore;
@@ -213,6 +217,7 @@ const defaultHarnessLabelOf = (harnessId: string): string => harnessId;
 export const GroupChatHeader = memo(function GroupChatHeader({
   preview,
   room,
+  memberOrder,
   sessionList,
   sessionStatuses,
   groupStore,
@@ -290,7 +295,8 @@ export const GroupChatHeader = memo(function GroupChatHeader({
   );
   const usageReqSeqRef = useRef(0);
   const compactingRef = useRef<Set<string>>(new Set());
-  const prevRunningSignatureRef = useRef<string>("");
+  const prevRunningMemberIdsRef = useRef<ReadonlySet<string> | null>(null);
+  const usageRefreshTimerRef = useRef<number | undefined>(undefined);
   const prevRoomIdRef = useRef(room.roomId);
   const translateRef = useRef(t);
   translateRef.current = t;
@@ -338,7 +344,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
     compactingRef.current.clear();
     setCompactingMemberIds(new Set());
     setMemberCompactErrors(new Map());
-    prevRunningSignatureRef.current = "";
+    prevRunningMemberIdsRef.current = null;
   }, [room.roomId]);
 
   useEffect(() => {
@@ -427,27 +433,26 @@ export const GroupChatHeader = memo(function GroupChatHeader({
     refreshUsage();
   }, [refreshUsage, memberIdentitySignature]);
 
+  // One inspection covers the room. Keep it pending across unrelated renders
+  // and members starting work, even when the running set is rebuilt.
+  const scheduleUsageRefresh = useCallback(
+    (delay: number) => {
+      window.clearTimeout(usageRefreshTimerRef.current);
+      usageRefreshTimerRef.current = window.setTimeout(refreshUsage, delay);
+    },
+    [refreshUsage],
+  );
+  useEffect(() => () => window.clearTimeout(usageRefreshTimerRef.current), [room.roomId]);
   useEffect(() => {
-    if (room.lastSeq === 0) return;
-    const timer = window.setTimeout(() => {
-      refreshUsage();
-    }, 700);
-    return () => window.clearTimeout(timer);
-  }, [room.roomId, room.lastSeq, refreshUsage]);
-
-  const runningSignature = [...runningMemberIds].sort().join(",");
+    if (room.lastSeq > 0) scheduleUsageRefresh(700);
+  }, [room.lastSeq, scheduleUsageRefresh]);
   useEffect(() => {
-    const prev = prevRunningSignatureRef.current;
-    prevRunningSignatureRef.current = runningSignature;
-    if (!prev) return;
-    const prevIds = prev.split(",").filter(Boolean);
-    const anySettled = prevIds.some((id) => !runningMemberIds.has(id));
-    if (!anySettled) return;
-    const timer = window.setTimeout(() => {
-      refreshUsage();
-    }, 600);
-    return () => window.clearTimeout(timer);
-  }, [runningSignature, runningMemberIds, refreshUsage]);
+    const prev = prevRunningMemberIdsRef.current;
+    prevRunningMemberIdsRef.current = runningMemberIds;
+    if (prev && [...prev].some((id) => !runningMemberIds.has(id))) {
+      scheduleUsageRefresh(600);
+    }
+  }, [runningMemberIds, scheduleUsageRefresh]);
 
   const usageSummary = useMemo(
     () => summarizeGroupUsage(members, usageSnapshotsByMemberId),
@@ -913,12 +918,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                     <h1 className={css.mobileRoomTitle} title={room.title}>
                       {room.title}
                     </h1>
-                    <ChevronDown
-                      size={13}
-                      strokeWidth={1.7}
-                      className={css.mobileTitleChevron}
-                      aria-hidden="true"
-                    />
+                    <UiIcon icon={AltArrowDownIcon} size={13} className={css.mobileTitleChevron} />
                   </span>
                   <span className={css.mobileSubtitle} data-group-mobile-subtitle="">
                     <span className={css.mobileSubBase}>{mobileMemberCountText}</span>
@@ -999,7 +999,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                   data-group-mobile-workspace-btn=""
                   onClick={onOpenWorkspaceFiles ?? onToggleWorkspaceSidebar}
                 >
-                  <IconPanelLeftOutlineRegular size={17} className={css.workspaceSidebarIcon} />
+                  <IconPanelLeftOutlineRegular size={18} className={css.workspaceSidebarIcon} />
                 </button>
               )}
 
@@ -1011,7 +1011,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                 data-group-mobile-controls-btn=""
                 onClick={() => openMobileSheet("home")}
               >
-                <SlidersHorizontal size={17} strokeWidth={1.7} aria-hidden="true" />
+                <UiIcon icon={Tuning2Icon} size={17} />
                 {mobileSummary.showControlsAlertDot && (
                   <span
                     className={css.mobileControlsAlertDot}
@@ -1024,15 +1024,17 @@ export const GroupChatHeader = memo(function GroupChatHeader({
           </div>
 
           <div className={css.mobileHeaderRow2}>
-            <div
+            <SortableMemberList
+              room={room}
+              order={memberOrder}
+              t={t}
               className={clsx(
                 css.mobileMemberStrip,
                 selectedSenderIds.size > 0 && css.memberStripFiltering,
               )}
               data-group-member-filtering={selectedSenderIds.size > 0 ? "true" : undefined}
-              role="list"
             >
-              {members.map((member) => {
+              {(member, drag) => {
                 const runtime = deriveMemberRuntimeStatus(member, sessionList, sessionStatuses);
                 const accent = resolveMemberAccent(member);
                 const memberHost = resolveMemberHost(
@@ -1073,10 +1075,12 @@ export const GroupChatHeader = memo(function GroupChatHeader({
 
                 return (
                   <div
-                    key={member.memberId}
+                    ref={drag.ref}
                     role="listitem"
                     className={css.mobileMemberSlot}
-                    style={{ ["--member-accent" as string]: accent } as CSSProperties}
+                    style={
+                      { ...drag.style, ["--member-accent" as string]: accent } as CSSProperties
+                    }
                     data-group-member-pill={member.memberId}
                     data-group-member-host={memberHost.hostId}
                     data-group-member-offline={memberOffline ? "true" : undefined}
@@ -1090,6 +1094,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                       portal
                       anchor={
                         <button
+                          {...drag.handle}
                           type="button"
                           className={clsx(
                             css.mobileMemberChip,
@@ -1161,8 +1166,8 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                     </Menu>
                   </div>
                 );
-              })}
-            </div>
+              }}
+            </SortableMemberList>
 
             {senderFilterOptions.length > 0 && (
               <div
@@ -1514,7 +1519,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                     data-group-workspace-btn
                     onClick={onToggleWorkspaceSidebar}
                   >
-                    <IconPanelLeftOutlineRegular size={16} className={css.workspaceSidebarIcon} />
+                    <IconPanelLeftOutlineRegular size={18} className={css.workspaceSidebarIcon} />
                   </button>
                 </Tooltip>
               )}
@@ -1592,15 +1597,32 @@ export const GroupChatHeader = memo(function GroupChatHeader({
               </>
             )}
 
-            <div
+            <SortableMemberList
+              room={room}
+              order={memberOrder}
+              t={t}
               className={clsx(
                 css.memberStrip,
                 selectedSenderIds.size > 0 && css.memberStripFiltering,
               )}
               data-group-member-filtering={selectedSenderIds.size > 0 ? "true" : undefined}
-              role="list"
+              trailing={
+                <Tooltip label={t("header.manageMembers")} side="bottom" portal>
+                  <span className={css.memberAddTooltipWrap}>
+                    <button
+                      type="button"
+                      className={css.memberAddBtn}
+                      aria-label={t("header.manageMembers")}
+                      data-group-header-add-member=""
+                      onClick={onOpenAddMember}
+                    >
+                      <IconPlusOutlineRegular size={13} />
+                    </button>
+                  </span>
+                </Tooltip>
+              }
             >
-              {members.map((member) => {
+              {(member, drag) => {
                 const runtime = deriveMemberRuntimeStatus(member, sessionList, sessionStatuses);
                 const accent = resolveMemberAccent(member);
                 const memberHost = resolveMemberHost(
@@ -1706,9 +1728,11 @@ export const GroupChatHeader = memo(function GroupChatHeader({
 
                 return (
                   <div
-                    key={member.memberId}
+                    ref={drag.ref}
                     role="listitem"
-                    style={{ ["--member-accent" as string]: accent } as CSSProperties}
+                    style={
+                      { ...drag.style, ["--member-accent" as string]: accent } as CSSProperties
+                    }
                     className={clsx(
                       css.memberPill,
                       runtime.status === "muted" && css.memberPillMuted,
@@ -1729,6 +1753,7 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                       portal
                     >
                       <button
+                        {...drag.handle}
                         type="button"
                         className={css.memberPillJump}
                         aria-expanded={canTogglePreview ? expanded : undefined}
@@ -1850,22 +1875,8 @@ export const GroupChatHeader = memo(function GroupChatHeader({
                     </Menu>
                   </div>
                 );
-              })}
-
-              <Tooltip label={t("header.manageMembers")} side="bottom" portal>
-                <span className={css.memberAddTooltipWrap}>
-                  <button
-                    type="button"
-                    className={css.memberAddBtn}
-                    aria-label={t("header.manageMembers")}
-                    data-group-header-add-member=""
-                    onClick={onOpenAddMember}
-                  >
-                    <IconPlusOutlineRegular size={13} />
-                  </button>
-                </span>
-              </Tooltip>
-            </div>
+              }}
+            </SortableMemberList>
           </div>
         </>
       )}

@@ -1,5 +1,7 @@
 /** Minimalist extension card and non-blank fading icon. */
 import {
+  createContext,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -7,18 +9,34 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
-import { BarChart3, Box, GitFork, Heart, Link2, PanelLeft, Sparkles } from "lucide-react";
+import { HeartIcon } from "@solar-icons/react/dynamic/heart";
+import {
+  BoxIcon,
+  ChartIcon,
+  GitForkIcon,
+  LinkIcon,
+  PanelLeftCloseIcon,
+  SparklesIcon,
+} from "@solar-icons/react/linear";
 import {
   IconCheckCircleFillRegular,
   IconCheckOutlineRegular,
   IconDownloadOutlineRegular,
   IconWarningTriangleOutlineRegular,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import {
   EXTENSION_LIKES_MAX_PER_EXTENSION,
   type DesktopExtensionCategory,
   type DesktopExtensionTrustTier,
 } from "@codexhost/shared-contracts";
+import {
+  acquireCatalogIconSlot,
+  isIconAtHand,
+  isRemoteCatalogIconUrl,
+  keepLoadedIcon,
+  observeElementNearViewport,
+} from "./extension-icon-loader.ts";
 import {
   categoryLabelForLocale,
   formatExtensionCount,
@@ -33,28 +51,31 @@ import css from "./WebExtensionsSection.module.css";
 function CategoryGlyph({
   category,
   size,
-  strokeWidth = 1.7,
+  strokeWidth,
 }: {
   category: DesktopExtensionCategory;
   size: number;
   strokeWidth?: number;
 }): ReactNode {
-  const shared = { size, strokeWidth, "aria-hidden": true as const };
+  const shared = strokeWidth === undefined ? { size } : { size, strokeWidth };
   switch (category) {
     case "appearance":
-      return <Sparkles {...shared} />;
+      return <UiIcon icon={SparklesIcon} {...shared} />;
     case "interface":
-      return <PanelLeft {...shared} />;
+      return <UiIcon icon={PanelLeftCloseIcon} {...shared} />;
     case "workflow":
-      return <GitFork {...shared} />;
+      return <UiIcon icon={GitForkIcon} {...shared} />;
     case "analytics":
-      return <BarChart3 {...shared} />;
+      return <UiIcon icon={ChartIcon} {...shared} />;
     case "integrations":
-      return <Link2 {...shared} />;
+      return <UiIcon icon={LinkIcon} {...shared} />;
     default:
-      return <Box {...shared} />;
+      return <UiIcon icon={BoxIcon} {...shared} />;
   }
 }
+
+/** True while a plugin page loads behind the list: unfinished icons leave the connections to it. */
+export const IconLoadsPaused = createContext(false);
 
 export function ExtensionIcon({
   src,
@@ -72,8 +93,13 @@ export function ExtensionIcon({
   const [asyncUrl, setAsyncUrl] = useState<{ readonly key: string; readonly url: string } | null>(
     null,
   );
-  const [loadedSrc, setLoadedSrc] = useState<string | null>(null);
+  // An icon at hand skips the fallback glyph, so coming back to the list does not flash every card.
+  const [loadedSrc, setLoadedSrc] = useState<string | null>(() => {
+    const url = parseSafeIconUrl(src);
+    return url !== null && isIconAtHand(url) ? url : null;
+  });
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
+  const containerRef = useRef<HTMLSpanElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const loadSrcRef = useRef(loadSrc);
   loadSrcRef.current = loadSrc;
@@ -81,36 +107,111 @@ export function ExtensionIcon({
   const resolvedAsyncUrl =
     !safeSyncUrl && loadSrcKey && asyncUrl?.key === loadSrcKey ? asyncUrl.url : null;
   const safeUrl = safeSyncUrl ?? resolvedAsyncUrl;
+  const needsViewportGate =
+    size === "card" &&
+    (isRemoteCatalogIconUrl(safeSyncUrl) || (!safeSyncUrl && Boolean(loadSrcKey)));
+  const [isNearViewport, setIsNearViewport] = useState(() => !needsViewportGate);
+  const [slotGrantedFor, setSlotGrantedFor] = useState<string | null>(null);
+  const releaseSlotRef = useRef<(() => void) | null>(null);
+  const paused = useContext(IconLoadsPaused);
   const category = categories?.[0] ?? "tools";
   const glyphSize = size === "detail" ? 24 : size === "sidebar" ? 12 : 16;
 
   useEffect(() => {
-    if (safeSyncUrl || !loadSrcKey || !loadSrcRef.current) return;
+    if (!needsViewportGate) {
+      setIsNearViewport(true);
+      return;
+    }
+    if (isNearViewport) return;
+    return observeElementNearViewport(containerRef.current, () => {
+      setIsNearViewport(true);
+    });
+  }, [needsViewportGate, isNearViewport]);
+
+  useEffect(() => {
+    if (!isNearViewport || safeSyncUrl || !loadSrcKey || !loadSrcRef.current) return;
     let cancelled = false;
-    void loadSrcRef.current().then(
-      (result) => {
-        if (cancelled) return;
-        const safe = parseSafeIconUrl(result);
-        if (safe) setAsyncUrl({ key: loadSrcKey, url: safe });
-      },
-      () => {
-        // Keep category glyph fallback when icon loading fails.
-      },
-    );
+    let releaseSlot: (() => void) | null = null;
+    releaseSlot = acquireCatalogIconSlot(() => {
+      if (cancelled || !loadSrcRef.current) {
+        releaseSlot?.();
+        return;
+      }
+      void loadSrcRef
+        .current()
+        .then(
+          (result) => {
+            if (cancelled) return;
+            const safe = parseSafeIconUrl(result);
+            if (safe) setAsyncUrl({ key: loadSrcKey, url: safe });
+          },
+          () => {
+            // Keep category glyph fallback when icon loading fails.
+          },
+        )
+        .finally(() => {
+          releaseSlot?.();
+          releaseSlot = null;
+        });
+    });
     return () => {
       cancelled = true;
+      releaseSlot?.();
+      releaseSlot = null;
     };
-  }, [safeSyncUrl, loadSrcKey]);
+  }, [isNearViewport, safeSyncUrl, loadSrcKey]);
+
+  const needsImageSlot =
+    size === "card" &&
+    safeUrl !== null &&
+    isRemoteCatalogIconUrl(safeUrl) &&
+    safeUrl !== failedSrc &&
+    safeUrl !== loadedSrc;
+
+  useEffect(() => {
+    if (paused && needsImageSlot) {
+      // Clearing the source cancels the request; unmounting alone can leave it running.
+      imgRef.current?.removeAttribute("src");
+      setSlotGrantedFor(null);
+    }
+    if (paused || !needsImageSlot || !isNearViewport || !safeUrl) {
+      releaseSlotRef.current?.();
+      releaseSlotRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    const release = acquireCatalogIconSlot(() => {
+      if (cancelled) {
+        release();
+        return;
+      }
+      setSlotGrantedFor(safeUrl);
+    });
+    releaseSlotRef.current = release;
+    return () => {
+      cancelled = true;
+      release();
+      if (releaseSlotRef.current === release) {
+        releaseSlotRef.current = null;
+      }
+    };
+  }, [paused, needsImageSlot, isNearViewport, safeUrl]);
 
   useEffect(() => {
     if (!safeUrl || safeUrl === failedSrc || safeUrl === loadedSrc) return;
     const img = imgRef.current;
     if (img && img.complete && img.naturalWidth > 0) {
+      releaseSlotRef.current?.();
+      releaseSlotRef.current = null;
+      keepLoadedIcon(safeUrl);
       setLoadedSrc(safeUrl);
     }
-  }, [safeUrl, failedSrc, loadedSrc]);
+  }, [safeUrl, failedSrc, loadedSrc, slotGrantedFor]);
 
-  const shouldTryImage = safeUrl !== null && safeUrl !== failedSrc;
+  const shouldTryImage =
+    safeUrl !== null &&
+    safeUrl !== failedSrc &&
+    (!needsImageSlot || (isNearViewport && slotGrantedFor === safeUrl));
   const isImageLoaded = shouldTryImage && loadedSrc === safeUrl;
 
   const sizeClass =
@@ -118,6 +219,7 @@ export function ExtensionIcon({
 
   return (
     <span
+      ref={containerRef}
       className={`${css.icon} ${sizeClass}`}
       data-icon-kind={isImageLoaded ? "image" : "fallback"}
       data-icon-loaded={isImageLoaded ? "true" : undefined}
@@ -137,8 +239,17 @@ export function ExtensionIcon({
           className={css.iconImg}
           data-extension-icon
           data-loaded={isImageLoaded ? "true" : undefined}
-          onLoad={() => setLoadedSrc(safeUrl)}
-          onError={() => setFailedSrc(safeUrl)}
+          onLoad={() => {
+            releaseSlotRef.current?.();
+            releaseSlotRef.current = null;
+            keepLoadedIcon(safeUrl);
+            setLoadedSrc(safeUrl);
+          }}
+          onError={() => {
+            releaseSlotRef.current?.();
+            releaseSlotRef.current = null;
+            setFailedSrc(safeUrl);
+          }}
         />
       )}
     </span>
@@ -152,14 +263,7 @@ export function ExtensionHeartIcon({
   readonly filled: boolean;
   readonly size?: number;
 }): ReactNode {
-  return (
-    <Heart
-      size={size}
-      strokeWidth={1.7}
-      fill={filled ? "currentColor" : "none"}
-      aria-hidden="true"
-    />
-  );
+  return <UiIcon icon={HeartIcon} size={size} weight={filled ? "Bold" : "Linear"} />;
 }
 
 export function WebExtensionPlatformBadge({

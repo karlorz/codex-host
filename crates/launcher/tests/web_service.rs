@@ -336,12 +336,23 @@ fn ssh_default_and_start_menu_launch_web_without_reading_desktop_preferences() {
     let prefs = fixture.root.join("launch-preferences-v1.json");
     fs::write(&prefs, "fixture invalid preferences").unwrap();
     for args in [&[][..], &["--start-menu"]] {
-        let output = fixture
-            .launcher_command(&launcher)
+        let mut command = fixture.launcher_command(&launcher);
+        command
             .env("CODEXHOST_NPM_NODE_PATH", &fixture.node)
-            .args(args)
-            .output()
-            .unwrap();
+            .args(args);
+        // On Linux a parallel test can briefly inherit the copy's write descriptor.
+        let mut retries = 0;
+        let output = loop {
+            match command.output() {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && retries < 10 =>
+                {
+                    retries += 1;
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.expect("failed to run copied launcher"),
+            }
+        };
         assert!(
             output.status.success(),
             "{}",
@@ -1575,6 +1586,14 @@ setInterval(() => {{
             let blocked = fixture.command("host", "ensure").output().unwrap();
             assert!(!blocked.status.success());
             assert!(String::from_utf8_lossy(&blocked.stderr).contains("update is installing"));
+            let web = fixture
+                .public_command("web")
+                .arg("--background")
+                .output()
+                .unwrap();
+            assert!(!web.status.success());
+            assert!(String::from_utf8_lossy(&web.stderr).contains("update is installing"));
+            assert!(!fixture.root.join("web-service-failure.txt").exists());
         }
         fs::write(operation.join("finish"), "finish").unwrap();
         let until = deadline();

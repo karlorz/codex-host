@@ -1,5 +1,9 @@
 import type * as ChildProcess from "node:child_process";
-import { spawn as rawSpawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import {
+  execFile as rawExecFile,
+  spawn as rawSpawn,
+  type ChildProcessWithoutNullStreams,
+} from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -73,6 +77,9 @@ readline.createInterface({input:process.stdin}).on('line', (line) => {
     return result(req.id,{sessionId:'native',models:{currentModelId:'gemini-4-carbon',availableModels:[{modelId:'gemini-4-carbon',name:JSON.stringify(req.params)}]},modes:{currentModeId:'default',availableModes:[]},configOptions:[],_meta:{antigravity:{tier:{id:'pro',name:'Pro',upgradeUri:'https://example.com'}}}});
   }
   if (req.method === 'session/resume') {
+    if (scenario === 'slow-resume') {
+      return setTimeout(() => result(req.id,{configOptions:[],modes:{currentModeId:'plan',availableModes:[]}}), 180);
+    }
     if (scenario === 'initial-usage') update({sessionUpdate:'usage_update',used:40,size:1000},req.params.sessionId);
     return result(req.id,{configOptions:[],modes:{currentModeId:'plan',availableModes:[]}});
   }
@@ -206,6 +213,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof ChildProcess>();
   return {
     ...actual,
+    execFile: vi.fn(actual.execFile),
     spawn: vi.fn((command: string, args: string[], options: Parameters<typeof actual.spawn>[2]) => {
       const child = actual.spawn(
         command,
@@ -324,18 +332,39 @@ describe("native ACP stdio transport", () => {
       expect(() => process.kill(orphanPid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
     },
   );
-  it("preserves non-detached child.kill behavior on Windows", async () => {
+  it("uses non-detached spawn and Windows taskkill /T /F tree cleanup without negative-PID signals", async () => {
     const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
     const killSpy = vi.spyOn(process, "kill");
+    const taskkillCalls: Array<{ command: string; args: string[] }> = [];
+    const execFileMock = vi.mocked(rawExecFile);
+    const originalImpl = execFileMock.getMockImplementation();
     try {
       const value = transport("wait-term");
       await open(value);
       expect(vi.mocked(rawSpawn).mock.calls.at(-1)?.[2]).toMatchObject({ detached: false });
-      const child = fixture.children.at(-1);
+      const child = fixture.children.at(-1)!;
+      execFileMock.mockImplementation(((
+        command: string,
+        args: string[],
+        options: { windowsHide?: boolean },
+        callback: (error: Error | null, stdout: string, stderr: string) => void,
+      ) => {
+        expect(options.windowsHide).toBe(true);
+        taskkillCalls.push({ command, args });
+        child.kill("SIGKILL");
+        callback(null, "", "");
+      }) as typeof rawExecFile);
       await value.close();
-      expect(child?.signalCode).toBe("SIGTERM");
+      expect(taskkillCalls).toEqual([
+        {
+          command: expect.stringMatching(/taskkill\.exe$/iu),
+          args: ["/PID", String(child.pid), "/T", "/F"],
+        },
+      ]);
       expect(killSpy.mock.calls.some(([pid]) => typeof pid === "number" && pid < 0)).toBe(false);
     } finally {
+      if (originalImpl) execFileMock.mockImplementation(originalImpl);
+      else execFileMock.mockReset();
       killSpy.mockRestore();
       platformSpy.mockRestore();
     }
@@ -352,6 +381,85 @@ describe("native ACP stdio transport", () => {
       elicitation: { form: {} },
     });
     expect(value.skipPermissions).toBe(true);
+  });
+  it("passes --app-data-dir antigravity only for Desktop sessions and rejects invalid values", async () => {
+    const cli = new AntigravityAcpTransport({
+      cwd: process.cwd(),
+      command: process.execPath,
+      environment: process.env,
+      appDataDir: "antigravity-cli",
+    });
+    const cliInit = await cli.initialize();
+    expect(cliInit._meta?.args).toEqual(["acp"]);
+    await cli.close();
+
+    const desktop = new AntigravityAcpTransport({
+      cwd: process.cwd(),
+      command: process.execPath,
+      environment: process.env,
+      appDataDir: "antigravity",
+    });
+    const desktopInit = await desktop.initialize();
+    expect(desktopInit._meta?.args).toEqual(["acp", "--app-data-dir", "antigravity"]);
+    await desktop.close();
+
+    const spawnsBefore = fixture.children.length;
+    const invalid = new AntigravityAcpTransport({
+      cwd: process.cwd(),
+      command: process.execPath,
+      environment: process.env,
+      appDataDir: "../evil" as "antigravity",
+    });
+    await expect(invalid.initialize()).rejects.toThrow("Invalid Antigravity appDataDir");
+    expect(fixture.children.length).toBe(spawnsBefore);
+
+    const seenAppDataDirs: Array<string | undefined> = [];
+    const home = await mkdtemp(path.join(tmpdir(), "agy-acp-app-data-"));
+    const adapter = new AntigravityAdapter({
+      command: process.execPath,
+      environment: { ...process.env, HOME: home, USERPROFILE: home },
+      authSlotsDir: path.join(home, "auth-slots"),
+      authDependencies: {
+        storage: { platform: "linux", homeDirectory: home, isWsl: async () => true },
+      },
+      createTransport: (options) => {
+        seenAppDataDirs.push(options.appDataDir);
+        return new AntigravityAcpTransport(options);
+      },
+    });
+    try {
+      const badOpen = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: {
+          harnessId: "antigravity",
+          nativeSessionId: "00000000-0000-4000-8000-000000000001",
+          formatVersion: 1,
+          locator: { appDataDir: "../evil" },
+        },
+      });
+      expect(badOpen).toMatchObject({ ok: false, error: { code: "invalidRequest" } });
+
+      const desktopOpen = await adapter.open({
+        kind: "resume",
+        cwd: process.cwd(),
+        nativeRef: {
+          harnessId: "antigravity",
+          nativeSessionId: "00000000-0000-4000-8000-000000000002",
+          formatVersion: 1,
+          locator: { appDataDir: "antigravity" },
+        },
+      });
+      expect(desktopOpen.ok).toBe(true);
+      if (!desktopOpen.ok) throw new Error("Expected open ok");
+      await desktopOpen.value.readSnapshot();
+      // Open lazily spawns transport on first initialize/turn.
+      await (desktopOpen.value as { initialize(): Promise<void> }).initialize();
+      expect(seenAppDataDirs).toEqual(["antigravity"]);
+    } finally {
+      await adapter.close();
+      await rm(home, { recursive: true, force: true });
+    }
   });
   it("creates sessions with roots, tier and queued commands without custom agent systemPrompt metadata", async () => {
     const value = transport();
@@ -595,6 +703,19 @@ describe("native ACP stdio transport", () => {
     await expect(value.setConfigOption("model", "normal")).rejects.toMatchObject({
       kind: "unavailable",
     });
+  });
+  it("gives openSession its own timeout budget independent of commandTimeoutMs", async () => {
+    const allowed = transport("slow-resume", { commandTimeoutMs: 80, openSessionTimeoutMs: 600 });
+    await expect(
+      allowed.openSession({ kind: "resume", sessionId: "saved", cwd: process.cwd() }),
+    ).resolves.toMatchObject({ opened: { sessionId: "saved" } });
+    await allowed.close();
+
+    const timedOut = transport("slow-resume", { commandTimeoutMs: 600, openSessionTimeoutMs: 60 });
+    await expect(
+      timedOut.openSession({ kind: "resume", sessionId: "saved", cwd: process.cwd() }),
+    ).rejects.toThrow("session/resume timed out after 60ms");
+    expect(timedOut.isClosed).toBe(true);
   });
   it("passes raw native permission and array-oneOf elicitation fields to callbacks", async () => {
     const value = transport("answer-callbacks");

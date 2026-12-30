@@ -1,6 +1,6 @@
 /**
  * Derives the workspace browser tree from caller-projected Workspace and
- * Session order. Recents includes Sessions from every Workspace; blank Sessions
+ * Session order. Recents includes every Workspace by default. Blank Sessions
  * stay in the composer and do not enter navigation until the first prompt.
  */
 import {
@@ -109,6 +109,8 @@ export interface GroupNode {
   /** Backing Workspace id; absent for Recents. */
   workspaceId: WorkspaceId | undefined;
   cwd: string | undefined;
+  /** Ordered source folders when a local Workspace spans multiple roots. */
+  rootPaths?: readonly string[];
   /** Workspace creation time (epoch ms); absent for Recents. */
   createdAt: number | undefined;
   label: string;
@@ -157,6 +159,8 @@ export interface SearchResultSet {
 /** Viewing state consumed by the derivation. */
 export interface TreeView {
   expandedGroups: readonly string[];
+  /** Workspace-owned roots to omit only from Recents, before counting and windowing. */
+  excludedFromRecents?: ReadonlySet<SessionId> | undefined;
   /**
    * Omit active pins from Workspace groups and sectioned rows everywhere when
    * dedicated sections render them; Recents keeps pinned rows in recency order.
@@ -177,6 +181,7 @@ interface Group {
   key: string;
   workspaceId: WorkspaceId | undefined;
   cwd: string | undefined;
+  rootPaths?: readonly string[];
   createdAt: number | undefined;
   label: string;
   sessions: SessionSummary[];
@@ -405,8 +410,18 @@ function buildGroup(
   label: string,
   members: readonly SessionSummary[],
   remote?: WorkspaceView["remote"],
+  rootPaths?: readonly string[],
 ): Group {
-  return { key, workspaceId, cwd, createdAt, label, sessions: [...members], remote };
+  return {
+    key,
+    workspaceId,
+    cwd,
+    ...(rootPaths && rootPaths.length > 0 ? { rootPaths } : {}),
+    createdAt,
+    label,
+    sessions: [...members],
+    remote,
+  };
 }
 
 /**
@@ -419,6 +434,7 @@ function groupByWorkspace(
   workspaces: readonly WorkspaceView[],
   archived: ReadonlySet<SessionId>,
   archivedFilter: ArchivedFilter,
+  excludedFromRecents?: ReadonlySet<SessionId>,
 ): Group[] {
   const workspaceOnly = new Set(list.workspaceOnlyIds);
   const workspaceHistoryMembers = new Set<SessionId>();
@@ -444,11 +460,12 @@ function groupByWorkspace(
         workspace.title,
         members,
         workspace.remote,
+        workspace.rootPaths,
       ),
     );
   }
   const recent = orderByRecency(
-    list.ids.filter((id) => !workspaceHistoryMembers.has(id)),
+    list.ids.filter((id) => !workspaceHistoryMembers.has(id) && !excludedFromRecents?.has(id)),
     list.byId,
   )
     .map((id) => list.byId[id])
@@ -865,7 +882,13 @@ export function deriveGroups(
         )
       : roots;
   const groups: GroupNode[] = [];
-  for (const g of groupByWorkspace(list, workspaces, archived, rowState.archivedFilter)) {
+  for (const g of groupByWorkspace(
+    list,
+    workspaces,
+    archived,
+    rowState.archivedFilter,
+    view.excludedFromRecents,
+  )) {
     const expanded = expandedGroups.has(g.key);
     const isRecent = g.key === UNGROUPED_KEY;
     const groupRoots = isRecent ? roots : workspaceRoots;
@@ -905,6 +928,7 @@ export function deriveGroups(
       key: g.key,
       workspaceId: g.workspaceId,
       cwd: g.cwd,
+      ...(g.rootPaths ? { rootPaths: g.rootPaths } : {}),
       createdAt: g.createdAt,
       label: g.label,
       remote: g.remote,
