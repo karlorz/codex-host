@@ -54,6 +54,7 @@
     "retry",
     "signal-exit",
     "smol-toml",
+    "undici",
     "vscode-jsonrpc",
     "ws",
     "yaml",
