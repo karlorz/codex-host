@@ -3,10 +3,18 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 
 import {
   HOST_EXTENSION_ZIP_MAX_BYTES,
-  grokComputerUseSetSchema,
+  UPDATE_CANCEL_RESTART_WHEN_IDLE_METHOD,
+  UPDATE_PREFERENCES_GET_METHOD,
+  UPDATE_PREFERENCES_SET_METHOD,
+  UPDATE_RECOVERY_DISMISS_METHOD,
+  UPDATE_RECOVERY_GET_METHOD,
+  UPDATE_RESTART_WHEN_IDLE_METHOD,
   isConsoleHostMethod,
-  voiceSettingsRequestSchema,
-  VOICE_GATEWAY_STATUS_METHOD,
+  updateCancelRestartWhenIdleParamsSchema,
+  updateEmptyParamsSchema,
+  updatePreferencesSetParamsSchema,
+  updateRestartWhenIdleParamsSchema,
+  updateStartParamsSchema,
   type ConsoleAnnouncement,
 } from "@codexhost/shared-contracts";
 import { formatUpdateError } from "@codexhost/update-manager";
@@ -23,6 +31,7 @@ import {
 import {
   inspectInstallation,
   launchCommand,
+  resolveConsoleRestartTarget,
   type ConsoleInstallation,
   type InspectDocument,
 } from "./installation.js";
@@ -33,11 +42,7 @@ import { HostUnavailableError, type ConsoleHostClient } from "./host-client.js";
 import { CONSOLE_PAGE_CSS, CONSOLE_PAGE_HTML } from "./page.js";
 import type { ConsolePaths } from "./paths.js";
 import { ConsoleUpdateError, type ConsoleUpdates } from "./updates.js";
-import { readLiveVoiceInjectState } from "./live-voice-inject.js";
-import { ConsoleRestart } from "./restart.js";
 import { runServiceCommand, serviceCommand } from "./services.js";
-import { VoiceSettingsStore, VoiceSettingsConflict } from "./voice-settings.js";
-import { readVoiceAppToolsDiagnostics } from "./voice-diagnostics.js";
 import { webConnectionRequest, WEB_CONNECTION_METHODS } from "./web-client.js";
 
 export const CONSOLE_SERVICE = "codexhost-console";
@@ -65,7 +70,6 @@ export interface ConsoleServerOptions {
   idleTimeoutMs?: number;
   inspect?(launcherExecutable: string): Promise<InspectDocument>;
   launch?(command: string, args: string[]): void;
-  restart?(command: string, args: string[]): Promise<void>;
   service?(command: string, args: string[], environment: NodeJS.ProcessEnv): Promise<void>;
   onExit(): void;
 }
@@ -134,6 +138,20 @@ async function readJsonBody(
   throw new RequestBodyError("Request body must be a JSON object");
 }
 
+function sanitizeUpdateResult(method: string, result: unknown): unknown {
+  if (
+    !method.startsWith("codexhost/update/") ||
+    typeof result !== "object" ||
+    result === null ||
+    Array.isArray(result) ||
+    !("runningTasks" in result)
+  ) {
+    return result;
+  }
+  const { runningTasks: _omitted, ...sanitized } = result as Record<string, unknown>;
+  return sanitized;
+}
+
 function defaultLaunch(command: string, args: string[]): void {
   const child = spawn(command, args, {
     detached: true,
@@ -146,47 +164,11 @@ function defaultLaunch(command: string, args: string[]): void {
   child.unref();
 }
 
-function defaultRestart(command: string, args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true });
-    child.once("error", () => reject(new Error("Could not start the installed restart command")));
-    child.once("spawn", () => {
-      child.unref();
-      resolve();
-    });
-  });
-}
-
 export function startConsoleServer(options: ConsoleServerOptions): Promise<RunningConsoleServer> {
   const environment = options.environment ?? process.env;
   const inspect = options.inspect ?? inspectInstallation;
   const launch = options.launch ?? defaultLaunch;
   const loadAnnouncement = options.announcement ?? readAnnouncement;
-  const voiceSettings = new VoiceSettingsStore(options.paths.dataDirectory);
-  let restartRequestedAt = 0;
-  const restart = new ConsoleRestart(
-    async () => {
-      restartRequestedAt = Date.now();
-      const command = launchCommand(options.installation, environment, "restart");
-      if (!command) throw new Error("This installation cannot be restarted from the console");
-      await (options.restart ?? defaultRestart)(command.command, command.args);
-    },
-    async () => {
-      inspectCache = null;
-      const collected = await collect();
-      const latest = collected.startup[0];
-      return {
-        launcherPid: collected.inspectDocument?.runtime.launcherPid ?? null,
-        controllerPid: collected.controllerAlive ? (collected.controller?.pid ?? null) : null,
-        installed:
-          collected.controllerAlive && collected.controller?.renderer.state === "installed",
-        failure:
-          latest?.outcome === "failed" && latest.startedAtMs >= restartRequestedAt
-            ? (latest.error ?? "Desktop startup failed")
-            : null,
-      };
-    },
-  );
   // Updated with the bound port; tests may listen on port 0.
   let port = options.port;
   let inspectCache: { at: number; value: Promise<InspectDocument> } | null = null;
@@ -234,7 +216,7 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
       runtimeDescriptorPath: document?.runtime.descriptorPath ?? null,
       codexhostRunning: document?.runtime.running ?? false,
       dataDirectory: options.paths.dataDirectory,
-      restartTarget: document?.desktop === null ? ("web" as const) : ("desktop" as const),
+      ...resolveConsoleRestartTarget(document),
     };
   };
 
@@ -287,17 +269,6 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
       summary,
       issueUrl: reportIssueUrl,
       hostAvailable: await options.host.available(),
-      liveVoice: {
-        ...(await readLiveVoiceInjectState(options.paths.dataDirectory, environment)),
-        activeInject:
-          collected.controllerAlive && typeof controller?.voiceInjection === "boolean"
-            ? controller.voiceInjection
-            : null,
-        activeEnvOverride: collected.controllerAlive
-          ? (controller?.voiceEnvOverride ?? null)
-          : null,
-      },
-      restart: restart.status,
     };
   }
 
@@ -317,7 +288,6 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
         controller: collected.controller,
         controllerAlive: collected.controllerAlive,
         logs: withLogs ? await listLogFiles(options.paths.logsDirectory) : [],
-        voiceAppTools: await readVoiceAppToolsDiagnostics(options.paths.dataDirectory),
       },
       (name, maxBytes) => readLogTail(options.paths.logsDirectory, name, maxBytes),
     );
@@ -342,7 +312,7 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
       return;
     }
     const method = request.method ?? "GET";
-    let route = `${method} ${url.pathname}`;
+    const route = `${method} ${url.pathname}`;
 
     if (route === "GET /api/host/display-capabilities") {
       sendJson(response, 200, { events: typeof options.host.displayEvents === "function" });
@@ -426,87 +396,6 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
       }
     }
 
-    if (route === "POST /api/voice-settings") {
-      const parsed = voiceSettingsRequestSchema.safeParse(body);
-      if (!parsed.success) {
-        sendJson(response, 400, { error: "Invalid voice settings request" });
-        return;
-      }
-      const input = parsed.data;
-      if (input.operation === "diagnostics") {
-        sendJson(response, 200, await readVoiceAppToolsDiagnostics(options.paths.dataDirectory));
-        return;
-      }
-      if (input.operation === "restart") {
-        if ((await voiceSettings.read()).activeCall) {
-          sendJson(response, 409, { error: "End your voice call before restarting." });
-          return;
-        }
-        route = "POST /api/restart";
-      } else {
-        try {
-          if (input.operation === "get" && input.runtime) voiceSettings.report(input.runtime);
-          if (input.operation === "set") {
-            const current = await readLiveVoiceInjectState(
-              options.paths.dataDirectory,
-              environment,
-            );
-            if (current.envOverride && input.settings.inject !== current.savedInject) {
-              sendJson(response, 409, {
-                error: "Voice integration is controlled by this launch environment.",
-              });
-              return;
-            }
-          }
-          const saved =
-            input.operation === "get"
-              ? await voiceSettings.read()
-              : await voiceSettings.write(input);
-          const collected = await collect();
-          const controller = collected.controller;
-          const injection = await readLiveVoiceInjectState(
-            options.paths.dataDirectory,
-            environment,
-          );
-          let gatewayReady: boolean | null = null;
-          try {
-            const reply =
-              input.operation === "get" && input.runtime
-                ? null
-                : await options.host.request(VOICE_GATEWAY_STATUS_METHOD, {});
-            if (reply && "result" in reply && typeof reply.result === "boolean")
-              gatewayReady = reply.result;
-          } catch {
-            /* Host can be stopped while the console remains available. */
-          }
-          sendJson(response, 200, {
-            ...saved,
-            activeInject:
-              collected.controllerAlive && typeof controller?.voiceInjection === "boolean"
-                ? controller.voiceInjection
-                : null,
-            envOverride: injection.envOverride,
-            activeEnvOverride: collected.controllerAlive
-              ? (controller?.voiceEnvOverride ?? null)
-              : null,
-            gatewayReady,
-            restartAvailable:
-              !!collected.inspectDocument?.runtime.running &&
-              !!launchCommand(options.installation, environment, "restart"),
-            restart: restart.status,
-          });
-        } catch (error) {
-          sendJson(response, error instanceof VoiceSettingsConflict ? 409 : 500, {
-            error:
-              error instanceof VoiceSettingsConflict
-                ? error.message
-                : "Could not save or read voice settings",
-          });
-        }
-        return;
-      }
-    }
-
     const extensions = await extensionsRoute(
       route,
       body,
@@ -521,8 +410,8 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
 
     if (route === "POST /api/shutdown") {
       sendJson(response, 200, { ok: true });
-      // In-process stop acknowledges shutdown with stopping health so the
-      // launcher can return while this request still reports its result.
+      // stop_all waits for Console to stop answering health probes. Keep the
+      // initiating request alive to report its real result before this process exits.
       if (stopping) shutdownRequested = true;
       else setImmediate(exit);
       return;
@@ -590,8 +479,53 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
       route === "POST /api/update/releases" ||
       route === "GET /api/update/releases" ||
       route === "GET /api/update/status" ||
-      route === "POST /api/update/start"
+      route === "POST /api/update/start" ||
+      route === "POST /api/update/restart-when-idle" ||
+      route === "POST /api/update/cancel-restart-when-idle" ||
+      route === "GET /api/update/preferences" ||
+      route === "POST /api/update/preferences" ||
+      route === "GET /api/update/recovery" ||
+      route === "POST /api/update/recovery/dismiss"
     ) {
+      let validatedStartParams: { autoResume?: boolean | undefined } | undefined;
+      let validatedRestartWhenIdleParams: { autoResume?: boolean | undefined } | undefined;
+      if (route === "POST /api/update/start") {
+        const parsed = updateStartParamsSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(response, 400, { error: "Invalid update start payload" });
+          return;
+        }
+        validatedStartParams = parsed.data;
+      }
+      if (route === "POST /api/update/restart-when-idle") {
+        const parsed = updateRestartWhenIdleParamsSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(response, 400, { error: "Invalid restartWhenIdle payload" });
+          return;
+        }
+        validatedRestartWhenIdleParams = parsed.data;
+      }
+      if (route === "POST /api/update/cancel-restart-when-idle") {
+        const parsed = updateCancelRestartWhenIdleParamsSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(response, 400, { error: "Invalid cancelRestartWhenIdle payload" });
+          return;
+        }
+      }
+      if (route === "POST /api/update/preferences") {
+        const parsed = updatePreferencesSetParamsSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(response, 400, { error: "Invalid update preferences payload" });
+          return;
+        }
+      }
+      if (route === "POST /api/update/recovery/dismiss") {
+        const parsed = updateEmptyParamsSchema.safeParse(body);
+        if (!parsed.success) {
+          sendJson(response, 400, { error: "Invalid update recovery dismiss payload" });
+          return;
+        }
+      }
       // The independent Host owns one update operation for all connected clients.
       if (await options.host.available()) {
         const method =
@@ -601,7 +535,19 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
               ? "codexhost/update/releases"
               : route === "POST /api/update/start"
                 ? "codexhost/update/start"
-                : "codexhost/update/status";
+                : route === "POST /api/update/restart-when-idle"
+                  ? UPDATE_RESTART_WHEN_IDLE_METHOD
+                  : route === "POST /api/update/cancel-restart-when-idle"
+                    ? UPDATE_CANCEL_RESTART_WHEN_IDLE_METHOD
+                    : route === "GET /api/update/preferences"
+                      ? UPDATE_PREFERENCES_GET_METHOD
+                      : route === "POST /api/update/preferences"
+                        ? UPDATE_PREFERENCES_SET_METHOD
+                        : route === "GET /api/update/recovery"
+                          ? UPDATE_RECOVERY_GET_METHOD
+                          : route === "POST /api/update/recovery/dismiss"
+                            ? UPDATE_RECOVERY_DISMISS_METHOD
+                            : "codexhost/update/status";
         const hostParams =
           method === "codexhost/update/check"
             ? body.force === true
@@ -612,7 +558,23 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
                   ...(body.force === true ? { force: true } : {}),
                   ...(typeof body.limit === "number" ? { limit: body.limit } : {}),
                 }
-              : {};
+              : method === "codexhost/update/start"
+                ? {
+                    ...(validatedStartParams?.autoResume !== undefined
+                      ? { autoResume: validatedStartParams.autoResume }
+                      : {}),
+                    restartTarget: "web" as const,
+                  }
+                : method === UPDATE_RESTART_WHEN_IDLE_METHOD
+                  ? {
+                      ...(validatedRestartWhenIdleParams?.autoResume !== undefined
+                        ? { autoResume: validatedRestartWhenIdleParams.autoResume }
+                        : {}),
+                      restartTarget: "web" as const,
+                    }
+                  : method === UPDATE_PREFERENCES_SET_METHOD
+                    ? { backgroundStagingEnabled: body.backgroundStagingEnabled }
+                    : {};
         const reply = await options.host.request(method, hostParams).catch((error: unknown) => ({
           error: {
             code: -32603,
@@ -620,9 +582,20 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
           },
         }));
         if ("error" in reply) sendJson(response, 500, { error: reply.error.message });
-        else sendJson(response, 200, reply.result);
+        else sendJson(response, 200, sanitizeUpdateResult(method, reply.result));
         return;
       }
+    }
+    if (
+      route === "GET /api/update/preferences" ||
+      route === "POST /api/update/preferences" ||
+      route === "POST /api/update/restart-when-idle" ||
+      route === "POST /api/update/cancel-restart-when-idle" ||
+      route === "GET /api/update/recovery" ||
+      route === "POST /api/update/recovery/dismiss"
+    ) {
+      sendJson(response, 503, { error: "Codex Desktop with codexhost is not running" });
+      return;
     }
     if (route === "POST /api/update/check") {
       sendJson(
@@ -665,7 +638,14 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
         return;
       }
       try {
-        sendJson(response, 200, await options.host.request(method, body.params ?? {}));
+        const reply = await options.host.request(method, body.params ?? {});
+        sendJson(
+          response,
+          200,
+          typeof reply === "object" && reply !== null && "result" in reply
+            ? { ...reply, result: sanitizeUpdateResult(method, reply.result) }
+            : reply,
+        );
       } catch (error) {
         sendJson(response, error instanceof HostUnavailableError ? 503 : 502, {
           error: {
@@ -674,10 +654,6 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
           },
         });
       }
-      return;
-    }
-    if (route === "GET /api/voice/diagnostics") {
-      sendJson(response, 200, await readVoiceAppToolsDiagnostics(options.paths.dataDirectory));
       return;
     }
     if (route === "GET /api/diagnostics/export") {
@@ -690,22 +666,6 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
     }
     if (route === "GET /api/harnesses") {
       sendJson(response, 200, { harnesses: await options.harnesses.list() });
-      return;
-    }
-    if (route === "POST /api/harnesses/grok-computer-use") {
-      const parsed = grokComputerUseSetSchema.safeParse(body);
-      if (!parsed.success) {
-        sendJson(response, 400, { error: "Expected { enabled } or { browser }" });
-        return;
-      }
-      try {
-        const harness = await options.harnesses.setGrokComputerUse(parsed.data);
-        sendJson(response, 200, { harness });
-      } catch (error) {
-        sendJson(response, error instanceof ConsoleHarnessError ? error.status : 500, {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
       return;
     }
     if (route === "POST /api/harnesses/launch-path") {
@@ -723,65 +683,6 @@ export function startConsoleServer(options: ConsoleServerOptions): Promise<Runni
           error: error instanceof Error ? error.message : String(error),
         });
       }
-      return;
-    }
-    if (route === "GET /api/live-voice-inject") {
-      sendJson(
-        response,
-        200,
-        await readLiveVoiceInjectState(options.paths.dataDirectory, environment),
-      );
-      return;
-    }
-    if (route === "POST /api/live-voice-inject") {
-      if (typeof body.inject !== "boolean") {
-        sendJson(response, 400, { error: "Expected { inject: boolean }" });
-        return;
-      }
-      try {
-        await voiceSettings.setInjection(body.inject);
-      } catch (error) {
-        sendJson(response, error instanceof VoiceSettingsConflict ? 409 : 500, {
-          error:
-            error instanceof VoiceSettingsConflict
-              ? error.message
-              : "Could not save voice integration",
-        });
-        return;
-      }
-      sendJson(
-        response,
-        200,
-        await readLiveVoiceInjectState(options.paths.dataDirectory, environment),
-      );
-      return;
-    }
-    if (route === "POST /api/restart") {
-      if (body.confirm !== true) {
-        sendJson(response, 400, {
-          error: "Confirm that restart may interrupt voice and running tasks",
-        });
-        return;
-      }
-      const current = await collect();
-      if (
-        !current.inspectDocument?.runtime.running ||
-        !launchCommand(options.installation, environment, "restart")
-      ) {
-        sendJson(response, 409, { error: "No restartable managed Desktop is running" });
-        return;
-      }
-      if (restart.status.phase === "restarting") {
-        sendJson(response, 409, { error: "Restart is already in progress" });
-        return;
-      }
-      restart.start({
-        launcherPid: current.inspectDocument.runtime.launcherPid,
-        controllerPid: current.controller?.pid ?? null,
-        installed: current.controller?.renderer.state === "installed",
-        failure: null,
-      });
-      sendJson(response, 202, restart.status);
       return;
     }
     if (route === "POST /api/launch") {

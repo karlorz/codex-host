@@ -10,7 +10,11 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
-import { ChevronRight, ExternalLink, Users } from "lucide-react";
+import {
+  AltArrowRightIcon,
+  LinkSquareIcon,
+  UsersGroupRoundedIcon,
+} from "@solar-icons/react/linear";
 import {
   MAX_GROUP_AGENT_HOPS,
   resolveGroupMaxAgentHops,
@@ -27,9 +31,14 @@ import {
   Menu,
   PortalContainerProvider,
   Switch,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import { SelectField } from "../SelectField.tsx";
-import { canConfigureGroupRoomAvatar, parseGroupMaxAgentHopsInput } from "./derive.ts";
+import {
+  canConfigureGroupLightweightMode,
+  canConfigureGroupRoomAvatar,
+  parseGroupMaxAgentHopsInput,
+} from "./derive.ts";
 import { GroupAvatarPopover } from "./GroupAvatarPopover.tsx";
 import { useImeGuard } from "./ime-guard.ts";
 import {
@@ -542,6 +551,30 @@ export function GroupSettingsContent({
             </div>
           )}
 
+          {leaderModeActive && canConfigureGroupLightweightMode(room) && (
+            <div className={css.switchRow} data-group-lightweight-row="">
+              <div className={css.switchCopy}>
+                <span className={css.label}>{t("editor.lightweightMode")}</span>
+                <div className={css.hint}>{t("editor.lightweightModeDesc")}</div>
+              </div>
+              <Switch
+                checked={room.lightweightMode === true}
+                label={t("editor.lightweightMode")}
+                onChange={(next) => {
+                  void groupStore
+                    .updateRoom({ roomId: room.roomId, lightweightMode: next })
+                    .catch((err: unknown) => {
+                      onNotify(
+                        t("settings.lightweightMode.updateFailed", {
+                          message: err instanceof Error ? err.message : String(err),
+                        }),
+                      );
+                    });
+                }}
+              />
+            </div>
+          )}
+
           <div className={css.switchRow}>
             <div className={css.switchCopy}>
               <span className={css.label}>{allowMentionsLabel}</span>
@@ -717,18 +750,13 @@ export function GroupSettingsContent({
                 }}
               >
                 <span className={css.membersEntryLeft}>
-                  <Users
-                    size={14}
-                    strokeWidth={1.7}
-                    className={css.membersEntryIcon}
-                    aria-hidden="true"
-                  />
+                  <UiIcon icon={UsersGroupRoundedIcon} size={14} className={css.membersEntryIcon} />
                   <span className={css.membersEntryLabel}>{t("settings.members.manageEntry")}</span>
                   <span className={css.membersEntryCount}>{members.length}</span>
                 </span>
                 <span className={css.membersEntryRight}>
                   <span>{t("settings.members.manageAction")}</span>
-                  <ChevronRight size={14} strokeWidth={1.7} aria-hidden="true" />
+                  <UiIcon icon={AltArrowRightIcon} size={14} />
                 </span>
               </button>
             </>
@@ -764,7 +792,7 @@ export function GroupSettingsContent({
               );
             }}
           >
-            <ExternalLink size={13} strokeWidth={1.7} aria-hidden="true" />
+            <UiIcon icon={LinkSquareIcon} size={13} />
             <span>{t("settings.openInNewWindow")}</span>
           </button>
 

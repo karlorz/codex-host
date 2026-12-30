@@ -163,6 +163,12 @@ function isImmutableBundle(url, scope) {
   );
 }
 
+function isScriptOrStyleAsset(url, scope) {
+  if (url.origin !== scope.origin) return false;
+  const assetsPrefix = new URL("assets/", scope).pathname;
+  return url.pathname.startsWith(assetsPrefix) && /\.(?:[cm]?js|css)$/iu.test(url.pathname);
+}
+
 function isCacheableShellNavigation(request, url, scope) {
   if ((request.method ?? "GET") !== "GET") return false;
   if (url.searchParams.has("token") || url.searchParams.has("extensions")) return false;
@@ -318,8 +324,16 @@ async function writeAssetToCache(store, assetUrl, responseCopy) {
 
 function clearShellCacheIfAssetRequired(store, assetUrl, scope) {
   return enqueueShellCache(async () => {
-    const activeUrls = await getActiveShellAssetUrls(store, scope);
-    if (!activeUrls.has(assetUrl)) return;
+    let evict = false;
+    try {
+      evict = isScriptOrStyleAsset(new URL(assetUrl, scope), scope);
+    } catch {
+      evict = false;
+    }
+    if (!evict) {
+      const activeUrls = await getActiveShellAssetUrls(store, scope);
+      if (!activeUrls.has(assetUrl)) return;
+    }
     if (await areAssetsCached(store, [assetUrl])) return;
     invalidateShellInFlight();
     await store.delete(SHELL_CACHE).catch(() => false);
@@ -822,6 +836,7 @@ self.addEventListener("pushsubscriptionchange", (event) => {
       });
       await pushRequest("codexhost/pushSubscribe", {
         subscription: subscription.toJSON(),
+        previousEndpoint: event.oldSubscription?.endpoint,
         userAgent: navigator.userAgent,
       });
     })(),
@@ -835,6 +850,8 @@ self.addEventListener("push", (event) => {
   } catch {
     message = { title: "CodexHost", body: event.data ? event.data.text() : "" };
   }
+  const hostId = typeof message.hostId === "string" ? message.hostId.trim() : "";
+  const hostName = typeof message.hostName === "string" ? message.hostName.trim() : "";
   event.waitUntil(
     (async () => {
       // Web Push requires a visible notification even while the app is in the foreground.
@@ -844,7 +861,13 @@ self.addEventListener("push", (event) => {
         renotify: Boolean(message.tag),
         icon: "icon-192.png",
         badge: "icon-192.png",
-        data: { url: message.url || "./", sessionId: message.sessionId, roomId: message.roomId },
+        data: {
+          url: message.url || "./",
+          sessionId: message.sessionId,
+          roomId: message.roomId,
+          ...(hostId ? { hostId } : {}),
+          ...(hostName ? { hostName } : {}),
+        },
         requireInteraction: message.kind === "approval" || message.kind === "question",
       });
     })(),
@@ -861,10 +884,14 @@ self.addEventListener("notificationclick", (event) => {
         if (client.url.startsWith(self.registration.scope)) {
           await client.focus();
           const roomId = event.notification.data?.roomId;
+          const hostId = event.notification.data?.hostId;
+          const hostName = event.notification.data?.hostName;
           client.postMessage({
             type: "codexhost/open-session",
             sessionId: event.notification.data?.sessionId,
             ...(typeof roomId === "string" && roomId.length > 0 ? { roomId } : {}),
+            ...(typeof hostId === "string" && hostId.length > 0 ? { hostId } : {}),
+            ...(typeof hostName === "string" && hostName.length > 0 ? { hostName } : {}),
           });
           return;
         }

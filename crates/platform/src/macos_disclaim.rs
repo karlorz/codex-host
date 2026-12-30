@@ -531,6 +531,7 @@ mod tests {
 
         // Verify stdin, stdout, stderr, EOF, and non-zero exit code.
         let mut child = Command::new(&exe)
+            .current_dir(std::env::temp_dir())
             .args(self_args())
             .env(ROLE_ENV, "stdio_exec")
             .stdin(Stdio::piped())
@@ -555,6 +556,7 @@ mod tests {
 
         // Verify signal termination reaches the replaced process directly after READY handshake.
         let mut sleeper = Command::new(&exe)
+            .current_dir(std::env::temp_dir())
             .args(self_args())
             .env(ROLE_ENV, "signal_exec")
             .stdin(Stdio::null())

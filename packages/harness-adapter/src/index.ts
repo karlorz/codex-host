@@ -28,7 +28,7 @@ export { normalizeLegacyBase64ModelRef } from "./legacy-model-ref.js";
 export { compositeModelRefIds, type CompositeModelIdentity } from "./composite-model-ref.js";
 export { HarnessOutputChannel } from "./output-channel.js";
 export { sanitizeDiagnosticTail, filterAmbientNodeWarnings } from "./diagnostics.js";
-export { redactDiagnosticSecrets } from "./diagnostic-redaction.js";
+export { redactDiagnosticSecrets, redactMultilineSecrets } from "./diagnostic-redaction.js";
 export { validateHostQuestionResponse } from "./question.js";
 export { unsupportedSteer } from "./steer.js";
 export {
@@ -48,6 +48,7 @@ export type {
   HarnessUsageSession,
   HarnessUsageSource,
   HarnessUsageStatisticsCapability,
+  HarnessUsageSubagentEdge,
 } from "./usage-statistics.js";
 export type {
   AutonomousTurnStartedEvent,
@@ -73,6 +74,7 @@ export type {
   HarnessPermissionModeId,
   HarnessOutput,
   HarnessResult,
+  HarnessSampleRequest,
   HarnessSession,
   HarnessSessionCapabilities,
   HarnessSessionImportCandidate,
@@ -160,6 +162,7 @@ export type {
   TurnStartAccepted,
   TurnStartCommand,
   TurnStartedEvent,
+  TurnSuggestionEvent,
 } from "./text-session.js";
 
 export const packageMetadata = {

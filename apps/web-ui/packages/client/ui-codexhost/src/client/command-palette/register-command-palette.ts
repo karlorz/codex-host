@@ -14,9 +14,10 @@ import type { SessionId } from "@deepseek-ai/dsh-session/types";
 import { randomUUID } from "@deepseek-ai/dsh-util-crypto";
 import { fileAddressFor } from "@deepseek-ai/dsh-util-workspace-path";
 import { PLUGINS_PANEL_ID } from "../plugins-navigation.ts";
-import { COMMAND_PALETTE_LOCALE_NS, en, zh } from "./locales.ts";
+import { COMMAND_PALETTE_LOCALE_NS, loaders as localeLoaders } from "./locales.ts";
 import {
   COMMAND_PALETTE_MODAL_ID,
+  buildPaletteSettingKeywords,
   shouldTriggerWebModK,
   type PaletteSettingSource,
 } from "./model.ts";
@@ -46,6 +47,19 @@ function resolveSlotLabel(label: string | (() => string) | undefined): string {
     }
   }
   return typeof label === "string" ? label : "";
+}
+
+function resolveSlotKeywords(
+  keywords: readonly string[] | (() => readonly string[]) | undefined,
+): readonly string[] {
+  if (typeof keywords === "function") {
+    try {
+      return keywords();
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(keywords) ? keywords : [];
 }
 
 function createSettingsAndPanelsSnapshot(
@@ -78,17 +92,19 @@ function createSettingsAndPanelsSnapshot(
         order: entry.options.order ?? 0,
         label: resolveSlotLabel(entry.options.label),
         group: entry.options.group,
+        keywords: resolveSlotKeywords(entry.options.keywords),
       }))
       .filter((row) => row.id !== "" && row.label !== "")
       .sort((a, b) => a.order - b.order);
 
+    const localizedSettingsLabel = t("scope.settings");
     for (const row of sectionRows) {
       entries.push({
         id: row.id,
         title: row.label,
         category: "settings",
         sectionId: row.id,
-        keywords: [row.id, row.group ?? "", "settings", "设置"],
+        keywords: buildPaletteSettingKeywords(row, localizedSettingsLabel),
       });
     }
 
@@ -142,6 +158,7 @@ function createSettingsAndPanelsSnapshot(
 
     // 3. Available right sidebar tabs for the active session (Git, Files, Terminal, Browser, etc.)
     if (readySessionId !== "" && guideEntries.length > 0) {
+      const localizedSidebarTabLabel = t("badge.sidebarTab");
       const seenKinds = new Set<string>();
       for (const guide of guideEntries) {
         if (seenKinds.has(guide.kind)) continue;
@@ -155,7 +172,15 @@ function createSettingsAndPanelsSnapshot(
           ...(subtitle ? { subtitle } : {}),
           category: "sidebar-tab",
           tabKind: guide.kind,
-          keywords: [guide.kind, guide.id, "sidebar", "panel", "右栏"],
+          keywords: [
+            guide.kind,
+            guide.id,
+            "sidebar",
+            "panel",
+            ...(localizedSidebarTabLabel && localizedSidebarTabLabel !== "badge.sidebarTab"
+              ? [localizedSidebarTabLabel]
+              : []),
+          ],
         });
       }
     }
@@ -246,7 +271,7 @@ export function registerCommandPalette(
   options: RegisterCommandPaletteOptions,
 ): void {
   ctx.effect(
-    () => ctx.locale.register(COMMAND_PALETTE_LOCALE_NS, { zh, en }),
+    () => ctx.locale.registerLazy(COMMAND_PALETTE_LOCALE_NS, localeLoaders),
     "ui-codexhost: global search dictionaries",
   );
 

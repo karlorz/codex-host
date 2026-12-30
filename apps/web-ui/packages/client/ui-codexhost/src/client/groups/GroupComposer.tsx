@@ -16,8 +16,7 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import clsx from "clsx";
-import { Bell, BellOff } from "lucide-react";
-import { composeAnnotatedMessage } from "@codexhost/shared-contracts/annotations";
+import { BellIcon, BellOffIcon } from "@solar-icons/react/linear";
 import { GROUP_MEMBER_MENTION_ALL_TARGET } from "@codexhost/shared-contracts/group-chat";
 import { resolveRemotePeerColor } from "@codexhost/shared-contracts/remote-peers";
 import type {
@@ -26,8 +25,13 @@ import type {
   GroupMessage,
   GroupRoom,
   GroupsUpdateParams,
-  ResponseAnnotation,
 } from "@codexhost/shared-contracts";
+import {
+  normalizeTargetScopeHostId,
+  useScopeArtifactDrafts,
+} from "../artifacts/annotations/artifact-comments-store.ts";
+import { ComposerAnnotationCapsule } from "../artifacts/annotations/ComposerAnnotationDock.tsx";
+import { executeGroupComposerSend } from "./group-composer-send.ts";
 import type { WorkspaceSnapshot } from "@deepseek-ai/dsh-api-workspace-controller/client";
 import type { TranslateNS } from "@deepseek-ai/dsh-client-ui-slots";
 import {
@@ -44,6 +48,7 @@ import {
   usePresenceExit,
   type MenuEntry,
   type ResponseAnnotationTrayItem,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import {
   canUploadGroupAttachments,
@@ -56,7 +61,14 @@ import {
   type GroupDraftAnnotation,
   type GroupPendingAttachment,
 } from "./composer-drafts.ts";
+import {
+  shouldBlockSendingKeyDown,
+  useGroupComposerFocus,
+  type GroupComposerSendFocusSource,
+} from "./composer-focus.ts";
 import { MemberAvatar, resolveMemberAccent } from "./GroupAvatarStack.tsx";
+import type { MemberOrder } from "./group-members.ts";
+import { GroupQuickMentions } from "./GroupQuickMentions.tsx";
 import { resolveMemberHost, type RemotePeerSummaryLike } from "./derive.ts";
 import { useImeGuard } from "./ime-guard.ts";
 import { groupAnnotationTrayLabels, groupImageAnnotatorLabels } from "./locales.ts";
@@ -101,6 +113,7 @@ export interface GroupComposerSendPayload {
   readonly draft?: MentionDraft;
   readonly attachments?: readonly GroupAttachment[];
   readonly annotations?: readonly GroupDraftAnnotation[];
+  readonly artifactAnnotationBlock?: string;
   readonly replyToSeq?: number;
   readonly replyToMemberId?: string;
   readonly replyWake?: boolean;
@@ -109,6 +122,7 @@ export interface GroupComposerSendPayload {
 
 export interface GroupComposerProps {
   readonly room: GroupRoom;
+  readonly memberOrder: MemberOrder;
   readonly workspacesSnapshot?: Pick<WorkspaceSnapshot, "items"> | undefined;
   readonly peersByHostId?: ReadonlyMap<string, RemotePeerSummaryLike> | undefined;
   readonly draftStore?: GroupComposerDraftStore | undefined;
@@ -311,6 +325,7 @@ function PrivateLockIcon({ size = 13 }: { readonly size?: number }): ReactNode {
 
 export const GroupComposer = memo(function GroupComposer({
   room,
+  memberOrder,
   workspacesSnapshot,
   peersByHostId,
   draftStore,
@@ -366,8 +381,16 @@ export const GroupComposer = memo(function GroupComposer({
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionKeyboardNav, setMentionKeyboardNav] = useState(true);
   const mentionPopoverRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const imeGuard = useImeGuard(room.roomId);
+  const composerFocus = useGroupComposerFocus({
+    roomId: room.roomId,
+    text,
+    replyTarget: effectiveReplyTarget,
+    hasExternalDraftStore,
+    replyFocusRequest,
+    imeGuard,
+  });
+  const { composerBoxRef, sendBtnRef, textareaRef, syncTextareaHeight } = composerFocus;
   const imageInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const draftStoreRef = useRef(activeDraftStore);
@@ -392,9 +415,6 @@ export const GroupComposer = memo(function GroupComposer({
   const onClearReplyRef = useRef(onClearReply);
   onClearReplyRef.current = onClearReply;
   const prevRoomIdRef = useRef(room.roomId);
-  const lastHandledReplySeqRef = useRef(0);
-  const textareaHeightDirtyRef = useRef(false);
-  const pendingReplyFocusRef = useRef(false);
   const translateRef = useRef(t);
   translateRef.current = t;
   const policyQueueRef = useRef<LatestPolicyQueue | null>(null);
@@ -439,9 +459,6 @@ export const GroupComposer = memo(function GroupComposer({
     if (prevRoomIdRef.current === room.roomId) return;
     draftStoreRef.current.flushPersistence();
     prevRoomIdRef.current = room.roomId;
-    pendingReplyFocusRef.current = false;
-    if (textareaRef.current) textareaRef.current.style.height = "";
-    textareaHeightDirtyRef.current = false;
     setDragging(false);
     setPrivateMode(false);
     setReplyWake(true);
@@ -515,76 +532,10 @@ export const GroupComposer = memo(function GroupComposer({
     replyTargetActiveMember !== undefined && effectiveReply.source !== "explicit";
   const lastSpeaker = activeMembers.find((member) => member.memberId === room.lastSpeakerMemberId);
 
-  const scheduleReplyFocus = (): void => {
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el && !imeGuard.isActiveComposition()) {
-        el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
-      }
-    });
-  };
-
-  const syncTextareaHeight = (
-    el: HTMLTextAreaElement,
-    currentText: string,
-    allowShrink: boolean,
-  ): void => {
-    if (currentText === "" && !textareaHeightDirtyRef.current) return;
-    if (currentText === "") {
-      textareaHeightDirtyRef.current = false;
-      el.style.height = "";
-      return;
-    }
-    textareaHeightDirtyRef.current = true;
-    if (allowShrink) {
-      el.style.height = "auto";
-      el.style.height = `${Math.min(168, Math.max(36, el.scrollHeight))}px`;
-      return;
-    }
-    const nextHeight = Math.min(168, Math.max(36, el.scrollHeight));
-    if (nextHeight > el.clientHeight) {
-      el.style.height = `${nextHeight}px`;
-    }
-  };
-
   const replyTargetSeq = effectiveReplyTarget?.seq ?? null;
   useEffect(() => {
     setReplyWake(true);
   }, [replyTargetSeq]);
-
-  // Focus the composer when user clicks Reply without mutating the draft text.
-  // Reply wake is controlled explicitly via the quote bar toggle instead of auto-inserting `@member`.
-  useEffect(() => {
-    if (effectiveReplyTarget === null) {
-      pendingReplyFocusRef.current = false;
-      return;
-    }
-    if (hasExternalDraftStore) {
-      if (
-        replyFocusRequest === null ||
-        replyFocusRequest.roomId !== room.roomId ||
-        replyFocusRequest.seq === lastHandledReplySeqRef.current
-      ) {
-        return;
-      }
-      lastHandledReplySeqRef.current = replyFocusRequest.seq;
-    }
-    if (imeGuard.isActiveComposition()) {
-      pendingReplyFocusRef.current = true;
-      return;
-    }
-    pendingReplyFocusRef.current = false;
-    scheduleReplyFocus();
-  }, [effectiveReplyTarget, hasExternalDraftStore, replyFocusRequest, room.roomId, imeGuard]);
-
-  // Auto-resize textarea height cleanly without forcing layout on an empty mount or collapsing
-  // `height: auto` mid-composition.
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    syncTextareaHeight(el, text, !imeGuard.isActiveComposition());
-  }, [text, imeGuard]);
 
   const isSteerMention = mentionMatch !== null && mentionMatch.query.startsWith("!");
 
@@ -751,6 +702,10 @@ export const GroupComposer = memo(function GroupComposer({
   };
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>): void => {
+    if (draftStoreRef.current.getSnapshot(activeRoomRef.current).sending) {
+      event.preventDefault();
+      return;
+    }
     const pastedFiles: File[] = [];
     for (const item of Array.from(event.clipboardData.items)) {
       if (item.kind === "file") {
@@ -850,15 +805,31 @@ export const GroupComposer = memo(function GroupComposer({
         item.replaceError === undefined,
     )
     .map((item) => item.uploaded);
+  const artifactScope = useMemo(
+    () => ({
+      hostId: normalizeTargetScopeHostId(room.remote?.hostId),
+      scopeKind: "group" as const,
+      roomId: room.roomId,
+    }),
+    [room.remote?.hostId, room.roomId],
+  );
+  const artifactDrafts = useScopeArtifactDrafts(artifactScope);
   const privateSupported = room.remote === undefined;
   const isPrivate = privateSupported && privateMode;
   const privateTargetValid = !isPrivate || isValidPrivateReplyTarget(effectiveReply);
-  const hasDraft = text.trim().length > 0 || attachments.length > 0 || annotations.length > 0;
+  const hasDraft =
+    text.trim().length > 0 ||
+    attachments.length > 0 ||
+    annotations.length > 0 ||
+    artifactDrafts.length > 0;
   const canSend =
     !sending &&
     privateTargetValid &&
     readyAttachments.length === attachments.length &&
-    (text.trim().length > 0 || readyAttachments.length > 0 || annotations.length > 0);
+    (text.trim().length > 0 ||
+      readyAttachments.length > 0 ||
+      annotations.length > 0 ||
+      artifactDrafts.length > 0);
   const showStopAll = onStopAll !== undefined && runningCount > 0 && !hasDraft && !sending;
   const stopAllLabel = stoppingAll
     ? t("composer.stopping")
@@ -877,108 +848,37 @@ export const GroupComposer = memo(function GroupComposer({
   const primaryDisabled = showStopAll ? stoppingAll : !canSend;
 
   const handleSend = useCallback(
-    async (explicitRoomId?: string, explicitMembers?: readonly GroupMember[]): Promise<void> => {
+    async (
+      explicitRoomId?: string,
+      explicitMembers?: readonly GroupMember[],
+      focusSource: GroupComposerSendFocusSource = "programmatic",
+    ): Promise<void> => {
       const targetRoomId = explicitRoomId ?? activeRoomRef.current;
-      const targetMembers = explicitMembers ?? roomRef.current.members;
-      const store = draftStoreRef.current;
-      const snapshot = store.getSnapshot(targetRoomId);
-      if (snapshot.sending) return;
-      const currentAttachments = snapshot.attachments;
-      const currentReadyAttachments = currentAttachments
-        .filter(
-          (item): item is GroupPendingAttachment & { readonly uploaded: GroupAttachment } =>
-            item.status === "ready" &&
-            item.uploaded !== undefined &&
-            item.replacing !== true &&
-            item.replaceError === undefined,
-        )
-        .map((item) => item.uploaded);
-      if (currentReadyAttachments.length !== currentAttachments.length) return;
-      const currentDraft = snapshot.draft;
-      const currentAnnotations = snapshot.annotations;
-      if (
-        currentDraft.text.trim().length === 0 &&
-        currentReadyAttachments.length === 0 &&
-        currentAnnotations.length === 0
-      )
-        return;
-      const bodyContent = serializeMentionDraft(currentDraft, targetMembers);
-      const currentReplyTarget = hasExternalDraftStoreRef.current
-        ? snapshot.replyTarget
-        : replyTargetRef.current;
-      const currentReplyWake = replyWakeRef.current;
-      const currentReplyToMemberId =
-        currentReplyWake && currentReplyTarget?.senderType === "agent"
-          ? currentReplyTarget.senderMemberId
-          : undefined;
-      const targetRoom = roomRef.current;
-      const sendPrivate =
-        privateModeRef.current &&
-        targetRoom.roomId === targetRoomId &&
-        targetRoom.remote === undefined;
-      if (sendPrivate) {
-        const replyCheck = deriveGroupComposerReplyTarget({
-          room: targetRoom,
-          content: bodyContent,
-          replyToMemberId: currentReplyToMemberId,
-          replyWake: currentReplyTarget !== null ? currentReplyWake : undefined,
-        });
-        if (!isValidPrivateReplyTarget(replyCheck)) {
-          if (mountedRef.current && activeRoomRef.current === targetRoomId) {
-            setLocalError(translateRef.current("composer.privateRequiresMention"));
-          }
-          return;
-        }
-      }
-      const currentContent =
-        currentAnnotations.length > 0
-          ? composeAnnotatedMessage(
-              currentAnnotations.map(
-                ({ text: selected, annotation, from, seq }): ResponseAnnotation => ({
-                  text: selected,
-                  ...(annotation === undefined ? {} : { annotation }),
-                  ...(from === undefined ? {} : { from }),
-                  ...(seq === undefined ? {} : { seq }),
-                }),
-              ),
-              bodyContent,
-            )
-          : bodyContent;
-      if (!store.beginSend(targetRoomId)) return;
-      if (mountedRef.current && activeRoomRef.current === targetRoomId) {
-        setLocalError(null);
-      }
-      try {
-        await onSendRef.current({
-          roomId: targetRoomId,
-          content: currentContent,
-          bodyContent,
-          draft: currentDraft,
-          ...(currentReadyAttachments.length > 0 ? { attachments: currentReadyAttachments } : {}),
-          ...(currentAnnotations.length > 0 ? { annotations: currentAnnotations } : {}),
-          ...(currentReplyTarget ? { replyToSeq: currentReplyTarget.seq } : {}),
-          ...(currentReplyToMemberId !== undefined
-            ? { replyToMemberId: currentReplyToMemberId }
-            : {}),
-          ...(currentReplyTarget !== null && !currentReplyWake ? { replyWake: false } : {}),
-          ...(sendPrivate ? { private: true } : {}),
-        });
-        store.finishSendSuccess(targetRoomId);
-        if (mountedRef.current && activeRoomRef.current === targetRoomId) {
+      await executeGroupComposerSend({
+        targetRoomId,
+        targetMembers: explicitMembers ?? roomRef.current.members,
+        targetRoom: roomRef.current,
+        store: draftStoreRef.current,
+        hasExternalDraftStore: hasExternalDraftStoreRef.current,
+        fallbackReplyTarget: replyTargetRef.current,
+        replyWake: replyWakeRef.current,
+        privateMode: privateModeRef.current,
+        isActiveMountedRoom: () => mountedRef.current && activeRoomRef.current === targetRoomId,
+        focusSource,
+        composerFocus,
+        onSend: (payload) => onSendRef.current(payload),
+        onClearReply: () => onClearReplyRef.current(),
+        onLocalError: setLocalError,
+        onClearMention: () => setMentionMatch(null),
+        onResetComposerState: () => {
           setPrivateMode(false);
           setReplyWake(true);
           setMentionMatch(null);
-          onClearReplyRef.current();
-        }
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        store.finishSendFailure(
-          targetRoomId,
-          translateRef.current("composer.postFailed", { message: msg }),
-        );
-      }
+        },
+        t: translateRef.current,
+      });
     },
-    [],
+    [composerFocus],
   );
 
   const voiceActions = useMemo<VoiceComposerActions>(() => {
@@ -1034,6 +934,10 @@ export const GroupComposer = memo(function GroupComposer({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
     if (imeGuard.isComposing(event)) return;
+    if (draftStoreRef.current.getSnapshot(activeRoomRef.current).sending) {
+      if (shouldBlockSendingKeyDown(event)) event.preventDefault();
+      return;
+    }
 
     if (event.key === "Enter") {
       if (event.shiftKey) return;
@@ -1060,7 +964,7 @@ export const GroupComposer = memo(function GroupComposer({
       }
       if (sendShortcut || mentionCandidates.length === 0) {
         event.preventDefault();
-        if (!event.repeat) void handleSend();
+        if (!event.repeat) void handleSend(undefined, undefined, "enter");
         return;
       }
     }
@@ -1407,75 +1311,29 @@ export const GroupComposer = memo(function GroupComposer({
           </MenuSurface>
         )}
 
-        {/* Restrained quick-pick @member strip above native composer card */}
         {activeMembers.length > 0 && (
-          <div className={css.quickBar}>
-            <div className={css.quickChips}>
-              <button
-                type="button"
-                className={clsx(css.quickChip, css.quickChipAll)}
-                disabled={sending}
-                onClick={() => insertMention(allLabel, GROUP_MEMBER_MENTION_ALL_TARGET)}
-              >
-                <span className={css.quickChipAllBadge} aria-hidden="true">
-                  <AtSignIcon size={10} />
-                </span>
-                <span>{allLabel}</span>
-              </button>
-              <span className={css.quickDivider} aria-hidden="true" />
-              {activeMembers.map((member) => {
-                const isLeader = effectiveLeaderMemberId === member.memberId;
-                const memberHost = resolveMemberHost(
-                  member,
-                  room,
-                  workspacesSnapshot,
-                  peersByHostId,
-                );
-                const showHostTag =
-                  room.remote === undefined &&
-                  memberHost.isRemote &&
-                  memberHost.hostId !== undefined;
-                return (
-                  <button
-                    key={member.memberId}
-                    type="button"
-                    className={clsx(
-                      css.quickChip,
-                      isLeader && css.quickChipLeader,
-                      showHostTag && !memberHost.online && css.memberPillOffline,
-                    )}
-                    disabled={sending}
-                    data-group-quick-member={member.memberId}
-                    onClick={() => insertMention(member.displayName, member.memberId)}
-                  >
-                    <MemberAvatar member={member} size={16} />
-                    <span>{member.displayName}</span>
-                    {showHostTag && memberHost.hostId !== undefined && (
-                      <span
-                        className={clsx(
-                          css.remoteHostPill,
-                          css.memberHostTag,
-                          !memberHost.online && css.remoteHostPillOffline,
-                        )}
-                        data-color={resolveRemotePeerColor(memberHost.hostId, memberHost.color)}
-                      >
-                        <span className={css.remoteHostPillDot} aria-hidden="true" />
-                        <span className={css.remoteHostPillName}>{memberHost.displayName}</span>
-                      </span>
-                    )}
-                    {isLeader && (
-                      <span
-                        className={css.leaderBadge}
-                        data-group-composer-leader-badge={member.memberId}
-                      >
-                        {t("member.leaderBadge")}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          <GroupQuickMentions
+            room={room}
+            memberOrder={memberOrder}
+            workspacesSnapshot={workspacesSnapshot}
+            peersByHostId={peersByHostId}
+            leaderMemberId={effectiveLeaderMemberId}
+            sending={sending}
+            t={t}
+            onMention={insertMention}
+          >
+            <button
+              type="button"
+              className={clsx(css.quickChip, css.quickChipAll)}
+              disabled={sending}
+              onClick={() => insertMention(allLabel, GROUP_MEMBER_MENTION_ALL_TARGET)}
+            >
+              <span className={css.quickChipAllBadge} aria-hidden="true">
+                <AtSignIcon size={10} />
+              </span>
+              <span>{allLabel}</span>
+            </button>
+          </GroupQuickMentions>
         )}
 
         {offlineTargetedInfo !== null && (
@@ -1496,7 +1354,10 @@ export const GroupComposer = memo(function GroupComposer({
 
         {queueDock}
 
+        <ComposerAnnotationCapsule scope={artifactScope} />
+
         <div
+          ref={composerBoxRef}
           className={clsx(
             css.composerBox,
             dragging && css.composerBoxDragging,
@@ -1545,16 +1406,14 @@ export const GroupComposer = memo(function GroupComposer({
                       disabled={sending}
                       onClick={() => setReplyWake((prev) => !prev)}
                     >
-                      {replyWake ? (
-                        <Bell size={11} className={css.replyWakeIcon} aria-hidden="true" />
-                      ) : (
-                        <BellOff size={11} className={css.replyWakeIcon} aria-hidden="true" />
-                      )}
+                      <UiIcon
+                        icon={replyWake ? BellIcon : BellOffIcon}
+                        size={11}
+                        className={css.replyWakeIcon}
+                      />
                       <span className={css.replyWakeLabel}>
                         {replyWake
-                          ? t("composer.replyWakeOn", {
-                              name: replyTargetActiveMember.displayName,
-                            })
+                          ? t("composer.replyWakeOn", { name: replyTargetActiveMember.displayName })
                           : t("composer.replyWakeOff")}
                       </span>
                     </button>
@@ -1690,9 +1549,11 @@ export const GroupComposer = memo(function GroupComposer({
             className={css.textarea}
             placeholder={t("composer.placeholder")}
             value={text}
-            disabled={sending}
+            readOnly={sending}
+            aria-disabled={sending || undefined}
             onPaste={handlePaste}
             onChange={(e) => {
+              if (draftStoreRef.current.getSnapshot(activeRoomRef.current).sending) return;
               const nextVal = e.target.value;
               const nextSpans = reconcileMentionSpans(draft.text, nextVal, draft.spans);
               updateDraft({ text: nextVal, spans: nextSpans }, { clearError: true });
@@ -1708,6 +1569,7 @@ export const GroupComposer = memo(function GroupComposer({
               }
             }}
             onClick={(e) => {
+              if (draftStoreRef.current.getSnapshot(activeRoomRef.current).sending) return;
               const target = e.currentTarget;
               setMentionMatch(
                 detectActiveMention(
@@ -1720,10 +1582,12 @@ export const GroupComposer = memo(function GroupComposer({
             onCompositionStart={imeGuard.onCompositionStart}
             onCompositionEnd={(e) => {
               imeGuard.onCompositionEnd();
+              if (draftStoreRef.current.getSnapshot(activeRoomRef.current).sending) {
+                composerFocus.cancelPendingReplyFocus();
+                return;
+              }
               const target = e.currentTarget;
               const committedVal = target.value;
-              const shouldFocusReply = pendingReplyFocusRef.current;
-              pendingReplyFocusRef.current = false;
               const nextSpans = reconcileMentionSpans(draft.text, committedVal, draft.spans);
               if (committedVal !== draft.text) {
                 updateDraft({ text: committedVal, spans: nextSpans });
@@ -1736,13 +1600,11 @@ export const GroupComposer = memo(function GroupComposer({
                 ),
               );
               syncTextareaHeight(target, committedVal, true);
-              if (shouldFocusReply) {
-                scheduleReplyFocus();
-              }
+              composerFocus.flushPendingReplyFocus();
             }}
             onBlur={() => {
               imeGuard.onBlur();
-              pendingReplyFocusRef.current = false;
+              composerFocus.cancelPendingReplyFocus();
             }}
             onKeyDown={handleKeyDown}
           />
@@ -1965,6 +1827,7 @@ export const GroupComposer = memo(function GroupComposer({
                 disabled={voiceLive ? voiceSendDisabled : primaryDisabled}
               >
                 <button
+                  ref={sendBtnRef}
                   type="button"
                   className={css.sendBtn}
                   aria-label={voiceLive ? resolvedVoiceT("voice.send") : primaryLabel}
@@ -1973,6 +1836,12 @@ export const GroupComposer = memo(function GroupComposer({
                   data-group-composer-action={
                     voiceLive ? "voice-send" : showStopAll ? "stop" : "send"
                   }
+                  onMouseDown={(event) => {
+                    composerFocus.handleSendButtonMouseDown(event, {
+                      showStopAll: !voiceLive && showStopAll,
+                      disabled: voiceLive ? voiceSendDisabled : primaryDisabled,
+                    });
+                  }}
                   onClick={() => {
                     const liveVoiceAction = resolveVoicePrimaryAction(voice, voiceKey);
                     if (liveVoiceAction !== undefined) {
@@ -1987,7 +1856,7 @@ export const GroupComposer = memo(function GroupComposer({
                     if (showStopAll) {
                       onStopAll?.();
                     } else {
-                      void handleSend();
+                      void handleSend(undefined, undefined, "button");
                     }
                   }}
                 >

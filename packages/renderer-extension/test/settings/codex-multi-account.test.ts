@@ -287,19 +287,24 @@ describe("Codex multi-account settings page UI", () => {
         expect.objectContaining({ harnessId: CODEX_ID, action: "status", refresh: true }),
       );
 
-      // Collapse / expand toggle hides standby slot while keeping active row visible.
+      // Collapse hides both account rows; expanding restores both.
       const collapseToggle = mounted.content.querySelector<HTMLButtonElement>(
-        '[data-codex-slots-toggle="true"]',
+        '[data-account-focus="codex:group:toggle"]',
       );
       expect(collapseToggle?.getAttribute("aria-expanded")).toBe("true");
       collapseToggle!.click();
       expect(mounted.content.querySelector('[data-account-slot-id="chatgpt-bob"]')).toBeNull();
       expect(
         mounted.content.querySelector('.settings-account-slot[data-active="true"]'),
-      ).toBeTruthy();
+      ).toBeNull();
 
-      mounted.content.querySelector<HTMLButtonElement>('[data-codex-slots-toggle="true"]')!.click();
+      mounted.content
+        .querySelector<HTMLButtonElement>('[data-account-focus="codex:group:toggle"]')!
+        .click();
       expect(mounted.content.querySelector('[data-account-slot-id="chatgpt-bob"]')).toBeTruthy();
+      expect(
+        mounted.content.querySelector('.settings-account-slot[data-active="true"]'),
+      ).toBeTruthy();
     } finally {
       mounted.dispose();
     }
@@ -880,6 +885,13 @@ describe("Codex multi-account settings page UI", () => {
       });
       expect(onCodexLiveAccountMutated).not.toHaveBeenCalled();
 
+      expect(
+        mounted.content.querySelector('[data-accounts-switch-slot="chatgpt-bob"]')?.textContent,
+      ).toBe(rendererSettingsMessages("zh-CN").harnessAuth.switching);
+      expect(
+        mounted.content.querySelector('[data-accounts-refresh-slot][data-loading="true"]'),
+      ).toBeNull();
+
       // Unmount (abort signal + detach DOM) while switchAccount RPC is still in flight.
       mounted.dispose();
 
@@ -993,6 +1005,9 @@ describe("Codex multi-account settings page UI", () => {
       freeRow!
         .querySelector<HTMLButtonElement>('[data-accounts-refresh-slot="chatgpt-free"]')!
         .click();
+      for (const button of mounted.content.querySelectorAll("[data-accounts-switch-slot]")) {
+        expect(button.textContent).toBe(rendererSettingsMessages("zh-CN").harnessAuth.switchAction);
+      }
       await vi.waitFor(() => {
         expect(harnessAuth).toHaveBeenCalledWith({
           harnessId: CODEX_ID,
@@ -1129,6 +1144,194 @@ describe("Codex multi-account settings page UI", () => {
       expect(panel.element.textContent).not.toContain(CODEX_STANDBY_AUTH_EXPIRED_SUMMARY);
       panel.dispose();
       panelCtrl.abort();
+    } finally {
+      mounted.dispose();
+    }
+  });
+});
+
+describe("WorkBuddy account balance settings rows", () => {
+  it("renders credits-denominated and unlimited balances without currency codes", async () => {
+    const workbuddy = "workbuddy" as HarnessId;
+    const workbuddyCn = "workbuddy-cn" as HarnessId;
+    const pi = "pi" as HarnessId;
+    const externalAppMethods: HarnessAuthStatus["methods"] = [
+      {
+        id: "workbuddy-desktop",
+        label: "Open WorkBuddy",
+        primitive: "external-app-handoff",
+        supportsAddSlot: false,
+        remoteSupported: false,
+      },
+    ];
+    const mounted = mountPage({
+      listCodexAccounts: async () => createLiveCodexList(),
+      listHarnessAccountSources: async () => ({
+        sources: [
+          { harnessId: workbuddy, harnessName: "WorkBuddy" },
+          { harnessId: workbuddyCn, harnessName: "WorkBuddy CN" },
+          { harnessId: pi, harnessName: "Pi" },
+        ],
+      }),
+      harnessAuth: async (params) => {
+        if (params.harnessId === CODEX_ID) return createCodexMultiSlotStatus();
+        if (params.harnessId === workbuddy) {
+          return {
+            harnessId: workbuddy,
+            mode: "external-app",
+            authenticated: true,
+            activeAccountId: "workbuddy:desktop",
+            accounts: [
+              {
+                id: "workbuddy:desktop",
+                label: "WorkBuddy AI",
+                authKind: "external-app",
+                active: true,
+                removable: false,
+                switchable: false,
+              },
+            ],
+            methods: externalAppMethods,
+            externalAppName: "WorkBuddy AI",
+          };
+        }
+        if (params.harnessId === workbuddyCn) {
+          return {
+            harnessId: workbuddyCn,
+            mode: "external-app",
+            authenticated: false,
+            accounts: [],
+            methods: externalAppMethods,
+            externalAppName: "WorkBuddy",
+          };
+        }
+        return {
+          harnessId: pi,
+          mode: "single-slot",
+          authenticated: false,
+          accounts: [],
+          methods: [],
+        };
+      },
+      inspectHarnessAccount: async ({ harnessId }) => {
+        if (harnessId === workbuddy) {
+          return {
+            harnessId: workbuddy,
+            harnessName: "WorkBuddy",
+            account: {
+              label: "WorkBuddy",
+              balance: {
+                amount: 355.14,
+                currency: "credits",
+                label: "WorkBuddy",
+              },
+            },
+          };
+        }
+        if (harnessId === workbuddyCn) {
+          return {
+            harnessId: workbuddyCn,
+            harnessName: "WorkBuddy CN",
+            account: {
+              label: "WorkBuddy CN",
+              credits: { periodType: "unknown", creditBalance: { unlimited: true } },
+            },
+          };
+        }
+        return {
+          harnessId: pi,
+          harnessName: "Pi",
+          account: {
+            label: "Pi",
+            balance: { amount: 12.5, currency: "USD", label: "Pi API" },
+          },
+        };
+      },
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(mounted.content.textContent).toContain("355.14 积分");
+        expect(mounted.content.textContent).toContain("无限额度");
+        expect(mounted.content.textContent).toContain("USD 12.50");
+      });
+      expect(mounted.content.textContent).not.toContain("credits 355.14");
+      expect(mounted.content.textContent).toContain("WorkBuddy · 剩余余额");
+      expect(mounted.content.textContent).toContain("WorkBuddy AI");
+      expect(mounted.content.textContent).toContain("WorkBuddy CN");
+    } finally {
+      mounted.dispose();
+    }
+  });
+
+  it("refreshes live Codex account and auth status on switchAccount failure while preserving the error banner", async () => {
+    let listCalls = 0;
+    const listCodexAccounts = vi.fn(async () => {
+      listCalls += 1;
+      return createLiveCodexList("alice@example.com", "plus", "acct-alice");
+    });
+    const refreshCodexAccounts = vi.fn(async () => ({
+      ...createLiveCodexList("alice@example.com", "plus", "acct-alice"),
+      revision: 2,
+    }));
+    const harnessAuth = vi.fn(async (params: HarnessAuthParams): Promise<HarnessAuthStatus> => {
+      if (params.harnessId === CODEX_ID && params.action === "switchAccount") {
+        throw new Error(
+          'Codex credential storage is currently "auto" (reported by Codex config/read). Set cli_auth_credentials_store = "file" in ~/.codex/config.toml to enable multi-account switching.',
+        );
+      }
+      if (params.harnessId === CODEX_ID) {
+        return createCodexMultiSlotStatus();
+      }
+      throw Object.assign(new Error("unsupported"), { code: -32078 });
+    });
+
+    const mounted = mountPage(
+      {
+        listCodexAccounts,
+        refreshCodexAccounts,
+        harnessAuth,
+      },
+      { locale: "zh-CN" },
+    );
+
+    try {
+      await vi.waitFor(() => {
+        expect(
+          mounted.content.querySelector(
+            '[data-accounts-switch-harness="codex"][data-accounts-switch-slot="chatgpt-bob"]',
+          ),
+        ).toBeTruthy();
+      });
+
+      const listCallsBefore = listCalls;
+      const refreshCallsBefore = refreshCodexAccounts.mock.calls.length;
+      const statusCallsBefore = harnessAuth.mock.calls.filter(
+        ([p]) => p.harnessId === CODEX_ID && p.action === "status",
+      ).length;
+
+      mounted.content
+        .querySelector<HTMLButtonElement>(
+          '[data-accounts-switch-harness="codex"][data-accounts-switch-slot="chatgpt-bob"]',
+        )!
+        .click();
+
+      await vi.waitFor(() => {
+        expect(listCalls).toBeGreaterThan(listCallsBefore);
+        expect(refreshCodexAccounts.mock.calls.length).toBeGreaterThan(refreshCallsBefore);
+        expect(
+          harnessAuth.mock.calls.filter(([p]) => p.harnessId === CODEX_ID && p.action === "status")
+            .length,
+        ).toBeGreaterThan(statusCallsBefore);
+      });
+
+      // Error banner stays visible with localized config/read guidance, and active Codex account remains signed in.
+      const notice = mounted.content.querySelector('[data-tone="error"]');
+      expect(notice?.textContent).toContain('cli_auth_credentials_store = "file"');
+      expect(notice?.textContent).toContain('"auto"');
+      const activeRow = mounted.content.querySelector<HTMLElement>(
+        '.settings-account-slot[data-active="true"]',
+      );
+      expect(activeRow?.textContent).toContain("alice@example.com");
     } finally {
       mounted.dispose();
     }

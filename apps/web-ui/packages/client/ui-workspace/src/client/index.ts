@@ -31,7 +31,8 @@ import type {
   WorkspaceId,
   WorkspaceSnapshot,
 } from "@deepseek-ai/dsh-api-workspace-controller/client";
-import { createSnapshotStore } from "@deepseek-ai/dsh-client-store";
+import { allowNativeForegroundHandoff, createSnapshotStore } from "@deepseek-ai/dsh-client-store";
+import { resolveOpenLocalFolderFailureReason } from "./rows/workspace-open-folder.ts";
 import type { HostObservable, SnapshotSelectorHook } from "@deepseek-ai/dsh-client-ui-slots";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 // Type-only: pulls the Controller service merges.
@@ -61,14 +62,13 @@ import {
   type SessionArchiveConfirmRequest,
   type RenameSessionInjected,
   type RowToast,
-  type HeroRecentSessionsInjected,
   type RowToastInjected,
   type RowToastState,
   type SessionRenameDialogInjected,
   type WorkspaceBrowserInjected,
   type WorkspacePickerInjected,
 } from "./contract/slots.ts";
-import { HeroRecentSessions } from "./HeroRecentSessions.tsx";
+import { createProjectLinkCopier } from "./project-link-copy.ts";
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from "./shortcuts.ts";
 import { UiWorkspaceService } from "./navigation.ts";
 import { registerDelegatedCompletionAutoAck } from "./delegated-completion-ack.ts";
@@ -135,15 +135,17 @@ import { PinSessionMenuItem, PinSessionRowButton } from "./session-actions/PinSe
 import { RenameSessionMenuItem, SessionRenameDialog } from "./session-actions/RenameSession.tsx";
 import { RowActionToast } from "./session-actions/RowActionToast.tsx";
 import { WorkspacePicker } from "./WorkspacePicker.tsx";
-import { en, zh, type WorkspaceKey } from "./locales.ts";
+import { type WorkspaceKey, loaders as localeLoaders } from "./locales.ts";
 import {
   archiveCandidates,
   deleteCandidates,
   runningSubagentsInThreadSubtree,
 } from "./thread-tree-catalog.ts";
+import { runArchiveSession } from "./archive-run.ts";
 
 export { ReferenceSessionMenuItem } from "./session-actions/ReferenceSession.tsx";
 export type {
+  OpenSessionOptions,
   SessionCreationFailureReason,
   SessionCreationState,
   StartSessionOptions,
@@ -288,7 +290,7 @@ export function apply(ctx: Context): void {
   }, "ui-workspace: acknowledge completed delegated children");
   registerRecentNavigation(ctx, uiWorkspace, workspacePreferences);
   ctx.slots.provideRoot({ hooks: { workspaces: workspaces.list } });
-  ctx.effect(() => ctx.locale.register(NS, { zh, en }), "ui-workspace: dictionaries");
+  ctx.effect(() => ctx.locale.registerLazy(NS, localeLoaders), "ui-workspace: dictionaries");
   const shortcutControls = createWorkspaceShortcutControls();
 
   const searchSessions: WorkspaceBrowserInjected["searchSessions"] = async (query, signal) => {
@@ -538,31 +540,22 @@ export function apply(ctx: Context): void {
       });
     },
   });
-  const runArchive = async (
+  const runArchive = (
     sessionId: SessionId,
     children: readonly SessionId[],
     stopActivity = false,
-  ): Promise<void> => {
-    await uiWorkspace.archiveSession(sessionId, { stopActivity });
-    const archived = workspaces.list.getSnapshot().archivedSessionIds.includes(sessionId);
-    let failedChildren = 0;
-    for (const child of children) {
-      if (workspaces.list.getSnapshot().archivedSessionIds.includes(child)) continue;
-      try {
-        const list = sessions.list.getSnapshot();
-        if (list.byId[child]?.running || runningSubagentsInThreadSubtree(list, child, []).length)
-          throw new Error("Child Session is active");
-        await uiWorkspace.archiveSession(child);
-      } catch {
-        failedChildren++;
-      }
-    }
-    notify(
-      archived
-        ? { kind: stopActivity ? "stoppedAndArchived" : "archived", sessionId, failedChildren }
-        : { kind: "deleted", ...(failedChildren > 0 ? { failedChildren } : {}) },
+  ): Promise<void> =>
+    runArchiveSession(
+      {
+        archiveSession: (id, options) => uiWorkspace.archiveSession(id, options),
+        archivedSessionIds: () => workspaces.list.getSnapshot().archivedSessionIds,
+        sessions: () => sessions.list.getSnapshot(),
+        notify,
+      },
+      sessionId,
+      children,
+      stopActivity,
     );
-  };
   const requestArchive = (sessionId: SessionId, children: readonly SessionId[]): void => {
     const list = sessions.list.getSnapshot();
     const summary = list.byId[sessionId];
@@ -724,6 +717,19 @@ export function apply(ctx: Context): void {
       notify({ kind: copied ? "workingDirectoryCopied" : "workingDirectoryCopyFailed" });
     });
   };
+  const openWorkspaceDirectory =
+    workspaces.openDirectory === undefined
+      ? undefined
+      : (workspaceId: WorkspaceId, path?: string): void => {
+          void allowNativeForegroundHandoff()
+            .then(() => workspaces.openDirectory!(workspaceId, path))
+            .catch((error: unknown) => {
+              notify({
+                kind: "openWorkspaceDirectoryFailed",
+                reason: resolveOpenLocalFolderFailureReason(error),
+              });
+            });
+        };
   const copyWorkingDirectoryInjected = (): CopyWorkingDirectoryInjected => ({
     copyWorkingDirectory,
   });
@@ -761,6 +767,20 @@ export function apply(ctx: Context): void {
       }
     },
   });
+  const projectLinkCopier = createProjectLinkCopier({
+    fetchProjectLink: async (workspaceId) => {
+      const connection = ctx.get("connection") as ConnectionHandle;
+      const reply = await connection.rpc.call("/api", "codexhost/projectLink", {
+        args: { workspaceId },
+      });
+      const url = reply.ok ? (reply.value as { url?: unknown })?.url : undefined;
+      return typeof url === "string" ? url : undefined;
+    },
+    notify: (copied) => {
+      notify({ kind: copied ? "projectLinkCopied" : "projectLinkCopyFailed" });
+    },
+  });
+  ctx.effect(() => () => projectLinkCopier.dispose());
   const browserInjected = (): WorkspaceBrowserInjected => ({
     // Explicit group actions keep their target; unscoped New Session inherits
     // the current Session Workspace before the recent-Workspace fallback.
@@ -778,6 +798,10 @@ export function apply(ctx: Context): void {
       uiWorkspace.cancelPrewarmSession();
     },
     copyWorkingDirectory,
+    copyProjectLink: (workspaceId) => {
+      void projectLinkCopier.copy(workspaceId);
+    },
+    openWorkspaceDirectory,
     markCompletionsRead: (sessionIds) => {
       ctx.get("uiSession")?.markCompletionsRead(sessionIds);
     },
@@ -858,6 +882,7 @@ export function apply(ctx: Context): void {
       groupRooms: uiWorkspace.groupRooms,
       groupListStatus: uiWorkspace.groupListStatus,
       hostScopeFilter: hostScopeFilterStore,
+      sessionOpening: uiWorkspace.opening,
     },
   });
   const pickerInjected = (): WorkspacePickerInjected => ({
@@ -1154,23 +1179,6 @@ export function apply(ctx: Context): void {
         locale: NS,
       },
       WorkspacePicker,
-    ),
-  );
-  ctx.slots.inject("conversation.hero.recent", () =>
-    ctx.slots.register(
-      {
-        name: "conversation.hero.recent",
-        children: {
-          "workspace.hero.recent.identity": { kind: "list", scope: "root" },
-        },
-        inject: (): HeroRecentSessionsInjected => ({
-          openSession: (id) => {
-            uiWorkspace.openSession(id);
-          },
-        }),
-        locale: NS,
-      },
-      HeroRecentSessions,
     ),
   );
 }

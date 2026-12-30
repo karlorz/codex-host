@@ -40,6 +40,13 @@ export const KOFFI_RUNTIME_FILES = [
 
 const PLAYWRIGHT_EXCLUDED_DIRECTORIES = ["types", "bin", "lib/vite", "lib/tools"] as const;
 
+/** Resolve the playwright-core package installed for @codexhost/web-server (nested or hoisted). */
+export function resolvePlaywrightCoreSource(root: string): string {
+  const workspaceInstall = join(root, "packages/web-server/node_modules/playwright-core");
+  if (existsSync(join(workspaceInstall, "package.json"))) return workspaceInstall;
+  return join(root, "node_modules/playwright-core");
+}
+
 /** Keep Playwright runtime, browsers.json and notices; omit types, Vite UIs, CLI tools and install scripts. */
 export function shouldCopyPlaywrightCoreFile(relativePath: string): boolean {
   const normalized = relativePath.replaceAll("\\", "/");
@@ -48,6 +55,17 @@ export function shouldCopyPlaywrightCoreFile(relativePath: string): boolean {
   return !PLAYWRIGHT_EXCLUDED_DIRECTORIES.some(
     (directory) => normalized === directory || normalized.startsWith(`${directory}/`),
   );
+}
+
+/** Keep Chrome MV3 extension runtime files and icons; omit docs, dotfiles, maps, and tests. */
+export function shouldCopyChromeExtensionFile(relativePath: string): boolean {
+  const normalized = relativePath.replaceAll("\\", "/");
+  if (!normalized) return true;
+  if (/(?:^|\/)\./u.test(normalized)) return false;
+  if (/\.(?:map|pdb|md)$/u.test(normalized)) return false;
+  if (/(?:^|\/)(?:__tests__|tests?|node_modules)(?:\/|$)/u.test(normalized)) return false;
+  if (/\.(?:test|spec)\.[^/]+$/u.test(normalized)) return false;
+  return true;
 }
 
 /** Strip removed CLI entrypoints from the vendored LibreOffice Kit package manifest. */
@@ -111,7 +129,7 @@ export async function packReleaseWebSharedDependencies(options: {
   dependencies: string;
 }): Promise<void> {
   const { root, dependencies } = options;
-  const playwrightSource = join(root, "node_modules/playwright-core");
+  const playwrightSource = resolvePlaywrightCoreSource(root);
   const playwrightOutput = join(dependencies, "playwright-core");
   cpSync(playwrightSource, playwrightOutput, {
     recursive: true,
@@ -265,6 +283,17 @@ export async function packReleaseWebShared(options: {
     globals: CLIENT_GLOBALS,
     title: "CodexHost",
   }).exportPlugins(web);
+
+  const chromeExtensionSource = join(root, "apps/chrome-extension");
+  if (!existsSync(join(chromeExtensionSource, "manifest.json"))) {
+    throw new Error(
+      `Missing Chrome extension manifest: ${join(chromeExtensionSource, "manifest.json")}`,
+    );
+  }
+  cpSync(chromeExtensionSource, join(app, "chrome-extension"), {
+    recursive: true,
+    filter: (source) => shouldCopyChromeExtensionFile(relative(chromeExtensionSource, source)),
+  });
 
   // Keep Node's ordinary ESM and caller-relative require resolution inside web-modules.
   writeFileSync(join(app, "web-server.mjs"), 'import "./web-modules/server.mjs";\n');

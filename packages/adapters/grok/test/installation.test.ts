@@ -76,7 +76,7 @@ describe("Grok native version maintenance", () => {
         installer === "npm"
           ? { npm_config_allow_scripts: "existing-package,@xai-official/grok" }
           : environment,
-        300_000,
+        1_800_000,
       );
     },
   );

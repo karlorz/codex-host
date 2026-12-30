@@ -18,10 +18,9 @@ import {
 } from "@codexhost/protocol-core";
 import { hostThreadIdSchema, type NativeSessionRef } from "@codexhost/shared-contracts";
 
-import type { ExternalThreadStore } from "./external-thread-repository.js";
+import { withoutMatchingInjectedText } from "./external-thread-side-chat.js";
+import { normalizeTurnTiming, type ExternalThreadStore } from "./external-thread-repository.js";
 import { presentExternalVoiceTurn } from "./external-voice-presentation.js";
-import { withoutInjectedText } from "./external-thread-side-chat.js";
-import { normalizeTurnTiming } from "./external-thread-repository.js";
 
 const GENERIC_SUBAGENT_TOOL_TITLES = new Set([
   "invoke_subagent",
@@ -288,7 +287,6 @@ export async function projectExternalTurn(
       };
     }),
   );
-  const injected = record.injectedTurnPrefixes?.find(({ hostTurnId }) => hostTurnId === turnId);
   const resolvedTiming = normalizeTurnTiming(turn) ?? normalizeTurnTiming(storedTiming);
   return projectHistoricalTurn(
     {
@@ -298,7 +296,7 @@ export async function projectExternalTurn(
       snapshot: {
         ...turn,
         ...(resolvedTiming ?? {}),
-        input: withoutInjectedText(turn.input, injected),
+        input: withoutMatchingInjectedText(turn.input, turnId, record.injectedTurnPrefixes),
         items,
       },
     },

@@ -3,6 +3,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { filterAmbientNodeWarnings, sanitizeDiagnosticTail } from "@codexhost/harness-adapter";
 
 import {
+  DEFAULT_WINDOWS_CLOSE_TIMEOUT_MS,
   deepSeekEnvironment,
   deepSeekProcessInvocation,
   killDeepSeekProcessTree,
@@ -76,7 +77,7 @@ export interface DeepSeekGenerationProbeDependencies {
       windowsVerbatimArguments?: boolean;
     },
   ): ChildProcess;
-  terminateProcessTree(child: ChildProcess, timeoutMs: number): void;
+  terminateProcessTree(child: ChildProcess, timeoutMs: number): void | Promise<void>;
 }
 
 // `dsh --version` competes with the rest of startup for CPU and disk; 5 s was not always enough.
@@ -94,7 +95,7 @@ const SEMVER_PATTERN = new RegExp(
   "u",
 );
 
-export const DEEPSEEK_NEWEST_VERIFIED_VERSION = "0.3.0-rc.4";
+export const DEEPSEEK_NEWEST_VERIFIED_VERSION = "0.4.0-rc.1";
 /** Releases that passed the fixed-tag audit and the real CLI Gate, oldest first. */
 export const DEEPSEEK_VERIFIED_VERSIONS: readonly string[] = [
   "0.1.7-rc.1",
@@ -114,6 +115,8 @@ export const DEEPSEEK_VERIFIED_VERSIONS: readonly string[] = [
   "0.3.0-rc.1",
   "0.3.0-rc.2",
   "0.3.0-rc.3",
+  "0.3.0-rc.4",
+  "0.3.0-rc.5",
   DEEPSEEK_NEWEST_VERIFIED_VERSION,
 ] as const;
 
@@ -287,10 +290,7 @@ export function classifyDeepSeekVersionOutput(
   return { generation: "modern", version };
 }
 
-// Older CLIs are refused; newer unverified releases are still attempted, so the
-// message names both the verified list and the caveat for newer versions.
 function olderThanMinimumMessage(version: string, desktopBundle = false): string {
-  const newest = DEEPSEEK_NEWEST_VERIFIED_VERSION;
   const zhUpgrade = desktopBundle
     ? "请在 DeepSeek Harness 桌面应用内更新或安装新版桌面端，然后重新运行连接诊断。"
     : `请运行 \`${DEEPSEEK_UPGRADE_COMMAND}\` 升级，然后重新运行连接诊断。`;
@@ -299,21 +299,9 @@ function olderThanMinimumMessage(version: string, desktopBundle = false): string
     : `Run \`${DEEPSEEK_UPGRADE_COMMAND}\` to upgrade, then run connection diagnostics again.`;
   return (
     `当前 DeepSeek Harness 版本 ${version} 低于最低版本 ${DEEPSEEK_MINIMUM_VERSION}，不受支持。` +
-    `codexhost 支持的 DSH 版本为 ${verifiedVersionList("、", " 和 ")}；` +
-    `高于 ${newest} 的版本可以尝试连接，但适配度可能有限。` +
     `${zhUpgrade}\n` +
     `DeepSeek Harness ${version} is older than the minimum version ${DEEPSEEK_MINIMUM_VERSION} and is not supported. ` +
-    `Supported DSH versions are ${verifiedVersionList(", ", " and ")}; ` +
-    `versions newer than ${newest} can be tried, but compatibility may be limited. ` +
     enUpgrade
-  );
-}
-
-function verifiedVersionList(separator: string, lastSeparator: string): string {
-  return (
-    DEEPSEEK_VERIFIED_VERSIONS.slice(0, -1).join(separator) +
-    lastSeparator +
-    DEEPSEEK_NEWEST_VERIFIED_VERSION
   );
 }
 
@@ -353,7 +341,7 @@ async function terminateVersionProcess(
   const deadline = Date.now() + cleanupTimeoutMs;
   const failures: Error[] = [];
   try {
-    dependencies.terminateProcessTree(child, cleanupTimeoutMs);
+    await dependencies.terminateProcessTree(child, cleanupTimeoutMs);
   } catch (error) {
     failures.push(error instanceof Error ? error : new Error(String(error)));
   }
@@ -556,7 +544,10 @@ export async function probeDeepSeekExecutableGeneration(
     MAX_TIMER_MILLISECONDS,
   );
   const cleanupTimeoutMs = positiveSafeInteger(
-    options.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS,
+    options.cleanupTimeoutMs ??
+      (process.platform === "win32"
+        ? DEFAULT_WINDOWS_CLOSE_TIMEOUT_MS
+        : DEFAULT_CLEANUP_TIMEOUT_MS),
     "cleanupTimeoutMs",
     MAX_TIMER_MILLISECONDS,
   );

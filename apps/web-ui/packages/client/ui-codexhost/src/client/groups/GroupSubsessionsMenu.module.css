@@ -54,12 +54,14 @@
   width: 6px;
   height: 6px;
   border-radius: 999px;
+  corner-shape: round;
   flex: none;
 }
 
 .triggerDotRunning {
   background: var(--dsw-alias-state-business-primary);
   animation: subsession-dot-pulse 1.5s ease-in-out infinite;
+  animation-play-state: var(--dsh-anim-play-state, running);
 }
 
 .triggerDotWarning {
@@ -275,6 +277,7 @@
   width: 5.5px;
   height: 5.5px;
   border-radius: 999px;
+  corner-shape: round;
   flex: none;
 }
 
@@ -285,6 +288,7 @@
 .dotRunning {
   background: var(--dsw-alias-state-business-primary);
   animation: subsession-dot-pulse 1.5s ease-in-out infinite;
+  animation-play-state: var(--dsh-anim-play-state, running);
 }
 
 .dotCompleted {

@@ -14,9 +14,12 @@ import type {
   DshWindow,
 } from "@deepseek-ai/dsh-client-modules/client";
 import type { WebNativeExtensionHostHandle } from "@deepseek-ai/dsh-client-ui-codexhost/src/client/native-extensions/index.ts";
-import { isNativeShell } from "@deepseek-ai/dsh-client-ui-codexhost/src/client/shell-notifications.ts";
 import type {} from "@deepseek-ai/dsh-client-ui-layout/client";
-import { isMobileDevice } from "@deepseek-ai/dsh-client-ui-primitives";
+import {
+  clearHighlightResultCaches,
+  clearSettledMarkdownAstCache,
+  evictUnleasedControlledImageThumbnails,
+} from "@deepseek-ai/dsh-client-ui-primitives";
 import {
   bootClient,
   bootStaticBuiltins,
@@ -31,8 +34,9 @@ import { guardIosComposerPageScroll } from "./ios-composer-scroll.ts";
 import { mountClient } from "./mount.ts";
 import { loadStaticModules } from "./seed.ts";
 import { installWindowDragRecall } from "./window-drag/recall.ts";
-import { installWindowVisibilityGate } from "./window-visibility.ts";
+import { installWindowVisibilityGate, onSustainedWindowHidden } from "./window-visibility.ts";
 import { installPostMountRecovery, type PostMountWindowLike } from "./post-mount-recovery.ts";
+import { shouldEnableMobileWebBack } from "./mobile-web-back-policy.ts";
 import "./base.css";
 
 /** One statically bundled built-in plugin entry (already in the ESM graph). */
@@ -75,6 +79,7 @@ export class AppWebEntry {
   private ctx: Context | undefined;
   private stopDragRecall: (() => void) | undefined;
   private stopWindowVisibilityGate: (() => void) | undefined;
+  private stopSustainedHiddenCleanup: (() => void) | undefined;
   private stopPostMountRecovery: (() => void) | undefined;
   private nativeExtensions: WebNativeExtensionHostHandle | undefined;
   private stopDeferredWatcher: (() => void) | undefined;
@@ -104,6 +109,11 @@ export class AppWebEntry {
     this.stopWindowVisibilityGate = installWindowVisibilityGate({
       document: container.ownerDocument,
       window: browser ?? undefined,
+    });
+    this.stopSustainedHiddenCleanup = onSustainedWindowHidden(() => {
+      clearHighlightResultCaches();
+      clearSettledMarkdownAstCache();
+      evictUnleasedControlledImageThumbnails();
     });
     this.page = new BootPage(container);
   }
@@ -192,14 +202,7 @@ export class AppWebEntry {
   }
 
   private provideRuntimeServices(ctx: Context, browser: Window | null): void {
-    if (
-      browser !== null &&
-      !isNativeShell(browser) &&
-      !("dshDesktop" in browser) &&
-      !("dshDesktopBoot" in browser) &&
-      /^https?:$/u.test(browser.location.protocol) &&
-      isMobileDevice()
-    ) {
+    if (shouldEnableMobileWebBack(browser)) {
       ctx.provide("mobileWebBack", true);
     }
     if (this.pwaInstall !== undefined) ctx.provide("pwaInstall", this.pwaInstall);
@@ -442,6 +445,8 @@ export class AppWebEntry {
     this.pwaInstall?.dispose();
     this.stopDragRecall?.();
     this.stopDragRecall = undefined;
+    this.stopSustainedHiddenCleanup?.();
+    this.stopSustainedHiddenCleanup = undefined;
     this.stopWindowVisibilityGate?.();
     this.stopWindowVisibilityGate = undefined;
     const ctx = this.ctx;

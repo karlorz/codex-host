@@ -11,6 +11,7 @@ import {
   createAscJwt,
   decideTestFlightPlan,
   distributeTestFlightBuild,
+  isReleaseTagRef,
   normalizeMarketingVersion,
   parseAscBuildsPayload,
   planTestFlightRun,
@@ -220,7 +221,7 @@ describe("decideTestFlightPlan", () => {
     },
   ];
 
-  it("never uploads on pull_request and skips push when only non-source files (e.g. README) changed", () => {
+  it("never uploads on pull_request, branch pushes, test tags, or release tags without iOS source changes", () => {
     const prPlan = decideTestFlightPlan({
       trigger: "pull_request",
       packageVersion: "0.57.0-beta.1",
@@ -234,22 +235,51 @@ describe("decideTestFlightPlan", () => {
     expect(prPlan.marketingVersion).toBe("0.57.0");
     expect(prPlan.buildNumber).toBe("21");
 
-    const docsPushPlan = decideTestFlightPlan({
+    const branchPushPlan = decideTestFlightPlan({
       trigger: "push",
+      ref: "refs/heads/main",
+      packageVersion: "0.57.0",
+      runNumber: 25,
+      iosSourceChanged: true,
+      builds: sampleBuilds,
+      nowMs: NOW_MS,
+    });
+    expect(branchPushPlan.shouldUpload).toBe(false);
+    expect(branchPushPlan.reason).toBe("non-release-push");
+
+    const testTagPushPlan = decideTestFlightPlan({
+      trigger: "push",
+      ref: "refs/tags/v0.57.0-test.1",
+      packageVersion: "0.57.0",
+      runNumber: 25,
+      iosSourceChanged: true,
+      builds: sampleBuilds,
+      nowMs: NOW_MS,
+    });
+    expect(testTagPushPlan.shouldUpload).toBe(false);
+    expect(testTagPushPlan.reason).toBe("non-release-push");
+    expect(isReleaseTagRef("refs/tags/v0.57.0")).toBe(true);
+    expect(isReleaseTagRef("refs/tags/v0.57.0-rc.1")).toBe(true);
+    expect(isReleaseTagRef("refs/tags/v0.57.0-test")).toBe(false);
+
+    const unchangedTagPlan = decideTestFlightPlan({
+      trigger: "push",
+      ref: "refs/tags/v0.57.0",
       packageVersion: "0.57.0",
       runNumber: 25,
       iosSourceChanged: false,
       builds: sampleBuilds,
       nowMs: NOW_MS,
     });
-    expect(docsPushPlan.shouldUpload).toBe(false);
-    expect(docsPushPlan.reason).toBe("no-ios-source-changes");
-    expect(docsPushPlan.buildNumber).toBe("25");
+    expect(unchangedTagPlan.shouldUpload).toBe(false);
+    expect(unchangedTagPlan.reason).toBe("no-ios-source-changes");
+    expect(unchangedTagPlan.buildNumber).toBe("25");
   });
 
-  it("uploads on push with iOS source changes using maxSemver and monotonic buildNumber", () => {
+  it("uploads on release tag push with iOS source changes using maxSemver and monotonic buildNumber", () => {
     const newerPkgPlan = decideTestFlightPlan({
       trigger: "push",
+      ref: "refs/tags/v0.57.0",
       packageVersion: "0.57.0",
       runNumber: 15,
       iosSourceChanged: true,
@@ -265,6 +295,7 @@ describe("decideTestFlightPlan", () => {
 
     const olderPkgPlan = decideTestFlightPlan({
       trigger: "push",
+      ref: "refs/tags/v0.56.0",
       packageVersion: "0.56.0",
       runNumber: 99,
       iosSourceChanged: true,
@@ -452,15 +483,30 @@ describe("planTestFlightRun & CLI plan", () => {
 
     const pushPlan = await planTestFlightRun({
       trigger: "push",
+      ref: "refs/tags/v0.56.1",
       packageVersion: "0.56.1",
       runNumber: 14,
       iosSourceChanged: true,
       log: (line) => logs.push(line),
     });
     expect(pushPlan).toMatchObject({
-      shouldRunMacos: true,
+      shouldRunMacos: false,
       shouldUpload: false,
       reason: "missing-asc-secrets",
+    });
+
+    const unchangedTagPlan = await planTestFlightRun({
+      trigger: "push",
+      ref: "refs/tags/v0.56.1",
+      packageVersion: "0.56.1",
+      runNumber: 14,
+      iosSourceChanged: false,
+      log: (line) => logs.push(line),
+    });
+    expect(unchangedTagPlan).toMatchObject({
+      shouldRunMacos: false,
+      shouldUpload: false,
+      reason: "no-ios-source-changes",
     });
 
     await expect(
@@ -1018,5 +1064,232 @@ describe("distributeTestFlightBuild", () => {
       }),
     ).rejects.toThrow("last state=WAITING_FOR_EXPORT_COMPLIANCE");
     expect(sleeps).toEqual([1_000, 1_000, 1_000]);
+  });
+
+  it("expires superseded older in-review builds on 422 ANOTHER_BUILD_IN_REVIEW and retries submission", async () => {
+    const calls = [];
+    let olderExpired = false;
+    let submitted = false;
+
+    const fetchImpl = async (url, init = {}) => {
+      const parsed = new URL(url);
+      const method = init.method ?? "GET";
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ method, path: parsed.pathname, body });
+
+      if (method === "GET" && parsed.pathname === "/v1/apps") {
+        return makeResponse(200, { data: [{ id: "app-1" }] });
+      }
+      if (method === "GET" && parsed.pathname === "/v1/builds") {
+        return makeResponse(
+          200,
+          buildAscBuildsJson([
+            {
+              id: "build-45",
+              buildNumber: "45",
+              marketingVersion: "0.59.0",
+              processingState: "VALID",
+              usesNonExemptEncryption: false,
+              externalBuildState: "READY_FOR_BETA_SUBMISSION",
+            },
+            {
+              id: "build-39",
+              buildNumber: "39",
+              marketingVersion: "0.59.0",
+              processingState: "VALID",
+              expired: olderExpired,
+              usesNonExemptEncryption: false,
+              externalBuildState: olderExpired ? "EXPIRED" : "IN_BETA_REVIEW",
+            },
+            {
+              id: "build-33",
+              buildNumber: "33",
+              marketingVersion: "0.59.0",
+              processingState: "VALID",
+              expired: false,
+              usesNonExemptEncryption: false,
+              externalBuildState: "IN_BETA_TESTING",
+            },
+          ]),
+        );
+      }
+      if (method === "GET" && parsed.pathname === "/v1/builds/build-45/betaBuildLocalizations") {
+        return makeResponse(200, {
+          data: [
+            { id: "loc-zh", attributes: { locale: "zh-Hans", whatsNew: "" } },
+            { id: "loc-en", attributes: { locale: "en-US", whatsNew: "" } },
+          ],
+        });
+      }
+      if (method === "PATCH" && parsed.pathname.startsWith("/v1/betaBuildLocalizations/")) {
+        return makeResponse(200, { data: { id: "ok" } });
+      }
+      if (method === "GET" && parsed.pathname === "/v1/apps/app-1/betaGroups") {
+        return makeResponse(200, {
+          data: [
+            {
+              id: "group-ext",
+              attributes: {
+                name: "Public Testers",
+                isInternalGroup: false,
+                publicLinkEnabled: true,
+                publicLink: "https://testflight.apple.com/join/MOCKLINK",
+              },
+            },
+          ],
+        });
+      }
+      if (
+        method === "POST" &&
+        parsed.pathname === "/v1/betaGroups/group-ext/relationships/builds"
+      ) {
+        return makeResponse(204, null);
+      }
+      if (method === "GET" && parsed.pathname === "/v1/builds/build-45/buildBetaDetail") {
+        return makeResponse(200, {
+          data: {
+            id: "detail-45",
+            attributes: {
+              internalBuildState: "IN_BETA_TESTING",
+              externalBuildState: submitted
+                ? "WAITING_FOR_BETA_REVIEW"
+                : "READY_FOR_BETA_SUBMISSION",
+            },
+          },
+        });
+      }
+      if (method === "PATCH" && parsed.pathname === "/v1/builds/build-39") {
+        olderExpired = body?.data?.attributes?.expired === true;
+        return makeResponse(200, { data: { id: "build-39" } });
+      }
+      if (method === "POST" && parsed.pathname === "/v1/betaAppReviewSubmissions") {
+        if (!olderExpired) {
+          return makeResponse(422, {
+            errors: [
+              {
+                status: "422",
+                code: "ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW",
+                detail: "Another build is already in review.",
+              },
+            ],
+          });
+        }
+        submitted = true;
+        return makeResponse(201, { data: { id: "sub-45" } });
+      }
+      return makeResponse(500, {});
+    };
+
+    const result = await distributeTestFlightBuild({
+      marketingVersion: "0.59.0",
+      buildNumber: "45",
+      keyId: TEST_KEY_ID,
+      issuerId: TEST_ISSUER_ID,
+      privateKeyPem: EPHEMERAL_EC_PAIR.privateKey,
+      fetchImpl,
+      sleepImpl: async () => {},
+      log: () => {},
+    });
+
+    expect(result.submittedForReview).toBe(true);
+    expect(result.expiredSupersededBuilds).toEqual(["39"]);
+    expect(result.externalBuildState).toBe("WAITING_FOR_BETA_REVIEW");
+    expect(
+      calls.some(
+        (c) =>
+          c.method === "PATCH" &&
+          c.path === "/v1/builds/build-39" &&
+          c.body?.data?.attributes?.expired === true,
+      ),
+    ).toBe(true);
+    expect(calls.some((c) => c.method === "PATCH" && c.path === "/v1/builds/build-33")).toBe(false);
+  });
+
+  it("refuses to expire a newer in-review build on 422 ANOTHER_BUILD_IN_REVIEW", async () => {
+    const calls = [];
+    const fetchImpl = async (url, init = {}) => {
+      const parsed = new URL(url);
+      const method = init.method ?? "GET";
+      calls.push({ method, path: parsed.pathname });
+
+      if (method === "GET" && parsed.pathname === "/v1/apps") {
+        return makeResponse(200, { data: [{ id: "app-1" }] });
+      }
+      if (method === "GET" && parsed.pathname === "/v1/builds") {
+        return makeResponse(
+          200,
+          buildAscBuildsJson([
+            {
+              id: "build-44",
+              buildNumber: "44",
+              marketingVersion: "0.59.0",
+              processingState: "VALID",
+              usesNonExemptEncryption: false,
+              externalBuildState: "READY_FOR_BETA_SUBMISSION",
+            },
+            {
+              id: "build-50",
+              buildNumber: "50",
+              marketingVersion: "0.59.0",
+              processingState: "VALID",
+              expired: false,
+              usesNonExemptEncryption: false,
+              externalBuildState: "IN_BETA_REVIEW",
+            },
+          ]),
+        );
+      }
+      if (method === "GET" && parsed.pathname === "/v1/builds/build-44/betaBuildLocalizations") {
+        return makeResponse(200, {
+          data: [
+            { id: "loc-zh", attributes: { locale: "zh-Hans", whatsNew: "" } },
+            { id: "loc-en", attributes: { locale: "en-US", whatsNew: "" } },
+          ],
+        });
+      }
+      if (method === "PATCH" && parsed.pathname.startsWith("/v1/betaBuildLocalizations/")) {
+        return makeResponse(200, { data: { id: "ok" } });
+      }
+      if (method === "GET" && parsed.pathname === "/v1/apps/app-1/betaGroups") {
+        return makeResponse(200, { data: [] });
+      }
+      if (method === "GET" && parsed.pathname === "/v1/builds/build-44/buildBetaDetail") {
+        return makeResponse(200, {
+          data: {
+            id: "detail-44",
+            attributes: {
+              internalBuildState: "IN_BETA_TESTING",
+              externalBuildState: "READY_FOR_BETA_SUBMISSION",
+            },
+          },
+        });
+      }
+      if (method === "POST" && parsed.pathname === "/v1/betaAppReviewSubmissions") {
+        return makeResponse(422, {
+          errors: [
+            {
+              status: "422",
+              code: "ENTITY_UNPROCESSABLE.ANOTHER_BUILD_IN_REVIEW",
+              detail: "Another build is already in review.",
+            },
+          ],
+        });
+      }
+      return makeResponse(500, {});
+    };
+
+    await expect(
+      distributeTestFlightBuild({
+        marketingVersion: "0.59.0",
+        buildNumber: "44",
+        keyId: TEST_KEY_ID,
+        issuerId: TEST_ISSUER_ID,
+        privateKeyPem: EPHEMERAL_EC_PAIR.privateKey,
+        fetchImpl,
+        sleepImpl: async () => {},
+        log: () => {},
+      }),
+    ).rejects.toThrow("ANOTHER_BUILD_IN_REVIEW");
+    expect(calls.some((c) => c.method === "PATCH" && c.path === "/v1/builds/build-50")).toBe(false);
   });
 });

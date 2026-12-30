@@ -41,7 +41,6 @@ import {
   IconSettingsOutlineMedium,
   IconSettingsRemoteOutline,
   IconSettingsResourcesOutline,
-  IconSettingsSponsorOutline,
   IconSettingsUpdatesOutline,
   IconSettingsUsageOutline,
 } from "@deepseek-ai/dsh-client-ui-primitives";
@@ -49,6 +48,7 @@ import type { ConnectionIndicatorState } from "@deepseek-ai/dsh-client-ui-primit
 import type { SlotBadge } from "@deepseek-ai/dsh-client-ui-slots";
 import type { SettingsKey } from "./locales.ts";
 import type { SettingsRootComponentProps, SettingsSectionRow } from "./shell-contract.ts";
+import { filterSettingsGroups, type SettingsNavGroupBucket } from "./settings-search.ts";
 import { GeneralItemRenderProvider } from "./general-item-context.ts";
 import css from "./SettingsRoot.module.css";
 import { DesktopUpdateIndicator } from "./DesktopUpdateIndicator.tsx";
@@ -103,8 +103,6 @@ function renderNavIcon(row: SettingsSectionRow) {
       return <IconSettingsUpdatesOutline className={css.navIcon} size={16} />;
     case "about":
       return <IconSettingsAboutOutline className={css.navIcon} size={16} />;
-    case "sponsor":
-      return <IconSettingsSponsorOutline className={css.navIcon} size={16} />;
     case "extensions":
       return <IconSettingsExtensionsOutline className={css.navIcon} size={16} />;
     default:
@@ -128,16 +126,10 @@ function NavBadge({ badge, label }: { badge: SlotBadge | undefined; label: strin
   );
 }
 
-interface NavGroupBucket {
-  readonly key: string;
-  readonly label: string | undefined;
-  readonly rows: readonly SettingsSectionRow[];
-}
-
 function groupSections(
   rows: readonly SettingsSectionRow[],
   t: SettingsRootComponentProps["t"],
-): readonly NavGroupBucket[] {
+): readonly SettingsNavGroupBucket[] {
   const buckets = new Map<string, SettingsSectionRow[]>();
   for (const row of rows) {
     const groupKey = row.group ?? (row.id.startsWith("cx-ext-settings:") ? "extensions" : "other");
@@ -199,23 +191,7 @@ function SettingsPanel({
     return () => mq.removeEventListener("change", onChange);
   }, []);
   const groups = useMemo(() => groupSections(rows, t), [rows, t]);
-  const normalizedQuery = navQuery.trim().toLowerCase();
-  const visibleGroups = useMemo(() => {
-    if (normalizedQuery === "") return groups;
-    return groups
-      .map((group) => {
-        const groupMatch = group.label?.toLowerCase().includes(normalizedQuery) ?? false;
-        const matchedRows = groupMatch
-          ? group.rows
-          : group.rows.filter(
-              (row) =>
-                row.label.toLowerCase().includes(normalizedQuery) ||
-                row.id.toLowerCase().includes(normalizedQuery),
-            );
-        return { ...group, rows: matchedRows };
-      })
-      .filter((group) => group.rows.length > 0);
-  }, [groups, normalizedQuery]);
+  const visibleGroups = useMemo(() => filterSettingsGroups(groups, navQuery), [groups, navQuery]);
   const orderedRows = useMemo(() => groups.flatMap((group) => group.rows), [groups]);
   const active = orderedRows.find((r) => r.id === activeId)?.id ?? orderedRows[0]?.id;
   const titleId = useId();
@@ -407,8 +383,8 @@ function SettingsPanel({
                 setMobileView("index");
               }}
             >
-              <IconChevronLeftOutlineRegular size={16} />
-              <span>{t("title")}</span>
+              <IconChevronLeftOutlineRegular size={18} />
+              <span className={css.hiddenLabel}>{t("title")}</span>
             </button>
             <div className={css.mobileDetailTitle}>{activeRow?.label}</div>
             <div className={css.actions}>{renderSlot("settings.action", {})}</div>
@@ -461,12 +437,45 @@ export function SettingsRoot(props: SettingsRootComponentProps) {
   );
   const shortcut = useShortcuts((rows) => rows.find((row) => row.id === "settings.open"));
   const { close, openSection } = actions;
+  const handleSelectSection = useCallback(
+    (id: string) => {
+      delete document.documentElement.dataset.codexhostSettingsScrollTarget;
+      actions.select(id);
+    },
+    [actions],
+  );
+  const handleClose = useCallback(() => {
+    delete document.documentElement.dataset.codexhostSettingsScrollTarget;
+    close();
+  }, [close]);
   useEffect(() => {
-    if (window.location.hash !== "#connect-devices") return;
-    openSection("codexhost-connect-devices");
-    const url = new URL(window.location.href);
-    url.hash = "";
-    window.history.replaceState(window.history.state, "", url.href);
+    const consumeHashSection = (): void => {
+      const hash = window.location.hash;
+      const targetSection =
+        hash === "#connect-devices"
+          ? "codexhost-connect-devices"
+          : hash === "#updates"
+            ? "codexhost-updates"
+            : hash === "#about" || hash === "#sponsor"
+              ? "codexhost-about"
+              : null;
+      if (targetSection === null) return;
+      if (hash === "#sponsor") {
+        document.documentElement.dataset.codexhostSettingsScrollTarget = "sponsor";
+        window.dispatchEvent(new Event("codexhost:settings-scroll-target"));
+      } else {
+        delete document.documentElement.dataset.codexhostSettingsScrollTarget;
+      }
+      openSection(targetSection);
+      const url = new URL(window.location.href);
+      url.hash = "";
+      window.history.replaceState(window.history.state, "", url.href);
+    };
+    consumeHashSection();
+    window.addEventListener("hashchange", consumeHashSection);
+    return () => {
+      window.removeEventListener("hashchange", consumeHashSection);
+    };
   }, [openSection]);
   const [requestedOnboarding, setRequestedOnboarding] = useState<string | undefined>();
   const [completedOnboarding, setCompletedOnboarding] = useState<ReadonlySet<string>>(
@@ -662,8 +671,8 @@ export function SettingsRoot(props: SettingsRootComponentProps) {
           t={t}
           renderSlot={renderSlot}
           activeId={activeId}
-          onSelect={actions.select}
-          onClose={close}
+          onSelect={handleSelectSection}
+          onClose={handleClose}
         />
       )}
       {/* Dialog chrome and `#root` inert ownership live inside each step's

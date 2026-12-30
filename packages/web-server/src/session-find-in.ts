@@ -3,7 +3,7 @@ import { ChThreadHistory } from "./ch-thread-history.ts";
 import { threadRecencyMs } from "./ch-thread-time.ts";
 import { threadListTitle } from "./ch-thread-title.ts";
 import type { ChThread, ChThreadView } from "./ch-thread-view.ts";
-import type { WebGroupsSidebarVisibility } from "./groups.ts";
+import type { WebGroupsSidebarVisibility } from "./group-sidebar-visibility.ts";
 import { guardHiddenDirectSessionLookup } from "./related-threads-relation.ts";
 import {
   findInSessionEvents,
@@ -15,12 +15,14 @@ import { requestOf } from "./store.ts";
 import { RpcError } from "./transport.ts";
 
 export interface LocalSessionSearchContext {
+  readonly projectSessions?: ReadonlySet<string> | undefined;
   readonly isClosed: () => boolean;
   readonly messageSearch: SessionMessageSearchIndex;
   readonly fullyIndexedSessions: Set<string>;
   readonly rows: ReadonlyMap<string, ChThread>;
   readonly isIndexableMainThread: (row: ChThread) => boolean;
   readonly getHiddenGroupVisibility: () => Promise<WebGroupsSidebarVisibility | undefined>;
+  readonly currentHiddenGroupVisibility: () => WebGroupsSidebarVisibility | undefined;
   readonly localArchivedSessionIds: () => Iterable<string>;
   readonly fullScanConfirmed: () => boolean;
 }
@@ -100,6 +102,7 @@ export async function searchLocalSessions(
   const messagesOnly = req.scope === "messages";
   const limit = 20;
   const hiddenVisibility = await ctx.getHiddenGroupVisibility();
+  if (hiddenVisibility?.stale) return { items: [], hasMore: false };
   const archivedIds = new Set(ctx.localArchivedSessionIds());
   const fullScanConfirmed = ctx.fullScanConfirmed();
   const ghostIds = new Set<string>();
@@ -110,7 +113,9 @@ export async function searchLocalSessions(
   if (rawQuery.trim().length > 0) {
     const fts = ctx.messageSearch.search(rawQuery, {
       limit,
+      sessionIds: ctx.projectSessions,
       allowSession: (sessionId) => {
+        if (ctx.projectSessions && !ctx.projectSessions.has(sessionId)) return false;
         if (hiddenVisibility?.hiddenIds.has(sessionId) === true) return false;
         const row = ctx.rows.get(sessionId);
         if (row !== undefined) {
@@ -122,6 +127,8 @@ export async function searchLocalSessions(
         return true;
       },
       onRejectedSession: (sessionId) => {
+        // Out-of-project hits still belong in the shared index.
+        if (ctx.projectSessions && !ctx.projectSessions.has(sessionId)) return;
         if (hiddenVisibility?.hiddenIds.has(sessionId) === true) {
           ghostIds.add(sessionId);
           return;
@@ -163,7 +170,15 @@ export async function searchLocalSessions(
     if (ghostIds.size > 0) {
       queueMicrotask(() => {
         if (ctx.isClosed()) return;
+        const current = ctx.currentHiddenGroupVisibility();
         for (const ghostId of ghostIds) {
+          // A visibility change can revoke the rejection before this cleanup runs.
+          if (
+            hiddenVisibility?.hiddenIds.has(ghostId) &&
+            (current?.stale || !current?.hiddenIds.has(ghostId))
+          ) {
+            continue;
+          }
           ctx.fullyIndexedSessions.delete(ghostId);
           ctx.messageSearch.deleteSession(ghostId);
         }
@@ -182,7 +197,8 @@ export async function searchLocalSessions(
   const titleHits: SessionSearchItemPayload[] = [];
   const titleSeen = new Set<string>();
   for (const row of ctx.rows.values()) {
-    if (!ctx.isIndexableMainThread(row)) continue;
+    if (ctx.projectSessions && !ctx.projectSessions.has(row.id)) continue;
+    if (hiddenVisibility?.hiddenIds.has(row.id) || !ctx.isIndexableMainThread(row)) continue;
     const snippet = threadListTitle(row);
     if (snippet.toLowerCase().includes(needle)) {
       titleSeen.add(row.id);
@@ -277,6 +293,16 @@ async function ensureLocalSessionFullyIndexed(
   await run;
 }
 
+async function requireVisibleSession(ctx: LocalSessionFindInContext, id: string): Promise<void> {
+  const visibility = await ctx.getHiddenGroupVisibility();
+  if (visibility?.hiddenIds.has(id) === true) {
+    throw new RpcError("session/not-found", "Session is not available.");
+  }
+  if (visibility?.stale) {
+    throw new RpcError("session/find-unavailable", "Group visibility is still being refreshed.");
+  }
+}
+
 export async function findInLocalSession(
   ctx: LocalSessionFindInContext,
   args: Record<string, unknown>,
@@ -296,10 +322,7 @@ export async function findInLocalSession(
   if (id.startsWith("draft-")) {
     throw new RpcError("session/not-found", "Draft Session is no longer available.");
   }
-  const hiddenVisibility = await ctx.getHiddenGroupVisibility();
-  if (hiddenVisibility?.hiddenIds.has(id) === true) {
-    throw new RpcError("session/not-found", "Session is not available.");
-  }
+  await requireVisibleSession(ctx, id);
   const row = ctx.getRow(id);
   if (row === undefined) {
     const thread = await ctx.readAndCacheThread(id);
@@ -307,6 +330,7 @@ export async function findInLocalSession(
     if (!ctx.isIndexableMainThread(thread)) {
       throw new RpcError("session/not-found", "Session is not available.");
     }
+    await requireVisibleSession(ctx, id);
   } else {
     guardHiddenDirectSessionLookup(row);
     if (!ctx.isIndexableMainThread(row)) {
@@ -323,6 +347,8 @@ export async function findInLocalSession(
   }
   const hasTruncated = ctx.messageSearch.sessionHasTruncatedMessages(id);
   await ensureLocalSessionFullyIndexed(ctx, id, { requireLoadedFullView: hasTruncated });
+  // Membership can change while history loads, so the first check cannot authorize these matches.
+  await requireVisibleSession(ctx, id);
   const fullView = ctx.getLoadedView(id);
   if (fullView?.isLoaded && !fullView.hasMoreHistory) {
     return findInSessionEvents(fullView.log.events, req.query);

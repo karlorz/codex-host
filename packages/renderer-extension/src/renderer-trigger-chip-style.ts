@@ -67,7 +67,8 @@ export function applyRendererTriggerChipSqueezeRoot(
   // Unit tests pass partial Composer control mocks; skip when style/classList
   // are absent rather than throwing during native-control reconciliation.
   if (!root?.style) return;
-  root.classList?.add(TRIGGER_CHIP_ROOT_CLASS);
+  if (!root.classList?.contains(TRIGGER_CHIP_ROOT_CLASS))
+    root.classList?.add(TRIGGER_CHIP_ROOT_CLASS);
   root.style.flex = flex;
   root.style.minWidth = minWidth;
   root.style.maxWidth = maxWidth;
@@ -92,6 +93,8 @@ export function observeRendererCompactComposer(composer: Element): () => void {
   let compact: boolean | undefined;
   let frame: number | null = null;
   const update = (): void => {
+    // Use the same visual width on mount and resize. Ancestor scaling can change
+    // the rect without changing ResizeObserver's unscaled border box.
     const width = composer.getBoundingClientRect().width;
     if (width <= 0) return;
     composer.toggleAttribute(

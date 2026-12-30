@@ -115,6 +115,7 @@
   padding: 0;
   border: none;
   border-radius: 50%;
+  corner-shape: round;
   outline: none;
   background: transparent;
   color: var(--dsw-alias-label-primary);
@@ -183,6 +184,7 @@
   width: 24px;
   height: 24px;
   border-radius: 50%;
+  corner-shape: round;
 }
 
 .sendFace {
@@ -203,16 +205,6 @@
 .done:disabled {
   opacity: 0.4;
   cursor: default;
-}
-
-.spinner {
-  flex: none;
-  width: 10px;
-  height: 10px;
-  border: 1.5px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  animation: spin 0.8s linear infinite;
 }
 
 .timer {
@@ -363,19 +355,9 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .entry {
     transition: none;
-  }
-
-  .spinner {
-    animation: none;
   }
 }
 

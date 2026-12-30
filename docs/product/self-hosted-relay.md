@@ -30,7 +30,7 @@ curl -fsSL https://app.chost.dev/install.sh | sudo bash -s -- --proxy relay.exam
 
 > 备选直连 GitHub Raw 地址：`curl -fsSL https://raw.githubusercontent.com/BytePioneer-AI/codex-host/main/services/relay-v2/install.sh | sudo bash`（追加 `-s -- [选项]` 可使用同样参数）。
 
-脚本同时支持 `--port <端口>`、`--public-url <地址>`、`--acme-email <邮箱>`、`--version <版本>`、`--data-dir <目录>` 等参数（完整源码见 [`services/relay-v2/install.sh`](../../services/relay-v2/install.sh)）。如果希望手动逐步控制每一步，可按下方手动部署步骤操作。
+脚本同时支持 `--port <端口>`、`--public-url <地址>`、`--acme-email <邮箱>`、`--version <版本>`、`--data-dir <目录>`、`--no-remote-update` 与 `--upgrade` 等参数（完整源码见 [`services/relay-v2/install.sh`](../../services/relay-v2/install.sh)）。在 `systemd` 宿主机上不会创建后台自动定时更新，而是通过最小权限 `sudoers` 规则开启「设置 → 远程访问」一键更新能力（传入 `--no-remote-update` 可关闭；容器环境或无 `sudo` / `systemd-run` 时自动跳过）。后续手动原地升级只需执行 `curl -fsSL https://app.chost.dev/install.sh | sudo bash -s -- --upgrade`，不会改写已有 `systemd` 配置与证书。如果希望手动逐步控制每一步，可按下方手动部署步骤操作。
 
 ### 手动部署：第一步：下载预编译单二进制
 
@@ -182,10 +182,32 @@ codexhost-relay-v2 link \
 
 `link` 命令会打印 `https://relay.example.com#accessKey=chrv2_...`（自签模式附带 `&pin=...`）。在电脑端打开 **「远程访问」**（或 **「设置 → 远程访问」**），选择 **「自建加密中转」**，中转模式保持 **「远程访问 v2（推荐）」**，把该链接直接粘贴到 **「中转地址或配对链接」**（系统会自动拆分地址、访问密钥与证书指纹），点击 **「启用中转」** 即可立即连接；电脑不再需要申请公网 TLS 证书。
 
+### 多台电脑接入与手机跨网排查
+
+多台电脑可以共用一个 Relay v2。把 `link` 命令生成的注册链接分别填到各台电脑上，让每台电脑保留自己的设备身份。然后用手机扫描**每台电脑各自生成的访问二维码**，给连接取容易区分的名称。手机无需使用中转的主机注册密钥。
+
+**按访问方划分入口。** 只允许电脑公网 IP 的规则会挡住蜂窝网络上的手机。若需要限制主机注册来源，可以在反向代理上分开电脑和手机入口。手机侧只转发所需的网页资源、协议查询和连接请求，保留电脑侧的注册和管理限制。手机配对链接中的地址、端口和路径必须能从外网访问。
+
+例如，手机使用的中转地址带有 `/mobile` 前缀时，网关应把 `/mobile/v2/info` 转到 `/v2/info`，把 `/mobile/v2/connect/<hostId>` 转到 `/v2/connect/<hostId>` 并保留 WebSocket 升级。路径前缀本身不能验证身份，仍需保留设备认证和端到端加密。避免在日志中记录含凭据的完整路径。
+
+1. **先确认电脑端。** 逐台检查中转连接状态。在中转主机上检查服务状态及 `/healthz`，用 `/v2/info` 核对协议、版本和 `accessKeyRequired`。后者表示电脑注册时是否需要密钥。两个接口都正常，也还需要验证手机到目标电脑的完整连接。
+2. **再换网络。** 手机关闭 Wi-Fi，用蜂窝网络逐台连接，核对工作区和已有会话，在测试会话中收发一条消息。把 App 切到后台再返回，然后切换到另一处 Wi-Fi，确认能回到同一台电脑、同一条会话。
+3. **最后验证拒绝访问。** 若在反向代理上设置了额外的准入条件，用没有授权的客户端确认受保护的入口拒绝访问。向他人求助时只提供时间、版本、失败阶段和脱敏后的状态码。配对链接、二维码、访问令牌及含授权信息的路径都应保密。
+
+| 现象 | 优先检查 |
+| --- | --- |
+| 同一 Wi-Fi 能用，蜂窝网络超时 | 同一网络下手机与电脑可能共用公网出口。切网后，按失败时间核对云安全组、主机防火墙和网关日志，确认请求到达了哪一层。 |
+| 浏览器可以打开，App 连接失败 | 核对 App 保存的入口和证书信任方式。使用 mTLS 时，分别检查网页和 WebSocket 连接能否提供客户端证书。更换入口后用对应的新链接配对。 |
+| 首页能打开，会话却加载不出来 | 检查手机侧 `/v2/connect/*` 的 WebSocket 升级是否成功，再检查电脑侧的 `/v2/host`、`/v2/standby/*` 和 `/v2/accept/*`。升级成功后仍需完成加密握手和设备认证。 |
+| 「同账号设备」显示已互联，但状态为离线 | 「已互联」表示已配对。使用自建中转时，账号目录的在线记录可能已过期。刷新列表时，本机会参考已启用的配对连接是否可用。打开目标电脑的已有会话，可进一步确认访问是否正常。 |
+
 ### 访问保护、升级与运维说明
 
 - **访问保护**：默认自动生成并持久化 `chrv2_` 访问密钥（`/var/lib/codexhost-relay-v2/access-key`，`0600` 权限；Docker 部署位于 `/data/access-key`），未经授权的电脑无法注册；仅在完全内网或由外部网关控制准入时才使用 `--open`。
-- **单二进制升级**：重新执行第一步的 `curl` 命令替换 `/usr/local/bin/codexhost-relay-v2`，再运行 `systemctl restart codexhost-relay-v2` 即可，数据目录中的访问密钥和自签证书不受影响。
+- **远程一键更新与手动升级**：
+  - **界面一键更新（推荐，按需触发、无后台定时重启）**：通过 `install.sh` 安装在带 `sudo` 与 `systemd-run` 的 `systemd` 宿主机时，默认写入最小权限规则 `/etc/sudoers.d/codexhost-relay-v2-self-update`（仅允许 `codexhost-relay-v2` 用户无密码执行固定参数的 `self-update --apply-detached`，二进制仍保持 `root:root` `0755`）并在服务启动参数中附加 `--remote-self-update`（仅在启用访问密钥时生效，`--open` 模式与官方节点绝不开启）。当客户端在连接或打开「设置 → 远程访问」时检测到 `dl.chost.dev/relay-v2/latest.json` 有新版，点击 **「更新中转」** 即可通过受访问密钥保护的 `POST /v2/admin/self-update` 在独立瞬态 `systemd` 单元中校验白名单 HTTPS 域名、SHA-256 与 `--version` 自检后原子替换并重启（异常自动从 `.bak` 回滚）。如需关闭此能力，安装时传入 `--no-remote-update` 或删除 `/etc/sudoers.d/codexhost-relay-v2-self-update` 并去掉服务中的 `--remote-self-update`。
+  - **CLI 原地升级（适用于旧版服务器、未启用远程更新或手动维护）**：运行 `curl -fsSL https://app.chost.dev/install.sh | sudo bash -s -- --upgrade`，仅替换 `/usr/local/bin/codexhost-relay-v2` 并重启已有 `systemd` 服务，完整保留 `--domain`、`--port`、`--proxy`、`--acme-email`、访问密钥与证书（重启异常自动回滚 `.bak`）；也可运行 `codexhost-relay-v2 self-update --check-only` 仅检查版本。
+  - **Docker 升级**：拉取最新代码后在 `services/relay-v2` 目录执行 `docker compose up -d --build`（自签模式加 `-f compose.self-signed.yaml`），数据卷中的访问密钥和证书不受影响。
 - **静态前端与按版本 CDN**：二进制默认内置 E2EE 引导壳；可通过 `--cdn-base-url` 指定按电脑版本号托管的前端静态资源基址（找不到对应版本、未配置 CDN 或浏览器处于自签 No-SW 模式时，自动回退经加密隧道从电脑拉取），也可通过 `--web-dir` 覆盖内置目录。
 - **同机部署跳过公网回环（`relayV2DialUrl`）**：当 `codexhost-relay-v2` 与 codexhost Web 运行在同一台主机上、前面挂了反向代理或隧道（如 Cloudflare Tunnel）时，可在 `~/.codexhost/web/service.json` 中额外配置可选的 `"relayV2DialUrl"`（例如 `"http://127.0.0.1:8080"`）。该字段仅覆盖主机自身建立 `/v2/host`、`/v2/standby/*`、`/v2/accept/*` 与 `/v2/info` 连接的拨号目标，不会修改对外公布的 `relayV2Url`、配对链接或官方中转行为；当 `relayV2DialUrl` 为 `http://` / `ws://` 时会忽略 `relayV2Pin`（对外配对链接仍保留原 `pin`）。若后续切换至不同的 `relayV2Url`，旧的 `relayV2DialUrl` 会被自动清除。
 - **多节点目录与自动选路（仅官方集群）**：官方入口可通过 `--nodes-file <path>` 挂载 HTTPS 官方节点目录（支持热加载、ETag 缓存与 CORS），由 `GET /v2/nodes.json` 下发并在 `/v2/info` 的 `regions` 中反映当前健康区域；未配置时返回空列表并保持单机行为。**自动优选与故障寻回仅适用于官方节点信任域**：电脑端基于 30 ms 速度梯队与连接占容量比自动分流，并在 90% 月配额软排空时先注册新节点再平滑停止旧节点接新会话（存量隧道保持不断开）；手机端与跨机 Peer 仅对官方信任域配对执行官方同级节点自动寻回，自建与自签固定证书配对严格不查询官方目录、不提供自建多节点自动发现。

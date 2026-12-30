@@ -11,7 +11,6 @@ import type { ConsoleHarnesses } from "../src/harnesses.js";
 import { HostUnavailableError, type ConsoleHostClient } from "../src/host-client.js";
 import type { InspectDocument } from "../src/installation.js";
 import { consolePaths } from "../src/paths.js";
-import { stopConsole } from "../src/open.js";
 import { startConsoleServer, type RunningConsoleServer } from "../src/server.js";
 import { ConsoleUpdateError, type ConsoleUpdates } from "../src/updates.js";
 
@@ -82,28 +81,18 @@ function fakeHarnesses(): ConsoleHarnesses {
       ...harness,
       launchPath: value,
     })),
-    setGrokComputerUse: vi.fn(async (update: { enabled?: boolean; browser?: boolean }) => ({
-      ...harness,
-      computerUse: {
-        enabled: update.enabled ?? false,
-        available: true,
-        browser: update.browser ?? false,
-        browserAvailable: true,
-      },
-    })),
   };
 }
 
 async function start(
   options: {
     codexRunning?: boolean;
+    inspectOverrides?: Partial<InspectDocument>;
     launch?: () => void;
     defaultLaunch?: boolean;
     launcherExecutable?: string;
     host?: ConsoleHostClient;
     environment?: NodeJS.ProcessEnv;
-    restart?: (command: string, args: string[]) => Promise<void>;
-    inspect?: () => Promise<InspectDocument>;
     service?: (command: string, args: string[], environment: NodeJS.ProcessEnv) => Promise<void>;
   } = {},
 ) {
@@ -127,68 +116,20 @@ async function start(
         throw new HostUnavailableError();
       }),
     },
-    inspect: options.inspect ?? (async () => inspectDocument(options.codexRunning ?? false)),
+    ...(options.environment ? { environment: options.environment } : {}),
+    inspect: async () => ({
+      ...inspectDocument(options.codexRunning ?? false),
+      ...options.inspectOverrides,
+    }),
     ...(options.defaultLaunch ? {} : { launch: options.launch ?? vi.fn() }),
-    ...(options.restart ? { restart: options.restart } : {}),
     service: options.service ?? vi.fn(async () => {}),
     onExit,
-    environment: { CODEXHOST_DATA_DIR: directory, ...options.environment },
   });
   const base = `http://127.0.0.1:${running.port}`;
   return { updates, onExit, base, port: running.port };
 }
 
 const CHANGE = { "x-codexhost-console": "1" };
-
-it("shares validated voice settings, protects writes and blocks changes during a reported call", async () => {
-  const { base } = await start();
-  const call = async (body: unknown) =>
-    fetch(`${base}/api/voice-settings`, {
-      method: "POST",
-      headers: { ...CHANGE, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-  const initial = await (await call({ operation: "get" })).json();
-  expect(initial).toMatchObject({ initialized: false, activeInject: null, gatewayReady: null });
-  const settings = {
-    inject: true,
-    chatExperience: "codex",
-    chatConnection: "desktop",
-    workConnection: "desktop",
-  };
-  expect((await call({ operation: "set", revision: initial.revision, settings })).status).toBe(200);
-  const saved = await (await call({ operation: "get" })).json();
-  expect(saved.settings).toEqual(settings);
-  expect((await call({ operation: "set", revision: initial.revision, settings })).status).toBe(409);
-  expect(
-    (
-      await call({
-        operation: "set",
-        revision: saved.revision,
-        settings: { ...settings, chatExperience: "invalid" },
-      })
-    ).status,
-  ).toBe(400);
-  expect(
-    (
-      await fetch(`${base}/api/voice-settings`, {
-        method: "POST",
-        headers: { ...CHANGE, origin: "https://other.example" },
-        body: JSON.stringify({ operation: "get" }),
-      })
-    ).status,
-  ).toBe(403);
-  await call({
-    operation: "get",
-    runtime: {
-      id: "5b4ca336-19a2-4d9f-a9bc-2603a0019c3a",
-      revision: saved.revision,
-      activeCall: true,
-    },
-  });
-  expect((await call({ operation: "set", revision: saved.revision, settings })).status).toBe(409);
-  expect((await call({ operation: "restart", confirm: true })).status).toBe(409);
-});
 
 it("lists unified extensions offline, ignores Pi extensions and diagnoses broken configuration", async () => {
   for (const id of ["pi-codex-fast", "pi-subagent-observer"])
@@ -360,83 +301,6 @@ afterEach(async () => {
 });
 
 describe("console server", () => {
-  it("exports the same sanitized voice bridge observation as the read-only API", async () => {
-    const { base } = await start();
-    const endpoint = `${base}/api/voice/diagnostics`;
-    expect(await (await fetch(endpoint)).json()).toEqual({
-      availability: "missing",
-      observation: null,
-      lastFailure: null,
-    });
-    const directoryPath = path.join(directory, "diagnostics");
-    await mkdir(directoryPath, { recursive: true });
-    const observation = { status: "ready", reason: null, observedAt: Date.now() };
-    const lastFailure = { status: "failed", reason: "pipe-closed", observedAt: Date.now() - 500 };
-    const file = path.join(directoryPath, "desktop-app-tools-v1.json");
-    await writeFile(
-      file,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: process.pid,
-        updatedAt: Date.now(),
-        bridgeOpen: true,
-        observation,
-        lastFailure,
-      }),
-    );
-    const expected = { availability: "available", observation, lastFailure };
-    expect(await (await fetch(endpoint)).json()).toEqual(expected);
-    const viaSettings = await fetch(`${base}/api/voice-settings`, {
-      method: "POST",
-      headers: { ...CHANGE, "content-type": "application/json" },
-      body: JSON.stringify({ operation: "diagnostics" }),
-    });
-    expect(await viaSettings.json()).toEqual(expected);
-    const report = await (await fetch(`${base}/api/diagnostics/export`)).json();
-    expect(report.voiceAppTools).toEqual(expected);
-    expect(JSON.stringify(report.voiceAppTools)).not.toContain(String(process.pid));
-    await writeFile(
-      file,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: process.pid,
-        updatedAt: Date.now(),
-        bridgeOpen: false,
-        observation,
-        lastFailure,
-      }),
-    );
-    expect((await (await fetch(endpoint)).json()).availability).toBe("stale");
-    await writeFile(
-      file,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: process.pid,
-        updatedAt: 1,
-        bridgeOpen: true,
-        observation,
-        lastFailure,
-      }),
-    );
-    expect((await (await fetch(endpoint)).json()).availability).toBe("stale");
-    await writeFile(
-      file,
-      JSON.stringify({
-        schemaVersion: 1,
-        pid: process.pid,
-        updatedAt: Date.now(),
-        bridgeOpen: true,
-        observation,
-        lastFailure,
-        credential: "never-expose",
-      }),
-    );
-    expect(await (await fetch(endpoint)).json()).toEqual({
-      availability: "unavailable",
-      observation: null,
-      lastFailure: null,
-    });
-  });
   it("identifies itself and rejects foreign Host headers", async () => {
     const { base, port } = await start();
     const health = (await (await fetch(`${base}/api/health`)).json()) as Record<string, unknown>;
@@ -471,8 +335,6 @@ describe("console server", () => {
         "startup",
         "controller",
         "launchAvailable",
-        "liveVoice",
-        "restart",
         "summary",
         "issueUrl",
         "hostAvailable",
@@ -536,117 +398,6 @@ describe("console server", () => {
     expect(launch).toHaveBeenCalledWith("/opt/codexhost/bin/codexhost", ["launch"]);
   });
 
-  it("persists live-voice inject and includes it on overview", async () => {
-    const { base } = await start();
-    const first = (await (await fetch(`${base}/api/live-voice-inject`)).json()) as {
-      inject: boolean;
-      envOverride: string | null;
-    };
-    expect(first).toEqual({ inject: true, savedInject: true, envOverride: null });
-    const saved = await fetch(`${base}/api/live-voice-inject`, {
-      method: "POST",
-      headers: { origin: base, "content-type": "application/json", ...CHANGE },
-      body: JSON.stringify({ inject: false }),
-    });
-    expect(saved.status).toBe(200);
-    expect(await saved.json()).toEqual({ inject: false, savedInject: false, envOverride: null });
-    const overview = (await (await fetch(`${base}/api/overview`)).json()) as {
-      liveVoice: { inject: boolean };
-    };
-    expect(overview.liveVoice.inject).toBe(false);
-  });
-
-  it("rejects invalid or foreign voice-setting writes without changing the setting", async () => {
-    const { base } = await start();
-    const post = (origin: string, inject: unknown) =>
-      fetch(`${base}/api/live-voice-inject`, {
-        method: "POST",
-        headers: { origin, "content-type": "application/json", ...CHANGE },
-        body: JSON.stringify({ inject }),
-      });
-    expect((await post("https://evil.example", false)).status).toBe(403);
-    for (const inject of ["false", null, 0]) {
-      expect((await post(base, inject)).status).toBe(400);
-    }
-    expect(await (await fetch(`${base}/api/live-voice-inject`)).json()).toEqual({
-      inject: true,
-      savedInject: true,
-      envOverride: null,
-    });
-  });
-
-  it("shows an env override while still persisting the requested setting", async () => {
-    const { base } = await start({ environment: { CODEXHOST_CPA_LIVE_VOICE: "1" } });
-    const response = await fetch(`${base}/api/live-voice-inject`, {
-      method: "POST",
-      headers: { origin: base, "content-type": "application/json", ...CHANGE },
-      body: JSON.stringify({ inject: false }),
-    });
-    expect(await response.json()).toEqual({ inject: true, savedInject: false, envOverride: "1" });
-    await running?.close();
-    const restarted = await start();
-    expect(await (await fetch(`${restarted.base}/api/live-voice-inject`)).json()).toEqual({
-      inject: false,
-      savedInject: false,
-      envOverride: null,
-    });
-  });
-
-  it("guards restart, rejects duplicates and verifies a fresh ready controller", async () => {
-    let launcherPid = 101;
-    const install = async (pid: number, inject: boolean) => {
-      const file = consolePaths({ CODEXHOST_DATA_DIR: directory }).controllerStatusFile;
-      await mkdir(path.dirname(file), { recursive: true });
-      await writeFile(
-        file,
-        JSON.stringify({
-          schemaVersion: 1,
-          pid,
-          startedAt: Date.now(),
-          voiceInjection: inject,
-          voiceEnvOverride: null,
-          renderer: { state: "installed", failures: 0, updatedAt: Date.now() },
-        }),
-      );
-    };
-    await install(process.pid, true);
-    const gate = Promise.withResolvers<undefined>();
-    const restart = vi.fn(async () => {
-      await gate.promise;
-      launcherPid = 102;
-      await install(process.ppid, false);
-    });
-    const { base } = await start({
-      codexRunning: true,
-      restart,
-      inspect: async () => ({
-        ...inspectDocument(true),
-        runtime: { running: true, descriptorPath: "/fixture/runtime.json", launcherPid },
-      }),
-    });
-    const post = (confirm: boolean, origin = base) =>
-      fetch(`${base}/api/restart`, {
-        method: "POST",
-        headers: { origin, ...CHANGE },
-        body: JSON.stringify({ confirm }),
-      });
-    expect((await post(true, "https://evil.example")).status).toBe(403);
-    expect((await post(false)).status).toBe(400);
-    expect(restart).not.toHaveBeenCalled();
-    expect((await post(true)).status).toBe(202);
-    expect((await post(true)).status).toBe(409);
-    expect(restart).toHaveBeenCalledExactlyOnceWith("/opt/codexhost/bin/codexhost", ["restart"]);
-    const read = async () =>
-      (await (await fetch(`${base}/api/overview`)).json()) as {
-        restart: { phase: string };
-        liveVoice: { activeInject: boolean; inject: boolean };
-      };
-    expect((await read()).restart.phase).toBe("restarting");
-    gate.resolve(undefined);
-    await vi.waitFor(async () => expect((await read()).restart.phase).toBe("succeeded"));
-    expect((await read()).liveVoice).toMatchObject({ activeInject: false, inject: true });
-  });
-
   it("survives a launcher that cannot be executed", async () => {
     const missing = path.join(directory, "missing-launcher");
     const { base } = await start({ defaultLaunch: true, launcherExecutable: missing });
@@ -667,6 +418,23 @@ describe("console server", () => {
       headers: { origin: base, ...CHANGE },
     });
     expect(response.status).toBe(409);
+  });
+
+  it("targets web and desktop shell rather than official Codex Desktop on standalone console updates", async () => {
+    const { base, updates } = await start({
+      inspectOverrides: { desktopShell: { available: true, running: false } },
+    });
+    const response = await fetch(`${base}/api/update/start`, {
+      method: "POST",
+      headers: { origin: base, ...CHANGE },
+    });
+    expect(response.status).toBe(200);
+    expect(updates.start).toHaveBeenCalledWith(
+      expect.objectContaining({
+        restartTarget: "web",
+        restartDesktopShell: true,
+      }),
+    );
   });
 
   it("serves the page bundle under a strict CSP", async () => {
@@ -736,26 +504,6 @@ describe("console server", () => {
     expect(invalid.status).toBe(400);
   });
 
-  it("saves the Grok in-app browser switch independently and rejects an empty body", async () => {
-    const { base } = await start();
-    const headers = { origin: base, ...CHANGE, "content-type": "application/json" };
-    const saved = await fetch(`${base}/api/harnesses/grok-computer-use`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ browser: true }),
-    });
-    expect(
-      ((await saved.json()) as { harness: { computerUse: { browser: boolean; enabled: boolean } } })
-        .harness.computerUse,
-    ).toMatchObject({ browser: true, enabled: false });
-    const empty = await fetch(`${base}/api/harnesses/grok-computer-use`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({}),
-    });
-    expect(empty.status).toBe(400);
-  });
-
   it("opens Web through Launcher and reports stop completion before exiting", async () => {
     let base = "";
     const service = vi.fn(
@@ -794,21 +542,6 @@ describe("console server", () => {
     expect(await stopped.json()).toEqual({ stopped: true });
     expect(service.mock.calls[2]?.[1][0]).toBe("stop");
     await vi.waitFor(() => expect(onExit).toHaveBeenCalledOnce());
-  });
-
-  it("lets Console-initiated stop finish after the real stop helper sees stopping health", async () => {
-    const started = await start({
-      service: async (_command, args, environment) => {
-        if (args[0] !== "stop") return;
-        const begun = Date.now();
-        await expect(stopConsole(environment)).resolves.toBe(true);
-        expect(Date.now() - begun).toBeLessThan(2_000);
-      },
-    });
-    const stopped = await fetch(`${started.base}/api/stop`, { method: "POST", headers: CHANGE });
-    expect(stopped.status).toBe(200);
-    expect(await stopped.json()).toEqual({ stopped: true });
-    await vi.waitFor(() => expect(started.onExit).toHaveBeenCalledOnce());
   });
 
   it("does not claim a partial or failed stop succeeded", async () => {
@@ -985,7 +718,7 @@ describe("console server", () => {
         headers: { origin: base, ...CHANGE },
       });
       expect(response.status).toBe(200);
-      expect(request).toHaveBeenCalledWith("codexhost/update/start", {});
+      expect(request).toHaveBeenCalledWith("codexhost/update/start", { restartTarget: "web" });
       expect(updates.start).not.toHaveBeenCalled();
     },
   );
@@ -1032,4 +765,267 @@ it("explicitly reports missing Console event transport for legacy fallback", asy
   expect(await (await fetch(`${base}/api/host/display-capabilities`)).json()).toEqual({
     events: false,
   });
+});
+
+it("rejects update preferences mutations with 400 on invalid payloads and 503 when Host is offline", async () => {
+  const offline = await start();
+  expect((await fetch(`${offline.base}/api/update/preferences`)).status).toBe(503);
+  const invalid = await fetch(`${offline.base}/api/update/preferences`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ backgroundStagingEnabled: "no" }),
+  });
+  expect(invalid.status).toBe(400);
+  const unavailable = await fetch(`${offline.base}/api/update/preferences`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ backgroundStagingEnabled: false }),
+  });
+  expect(unavailable.status).toBe(503);
+});
+
+it("proxies update background staging preferences to the running Host", async () => {
+  const request = vi.fn(async () => ({ result: { backgroundStagingEnabled: false } }));
+  const online = await start({ host: { available: async () => true, request } });
+  const proxied = await fetch(`${online.base}/api/update/preferences`, {
+    method: "POST",
+    headers: { origin: online.base, ...CHANGE },
+    body: JSON.stringify({ backgroundStagingEnabled: false }),
+  });
+  expect(proxied.status).toBe(200);
+  expect(request).toHaveBeenCalledWith("codexhost/update/preferences/set", {
+    backgroundStagingEnabled: false,
+  });
+});
+
+it("validates and proxies restart-when-idle and cancel-restart-when-idle routes", async () => {
+  const offline = await start();
+  const invalidRestart = await fetch(`${offline.base}/api/update/restart-when-idle`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ url: "https://x" }),
+  });
+  expect(invalidRestart.status).toBe(400);
+
+  const invalidCancel = await fetch(`${offline.base}/api/update/cancel-restart-when-idle`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ extra: true }),
+  });
+  expect(invalidCancel.status).toBe(400);
+
+  const invalidStart = await fetch(`${offline.base}/api/update/start`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ url: "https://x" }),
+  });
+  expect(invalidStart.status).toBe(400);
+
+  const offlineRestart = await fetch(`${offline.base}/api/update/restart-when-idle`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ autoResume: false }),
+  });
+  expect(offlineRestart.status).toBe(503);
+
+  const offlineCancel = await fetch(`${offline.base}/api/update/cancel-restart-when-idle`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({}),
+  });
+  expect(offlineCancel.status).toBe(503);
+
+  await running?.close();
+  running = undefined;
+
+  const request = vi.fn(async (method: string) => {
+    if (method === "codexhost/update/restartWhenIdle") {
+      return {
+        result: {
+          restartWhenIdle: {
+            waitingCount: 2,
+            autoResume: false,
+            requestedAt: "2026-12-28T08:00:00.000Z",
+          },
+        },
+      };
+    }
+    if (method === "codexhost/update/status") {
+      return {
+        result: {
+          status: null,
+          runningTaskCount: 1,
+          runningTasks: [
+            {
+              threadId: "thread-secret",
+              title: "Private prompt preview",
+              harnessId: "codex",
+              startedAtMs: 1,
+              waitable: true,
+              kind: "turn",
+            },
+          ],
+          restartWhenIdle: null,
+        },
+      };
+    }
+    return { result: { cancelled: true, restartWhenIdle: null } };
+  });
+  const online = await start({ host: { available: async () => true, request } });
+
+  const statusRes = await fetch(`${online.base}/api/update/status`);
+  expect(statusRes.status).toBe(200);
+  await expect(statusRes.json()).resolves.toEqual({
+    status: null,
+    runningTaskCount: 1,
+    restartWhenIdle: null,
+  });
+
+  const rpcStatusRes = await fetch(`${online.base}/api/host/request`, {
+    method: "POST",
+    headers: { origin: online.base, ...CHANGE },
+    body: JSON.stringify({ method: "codexhost/update/status", params: {} }),
+  });
+  expect(rpcStatusRes.status).toBe(200);
+  await expect(rpcStatusRes.json()).resolves.toEqual({
+    result: {
+      status: null,
+      runningTaskCount: 1,
+      restartWhenIdle: null,
+    },
+  });
+
+  const rpcCheckRequest = vi.fn(async (method: string) => {
+    if (method === "codexhost/update/check") {
+      return {
+        result: {
+          updateAvailable: true,
+          runningTaskCount: 1,
+          runningTasks: [
+            {
+              threadId: "thread-secret-check",
+              title: "Private check preview",
+              harnessId: "codex",
+              startedAtMs: 2,
+              waitable: true,
+              kind: "turn",
+            },
+          ],
+        },
+      };
+    }
+    return { error: { code: -32090, message: "unavailable" } };
+  });
+  await running?.close();
+  running = undefined;
+  const onlineCheck = await start({
+    host: { available: async () => true, request: rpcCheckRequest },
+  });
+  const rpcCheckRes = await fetch(`${onlineCheck.base}/api/host/request`, {
+    method: "POST",
+    headers: { origin: onlineCheck.base, ...CHANGE },
+    body: JSON.stringify({ method: "codexhost/update/check", params: {} }),
+  });
+  expect(rpcCheckRes.status).toBe(200);
+  await expect(rpcCheckRes.json()).resolves.toEqual({
+    result: {
+      updateAvailable: true,
+      runningTaskCount: 1,
+    },
+  });
+  const rpcErrRes = await fetch(`${onlineCheck.base}/api/host/request`, {
+    method: "POST",
+    headers: { origin: onlineCheck.base, ...CHANGE },
+    body: JSON.stringify({ method: "codexhost/update/status", params: {} }),
+  });
+  expect(rpcErrRes.status).toBe(200);
+  await expect(rpcErrRes.json()).resolves.toEqual({
+    error: { code: -32090, message: "unavailable" },
+  });
+
+  await running?.close();
+  running = undefined;
+  const onlineActions = await start({ host: { available: async () => true, request } });
+  const restartActionRes = await fetch(`${onlineActions.base}/api/update/restart-when-idle`, {
+    method: "POST",
+    headers: { origin: onlineActions.base, ...CHANGE },
+    body: JSON.stringify({ autoResume: false }),
+  });
+  expect(restartActionRes.status).toBe(200);
+  expect(request).toHaveBeenCalledWith("codexhost/update/restartWhenIdle", {
+    autoResume: false,
+    restartTarget: "web",
+  });
+
+  const cancelRes = await fetch(`${onlineActions.base}/api/update/cancel-restart-when-idle`, {
+    method: "POST",
+    headers: { origin: onlineActions.base, ...CHANGE },
+    body: JSON.stringify({}),
+  });
+  expect(cancelRes.status).toBe(200);
+  expect(request).toHaveBeenCalledWith("codexhost/update/cancelRestartWhenIdle", {});
+});
+
+it("validates and proxies update recovery get and dismiss routes", async () => {
+  const offline = await start();
+  const invalidDismiss = await fetch(`${offline.base}/api/update/recovery/dismiss`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({ extra: true }),
+  });
+  expect(invalidDismiss.status).toBe(400);
+
+  const offlineGet = await fetch(`${offline.base}/api/update/recovery`);
+  expect(offlineGet.status).toBe(503);
+
+  const offlineDismiss = await fetch(`${offline.base}/api/update/recovery/dismiss`, {
+    method: "POST",
+    headers: { origin: offline.base, ...CHANGE },
+    body: JSON.stringify({}),
+  });
+  expect(offlineDismiss.status).toBe(503);
+
+  await running?.close();
+  running = undefined;
+
+  const recoveryPayload = {
+    recovery: {
+      fromVersion: "1.0.0",
+      toVersion: "1.1.0",
+      createdAtMs: 1_700_000_000_000,
+      autoResume: true,
+      dismissed: false,
+      threads: [
+        {
+          threadId: "t-1",
+          harnessId: "codex",
+          title: "Build",
+          turnId: "turn-1",
+          parentThreadId: null,
+          wasWaitingForInteraction: false,
+          status: "resumed",
+        },
+      ],
+    },
+  };
+  const request = vi.fn(async (method: string) => {
+    if (method === "codexhost/update/recovery/get") return { result: recoveryPayload };
+    if (method === "codexhost/update/recovery/dismiss") return { result: { dismissed: true } };
+    return { result: {} };
+  });
+  const online = await start({ host: { available: async () => true, request } });
+
+  const getRes = await fetch(`${online.base}/api/update/recovery`);
+  expect(getRes.status).toBe(200);
+  await expect(getRes.json()).resolves.toEqual(recoveryPayload);
+  expect(request).toHaveBeenCalledWith("codexhost/update/recovery/get", {});
+
+  const dismissRes = await fetch(`${online.base}/api/update/recovery/dismiss`, {
+    method: "POST",
+    headers: { origin: online.base, ...CHANGE },
+    body: JSON.stringify({}),
+  });
+  expect(dismissRes.status).toBe(200);
+  await expect(dismissRes.json()).resolves.toEqual({ dismissed: true });
+  expect(request).toHaveBeenCalledWith("codexhost/update/recovery/dismiss", {});
 });

@@ -131,7 +131,8 @@ describe("installRendererQuestions", () => {
     await Promise.resolve();
     expect(sendRequest).toHaveBeenCalledTimes(1);
 
-    setVisibility("hidden", false);
+    setVisibility("hidden");
+    expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(25_000);
     expect(sendRequest).toHaveBeenCalledTimes(1);
 
@@ -139,11 +140,17 @@ describe("installRendererQuestions", () => {
     await Promise.resolve();
     expect(sendRequest).toHaveBeenCalledTimes(2);
 
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sendRequest).toHaveBeenCalledTimes(3);
+    // The timer must also check visibility if the event hasn't been delivered yet.
+    setVisibility("hidden", false);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(sendRequest).toHaveBeenCalledTimes(3);
     control.dispose();
     setVisibility("hidden", false);
     setVisibility("visible", true);
     await vi.advanceTimersByTimeAsync(25_000);
-    expect(sendRequest).toHaveBeenCalledTimes(2);
+    expect(sendRequest).toHaveBeenCalledTimes(3);
   });
 
   it("coalesces visibility/focus refreshes arriving during an in-flight request and skips them after dispose", async () => {

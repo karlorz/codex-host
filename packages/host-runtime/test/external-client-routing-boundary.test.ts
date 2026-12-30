@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import os from "node:os";
@@ -76,14 +77,17 @@ async function fixture(watchApi?: DelegationWatchApi) {
         headers: { authorization: `Bearer ${token}` },
       });
       let status = 0;
-      const res = {
+      const res = Object.assign(new EventEmitter(), {
+        writableEnded: false,
+        destroyed: false,
         writeHead(code: number) {
           status = code;
         },
         end(text: string) {
+          this.writableEnded = true;
           resolve({ status, body: JSON.parse(text) });
         },
-      };
+      });
       handler(req as unknown as IncomingMessage, res as unknown as ServerResponse);
     });
   return { authority, clients, record, dispatch, read, answer, request };

@@ -1,5 +1,10 @@
+import { isEnrollmentHostMethod } from "./client-enrollment-host.js";
+import { isExternalClientHostMethod } from "./external-client-host.js";
 /** Shared-service (`externalOnly`) Desktop RPC allowlist and worktree method guard. */
 import {
+  ANNUAL_REPORT_METHOD,
+  ANNUAL_REPORT_PROMPT_ACKNOWLEDGE_METHOD,
+  ANNUAL_REPORT_PROMPT_GET_METHOD,
   EXTENSION_AUTO_STAR_GET_METHOD,
   EXTENSION_AUTO_STAR_SET_METHOD,
   EXTENSION_STAR_BACKFILL_GET_METHOD,
@@ -25,12 +30,12 @@ import {
   isHostExtensionManagementMethod,
   isStorageRpcMethod,
 } from "@codexhost/shared-contracts";
-import { isEnrollmentHostMethod } from "./client-enrollment-host.js";
-import { isExternalClientHostMethod } from "./external-client-host.js";
 import { isGroupMethod } from "./group-room-requests.js";
 import { isModelPriceOverridesMethod } from "./model-price-overrides-file.js";
 import { isRoleMethod } from "./roles-host.js";
 import { isScheduleMethod } from "./schedule-requests.js";
+import { isArtifactsMethod } from "./artifacts/requests.js";
+import { isUiCardsMethod } from "./ui-cards-requests.js";
 
 /** True for single-chat worktree RPC methods routed to `handleClientRequest`. */
 export function isWorktreeDesktopMethod(method: string): boolean {
@@ -56,6 +61,9 @@ export function isExternalOnlyDesktopMethod(method: string): boolean {
     method === REALTIME_CALL_METHOD ||
     isEnrollmentHostMethod(method) ||
     isExternalClientHostMethod(method) ||
+    method === ANNUAL_REPORT_METHOD ||
+    method === ANNUAL_REPORT_PROMPT_GET_METHOD ||
+    method === ANNUAL_REPORT_PROMPT_ACKNOWLEDGE_METHOD ||
     // Settings requests from Web clients; the shared service owns these handlers too.
     method.startsWith("codexhost/codex/") ||
     method.startsWith("codexhost/account/") ||
@@ -75,6 +83,8 @@ export function isExternalOnlyDesktopMethod(method: string): boolean {
     isRoleMethod(method) ||
     isGroupMethod(method) ||
     isScheduleMethod(method) ||
+    isUiCardsMethod(method) ||
+    isArtifactsMethod(method) ||
     isHostExtensionManagementMethod(method) ||
     isStorageRpcMethod(method)
   );

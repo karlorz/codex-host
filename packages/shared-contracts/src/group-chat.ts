@@ -30,11 +30,15 @@ import {
   harnessPermissionModeIdSchema,
 } from "./harness-permission-modes.js";
 import {
+  groupMemberIdSchema,
+  groupRoomIdSchema,
   harnessIdSchema,
   harnessThinkingOptionIdSchema,
   hostThreadIdSchema,
+  remoteGroupRoomIdSchema,
   remotePeerHostIdSchema,
 } from "./ids.js";
+import { threadTreeNodeSchema } from "./thread-tree-watch.js";
 import { threadUsageSnapshotSchema } from "./thread-usage.js";
 
 export {
@@ -102,7 +106,6 @@ export {
   isGroupMessageVisibleToMember,
   isRemoteGroupMember,
   LEGACY_MAX_GROUP_AGENT_HOPS,
-  MAX_FORMER_THREAD_IDS_PER_SEAT,
   MAX_GROUP_AGENT_HOPS,
   buildGroupFileAttachmentId,
   formatGroupMemberMentionLink,
@@ -132,9 +135,7 @@ export {
   type SanitizeGroupAttachmentFilenameOptions,
 } from "./group-chat-pure.js";
 
-export const remoteGroupRoomIdSchema = z.string().regex(/^remote:[A-Za-z0-9_-]{8,512}$/u);
-export const groupRoomIdSchema = z.union([z.uuidv4(), remoteGroupRoomIdSchema]);
-export const groupMemberIdSchema = z.uuidv4();
+export { groupMemberIdSchema, groupRoomIdSchema, remoteGroupRoomIdSchema };
 export const groupMemberHandleSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}$/u);
 export const groupUnmentionedPolicySchema = z.enum(["none", "last_speaker", "all"]);
 export const groupMemberStatusSchema = z.enum(["active", "muted", "removed"]);
@@ -238,6 +239,7 @@ export const groupRoomRemoteHostSchema = z.object({
   memberSidebarVisibility: z.boolean().optional(),
   sharedMemory: z.boolean().optional(),
   leaderMode: z.boolean().optional(),
+  lightweightMode: z.boolean().optional(),
   sharedMemoryMaxBytes: z.boolean().optional(),
   roomAvatar: z.boolean().optional(),
 });
@@ -258,12 +260,14 @@ const groupRoomObjectSchema = z
     leaderMemberId: groupMemberIdSchema.optional(),
     leaderSyncedDefaultMember: z.boolean().optional(),
     leaderClearedRosterVersion: positiveInteger.optional(),
+    lightweightMode: z.boolean().optional(),
     allowAgentMentions: z.boolean().default(true),
     maxAgentHops: maxAgentHopsSchema.default(DEFAULT_GROUP_MAX_AGENT_HOPS),
     relayHopLimit: maxAgentHopsSchema.optional(),
     lastSeq: nonnegativeInteger,
     lastSpeakerMemberId: groupMemberIdSchema.optional(),
     rosterVersion: nonnegativeInteger,
+    // Preserve the optional marker in rooms saved by older Hosts.
     formerSeatHistoryVersion: nonnegativeInteger.optional(),
     memoryVersion: nonnegativeInteger.default(0),
     memorySha256: z
@@ -348,6 +352,21 @@ export const groupMessageScheduleSchema = z.object({
   runNumber: positiveInteger,
 });
 
+export const groupSystemNoticeSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("relay_limit"),
+    reason: z.enum(["hop", "budget"]),
+    limit: positiveInteger,
+    used: nonnegativeInteger.optional(),
+    requested: positiveInteger.optional(),
+  }),
+  z.object({
+    kind: z.literal("member_reply_failed"),
+    memberName: nonblankString,
+    reason: z.string().optional(),
+  }),
+]);
+
 export const groupMessageSchema = z.object({
   roomId: groupRoomIdSchema,
   seq: positiveInteger,
@@ -367,10 +386,14 @@ export const groupMessageSchema = z.object({
   mentionedMemberIds: z.array(groupMemberIdSchema),
   mentionAll: z.boolean().optional(),
   visibleToMemberIds: z.array(groupMemberIdSchema).optional(),
+  /** Members this message was routed to when posted; recorded only in lightweight rooms. */
+  recipientMemberIds: z.array(groupMemberIdSchema).optional(),
   hopCount: nonnegativeInteger,
   source: z.literal("direct_turn").optional(),
   durationMs: nonnegativeInteger.optional(),
   schedule: groupMessageScheduleSchema.optional().catch(undefined),
+  systemNotice: groupSystemNoticeSchema.optional().catch(undefined),
+  uiCardId: z.string().min(1).optional(),
   createdAt: timestamp,
 });
 
@@ -423,11 +446,15 @@ const roomEdits = {
   allowAgentMentions: z.boolean().optional(),
   maxAgentHops: maxAgentHopsSchema.optional(),
   memoryMaxBytes: memoryMaxBytesSchema.optional(),
+  lightweightMode: z.boolean().optional(),
 };
 
-export const groupsListParamsSchema = z.strictObject({});
+export const groupsListParamsSchema = z.strictObject({
+  includeThreads: z.boolean().optional(),
+});
 export const groupsListResultSchema = z.object({
   rooms: z.array(groupRoomSchema),
+  threads: z.record(hostThreadIdSchema, threadTreeNodeSchema).optional(),
   failedHostIds: z.array(z.string()).optional(),
 });
 export const groupsGetParamsSchema = z.strictObject({
@@ -446,17 +473,39 @@ export const groupsCreateParamsSchema = z
     avatar: groupRoomAvatarSchema.optional(),
     defaultCwd: nonblankString.optional(),
     leaderMemberIndex: nonnegativeInteger.optional(),
+    /** Omitted: normal leader default. Null: no default wake. Index: fixed recipient. */
+    unmentionedMemberIndex: nonnegativeInteger.nullable().optional(),
     members: z.array(groupCreateMemberInputSchema),
   })
-  .superRefine(({ leaderMemberIndex, members }, context) => {
-    if (leaderMemberIndex !== undefined && leaderMemberIndex >= members.length) {
-      context.addIssue({
-        code: "custom",
-        path: ["leaderMemberIndex"],
-        message: "Leader member index must reference a member in the room",
-      });
-    }
-  });
+  .superRefine(
+    ({ leaderMemberIndex, unmentionedMemberIndex, unmentionedPolicy, members }, context) => {
+      if (leaderMemberIndex !== undefined && leaderMemberIndex >= members.length) {
+        context.addIssue({
+          code: "custom",
+          path: ["leaderMemberIndex"],
+          message: "Leader member index must reference a member in the room",
+        });
+      }
+      if (typeof unmentionedMemberIndex === "number" && unmentionedMemberIndex >= members.length) {
+        context.addIssue({
+          code: "custom",
+          path: ["unmentionedMemberIndex"],
+          message: "Default member index must reference a member in the room",
+        });
+      }
+      if (
+        unmentionedMemberIndex !== undefined &&
+        unmentionedPolicy !== undefined &&
+        unmentionedPolicy !== "none"
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["unmentionedMemberIndex"],
+          message: 'An explicit default member requires unmentionedPolicy "none"',
+        });
+      }
+    },
+  );
 export const groupsCreateResultSchema = z.object({ room: groupRoomSchema });
 export const groupsUpdateParamsSchema = z
   .strictObject({
@@ -1039,6 +1088,7 @@ export function normalizeGroupRoomMaxAgentHops(room: GroupRoom): GroupRoom {
 }
 export type GroupAttachment = z.infer<typeof groupAttachmentSchema>;
 export type GroupInteractionAnswer = z.infer<typeof groupInteractionAnswerSchema>;
+export type GroupSystemNotice = z.infer<typeof groupSystemNoticeSchema>;
 export type GroupMessage = z.infer<typeof groupMessageSchema>;
 export type GroupCreateMemberInput = z.infer<typeof groupCreateMemberInputSchema>;
 export type GroupCliAutoMemberInput = z.infer<typeof groupCliAutoMemberInputSchema>;

@@ -54,6 +54,11 @@
 ## Coding Style & Naming Conventions
 
 - Follow `docs/project/领域术语表.md`; in particular, do not conflate Harness, Model, Provider, Account, or Billing Source.
+- Web UI i18n rules:
+  - Keep UI dictionaries in per-language flat JSON files (`locales/en.json`, `locales/zh.json`, etc.) with dot-notation keys and `{param}` placeholders; `en.json` is the structural source of truth for TypeScript keys (`keyof typeof en`).
+  - Feature PRs must update `en.json` and `zh.json` together and must not hand-edit derived locales (`zh-TW.json`, `ja.json`, `ko.json`, etc.), which are synced asynchronously by maintainer runs.
+  - Keep Tier-0 vs deferred loading explicit via `ctx.locale.registerLazy(ns, loaders, { defer: "post-paint" })` or `ctx.locale.registerTieredLazy(ns, { core, deferred })`; do not introduce Vite-only `import.meta.glob` in shared client packages.
+  - When adding a new language JSON file or editing dictionaries, run `npm run check:i18n` (or `npm run check:i18n -- --fix` to sort keys and sync `@i18n-loaders-start` blocks).
 
 ## Repository Skills
 
@@ -65,6 +70,7 @@ Load a skill only when its task occurs; read its `SKILL.md` before following it.
 | Reviewing a PR or local diff for correctness and boundaries | [codexhost-code-review](.agents/skills/codexhost-code-review/SKILL.md) |
 | Isolated Web/Desktop testing, CDP automation/mocking, and UI screenshot verification | [codexhost-isolated-testing](.agents/skills/codexhost-isolated-testing/SKILL.md) |
 | Finding evidence-backed simplification candidates (read-only audit) | [codexhost-find-simplifications](.agents/skills/codexhost-find-simplifications/SKILL.md) |
+| Auditing runtime performance, page-open latency, and interaction smoothness (read-only audit) | [codexhost-perf-audit](.agents/skills/codexhost-perf-audit/SKILL.md) |
 | Auditing comments and docs for reasoning-transcript leakage | [codexhost-trim-cot-leakage](.agents/skills/codexhost-trim-cot-leakage/SKILL.md) |
 | Developing, packaging, or troubleshooting a Desktop UI extension | [codexhost-add-desktop-extension](.agents/skills/codexhost-add-desktop-extension/SKILL.md) |
 

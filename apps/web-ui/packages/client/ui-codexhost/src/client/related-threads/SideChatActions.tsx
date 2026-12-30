@@ -1,10 +1,11 @@
 import { useRef, useState } from "react";
-import { Ellipsis } from "lucide-react";
+import { MenuDotsIcon } from "@solar-icons/react/linear";
 import {
   Button,
   IconTrashOutlineRegular,
   Menu,
   Modal,
+  UiIcon,
 } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { RelatedThreadSummary } from "@codexhost/shared-contracts";
 import type { SideChatViewerProps } from "./SideChatViewer.tsx";
@@ -53,7 +54,7 @@ export function SideChatActions({
           aria-label={t("sidechat.more", { title: item.title })}
           onClick={() => setOpen((v) => !v)}
         >
-          <Ellipsis size={16} strokeWidth={1.7} />
+          <UiIcon icon={MenuDotsIcon} size={16} />
         </button>
       }
     />

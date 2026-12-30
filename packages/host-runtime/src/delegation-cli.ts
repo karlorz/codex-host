@@ -52,6 +52,7 @@ import {
   DelegationControlError,
   type DelegationControlErrorCode,
 } from "./delegation-types.js";
+import { SidebarBrowserBridgeClientError } from "./sidebar-browser-bridge-client.js";
 
 // Node's fetch abandons a request that sends no response headers for 300 s, so
 // longer waits are split into Runtime requests that each answer well before then.
@@ -455,6 +456,54 @@ export async function runDelegationCli(input: {
               body,
               ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
             }),
+        }),
+      );
+      return 0;
+    }
+    if (group === "browser") {
+      const { runSidebarBrowserCli } = await import("./sidebar-browser-cli.js");
+      output.write(
+        await runSidebarBrowserCli({
+          command,
+          arguments: rest,
+          cwd: process.cwd(),
+          stdin: input.stdin,
+          callerThreadId: callerThreadId(environment),
+          request: (path, body) =>
+            requestRuntime({
+              environment,
+              path,
+              body,
+              ...(input.fetchImpl ? { fetchImpl: input.fetchImpl } : {}),
+            }),
+        }),
+      );
+      return 0;
+    }
+    if (group === "ui") {
+      const { runUiCardsCli } = await import("./ui-cards-cli.js");
+      output.write(
+        await runUiCardsCli({
+          command,
+          arguments: rest,
+          environment,
+          cwd: process.cwd(),
+          stdin: input.stdin,
+          fetchImpl: input.fetchImpl,
+        }),
+      );
+      return 0;
+    }
+    if (group === "artifact") {
+      const { runArtifactCli } = await import("./artifacts/cli.js");
+      output.write(
+        await runArtifactCli({
+          command,
+          arguments: rest,
+          environment,
+          cwd: process.cwd(),
+          stdin: input.stdin,
+          fetchImpl: input.fetchImpl,
         }),
       );
       return 0;
@@ -1424,7 +1473,7 @@ export async function runDelegationCli(input: {
     );
   } catch (error) {
     const normalized =
-      error instanceof DelegationControlError
+      error instanceof DelegationControlError || error instanceof SidebarBrowserBridgeClientError
         ? error
         : new DelegationControlError(
             "INTERNAL_ERROR",

@@ -18,49 +18,53 @@ import { pathToFileURL } from "node:url";
 import { isHostChunk, validateHostChunks } from "./host-chunks.mjs";
 import { writeDistributionMetadata } from "./distribution-metadata.mjs";
 import {
+  buildDesktopShellRuntimeManifest,
+  DESKTOP_SHELL_REQUIRED_APP_PATHS,
+  DESKTOP_SHELL_VERSION_FILE,
+  ELECTRON_RUNTIME_ALLOW_UNPINNED_ENV,
+  ELECTRON_RUNTIME_APP_DIR_RELATIVE,
+  ELECTRON_RUNTIME_MANIFEST_RELATIVE,
+  electronRuntimeTargetKey,
+  isDesktopShellAppResource,
+  isForbiddenNpmDesktopBinary,
+  validateDesktopShellRuntimeManifest,
+  verifyElectronRuntimeAgainstPinnedConfig,
+  WINDOWS_SHELL_DIR_RELATIVE,
+} from "./electron-runtime.mjs";
+import {
   isPreinstalledHarnessPluginSharedChunk,
   preinstalledHarnessPluginPaths,
   validatePreinstalledHarnessPluginSharedChunks,
 } from "./harness-plugins-metadata.mjs";
 import { linuxGlibcCargoArguments, stripLinuxDebugInfo } from "./linux-glibc.mjs";
+import { MACOS_APP_ENTITLEMENTS_PATH } from "./macos-shell-bundle.mjs";
 import {
-  MACOS_APP_ENTITLEMENTS_PATH,
-  MACOS_SHELL_APP_RELATIVE,
-  MACOS_SHELL_BUNDLE_PATHS,
-  signMacosShellBundle,
-  stageMacosShellBundle,
-} from "./macos-shell-bundle.mjs";
-import { stageAppFromPayload, stageSharedJs } from "./shared-js.mjs";
+  NPM_PACKAGE_NAME,
+  NPM_PLATFORM_PACKAGE_NAMES,
+  npmPlatformPackageName,
+  npmTarballFileName,
+} from "./npm-artifacts.mjs";
 import {
-  VOICE_RELEASE_ARTIFACT_PATHS,
-  stageAndValidateVoiceReleaseArtifacts,
-  validateStagedVoiceArtifacts,
-} from "./voice-release-artifacts.mjs";
-import { numericPackageVersion } from "./prepare-payload.mjs";
+  stageAppFromPayload,
+  stageDesktopShellAssets,
+  stageDesktopShellFromCheckout,
+  stageSharedJs,
+} from "./shared-js.mjs";
+import { existsSync } from "node:fs";
 import { hostReleaseTarget, npmReleaseUsage, releaseTargetForHost } from "./targets.mjs";
+
+export { NPM_PACKAGE_NAME, NPM_PLATFORM_PACKAGE_NAMES, npmPlatformPackageName, npmTarballFileName };
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
 
-import {
-  NPM_GITHUB_REPOSITORY,
-  NPM_PACKAGE_NAME,
-  NPM_RUNTIME_PLATFORM_PACKAGES,
-  NPM_PACKAGE_DESCRIPTION,
-  npmPackageRepositoryFields,
-  npmPlatformPackageName,
-  npmTarballFileName,
-} from "./npm-package-identity.mjs";
-export {
-  NPM_GITHUB_REPOSITORY,
-  NPM_PACKAGE_NAME,
-  NPM_PLATFORM_PACKAGE_NAMES,
-  NPM_RUNTIME_PLATFORM_PACKAGES,
-  NPM_PACKAGE_DESCRIPTION,
-  npmPackageRepositoryFields,
-  npmPlatformPackageName,
-  npmTarballFileName,
-  requireForkNpmIdentity,
-} from "./npm-package-identity.mjs";
+export const NPM_RUNTIME_PLATFORM_PACKAGES = Object.freeze({
+  "darwin-arm64": NPM_PLATFORM_PACKAGE_NAMES["macos-arm64"],
+  "darwin-x64": NPM_PLATFORM_PACKAGE_NAMES["macos-x64"],
+  "win32-x64": NPM_PLATFORM_PACKAGE_NAMES["windows-x64"],
+  "win32-arm64": NPM_PLATFORM_PACKAGE_NAMES["windows-arm64"],
+  "linux-x64": NPM_PLATFORM_PACKAGE_NAMES["linux-x64"],
+  "linux-arm64": NPM_PLATFORM_PACKAGE_NAMES["linux-arm64"],
+});
 // Published packages keep the repository's minimum Node.js version but no upper
 // bound: newer host runtimes are accepted. Bundled plugins import node:sqlite,
 // which older Node.js releases do not provide.
@@ -89,6 +93,9 @@ export const NPM_NODE_ENGINE =
     ? `>=${NPM_MINIMUM_NODE_VERSION} <${NPM_NODE_EXCLUDED_RANGE.from} || >=${NPM_NODE_EXCLUDED_RANGE.to}`
     : `>=${compareNodeVersions(NPM_MINIMUM_NODE_VERSION, NPM_NODE_EXCLUDED_RANGE.to) < 0 ? NPM_NODE_EXCLUDED_RANGE.to : NPM_MINIMUM_NODE_VERSION}`;
 export const NPM_NODE_REQUIREMENT = `Node.js ${NPM_MINIMUM_NODE_VERSION} or later, except 23.x`;
+
+export const NPM_PACKAGE_DESCRIPTION =
+  "Run Pi and Claude Code as first-class external harnesses inside Codex Desktop.";
 
 const runtimeLicenses = [
   {
@@ -228,20 +235,12 @@ export function npmReleaseBuildCommands(
         ...(target.hostPlatform === "win32" ? ["--package", "codexhost-screenshot"] : []),
       ],
     },
-    ...(target.hostPlatform !== "linux"
+    ...(target.hostPlatform !== "linux" && !skipJsBuild
       ? [
           {
-            label: "Desktop shell release build",
-            command: "cargo",
-            args: [
-              "build",
-              "--manifest-path",
-              "apps/desktop-shell/src-tauri/Cargo.toml",
-              "--release",
-              "--locked",
-              "--target",
-              target.rustTarget,
-            ],
+            label: "Desktop shell JS build",
+            command: nodePath,
+            args: ["apps/desktop-shell/scripts/build.mjs", "--js-only"],
           },
         ]
       : []),
@@ -317,15 +316,14 @@ export function expectedNpmPackagePaths(target) {
     "package.json",
     "README.md",
     `bin/codexhost${target.executableSuffix}`,
+    `libexec/codexhost-chrome-host${target.executableSuffix}`,
     `libexec/codexhost-shim${target.executableSuffix}`,
     ...(target.hostPlatform === "win32"
       ? ["libexec/codexhost-node-repl.exe", "libexec/codexhost-screenshot.exe"]
       : []),
-    ...(target.hostPlatform === "darwin"
-      ? MACOS_SHELL_BUNDLE_PATHS
-      : target.hostPlatform !== "linux"
-        ? [`libexec/codexhost-shell${target.executableSuffix}`]
-        : []),
+    ...(target.hostPlatform !== "linux"
+      ? [ELECTRON_RUNTIME_MANIFEST_RELATIVE, ...DESKTOP_SHELL_REQUIRED_APP_PATHS]
+      : []),
     `libexec/codexhost-updater${target.executableSuffix}`,
     "app/codexhost-distribution.json",
     "app/console-server.mjs",
@@ -334,9 +332,6 @@ export function expectedNpmPackagePaths(target) {
     "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
-    "app/cpa-live-voice-hook.js",
-    "app/overlay-voice-bootstrap.js",
-    ...VOICE_RELEASE_ARTIFACT_PATHS,
     ...preinstalledHarnessPluginPaths(),
     "licenses/Anthropic-SDK-LICENSE.txt",
     "licenses/Agent-Client-Protocol-SDK-LICENSE.txt",
@@ -381,7 +376,14 @@ export function createNpmPackageManifest({ version, target }) {
     os: npmPackageOs(target),
     cpu: npmPackageCpu(target),
     keywords: ["codex", "codexhost", "pi", "claude-code", "agent", "harness"],
-    ...npmPackageRepositoryFields(),
+    repository: {
+      type: "git",
+      url: "git+https://github.com/BytePioneer-AI/codex-host.git",
+    },
+    bugs: {
+      url: "https://github.com/BytePioneer-AI/codex-host/issues",
+    },
+    homepage: "https://github.com/BytePioneer-AI/codex-host#readme",
     publishConfig: {
       access: "public",
     },
@@ -419,7 +421,7 @@ const userArguments = process.argv.slice(2);
     process.exit(1);
   }
 }
-const repositoryUrl = ${JSON.stringify(`https://github.com/${NPM_GITHUB_REPOSITORY}`)};
+const repositoryUrl = "https://github.com/BytePioneer-AI/codex-host";
 const startupTraceStartedAt = Date.now();
 function startupTrace(stage) {
   if (process.env.CODEXHOST_STARTUP_TRACE !== "1") return;
@@ -448,7 +450,7 @@ function printStarPrompt() {
 }
 if (
   userArguments.length === 1 &&
-  (userArguments[0] === "--version" || userArguments[0] === "-v")
+  (userArguments[0] === "--version" || userArguments[0] === "-v" || userArguments[0] === "-V")
 ) {
   console.log(version);
   process.exit(0);
@@ -498,7 +500,7 @@ try {
 }
 if (platformVersion !== version) {
   fail(
-    \`platform package version mismatch: '\${platformPackage}' at '\${packageRoot}' has \${JSON.stringify(platformVersion) ?? "no version"}; expected \${version}. Close Codex Desktop, then run: npm install -g ${NPM_PACKAGE_NAME}@\${version} \${platformPackage}@\${version}\`,
+    \`platform package version mismatch: '\${platformPackage}' at '\${packageRoot}' has \${JSON.stringify(platformVersion) ?? "no version"}; expected \${version}. Close Codex Desktop, then run: npm install -g @codexhost/cli@\${version} \${platformPackage}@\${version}\`,
   );
 }
 startupTrace("platform package resolved");
@@ -638,7 +640,7 @@ let delegationArguments = null;
 let consoleArguments = null;
 if (userArguments.length === 0) {
   launchArguments = [];
-} else if (userArguments[0] === "launch" || userArguments[0] === "restart") {
+} else if (userArguments[0] === "launch") {
   launchArguments = userArguments;
 } else if (
   (process.platform === "win32" && userArguments.length === 1 && userArguments[0] === "--start-menu") ||
@@ -653,8 +655,8 @@ if (userArguments.length === 0) {
 } else if (userArguments[0] === "web" || userArguments[0] === "stop") {
   launchArguments = [userArguments[0], "--node", process.execPath, "--host-runtime", hostRuntime,
     "--web-runtime", path.join(packageRoot, "app", "web-server.mjs"), ...userArguments.slice(1)];
-} else if (userArguments[0] === "host" && !["info", "--help", "-h", "help"].includes(userArguments[1])) {
-  if (userArguments[1] !== "ensure" && userArguments[1] !== "stop") fail("host expects info, ensure or stop");
+} else if (userArguments[0] === "host" && !["info", "list", "--help", "-h", "help"].includes(userArguments[1])) {
+  if (userArguments[1] !== "ensure" && userArguments[1] !== "stop") fail("host expects info, list, ensure or stop");
   launchArguments = ["host", userArguments[1], "--node", process.execPath, "--host-runtime", hostRuntime,
     "--data", updateEnvironment.CODEXHOST_DATA_DIR || path.join(homedir(), ".codexhost"), ...userArguments.slice(2)];
 } else if (userArguments[0] === "console" || userArguments[0] === "update") {
@@ -674,47 +676,54 @@ if (userArguments.length === 0) {
   userArguments[0] === "project" ||
   userArguments[0] === "delegate" ||
   userArguments[0] === "thread" ||
-  userArguments[0] === "enroll" ||
-  userArguments[0] === "dot" ||
   userArguments[0] === "group" ||
+  userArguments[0] === "schedule" ||
+  userArguments[0] === "browser" ||
+  userArguments[0] === "ui" ||
+  userArguments[0] === "artifact" ||
   userArguments[0] === "role" ||
   userArguments[0] === "client" ||
   userArguments[0] === "events"
 ) {
   launchArguments = null;
   delegationArguments = userArguments;
-} else if (userArguments[0] === "--help" || userArguments[0] === "-h") {
+} else if (userArguments[0] === "--help" || userArguments[0] === "-h" || userArguments[0] === "help") {
   console.log(
     [
       "usage:",
       "  codexhost",
-      "  codexhost --version",
-      "  codexhost app [--onboarding]",
-      "  codexhost launch-prefs get [--json] | set <native-shell|codex-desktop>",
-      "  codexhost inspect",
-      "  codexhost web [--host address] [--port port] [--public-url url] [--trusted-proxy addresses]",
+      "  codexhost --help|-h|help",
+      "  codexhost --version|-V|-v",
+      "  codexhost app [--onboarding | --install-runtime [--force]]",
+      "  codexhost launch-prefs get --json | set --surface <native-shell|codex-desktop> [--onboarding-completed true|false]",
+      "  codexhost inspect [--json] [--custom-install <dir>]",
+      "  codexhost web [--background] [--connect-devices] [--host <address>] [--port <port>] [--public-url <url>] [--trusted-proxy <addresses>] [--relay <control-host>]",
+      "  codexhost web pair [--lang <zh|en>] [--relay <control-host> | --lan | --public-url <url> [--trusted-proxy <addresses>]] [--json] [--yes] [--non-interactive]",
+      "  codexhost web ssh-handshake [--data <dir>] [--json]",
       "  codexhost stop",
       "  codexhost status",
       "  codexhost autostart on|off|status",
-      "  codexhost shortcut install|remove|status [--json]",
+      "  codexhost shortcut install|remove|status [--json] | install|remove --windows-taskbar",
       "  codexhost console",
       "  codexhost update",
-      "  codexhost restart",
       "  codexhost launch [launcher options]",
       "  codexhost remote install|start|stop|restart|status|uninstall",
-      "  codexhost broker install|status|stop|uninstall",
+      "  codexhost broker install|status|stop|uninstall [--harness <id>]",
       "  codexhost host ensure|stop [--data directory]",
+      "  codexhost host list",
       "  codexhost host info [--refresh true|false]",
-      "  codexhost dot status|inspect-receipt ... (offline only)",
       "  codexhost project list [--query text] [--refresh true|false]",
       "  codexhost delegate --help",
-      "  codexhost harness inspect ...",
+      "  codexhost harness list|inspect|recycle|account ...",
       "  codexhost delegate start ...",
-      "  codexhost thread send|cancel|read|wait|watch|watches|list|file ...",
-      "  codexhost enroll [--client <id>]|status|revoke ...",
-      "  codexhost group list|read|post|member|reset|memory ...",
+      "  codexhost thread send|cancel|rename|read|export|wait|answer|watch|unwatch|watch-all|unwatch-all|watches|list|file ...",
+      "  codexhost group list|create|delete|read|post|member|reset|memory ...",
+      "  codexhost schedule list|get|runs|create|update|pause|resume|delete|run|reset-binding ...",
+      "  codexhost browser tabs|open|snapshot|run|dialog|console|network|screenshot|run-code|handoff|close|status ...",
+      "  codexhost ui decide|render ...",
+      "  codexhost artifact create|update|read|list|versions|restore|delete|comments ...",
       "  codexhost role list|check ...",
-      "  codexhost client add|list|remove ...",
+      "  codexhost client add|list|set|remove ...",
       "  codexhost events [--after <id>] [--limit <n>] [--follow true|false]",
       "",
       "This npm package uses the current Node.js runtime and the packaged",
@@ -728,7 +737,7 @@ if (userArguments.length === 0) {
   );
 }
 
-if (launchArguments?.[0] === "launch" || launchArguments?.[0] === "restart") {
+if (launchArguments?.[0] === "launch") {
   const injected = new Set();
   for (let index = 1; index < launchArguments.length; index += 1) {
     const argument = launchArguments[index];
@@ -753,10 +762,17 @@ if (launchArguments?.[0] === "launch" || launchArguments?.[0] === "restart") {
     extras.push("--desktop-controller", desktopController);
   }
   if (!injected.has("--renderer")) extras.push("--renderer", rendererExtension);
-  launchArguments = [launchArguments[0], ...extras, ...launchArguments.slice(1)];
+  launchArguments = ["launch", ...extras, ...launchArguments.slice(1)];
 }
 
 if (consoleArguments !== null) {
+  if (
+    consoleArguments.length > 0 &&
+    (consoleArguments[0] === "--help" || consoleArguments[0] === "-h")
+  ) {
+    console.log(\`usage: codexhost \${userArguments[0]}\`);
+    process.exit(0);
+  }
   if (consoleArguments.length > 0) fail(userArguments[0] + " accepts no arguments");
   if (!existsSync(consoleServer)) fail(\`missing console: \${consoleServer}\`);
   const child = spawn(process.execPath, [consoleServer, userArguments[0] === "update" ? "update" : "open"], {
@@ -773,6 +789,10 @@ if (consoleArguments !== null) {
     {
       env: {
         ...updateEnvironment,
+        // Preserve the SSH data root for schedule without redirecting the local client registry.
+        ...(delegationArguments[0] === "schedule" && process.env.CODEXHOST_DATA_DIR
+          ? { CODEXHOST_DATA_DIR: process.env.CODEXHOST_DATA_DIR }
+          : {}),
         CODEXHOST_CLI_PATH: fileURLToPath(import.meta.url),
       },
       stdio: "inherit",
@@ -908,11 +928,7 @@ if (consoleArguments !== null) {
     }
     process.exit(code ?? 1);
   });
-} else if (
-  launchArguments.length === 0 ||
-  launchArguments[0] === "launch" ||
-  launchArguments[0] === "restart"
-) {
+} else if (launchArguments.length === 0 || launchArguments[0] === "launch") {
   // The Launcher prints "ready" once the Desktop, Controller, and Host chain
   // are up, then detaches from the terminal to keep supervising. Windows
   // command hosts may clean up a completed command's process tree, so keep the
@@ -1138,19 +1154,34 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
   const expected = expectedNpmPackagePaths(target);
   const files = await walkFiles(packageRoot);
   const actual = files.map((file) => file.relative).sort();
+  const forbiddenBinaries = actual.filter((relative) => isForbiddenNpmDesktopBinary(relative));
+  if (forbiddenBinaries.length > 0) {
+    throw new Error(
+      `npm package must not embed desktop shell binaries: ${forbiddenBinaries.join(", ")}`,
+    );
+  }
   const missing = expected.filter((relative) => !actual.includes(relative));
   const extra = actual.filter(
     (relative) =>
       !expected.includes(relative) &&
       !isWebResource(relative, target) &&
       !isHostChunk(relative) &&
-      !isPreinstalledHarnessPluginSharedChunk(relative),
+      !isPreinstalledHarnessPluginSharedChunk(relative) &&
+      !isDesktopShellAppResource(relative, target),
   );
   if (missing.length > 0) {
     throw new Error(`npm package is missing files: ${missing.join(", ")}`);
   }
   if (extra.length > 0) {
     throw new Error(`npm package contains non-allowlist files: ${extra.join(", ")}`);
+  }
+  if (target.hostPlatform !== "linux") {
+    const runtimeManifestPath = path.join(
+      packageRoot,
+      ...ELECTRON_RUNTIME_MANIFEST_RELATIVE.split("/"),
+    );
+    const runtimeManifest = JSON.parse(await readFile(runtimeManifestPath, "utf8"));
+    validateDesktopShellRuntimeManifest(runtimeManifest, electronRuntimeTargetKey(target));
   }
   await validateHostChunks(packageRoot, actual);
   await validatePreinstalledHarnessPluginSharedChunks({
@@ -1169,8 +1200,6 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
         "app/desktop-controller.mjs",
         "app/desktop-mcp-client.mjs",
         "app/renderer-extension.js",
-        "app/cpa-live-voice-hook.js",
-        "app/overlay-voice-bootstrap.js",
       ].includes(file.relative)
     ) {
       forbiddenReferences.push("@anthropic-ai/", "@codexhost/adapter-claude-code");
@@ -1199,6 +1228,24 @@ export async function validateNpmPackage({ packageRoot, target, root }) {
   if (manifest.private === true) {
     throw new Error("npm package must not be private");
   }
+  if (target.hostPlatform !== "linux") {
+    const shellVersionPath = path.join(
+      packageRoot,
+      ...ELECTRON_RUNTIME_APP_DIR_RELATIVE.split("/"),
+      DESKTOP_SHELL_VERSION_FILE,
+    );
+    const shellVersion = JSON.parse(await readFile(shellVersionPath, "utf8"));
+    if (
+      !shellVersion ||
+      typeof shellVersion !== "object" ||
+      typeof shellVersion.appVersion !== "string" ||
+      shellVersion.appVersion !== manifest.version
+    ) {
+      throw new Error(
+        `npm package ${ELECTRON_RUNTIME_APP_DIR_RELATIVE}/${DESKTOP_SHELL_VERSION_FILE} appVersion must match package version '${manifest.version}'`,
+      );
+    }
+  }
   return actual;
 }
 
@@ -1212,6 +1259,7 @@ export function parseNpmReleaseArguments(
   let skipBuild = false;
   let reuseSharedJs;
   let reusePayload;
+  let electronRuntimeManifest;
   for (let index = 0; index < arguments_.length; index += 1) {
     const argument = arguments_[index];
     if (argument === "--help" || argument === "-h") return { help: true };
@@ -1283,6 +1331,23 @@ export function parseNpmReleaseArguments(
       if (!reusePayload) throw new Error("--reuse-payload requires a value");
       continue;
     }
+    if (argument === "--electron-runtime-manifest") {
+      if (electronRuntimeManifest !== undefined) {
+        throw new Error("--electron-runtime-manifest may only be provided once");
+      }
+      electronRuntimeManifest = arguments_[index + 1];
+      if (!electronRuntimeManifest) throw new Error("--electron-runtime-manifest requires a value");
+      index += 1;
+      continue;
+    }
+    if (argument.startsWith("--electron-runtime-manifest=")) {
+      if (electronRuntimeManifest !== undefined) {
+        throw new Error("--electron-runtime-manifest may only be provided once");
+      }
+      electronRuntimeManifest = argument.slice("--electron-runtime-manifest=".length);
+      if (!electronRuntimeManifest) throw new Error("--electron-runtime-manifest requires a value");
+      continue;
+    }
     throw new Error(`unknown npm release option: ${argument}`);
   }
 
@@ -1294,7 +1359,16 @@ export function parseNpmReleaseArguments(
     targetName === undefined
       ? hostReleaseTarget(hostPlatform, hostArch)
       : releaseTargetForHost(targetName, hostPlatform);
-  return { help: false, target, version, pack, skipBuild, reuseSharedJs, reusePayload };
+  return {
+    help: false,
+    target,
+    version,
+    pack,
+    skipBuild,
+    reuseSharedJs,
+    reusePayload,
+    electronRuntimeManifest,
+  };
 }
 
 export async function resolveNpmPackageVersion(root, explicitVersion) {
@@ -1360,7 +1434,11 @@ export async function signMacosNpmPackage({
       { stdio: "pipe" },
     );
   }
-  for (const relativeExecutable of ["libexec/codexhost-shim", "libexec/codexhost-updater"]) {
+  for (const relativeExecutable of [
+    "libexec/codexhost-shim",
+    "libexec/codexhost-updater",
+    "libexec/codexhost-chrome-host",
+  ]) {
     execFile(
       "/usr/bin/codesign",
       [
@@ -1375,10 +1453,6 @@ export async function signMacosNpmPackage({
       { stdio: "pipe" },
     );
   }
-  signMacosShellBundle(path.join(packageRoot, MACOS_SHELL_APP_RELATIVE), {
-    signIdentity: identity,
-    execFile,
-  });
   execFile(
     "/usr/bin/codesign",
     [
@@ -1397,6 +1471,34 @@ export async function signMacosNpmPackage({
   return { signed: true };
 }
 
+async function writeNpmDesktopShellRuntimeManifest({
+  packageRoot,
+  target,
+  electronRuntimeManifest,
+  requireIntegrity,
+  allowUnpinnedRuntime,
+  electronRuntimeConfig,
+}) {
+  const targetKey = electronRuntimeTargetKey(target);
+  let manifest;
+  if (electronRuntimeManifest) {
+    const raw = JSON.parse(await readFile(path.resolve(electronRuntimeManifest), "utf8"));
+    ({ manifest } = verifyElectronRuntimeAgainstPinnedConfig(raw, targetKey, {
+      config: electronRuntimeConfig,
+      requirePinned: requireIntegrity,
+      allowUnpinned: allowUnpinnedRuntime,
+    }));
+  } else {
+    manifest = buildDesktopShellRuntimeManifest(target, {
+      config: electronRuntimeConfig,
+      requireIntegrity: requireIntegrity && !allowUnpinnedRuntime,
+    });
+  }
+  const destination = path.join(packageRoot, ...ELECTRON_RUNTIME_MANIFEST_RELATIVE.split("/"));
+  await mkdir(path.dirname(destination), { recursive: true });
+  await writeFile(destination, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+}
+
 export async function prepareNpmPackage({
   target,
   version,
@@ -1405,6 +1507,10 @@ export async function prepareNpmPackage({
   skipJsBuild = false,
   reuseSharedJs,
   reusePayload,
+  electronRuntimeManifest = process.env.CODEXHOST_ELECTRON_RUNTIME_MANIFEST,
+  requireRuntimeIntegrity = process.env.CODEXHOST_REQUIRE_ELECTRON_RUNTIME_INTEGRITY === "1",
+  allowUnpinnedRuntime = process.env[ELECTRON_RUNTIME_ALLOW_UNPINNED_ENV] === "1",
+  electronRuntimeConfig,
 }) {
   if (target.hostPlatform !== process.platform) {
     throw new Error(
@@ -1462,32 +1568,12 @@ export async function prepareNpmPackage({
     "npm Updater",
     true,
   );
-  if (target.hostPlatform !== "linux") {
-    const shellOutput = path.join(
-      root,
-      "apps",
-      "desktop-shell",
-      "src-tauri",
-      "target",
-      target.rustTarget,
-      "release",
-    );
-    if (target.hostPlatform === "darwin") {
-      await stageMacosShellBundle({
-        sourceExecutable: path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
-        iconSource: path.join(root, "apps/desktop-shell/src-tauri/icons/AppIcon.icns"),
-        destinationRoot: packageRoot,
-        version: numericPackageVersion(packageVersion),
-      });
-    } else {
-      await copyReleaseFile(
-        path.join(shellOutput, `codexhost-shell${target.executableSuffix}`),
-        path.join(packageRoot, "libexec", `codexhost-shell${target.executableSuffix}`),
-        "npm Desktop shell",
-        true,
-      );
-    }
-  }
+  await copyReleaseFile(
+    path.join(rustOutput, `codexhost-chrome-host${target.executableSuffix}`),
+    path.join(packageRoot, "libexec", `codexhost-chrome-host${target.executableSuffix}`),
+    "npm Chrome Native Messaging host",
+    true,
+  );
   if (target.hostPlatform === "linux") stripLinuxDebugInfo({ packageRoot });
 
   if (reuseSharedJs) {
@@ -1568,23 +1654,68 @@ export async function prepareNpmPackage({
     await writeThirdPartyNotices(root, packageRoot);
   }
 
-  if (reuseSharedJs || reusePayload) {
-    await validateStagedVoiceArtifacts({
-      requireAccepted: true,
-      stagedAppDir: path.join(packageRoot, "app"),
-    });
-  } else {
-    for (const name of ["cpa-live-voice-hook.js", "overlay-voice-bootstrap.js"]) {
-      await copyReleaseFile(
-        path.join(root, "packages", "renderer-extension", "dist", name),
-        path.join(packageRoot, "app", name),
-        "accepted voice hook Bundle",
-      );
+  // Lightweight desktop-shell JS assets + runtime manifest (never Electron binaries).
+  if (target.hostPlatform !== "linux") {
+    const npmDesktopShellDir = path.join(
+      packageRoot,
+      ...ELECTRON_RUNTIME_APP_DIR_RELATIVE.split("/"),
+    );
+    if (!existsSync(path.join(npmDesktopShellDir, "main.cjs"))) {
+      let stagedFromPayload = false;
+      if (reusePayload) {
+        const resolvedPayload = path.resolve(root, reusePayload);
+        const payloadShellCandidates = [
+          path.join(
+            resolvedPayload,
+            "libexec",
+            "CodexHost.app",
+            "Contents",
+            "Resources",
+            "app",
+            "shell",
+          ),
+          path.join(
+            resolvedPayload,
+            ...WINDOWS_SHELL_DIR_RELATIVE.split("/"),
+            "resources",
+            "app",
+            "shell",
+          ),
+        ];
+        const payloadShellDir = payloadShellCandidates.find((dir) =>
+          existsSync(path.join(dir, "main.cjs")),
+        );
+        if (payloadShellDir) {
+          await stageDesktopShellAssets({
+            sourceDir: payloadShellDir,
+            destinationDir: npmDesktopShellDir,
+            includeRuntimeInstaller: false,
+            appVersion: packageVersion,
+          });
+          await copyReleaseFile(
+            path.join(root, "apps", "desktop-shell", "runtime-installer.mjs"),
+            path.join(npmDesktopShellDir, "runtime-installer.mjs"),
+            "desktop-shell runtime-installer.mjs",
+          );
+          stagedFromPayload = true;
+        }
+      }
+      if (!stagedFromPayload) {
+        await stageDesktopShellFromCheckout({
+          repositoryRoot: root,
+          destinationDir: npmDesktopShellDir,
+          includeRuntimeInstaller: true,
+          appVersion: packageVersion,
+        });
+      }
     }
-    await stageAndValidateVoiceReleaseArtifacts({
-      repositoryRoot: root,
-      appDir: path.join(packageRoot, "app"),
-      copyFile: copyReleaseFile,
+    await writeNpmDesktopShellRuntimeManifest({
+      packageRoot,
+      target,
+      electronRuntimeManifest,
+      requireIntegrity: requireRuntimeIntegrity,
+      allowUnpinnedRuntime,
+      electronRuntimeConfig,
     });
   }
 
@@ -1648,6 +1779,7 @@ export async function runNpmReleaseCli(arguments_) {
     skipBuild: parsed.skipBuild,
     reuseSharedJs: parsed.reuseSharedJs,
     reusePayload: parsed.reusePayload,
+    electronRuntimeManifest: parsed.electronRuntimeManifest,
   });
   console.log(`package=${prepared.packageRoot}`);
   console.log(`version=${prepared.version}`);

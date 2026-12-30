@@ -27,6 +27,7 @@ export const threadQuestionsParamsSchema = z
       .optional(),
   })
   .refine(({ claimAlert, settleAlert }) => !(claimAlert && settleAlert));
+export const threadQuestionsListParamsSchema = threadQuestionsParamsSchema;
 const field = { id: z.string().min(1), prompt: z.string(), optional: z.boolean() };
 export const questionAutoResolutionSchema = z.strictObject({
   deadlineUnixMs: z.number().int().min(0).max(8_640_000_000_000_000),
@@ -105,7 +106,7 @@ export const threadQuestionRespondParamsSchema = z.strictObject({
   interactionId: hostInteractionIdSchema,
   turnId: hostTurnIdSchema,
   answers: z.record(z.string(), z.array(z.string())),
-  cancelled: z.boolean().optional(),
+  cancelled: z.boolean().default(false),
 });
 export const threadQuestionRespondResultSchema = z.strictObject({ accepted: z.literal(true) });
 export const threadQuestionActivityParamsSchema = z.strictObject({

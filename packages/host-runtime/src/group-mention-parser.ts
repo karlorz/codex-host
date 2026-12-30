@@ -113,10 +113,18 @@ export function parseGroupMentions(input: {
   senderType: "user" | "agent";
   members: readonly GroupMember[];
   senderMemberId?: string | undefined;
-}): { memberIds: string[]; mentionAll: boolean; addressed: boolean; steerMemberIds?: string[] } {
+}): {
+  memberIds: string[];
+  inactiveMemberIds?: string[];
+  hasUnknownTarget?: boolean;
+  mentionAll: boolean;
+  addressed: boolean;
+  steerMemberIds?: string[];
+} {
   const prose = maskGroupMentionCode(stripResponseAnnotationsPrefix(input.content));
   let mentionAll = false;
   let explicitAddressed = false;
+  let hasUnknownTarget = false;
 
   const nonRemoved = input.members.filter((member) => member.status !== "removed");
   const addressedIds = new Set<string>();
@@ -159,20 +167,28 @@ export function parseGroupMentions(input: {
       explicitAddressed = true;
     } else if (input.senderType === "user") {
       explicitAddressed = true;
+    } else {
+      hasUnknownTarget = true;
     }
   }
+
+  const matchingMembers = nonRemoved.filter(
+    (member) =>
+      member.memberId !== input.senderMemberId && (mentionAll || addressedIds.has(member.memberId)),
+  );
+  const memberIds = matchingMembers
+    .filter((member) => member.status === "active")
+    .map(({ memberId }) => memberId);
+  const inactiveMemberIds = matchingMembers
+    .filter((member) => member.status !== "active")
+    .map(({ memberId }) => memberId);
 
   return {
     mentionAll,
     addressed: mentionAll || explicitAddressed,
     ...(steerIds.size > 0 ? { steerMemberIds: [...steerIds] } : {}),
-    memberIds: nonRemoved
-      .filter(
-        (member) =>
-          member.status === "active" &&
-          member.memberId !== input.senderMemberId &&
-          (mentionAll || addressedIds.has(member.memberId)),
-      )
-      .map(({ memberId }) => memberId),
+    ...(inactiveMemberIds.length > 0 ? { inactiveMemberIds } : {}),
+    ...(hasUnknownTarget ? { hasUnknownTarget } : {}),
+    memberIds,
   };
 }

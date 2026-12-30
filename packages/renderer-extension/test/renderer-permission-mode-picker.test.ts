@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import {
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
@@ -7,6 +8,9 @@ import { describe, expect, it, vi } from "vitest";
 import { rendererPermissionModePresentation } from "../src/renderer-harness-localization.js";
 import {
   isPermissionModeControlReady,
+  mountRendererPermissionModePicker,
+  renderRendererPermissionModePicker,
+  syncRendererPermissionModeTriggerClass,
   rendererPermissionModeLabel,
   rendererPermissionModeSelectionFailed,
 } from "../src/renderer-permission-mode-picker.js";
@@ -118,13 +122,49 @@ describe("Renderer Permission Mode picker state and compact lifecycle", () => {
     expect(modeCatalog).toEqual(original);
   });
 
+  it("keeps unchanged permission controls intact and restores replaced classes", () => {
+    const control = mountRendererPermissionModePicker("test", () => {});
+    const selected = harnessPermissionModeIdSchema.parse("default");
+    const render = () => {
+      syncRendererPermissionModeTriggerClass(control);
+      renderRendererPermissionModePicker(control, { status: "ready", catalog, selected }, true);
+    };
+    const observer = new MutationObserver(() => {});
+    try {
+      render();
+      const before = control.root.outerHTML;
+      observer.observe(control.root, {
+        subtree: true,
+        childList: true,
+        attributeFilter: [
+          "class",
+          "title",
+          "aria-label",
+          "aria-checked",
+          "aria-busy",
+          "hidden",
+          "disabled",
+        ],
+      });
+      render();
+      expect(observer.takeRecords()).toHaveLength(0);
+      control.trigger.className = "replaced";
+      control.root.classList.remove("codexhost-trigger-chip-root");
+      render();
+      expect(control.root.outerHTML).toBe(before);
+    } finally {
+      observer.disconnect();
+      control.dispose();
+    }
+  });
+
   it("collapses permission mode labels before the full compact composer threshold and cleans up on stop", () => {
     let width = 640;
     const attributes = new Set<string>();
-    let resizeCallback: (() => void) | undefined;
+    let resizeCallback: ((entries?: Partial<ResizeObserverEntry>[]) => void) | undefined;
     const disconnect = vi.fn();
     class FakeResizeObserver {
-      constructor(callback: () => void) {
+      constructor(callback: NonNullable<typeof resizeCallback>) {
         resizeCallback = callback;
       }
       observe(): void {}
@@ -132,19 +172,19 @@ describe("Renderer Permission Mode picker state and compact lifecycle", () => {
         disconnect();
       }
     }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
     const frames = new Map<number, FrameRequestCallback>();
-    let nextFrame = 0;
+    let frameId = 0;
     vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
-      frames.set(++nextFrame, callback);
-      return nextFrame;
+      frames.set(++frameId, callback);
+      return frameId;
     });
     vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-    const flushFrame = (): void => {
+    const flushFrames = () => {
       const pending = [...frames.values()];
       frames.clear();
-      pending.forEach((callback) => callback(0));
+      for (const callback of pending) callback(0);
     };
-    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
     try {
       const composer = {
         getBoundingClientRect: () => ({ width }),
@@ -161,27 +201,33 @@ describe("Renderer Permission Mode picker state and compact lifecycle", () => {
       const stop = observeRendererCompactComposer(composer);
       expect([...attributes]).toEqual([]);
 
-      width = 560;
-      resizeCallback?.();
-      flushFrame();
+      // A scaled ancestor can move the visible rect across either layout breakpoint.
+      width = 512;
+      resizeCallback?.([{ target: composer, borderBoxSize: [{ inlineSize: 640, blockSize: 80 }] }]);
+      flushFrames();
       expect([...attributes]).toEqual(["data-codexhost-compact-permission-composer"]);
 
       width = 420;
       resizeCallback?.();
-      flushFrame();
+      flushFrames();
       expect([...attributes].sort()).toEqual([
         "data-codexhost-compact-composer",
         "data-codexhost-compact-permission-composer",
       ]);
 
+      width = 525;
+      resizeCallback?.([{ target: composer, borderBoxSize: [{ inlineSize: 420, blockSize: 80 }] }]);
+      flushFrames();
+      expect([...attributes]).toEqual(["data-codexhost-compact-permission-composer"]);
+
       width = 620;
       resizeCallback?.();
-      flushFrame();
+      flushFrames();
       expect([...attributes]).toEqual([]);
 
       width = 500;
       resizeCallback?.();
-      flushFrame();
+      flushFrames();
       stop();
       expect(disconnect).toHaveBeenCalledTimes(1);
       expect([...attributes]).toEqual([]);
