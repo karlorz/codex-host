@@ -330,7 +330,6 @@ export function decideTestFlightPlan({
   ref = "",
   packageVersion,
   runNumber,
-  iosSourceChanged = false,
   versionMode = "auto",
   forceUpload = false,
   renewalThresholdDays = DEFAULT_RENEWAL_THRESHOLD_DAYS,
@@ -359,30 +358,14 @@ export function decideTestFlightPlan({
   }
 
   if (trigger === "push") {
-    if (!isReleaseTagRef(ref)) {
-      return {
-        shouldUpload: false,
-        marketingVersion: normalizedPackageVersion,
-        buildNumber,
-        reason: "non-release-push",
-        daysUntilExpiration,
-      };
-    }
-    const marketingVersion = maxSemver(normalizedPackageVersion, latestLiveVersion);
-    if (iosSourceChanged === true) {
-      return {
-        shouldUpload: true,
-        marketingVersion,
-        buildNumber,
-        reason: "ios-source-changed",
-        daysUntilExpiration,
-      };
-    }
+    const isTagRef = String(ref ?? "")
+      .trim()
+      .startsWith("refs/tags/");
     return {
       shouldUpload: false,
-      marketingVersion,
+      marketingVersion: normalizedPackageVersion,
       buildNumber,
-      reason: "no-ios-source-changes",
+      reason: isTagRef ? "tag-push-disabled" : "non-release-push",
       daysUntilExpiration,
     };
   }
@@ -554,12 +537,9 @@ export async function planTestFlightRun({
   log = (line) => console.log(line),
 }) {
   const hasCredentials = Boolean(keyId && issuerId && privateKeyPem);
-  const isReleaseTagPush = trigger === "push" && isReleaseTagRef(ref);
   const skipMacosUnlessUploading = trigger === "schedule" || trigger === "push";
   const needsAscQuery =
-    trigger === "schedule" ||
-    (isReleaseTagPush && iosSourceChanged === true) ||
-    (trigger === "workflow_dispatch" && forceUpload === true);
+    trigger === "schedule" || (trigger === "workflow_dispatch" && forceUpload === true);
 
   if (!needsAscQuery) {
     const plan = decideTestFlightPlan({

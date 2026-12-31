@@ -1,9 +1,11 @@
+import { spawnSync } from "node:child_process";
 import { generateKeyPairSync, verify } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
+import { parse as parseYaml } from "yaml";
 
 import {
   DEFAULT_BUNDLE_ID,
@@ -28,6 +30,9 @@ const EPHEMERAL_EC_PAIR = generateKeyPairSync("ec", {
 const TEST_KEY_ID = "TESTKEY001";
 const TEST_ISSUER_ID = "00000000-0000-4000-8000-000000000001";
 const NOW_MS = Date.parse("2026-12-23T03:00:00.000Z");
+const REPOSITORY_ROOT = path.resolve(import.meta.dirname, "../..");
+const WORKFLOW_PATH = path.join(REPOSITORY_ROOT, ".github/workflows/ios-testflight.yml");
+const HELPER_PATH = path.join(REPOSITORY_ROOT, "scripts/release/ios-testflight.mjs");
 
 const cleanupDirs = [];
 
@@ -195,6 +200,46 @@ describe("iOS TestFlight JWT and helpers", () => {
   });
 });
 
+describe("iOS TestFlight workflow routing", () => {
+  it("keeps schedule and workflow_dispatch, drops v* tag push, and gates upload/distribute on should_upload", async () => {
+    const text = await readFile(WORKFLOW_PATH, "utf8");
+    const parsed = parseYaml(text);
+
+    expect(parsed.on.push).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(parsed.on, "push")).toBe(false);
+    expect(parsed.on.schedule).toEqual([{ cron: "0 3 * * 1" }]);
+    expect(parsed.on.workflow_dispatch.inputs.upload_testflight.default).toBe(true);
+    expect(parsed.on.pull_request.paths).toEqual(
+      expect.arrayContaining([
+        "apps/ios-shell/**",
+        ".github/workflows/ios-testflight.yml",
+        "scripts/release/ios-testflight.mjs",
+      ]),
+    );
+
+    const planStep = parsed.jobs.plan.steps.find((step) => step.name === "Plan TestFlight release");
+    expect(planStep.run).toBe("node scripts/release/ios-testflight.mjs plan");
+
+    const uploadStep = parsed.jobs["ios-shell"].steps.find(
+      (step) => step.name === "Archive and upload to TestFlight",
+    );
+    expect(uploadStep.if).toBe("needs.plan.outputs.should_upload == 'true'");
+    expect(uploadStep.run).toContain("xcodebuild -exportArchive");
+    expect(uploadStep.run).toContain("method");
+    expect(uploadStep.run).toContain("app-store-connect");
+
+    const distribute = parsed.jobs["distribute-testflight"];
+    expect(distribute.if).toBe(
+      "needs.plan.outputs.should_upload == 'true' && needs.ios-shell.result == 'success'",
+    );
+    const distributeStep = distribute.steps.find((step) =>
+      String(step.run ?? "").includes("ios-testflight.mjs distribute"),
+    );
+    expect(distributeStep.run).toBe("node scripts/release/ios-testflight.mjs distribute");
+    expect(parsed.jobs["ios-shell"].if).toBe("needs.plan.outputs.should_run_macos == 'true'");
+  });
+});
+
 describe("decideTestFlightPlan", () => {
   const sampleBuilds = [
     {
@@ -221,7 +266,7 @@ describe("decideTestFlightPlan", () => {
     },
   ];
 
-  it("never uploads on pull_request, branch pushes, test tags, or release tags without iOS source changes", () => {
+  it("never uploads on pull_request, branch pushes, test tags, or release tags", () => {
     const prPlan = decideTestFlightPlan({
       trigger: "pull_request",
       packageVersion: "0.57.0-beta.1",
@@ -257,7 +302,7 @@ describe("decideTestFlightPlan", () => {
       nowMs: NOW_MS,
     });
     expect(testTagPushPlan.shouldUpload).toBe(false);
-    expect(testTagPushPlan.reason).toBe("non-release-push");
+    expect(testTagPushPlan.reason).toBe("tag-push-disabled");
     expect(isReleaseTagRef("refs/tags/v0.57.0")).toBe(true);
     expect(isReleaseTagRef("refs/tags/v0.57.0-rc.1")).toBe(true);
     expect(isReleaseTagRef("refs/tags/v0.57.0-test")).toBe(false);
@@ -272,25 +317,27 @@ describe("decideTestFlightPlan", () => {
       nowMs: NOW_MS,
     });
     expect(unchangedTagPlan.shouldUpload).toBe(false);
-    expect(unchangedTagPlan.reason).toBe("no-ios-source-changes");
+    expect(unchangedTagPlan.reason).toBe("tag-push-disabled");
     expect(unchangedTagPlan.buildNumber).toBe("25");
   });
 
-  it("uploads on release tag push with iOS source changes using maxSemver and monotonic buildNumber", () => {
-    const newerPkgPlan = decideTestFlightPlan({
+  it("refuses release tag upload regardless of iOS source changes, forceUpload, or versionMode", () => {
+    const changedTagPlan = decideTestFlightPlan({
       trigger: "push",
-      ref: "refs/tags/v0.57.0",
-      packageVersion: "0.57.0",
+      ref: "refs/tags/v0.68.2-0",
+      packageVersion: "0.68.2-0",
       runNumber: 15,
       iosSourceChanged: true,
+      forceUpload: true,
+      versionMode: "package",
       builds: sampleBuilds,
       nowMs: NOW_MS,
     });
-    expect(newerPkgPlan).toMatchObject({
-      shouldUpload: true,
-      marketingVersion: "0.57.0",
+    expect(changedTagPlan).toMatchObject({
+      shouldUpload: false,
+      marketingVersion: "0.68.2",
       buildNumber: "21",
-      reason: "ios-source-changed",
+      reason: "tag-push-disabled",
     });
 
     const olderPkgPlan = decideTestFlightPlan({
@@ -299,14 +346,16 @@ describe("decideTestFlightPlan", () => {
       packageVersion: "0.56.0",
       runNumber: 99,
       iosSourceChanged: true,
+      forceUpload: true,
+      versionMode: "auto",
       builds: sampleBuilds,
       nowMs: NOW_MS,
     });
     expect(olderPkgPlan).toMatchObject({
-      shouldUpload: true,
-      marketingVersion: "0.56.1",
+      shouldUpload: false,
+      marketingVersion: "0.56.0",
       buildNumber: "99",
-      reason: "ios-source-changed",
+      reason: "tag-push-disabled",
     });
   });
 
@@ -492,7 +541,7 @@ describe("planTestFlightRun & CLI plan", () => {
     expect(pushPlan).toMatchObject({
       shouldRunMacos: false,
       shouldUpload: false,
-      reason: "missing-asc-secrets",
+      reason: "tag-push-disabled",
     });
 
     const unchangedTagPlan = await planTestFlightRun({
@@ -506,7 +555,7 @@ describe("planTestFlightRun & CLI plan", () => {
     expect(unchangedTagPlan).toMatchObject({
       shouldRunMacos: false,
       shouldUpload: false,
-      reason: "no-ios-source-changes",
+      reason: "tag-push-disabled",
     });
 
     await expect(
@@ -572,6 +621,71 @@ describe("planTestFlightRun & CLI plan", () => {
     expect(outputText).toContain("build_number=51\n");
     expect(outputText).toContain("reason=not-expiring-soon\n");
     expect(outputText).toContain("days_until_expiration=70\n");
+  });
+
+  it("refuses tag-push plan before ASC queries even with credentials, source changes, and forceUpload", async () => {
+    const requestedUrls = [];
+    const fetchImpl = async (url) => {
+      requestedUrls.push(url);
+      throw new Error(`ASC must not be queried for tag containment: ${url}`);
+    };
+
+    const plan = await planTestFlightRun({
+      trigger: "push",
+      ref: "refs/tags/v0.68.2-0",
+      packageVersion: "0.68.2-0",
+      runNumber: 42,
+      iosSourceChanged: true,
+      forceUpload: true,
+      versionMode: "package",
+      keyId: TEST_KEY_ID,
+      issuerId: TEST_ISSUER_ID,
+      privateKeyPem: EPHEMERAL_EC_PAIR.privateKey,
+      fetchImpl,
+      nowImpl: () => NOW_MS,
+      log: () => {},
+    });
+
+    expect(requestedUrls).toEqual([]);
+    expect(plan).toMatchObject({
+      shouldRunMacos: false,
+      shouldUpload: false,
+      reason: "tag-push-disabled",
+      marketingVersion: "0.68.2",
+    });
+  });
+
+  it("CLI plan entrypoint writes tag-push-disabled outputs for v* tags with credentials present", async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ios-tf-tag-cli-"));
+    cleanupDirs.push(dir);
+    const githubOutputPath = path.join(dir, "github_output.txt");
+    const result = spawnSync(process.execPath, [HELPER_PATH, "plan"], {
+      cwd: REPOSITORY_ROOT,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        EVENT_NAME: "push",
+        GITHUB_REF: "refs/tags/v0.68.2-0",
+        PACKAGE_VERSION: "0.68.2-0",
+        RUN_NUMBER: "42",
+        IOS_SOURCE_CHANGED: "true",
+        VERSION_MODE: "package",
+        UPLOAD_TESTFLIGHT: "true",
+        APPLE_API_KEY_ID: TEST_KEY_ID,
+        APPLE_API_ISSUER_ID: TEST_ISSUER_ID,
+        APPLE_API_KEY_P8_BASE64: Buffer.from(EPHEMERAL_EC_PAIR.privateKey, "utf8").toString(
+          "base64",
+        ),
+        GITHUB_OUTPUT: githubOutputPath,
+      },
+    });
+
+    expect(result.status, result.stderr || result.stdout).toBe(0);
+    expect(result.stdout).toContain("reason=tag-push-disabled");
+    const outputText = await readFile(githubOutputPath, "utf8");
+    expect(outputText).toContain("should_run_macos=false\n");
+    expect(outputText).toContain("should_upload=false\n");
+    expect(outputText).toContain("reason=tag-push-disabled\n");
   });
 
   it("follows links.next pagination to find approved external builds and max build number beyond page 1", async () => {
