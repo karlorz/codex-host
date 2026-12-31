@@ -84,7 +84,7 @@ git show --no-patch v<version>
 git push origin v<version>
 ```
 
-Tag 推送直接触发自动发布（默认 `skip_ci=true`，无需临时禁用工作流），版本决定渠道。
+Tag 推送直接触发自动发布（默认 `skip_ci=true`，无需临时禁用工作流），版本决定 npm / GitHub 渠道。该次 Tag 运行是 **publication-only**：构建并发布 npm 与 GitHub Release（含应用安装包与 Relay 二进制产物），但 **不会** 部署官方 Relay fleet，也不会向 CDN、Relay R2、完整平台 R2 或 CNB 上传或滚动清理。`relay_v2_rollout=skip` 只在 side effects 已显式开启后额外跳过 fleet；数字 fork 后缀（如 `0.68.2-0`）不会打开或关闭这些副作用。若需要 fleet / CDN / R2 / CNB，从默认分支手动运行 `Release packages` 并显式传 `side_effects=enable`。不要用推送后再取消来改变副作用范围。
 
 ### 静默预览发行：npm latest + GitHub Prerelease
 
@@ -99,6 +99,7 @@ Tag 推送直接触发自动发布（默认 `skip_ci=true`，无需临时禁用�
 tag=v<version>
 github_prerelease=true
 skip_npm=false
+side_effects=skip
 ```
 
 手动流程固定标签提交，保留全部版本、Tag 与构建校验，并默认 `skip_ci=true`（仅当用户明确要求执行 CI 时传 `skip_ci=false`）。工作流的禁用、启用、dispatch 均可通过 `gh workflow` 或 GitHub Actions REST API 操作，先确认权限和原状态。

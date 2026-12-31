@@ -34,6 +34,8 @@ import {
   isElectronRuntimeTag,
   loadElectronRuntimeConfig,
   parseElectronShasums256,
+  requireElectronRuntimeGithubRepo,
+  resolveReleaseElectronRuntimeAcquisition,
   shouldKeepChromiumLocale,
   SUPPORTED_ELECTRON_RUNTIME_TARGETS,
   validateDesktopShellRuntimeManifest,
@@ -690,5 +692,77 @@ describe("Electron runtime skeleton config and builder", () => {
     const rceditMod = await resolveElectronHelperModule("rcedit", fakeRoot);
     expect(typeof rceditMod?.rcedit).toBe("function");
     expect(await rceditMod.rcedit()).toBe("ok");
+  });
+});
+
+describe("Release packages Electron runtime acquisition plan", () => {
+  it("selects the configured githubRepo and requires pinned sha256/size", () => {
+    const config = loadElectronRuntimeConfig();
+    expect(requireElectronRuntimeGithubRepo(config)).toBe("BytePioneer-AI/codex-host");
+    const plan = resolveReleaseElectronRuntimeAcquisition(["macos-arm64", "windows-x64"], {
+      config,
+    });
+    expect(plan.githubRepo).toBe("BytePioneer-AI/codex-host");
+    expect(plan.runtimeVersion).toBe("45.8.2-1");
+    expect(plan.items).toHaveLength(2);
+    for (const item of plan.items) {
+      expect(item.githubRepo).toBe("BytePioneer-AI/codex-host");
+      expect(item.releaseTag).toBe("electron-runtime-v45.8.2-1");
+      expect(item.requirePinned).toBe(true);
+      expect(item.sha256).toMatch(/^[0-9a-f]{64}$/u);
+      expect(item.size).toBeGreaterThan(0);
+      expect(plan.cacheKey).toContain(`${item.runtimeKey}-${item.sha256}`);
+    }
+    expect(plan.githubRepo).not.toBe("karlorz/codex-host");
+  });
+
+  it("honors a caller-supplied githubRepo and rejects missing or partial integrity", () => {
+    const base = loadElectronRuntimeConfig();
+    const otherRepo = {
+      ...base,
+      githubRepo: "example-org/runtime-skeletons",
+      targets: {
+        ...base.targets,
+        "darwin-arm64": { ...base.targets["darwin-arm64"] },
+      },
+    };
+    const plan = resolveReleaseElectronRuntimeAcquisition(["darwin-arm64"], { config: otherRepo });
+    expect(plan.githubRepo).toBe("example-org/runtime-skeletons");
+    expect(plan.items[0].githubRepo).toBe("example-org/runtime-skeletons");
+
+    expect(() => requireElectronRuntimeGithubRepo({ ...base, githubRepo: "" })).toThrow(
+      "githubRepo must be a non-empty owner/repo slug",
+    );
+    expect(() =>
+      resolveReleaseElectronRuntimeAcquisition(["darwin-arm64"], {
+        config: { ...base, githubRepo: "not a repo" },
+      }),
+    ).toThrow("githubRepo must be a non-empty owner/repo slug");
+
+    const unpinned = {
+      ...base,
+      targets: {
+        ...base.targets,
+        "darwin-arm64": { ...base.targets["darwin-arm64"], sha256: "", size: 0 },
+      },
+    };
+    expect(() =>
+      resolveReleaseElectronRuntimeAcquisition(["darwin-arm64"], { config: unpinned }),
+    ).toThrow("sha256/size for darwin-arm64 is not pinned");
+
+    const partial = {
+      ...base,
+      targets: {
+        ...base.targets,
+        "darwin-arm64": {
+          ...base.targets["darwin-arm64"],
+          sha256: "ab",
+          size: 12,
+        },
+      },
+    };
+    expect(() =>
+      resolveReleaseElectronRuntimeAcquisition(["darwin-arm64"], { config: partial }),
+    ).toThrow("malformed or partially pinned integrity");
   });
 });

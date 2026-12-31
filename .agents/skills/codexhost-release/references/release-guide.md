@@ -64,7 +64,7 @@ git commit -m "chore: prepare v<version>"
 git push origin main
 ```
 
-常规版本发布直接复用并核验 `scripts/release/electron-runtime-config.json` 中锁定的预定制 Electron 运行时骨架包（独立工作流 `.github/workflows/build-electron-runtime.yml` 以不可变 Tag `electron-runtime-v<runtimeVersion>` 发布且豁免 R2/CNB 常规旧版滚动清理；macOS 骨架须经 Apple Developer ID 深度签名、公证并 staple，正式发布禁止 ad-hoc 或跳过公证；Windows 骨架当前以 SHA-256 清单校验分发，待配置 Authenticode 证书后启用代码签名）。仅当需要升级 Electron 版本、修改 `bootstrap.cjs` 或 macOS N-API 原生桥接时，先递增 `runtimeVersion` 修订号（如 `-2`，禁止覆盖已有骨架 Release），手动运行 `Build Electron Runtime Skeletons` 发布新骨架并将输出的 `sha256` 与 `size` 锁定写回 `scripts/release/electron-runtime-config.json`（常规发版在未锁定 `sha256` 时会直接失败；仅首次冷启动或本地测试允许显式设置 `CODEXHOST_ALLOW_UNPINNED_ELECTRON_RUNTIME=1`）。
+常规版本发布直接复用并核验 `scripts/release/electron-runtime-config.json` 中锁定的预定制 Electron 运行时骨架包（独立工作流 `.github/workflows/build-electron-runtime.yml` 以不可变 Tag `electron-runtime-v<runtimeVersion>` 发布且豁免 R2/CNB 常规旧版滚动清理；冷缓存下载使用配置里的 `githubRepo`，而不是发布仓库 `github.repository`，并强制核验锁定的 `sha256` 与 `size`；macOS 骨架须经 Apple Developer ID 深度签名、公证并 staple，正式发布禁止 ad-hoc 或跳过公证，工作流在签名/公证凭据缺失时失败；Windows 骨架当前以 SHA-256 清单校验分发，待配置 Authenticode 证书后启用代码签名）。仅当需要升级 Electron 版本、修改 `bootstrap.cjs` 或 macOS N-API 原生桥接时，先递增 `runtimeVersion` 修订号（如 `-2`，禁止覆盖已有骨架 Release），手动运行 `Build Electron Runtime Skeletons` 发布新骨架并将输出的 `sha256` 与 `size` 锁定写回 `scripts/release/electron-runtime-config.json`（常规发版在未锁定 `sha256` 时会直接失败；仅首次冷启动或本地测试允许显式设置 `CODEXHOST_ALLOW_UNPINNED_ELECTRON_RUNTIME=1`）。
 
 默认走 `skip_ci=true`，推送版本提交后可直接准备 Release Notes 并待用户确认后推 Tag 自动发版，无需等待远端 `main push` CI。仅当用户明确要求执行 CI 时，才在推送 Tag 前等待该版本提交对应的 `main push` CI 成功，或手动运行 `Release packages` 并显式传入 `skip_ci=false` 启用远端 CI 门禁（最多等待 30 分钟）。
 
@@ -169,6 +169,7 @@ git push origin v<version>
 tag=v<version>
 github_prerelease=true
 skip_npm=false
+side_effects=skip
 ```
 
 复用正确的现有 annotated Tag，不覆盖或移动它。新标签正常推送会立即触发默认正式发布，**不能推送后再靠取消规避**。当前安全操作是在用户明确授权、确认没有并行发布后，短暂禁用 Release packages 工作流，推送 annotated Tag，再恢复原状态并手动 dispatch；具体授权、状态恢复与失败处理见 [Skill](../SKILL.md#静默预览发行npm-latest--github-prerelease)。没有授权则停在准备阶段。
@@ -191,6 +192,7 @@ Tag 推送后，GitHub Actions 会自动：
 - 根据版本及手动发布输入创建公开 GitHub Release Prerelease 或正式 Release；`test` 渠道不创建 GitHub Release。
 - GitHub Release（与 CNB 镜像）正文由流水线自动在 Tag 正文顶部拼装锚点跳转、底部拼装常用安装包文件名与官网下载链接；`release-manifest.json` 仍保留原始纯净的 Tag 正文以兼容应用内更新弹窗。
 - GitHub Release 上传各平台安装包、Relay v2 二进制及 `release-manifest.json`，不上传 npm tarball。
+- Tag 推送与默认手动 `Release packages`（`side_effects=skip`）都是 publication-only：npm 与 GitHub 渠道按版本规则发布，但 Relay fleet、CDN、R2 与 CNB 的上传/滚动清理保持关闭。这些副作用只在手动 dispatch 且 `side_effects=enable` 时运行；Tag 运行没有该输入，因此第一次 Tag 触发也不会开启。`relay_v2_rollout=skip` 只在该 opt-in 之后额外跳过 fleet。数字 fork 后缀不会改变这条路由。
 
 ## 失败处理
 

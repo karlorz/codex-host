@@ -400,6 +400,75 @@ export function getPinnedElectronRuntimeIntegrity(
   };
 }
 
+const GITHUB_REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
+
+export function requireElectronRuntimeGithubRepo(config = loadElectronRuntimeConfig()) {
+  const githubRepo = typeof config?.githubRepo === "string" ? config.githubRepo.trim() : "";
+  if (!githubRepo || !GITHUB_REPO_SLUG_PATTERN.test(githubRepo)) {
+    throw new Error("electron-runtime-config.json githubRepo must be a non-empty owner/repo slug");
+  }
+  return githubRepo;
+}
+
+/**
+ * Clean-cache acquisition plan for Release packages. Honors config.githubRepo
+ * (not the publishing github.repository) and keeps pinned sha256/size mandatory.
+ */
+export function resolveReleaseElectronRuntimeAcquisition(
+  targets,
+  {
+    config = loadElectronRuntimeConfig(),
+    allowUnpinned = process.env[ELECTRON_RUNTIME_ALLOW_UNPINNED_ENV] === "1",
+  } = {},
+) {
+  const list = (
+    Array.isArray(targets)
+      ? targets
+      : String(targets ?? "")
+          .trim()
+          .split(/\s+/u)
+  )
+    .map((target) => String(target).trim())
+    .filter(Boolean);
+  if (list.length === 0) {
+    throw new Error("TARGETS must specify at least one release target");
+  }
+
+  const githubRepo = requireElectronRuntimeGithubRepo(config);
+  const releaseTag = electronRuntimeTag(config.runtimeVersion, { config });
+  const items = [];
+  const cacheKeyParts = [];
+
+  for (const target of list) {
+    const entry = requireElectronRuntimeTarget(target, config);
+    const pinned = getPinnedElectronRuntimeIntegrity(entry.key, { config });
+    if (!pinned.pinned && !allowUnpinned) {
+      throw new Error(
+        `Electron runtime sha256/size for ${entry.key} is not pinned in scripts/release/electron-runtime-config.json. Publish the skeleton with build-electron-runtime.yml and pin its sha256/size before releasing (or set CODEXHOST_ALLOW_UNPINNED_ELECTRON_RUNTIME=1 only for initial bootstrap).`,
+      );
+    }
+    items.push({
+      target,
+      runtimeKey: entry.key,
+      releaseTag,
+      assetName: entry.assetName,
+      archiveFormat: entry.archiveFormat,
+      githubRepo,
+      requirePinned: true,
+      sha256: pinned.pinned ? pinned.sha256 : "",
+      size: pinned.pinned ? pinned.size : 0,
+    });
+    cacheKeyParts.push(`${entry.key}-${pinned.pinned ? pinned.sha256 : "unpinned"}`);
+  }
+
+  return {
+    runtimeVersion: config.runtimeVersion,
+    githubRepo,
+    cacheKey: cacheKeyParts.join("-"),
+    items,
+  };
+}
+
 /**
  * Validates a runtime manifest and cross-checks it against `electron-runtime-config.json`.
  * - When the config pins `sha256` and `size`, exact equality with `runtimeVersion`, `assetName`,

@@ -266,11 +266,12 @@ describe("platform packagers", () => {
   );
 
   it.skipIf(process.platform === "win32")(
-    "allows ad-hoc signing only when all Apple secrets are empty",
+    "fails closed when Apple signing secrets are missing or partial",
     async ({ onTestFinished }) => {
       const work = await mkdtemp(path.join(os.tmpdir(), "codexhost-signing-env-"));
       onTestFinished(() => rm(work, { recursive: true, force: true }));
       const githubEnv = path.join(work, "github-env");
+      await writeFile(githubEnv, "", "utf8");
       const workflow = await readFile(
         path.join(root, ".github/workflows/release-packages.yml"),
         "utf8",
@@ -279,10 +280,13 @@ describe("platform packagers", () => {
         .split("Import macOS signing certificate")[1]
         .split("run: |")[1]
         .split("KC_PATH=")[0];
+      expect(step).toContain("publication-policy.mjs assert-macos-signing");
       const check = (issuer) =>
         spawnSync("bash", ["-c", step], {
+          cwd: root,
           encoding: "utf8",
           env: {
+            PATH: process.env.PATH,
             GITHUB_ENV: githubEnv,
             MACOS_SIGN_P12_BASE64: "",
             MACOS_SIGN_P12_PASSWORD: "",
@@ -292,8 +296,9 @@ describe("platform packagers", () => {
           },
         });
       const empty = check("");
-      expect(empty.status).toBe(0);
-      expect(await readFile(githubEnv, "utf8")).toContain("CODEXHOST_MACOS_SIGN_IDENTITY=-");
+      expect(empty.status).toBe(1);
+      expect(empty.stderr).toContain("Formal public macOS release requires Developer ID signing");
+      expect(await readFile(githubEnv, "utf8")).not.toContain("CODEXHOST_MACOS_SIGN_IDENTITY=-");
       const partial = check("issuer");
       expect(partial.status).toBe(1);
       for (const name of [

@@ -44,6 +44,14 @@ on:
           - macos-26
           - macos-15
           - macos-15-intel
+      side_effects:
+        description: "Relay fleet, CDN, R2, and CNB uploads/pruning. Default skip. Tag push never enables these. Set enable only on an explicit manual dispatch."
+        required: false
+        default: "skip"
+        type: choice
+        options:
+          - skip
+          - enable
 
 permissions:
   contents: read
@@ -267,43 +275,16 @@ jobs:
         run: |
           node --input-type=module -e '
             import fs from "node:fs";
-            import {
-              electronRuntimeTag,
-              getPinnedElectronRuntimeIntegrity,
-              loadElectronRuntimeConfig,
-              requireElectronRuntimeTarget,
-            } from "./scripts/release/electron-runtime.mjs";
+            import { resolveReleaseElectronRuntimeAcquisition } from "./scripts/release/electron-runtime.mjs";
 
-            const cfg = loadElectronRuntimeConfig();
             const allowUnpinned = process.env.CODEXHOST_ALLOW_UNPINNED_ELECTRON_RUNTIME === "1";
             const targets = (process.env.TARGETS || "").trim().split(/\s+/).filter(Boolean);
-            if (targets.length === 0) {
-              throw new Error("TARGETS must specify at least one release target");
-            }
-            const tag = electronRuntimeTag(cfg.runtimeVersion, { config: cfg });
-            const resolved = [];
-            const cacheKeyParts = [];
-            for (const target of targets) {
-              const entry = requireElectronRuntimeTarget(target, cfg);
-              const pinned = getPinnedElectronRuntimeIntegrity(entry.key, { config: cfg });
-              if (!pinned.pinned && !allowUnpinned) {
-                throw new Error(
-                  `Electron runtime sha256/size for ${entry.key} is not pinned in scripts/release/electron-runtime-config.json. Publish the skeleton with build-electron-runtime.yml and pin its sha256/size before releasing (or set CODEXHOST_ALLOW_UNPINNED_ELECTRON_RUNTIME=1 only for initial bootstrap).`,
-                );
-              }
-              resolved.push({
-                target,
-                runtimeKey: entry.key,
-                releaseTag: tag,
-                assetName: entry.assetName,
-                archiveFormat: entry.archiveFormat,
-              });
-              cacheKeyParts.push(`${entry.key}-${pinned.pinned ? pinned.sha256 : "unpinned"}`);
-            }
+            const plan = resolveReleaseElectronRuntimeAcquisition(targets, { allowUnpinned });
             const out = process.env.GITHUB_OUTPUT;
-            fs.appendFileSync(out, `runtime_version=${cfg.runtimeVersion}\n`);
-            fs.appendFileSync(out, `cache_key=${cacheKeyParts.join("-")}\n`);
-            fs.appendFileSync(out, `targets_json=${JSON.stringify(resolved)}\n`);
+            fs.appendFileSync(out, `runtime_version=${plan.runtimeVersion}\n`);
+            fs.appendFileSync(out, `github_repo=${plan.githubRepo}\n`);
+            fs.appendFileSync(out, `cache_key=${plan.cacheKey}\n`);
+            fs.appendFileSync(out, `targets_json=${JSON.stringify(plan.items)}\n`);
           '
 
       - name: Cache Electron runtime skeleton archive
@@ -325,14 +306,18 @@ jobs:
           set -euo pipefail
           CACHE_DIR=".codexhost/release-cache/electron-runtime/${RUNTIME_VERSION}"
           mkdir -p "$CACHE_DIR"
-          while IFS=$'\t' read -r TARGET RUNTIME_KEY RELEASE_TAG ASSET_NAME ARCHIVE_FORMAT; do
+          while IFS=$'\t' read -r TARGET RUNTIME_KEY RELEASE_TAG ASSET_NAME ARCHIVE_FORMAT GITHUB_REPO; do
             [[ -n "$TARGET" ]] || continue
             EXTRACT_DIR="build/electron-runtime/${TARGET}"
             MANIFEST_NAME="desktop-shell-runtime-${RUNTIME_KEY}.json"
             mkdir -p "$EXTRACT_DIR"
+            if [[ -z "$GITHUB_REPO" ]]; then
+              echo "error: Electron runtime githubRepo is missing from acquisition plan" >&2
+              exit 1
+            fi
             if [[ ! -s "${CACHE_DIR}/${ASSET_NAME}" || ! -s "${CACHE_DIR}/${MANIFEST_NAME}" ]]; then
               gh release download "$RELEASE_TAG" \
-                --repo "${{ github.repository }}" \
+                --repo "$GITHUB_REPO" \
                 --pattern "$ASSET_NAME" \
                 --pattern "$MANIFEST_NAME" \
                 --dir "$CACHE_DIR" \
@@ -359,7 +344,7 @@ jobs:
           done < <(node -e '
             const items = JSON.parse(process.env.TARGETS_JSON || "[]");
             for (const item of items) {
-              process.stdout.write([item.target, item.runtimeKey, item.releaseTag, item.assetName, item.archiveFormat].join("\t") + "\n");
+              process.stdout.write([item.target, item.runtimeKey, item.releaseTag, item.assetName, item.archiveFormat, item.githubRepo].join("\t") + "\n");
             }
           ')
 
@@ -374,23 +359,7 @@ jobs:
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           set -euo pipefail
-          required=(
-            MACOS_SIGN_P12_BASE64 MACOS_SIGN_P12_PASSWORD
-            APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID
-          )
-          missing=()
-          for name in "${required[@]}"; do
-            [[ -z "${!name}" ]] && missing+=("$name")
-          done
-          if [[ "${#missing[@]}" -eq "${#required[@]}" ]]; then
-            echo "No Apple credentials configured; falling back to ad-hoc macOS signing."
-            echo "CODEXHOST_MACOS_SIGN_IDENTITY=-" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          if [[ "${#missing[@]}" -gt 0 ]]; then
-            echo "error: missing signing/notarization secrets: ${missing[*]}" >&2
-            exit 1
-          fi
+          node scripts/release/publication-policy.mjs assert-macos-signing
 
           KC_PATH="${RUNNER_TEMP}/codexhost-signing.keychain-db"
           P12_PATH="${RUNNER_TEMP}/codexhost-signing.p12"
@@ -793,7 +762,9 @@ jobs:
     name: Sync Relay v2 Web UI CDN
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.package.result == 'success' &&
-      needs.prepare.outputs.npm_tag != 'test'
+      needs.prepare.outputs.npm_tag != 'test' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.side_effects == 'enable'
     needs: [prepare, package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -881,7 +852,9 @@ jobs:
     name: Sync Relay v2 binaries to Cloudflare R2
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.relay-v2-binaries.result == 'success' &&
-      needs.prepare.outputs.npm_tag != 'test'
+      needs.prepare.outputs.npm_tag != 'test' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.side_effects == 'enable'
     needs: [prepare, relay-v2-binaries]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1055,7 +1028,9 @@ jobs:
       needs.relay-v2-binaries.result == 'success' &&
       needs.prepare.outputs.npm_tag == 'latest' &&
       needs.prepare.outputs.prerelease != 'true' &&
-      !(github.event_name == 'workflow_dispatch' && inputs.github_prerelease)
+      !(github.event_name == 'workflow_dispatch' && inputs.github_prerelease) &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.side_effects == 'enable'
     needs: [prepare, relay-v2-binaries]
     concurrency:
       group: release-relay-v2-fleet
@@ -1361,7 +1336,9 @@ jobs:
     name: Sync CNB Release mirror
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.publish-release.result == 'success' &&
-      needs.prepare.outputs.npm_tag != 'test'
+      needs.prepare.outputs.npm_tag != 'test' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.side_effects == 'enable'
     needs: [prepare, publish-release]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -1445,7 +1422,9 @@ jobs:
     name: Sync full-platform release to Cloudflare R2
     if: >-
       !cancelled() && needs.prepare.result == 'success' && needs.publish-release.result == 'success' &&
-      needs.prepare.outputs.npm_tag != 'test'
+      needs.prepare.outputs.npm_tag != 'test' &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.side_effects == 'enable'
     needs: [prepare, publish-release]
     runs-on: ubuntu-latest
     timeout-minutes: 20

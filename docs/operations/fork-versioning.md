@@ -317,6 +317,8 @@ gh secret set FORK_SYNC_TOKEN -R karlorz/codex-host
 
 `Release packages` is enabled on `karlorz/codex-host`. npm Trusted Publisher for `@karlorz/codexhost-cli` and the six platform packages is this GitHub repo (`id-token: write` + `--provenance`). A tag push of a numeric fork counter on `main` after that SHA's CI is green is the ship path. Do not disable the workflow for a normal latest release.
 
+That tag-triggered run, and a manual `Release packages` dispatch with the default `side_effects=skip`, are **publication-only**: they publish npm `@karlorz` packages and the fork GitHub Release (installers plus Relay v2 binaries on GitHub). They do not deploy the official Relay fleet or upload/prune CDN, Relay R2, full-release R2, or CNB mirrors. A numeric suffix such as `0.68.2-0` does not enable those jobs. `relay_v2_rollout=skip` still skips fleet only after side effects are opted in. To run fleet/CDN/R2/CNB, dispatch `Release packages` from default-branch `main` with `side_effects=enable`. Do not push a tag and then cancel the run to change this scope.
+
 ## Release channel on this fork
 
 - Never `git push` to `upstream`.
