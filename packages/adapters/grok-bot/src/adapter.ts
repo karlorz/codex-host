@@ -297,7 +297,7 @@ export class GrokBotAdapter implements HarnessAdapter {
       };
     }
 
-    if (input.kind === "rollbackLastTurn") {
+    if (input.kind === "rollbackLastTurn" || input.kind === "rollbackToCheckpoint") {
       return {
         ok: false,
         error: makeHarnessError("unsupported", "Grok Bot does not support rolling back turns"),

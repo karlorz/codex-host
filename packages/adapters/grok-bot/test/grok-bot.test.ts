@@ -497,6 +497,24 @@ describe("GrokBotAdapter & GrokBotSession end-to-end against local Mock ConnectR
       }),
     ).toMatchObject({ ok: false, error: { code: "unsupported" } });
 
+    expect(
+      await adapter.open({
+        kind: "rollbackToCheckpoint",
+        cwd: emptyCwd,
+        sourceRef: nativeSessionRefSchema.parse({
+          harnessId: GROK_BOT_HARNESS_ID,
+          nativeSessionId: "bot-1",
+          formatVersion: 1,
+        }),
+        checkpoint: {
+          harnessId: GROK_BOT_HARNESS_ID,
+          nativeSessionId: "bot-1",
+          checkpointId: "cp-1",
+          formatVersion: 1,
+        },
+      }),
+    ).toMatchObject({ ok: false, error: { code: "unsupported" } });
+
     const opened = await adapter.open({
       kind: "resume",
       nativeRef: nativeSessionRefSchema.parse({
