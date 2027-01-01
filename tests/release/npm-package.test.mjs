@@ -1367,6 +1367,10 @@ syncBuiltinESMExports();
       expect(paths).toContain("libexec/codexhost-chrome-host");
       expect(paths).toContain("libexec/codexhost-shim");
       expect(paths).toContain("app/chrome-extension/manifest.json");
+      expect(paths).toContain("app/cpa-live-voice-hook.js");
+      expect(paths).toContain("app/overlay-voice-bootstrap.js");
+      expect(paths).toContain("app/voice-profile-pins.json");
+      expect(paths).toContain("app/voice-qualification.json");
       expect(paths).toContain("app/desktop-shell-runtime.json");
       expect(paths).toContain("app/desktop-shell/main.cjs");
       expect(paths).toContain("app/desktop-shell/shell-version.json");
@@ -1467,6 +1471,7 @@ syncBuiltinESMExports();
         "app/plugins/_shared/chunk-ABCD1234.mjs.map",
         "app/plugins/_shared/manifest.json",
         "app/plugins/_shared/nested/chunk.mjs",
+        "app/unexpected-extra.txt",
       ]) {
         const badPath = path.join(root, ...disallowed.split("/"));
         await mkdir(path.dirname(badPath), { recursive: true });

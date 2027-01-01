@@ -41,10 +41,10 @@ describe("workflow and form contracts", () => {
     expect(workflow).toContain("name: Check Linux ARM64");
   });
 
-  it("builds both macOS targets on a single Apple Silicon runner", async () => {
+  it("builds both macOS npm packages on a single Apple Silicon runner and ships only the ARM64 app", async () => {
     const workflow = await read(".github/workflows/release-packages.yml");
     expect(workflow).toMatch(
-      /- target: macos\s+targets: "macos-arm64 macos-x64"\s+runner: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.macos_runner \|\| 'macos-26' \}\}\s+rustTarget: aarch64-apple-darwin,x86_64-apple-darwin/u,
+      /- target: macos\s+app_targets: macos-arm64\s+npm_targets: "macos-arm64 macos-x64"\s+runner: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.macos_runner \|\| 'macos-26' \}\}\s+rustTarget: aarch64-apple-darwin,x86_64-apple-darwin/u,
     );
   });
 
