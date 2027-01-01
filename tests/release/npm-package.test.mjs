@@ -630,6 +630,20 @@ describe("npm package release", () => {
     }
   });
 
+  it("uses fork repository metadata for each platform package", () => {
+    for (const id of Object.keys(NPM_PLATFORM_PACKAGE_NAMES)) {
+      const manifest = createNpmPackageManifest({ version: "0.71.0-0", target: releaseTarget(id) });
+      expect(manifest.name).toBe(NPM_PLATFORM_PACKAGE_NAMES[id]);
+      expect(manifest.version).toBe("0.71.0-0");
+      expect(manifest.repository).toEqual({
+        type: "git",
+        url: "git+https://github.com/karlorz/codex-host.git",
+      });
+      expect(manifest.bugs).toEqual({ url: "https://github.com/karlorz/codex-host/issues" });
+      expect(manifest.homepage).toBe("https://github.com/karlorz/codex-host#readme");
+    }
+  });
+
   it("publishes one meta package with exact optional platform dependencies", () => {
     const manifest = createNpmMetaPackageManifest({ version: "0.1.0" });
     expect(manifest.name).toBe(NPM_PACKAGE_NAME);
