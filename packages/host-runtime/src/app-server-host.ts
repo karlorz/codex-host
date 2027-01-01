@@ -2335,17 +2335,7 @@ export class AppServerHost {
         this.#externalRuntime.get(id)?.activeTurnId ??
         this.#externalRuntime.get(id)?.admittingTurnId ??
         this.#liveActiveOfficialTurnId(id),
-      resolveThreadCwd: async (id) => {
-        const externalCwd = this.#externalRuntime.get(id)?.record.cwd;
-        if (externalCwd) return externalCwd;
-        const stored = await this.#repository.findSummary(id).catch(() => undefined);
-        if (stored?.cwd) return stored.cwd;
-        if (!options.externalOnly) {
-          const official = await this.#readThreadMetadata(id).catch(() => null);
-          if (official?.cwd) return official.cwd;
-        }
-        return undefined;
-      },
+      resolveThreadCwd: (id) => this.#resolveThreadWorkspace(id),
       clientEvents: this.clientEvents,
       writeNotification: (message) => this.#writer.json(message),
       diagnose: (error) => this.#diagnose(error),
@@ -2496,6 +2486,7 @@ export class AppServerHost {
         roleHarness: async (slug) => (await this.#roles.get(slug))?.harnessId,
         canHandleStart: (input) => this.#canHandleDelegationStart(input),
         ownsThread: (threadId) => this.#ownsDelegationThread(threadId),
+        threadWorkspace: (threadId) => this.#resolveThreadWorkspace(threadId),
         ...delegationMetadataLookupHooks(this.#repository),
         activeNativeThreadIds: () => [
           ...new Set([
@@ -6323,6 +6314,16 @@ export class AppServerHost {
       this.#repository.getDelegation(parsed.data),
     ]);
     return thread !== null || childDelegation !== null || delegation !== null;
+  }
+
+  async #resolveThreadWorkspace(threadId: string): Promise<string | undefined> {
+    const externalCwd = this.#externalRuntime.get(threadId)?.record.cwd;
+    if (typeof externalCwd === "string" && externalCwd.trim()) return externalCwd;
+    const stored = await this.#repository.findSummary(threadId).catch(() => undefined);
+    if (typeof stored?.cwd === "string" && stored.cwd.trim()) return stored.cwd;
+    if (this.#options.externalOnly) return undefined;
+    const official = await this.#readThreadMetadata(threadId).catch(() => null);
+    return typeof official?.cwd === "string" && official.cwd.trim() ? official.cwd : undefined;
   }
 
   async #readThreadMetadata(

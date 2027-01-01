@@ -13,6 +13,7 @@ import { createStubEnrollmentConsent } from "../src/client-enrollment-consent.js
 import { DelegationControlRegistry } from "../src/delegation-control-registry.js";
 import { startDelegationControlServer } from "../src/delegation-control-server.js";
 import { runDelegationCli } from "../src/delegation-cli.js";
+import { ExternalClientRegistry } from "../src/external-clients.js";
 import { createFixture, requestId, stopFixture, writeRequest } from "./app-server-host-fixture.js";
 
 it("lists and revokes enrollments on Desktop and console without returning tokens", async () => {
@@ -221,3 +222,120 @@ it.each([false, true])(
     }
   },
 );
+
+it("appends a native Codex Thread from official workspace metadata and fails closed otherwise", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "enrollment-native-append-"));
+  const allowed = await mkdtemp(path.join(os.tmpdir(), "enrollment-native-allowed-"));
+  const registry = new DelegationControlRegistry();
+  const enrollment = new EnrollmentAuthority({
+    hostToken: "host-token",
+    dataDirectory: directory,
+    createThread: (clientId) => registry.createEnrollmentThread(clientId),
+  });
+  const clients = new ExternalClientRegistry(path.join(directory, "clients.json"));
+  const fixture = createFixture({
+    environment: { CODEXHOST_DATA_DIR: directory },
+    enrollment,
+    onDelegationApi: (api, extras) => registry.register(api, extras),
+  });
+  const nativeOwnId = "11111111-1111-4111-8111-111111111111";
+  const nativeCwdId = "01fixture-native-cwd";
+  const nativeNoCwdId = "01fixture-native-nocwd";
+  let created = false;
+  let buffer = "";
+  fixture.official.stdin.on("data", (chunk) => {
+    buffer += String(chunk);
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const request = JSON.parse(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+      if (request.id === undefined) continue;
+      const reply = (result: unknown, error?: unknown) =>
+        writeRequest(fixture.official.stdout, {
+          id: request.id,
+          ...(error ? { error } : { result }),
+        });
+      if (request.method === "thread/start") {
+        created = true;
+        reply({
+          thread: { id: nativeOwnId, cwd: directory, status: { type: "idle" }, turns: [] },
+        });
+        continue;
+      }
+      if (request.method === "thread/read") {
+        const threadId = request.params.threadId;
+        if (threadId === nativeCwdId) {
+          reply({ thread: { id: threadId, cwd: directory, status: { type: "idle" }, turns: [] } });
+        } else if (threadId === nativeNoCwdId) {
+          reply({ thread: { id: threadId, status: { type: "idle" }, turns: [] } });
+        } else if (threadId === nativeOwnId && created) {
+          reply({
+            thread: { id: nativeOwnId, cwd: directory, status: { type: "idle" }, turns: [] },
+          });
+        } else {
+          reply(undefined, { code: -32602, message: "Thread not found" });
+        }
+        continue;
+      }
+      reply({ userAgent: "fixture" });
+    }
+  });
+  const server = await startDelegationControlServer({
+    token: "host-token",
+    api: registry,
+    enrollment,
+    externalClients: clients,
+    externalWorkspaceOf: (threadId) => registry.threadWorkspace(threadId),
+  });
+  const post = async (body: object) =>
+    fetch(`${server.endpoint}/v1/enroll/append`, {
+      method: "POST",
+      headers: { authorization: "Bearer host-token" },
+      body: JSON.stringify(body),
+    });
+  try {
+    await fixture.ready;
+    await enrollment.publishBootstrap(server.endpoint);
+    const issued = await enrollment.enroll({
+      clientId: "muse",
+      executablePath: "/synthetic/muse",
+      pairing: "machine",
+      attendedHostApprove: true,
+    });
+    expect(await registry.threadWorkspace(nativeCwdId)).toBe(directory);
+    expect(await registry.threadWorkspace(nativeNoCwdId)).toBeUndefined();
+    expect(await registry.threadWorkspace("01fixture-missing")).toBeUndefined();
+    const grant = {
+      clientId: "muse",
+      enrollmentId: issued.enrollmentId,
+      threadId: nativeCwdId,
+      verbs: ["read", "send"],
+      approved: true,
+    };
+    await clients.create("muse", { access: "selected-workspaces", workspaces: [allowed] });
+    expect((await post(grant)).status).toBe(403);
+    expect(await (await post(grant)).json()).toMatchObject({
+      error: { code: "UNAUTHORIZED_TARGET" },
+    });
+    await clients.update("muse", { access: "selected-workspaces", workspaces: [directory] });
+    expect((await post(grant)).status).toBe(200);
+    expect(enrollment.status(`Bearer ${issued.token}`).allowlist).toEqual(
+      expect.arrayContaining([{ threadId: nativeCwdId, verbs: ["read", "send"] }]),
+    );
+    expect((await post({ ...grant, threadId: "01fixture-missing" })).status).toBe(400);
+    expect(await (await post({ ...grant, threadId: "01fixture-missing" })).json()).toMatchObject({
+      error: { code: "THREAD_NOT_FOUND", message: "No matching local Thread" },
+    });
+    expect((await post({ ...grant, threadId: nativeNoCwdId })).status).toBe(400);
+    expect(await (await post({ ...grant, threadId: nativeNoCwdId })).json()).toMatchObject({
+      error: { code: "THREAD_NOT_FOUND" },
+    });
+  } finally {
+    await server.close();
+    registry.close();
+    await enrollment.close();
+    await stopFixture(fixture);
+    await rm(directory, { recursive: true, force: true });
+    await rm(allowed, { recursive: true, force: true });
+  }
+});

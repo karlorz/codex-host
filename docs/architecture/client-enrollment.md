@@ -69,14 +69,14 @@ Enrollment defaults to machine pairing for that client id, like an SSH authorize
 
 ## Add one Thread to a machine pairing
 
-Use `enroll status --client <id>` to identify the stored enrollment ID. Verify the active client and grants in Host Settings or Console. From an authorized Host session with an interactive terminal, run the following command with the approved IDs.
+Use `enroll status --client <id>` to identify the stored enrollment ID. Verify the active client and grants in Host Settings or Console. Run the following command from an interactive TTY of an authorized Host session with the approved IDs. Host injects `CODEXHOST_RUNTIME_ENDPOINT` and `CODEXHOST_RUNTIME_TOKEN` into processes it started. A normal macOS Terminal, Orca PTY, or other unmanaged shell does not receive those Host session variables and reports `missing_runtime_environment`. Do not copy Runtime endpoint or token from another process. A piped or non-TTY Host session cannot confirm and reports `ENROLLMENT_DENIED`.
 
 ```sh
 codexhost enroll append --client '<id>' --enrollment-id '<enrollment-id>' \
   --thread '<local-thread-id>' --verbs read
 ```
 
-Confirm the displayed client, enrollment, Thread and verbs with `y` within 60 seconds. `read` includes wait. Select `send` separately or use `read,send` for both. Send retains the existing answer permission on the local API. Interrupt and watch require their own grants. Append cannot add cancel or watch, remove grants, extend expiry or create a pairing. Remote references, wildcards, multiple targets, unresolved Thread workspaces and targets outside the named client's selected workspaces fail closed.
+Confirm the displayed client, enrollment, Thread and verbs with `y` within 60 seconds. `read` includes wait. Select `send` separately or use `read,send` for both. Send retains the existing answer permission on the local API. Interrupt and watch require their own grants. Append cannot add cancel or watch, remove grants, extend expiry or create a pairing. Native Codex Threads resolve workspace from live external records, stored Thread cwd, or official `thread/read` cwd. Remote references, wildcards, multiple targets, unresolved Thread workspaces and targets outside the named client's selected workspaces fail closed.
 
 Only the Host session can approve `POST /v1/enroll/append`. Bootstrap, enrolled, Thread-bound and named-client credentials cannot approve it. The shared Host serializes changes with issuance and revocation. It verifies the active machine pairing, merges the selected verbs with its current allowlist and saves the new digest and audit entry together. Each entry in the private Runtime store's `scopeChanges` records the client, enrollment, target, newly added verbs, approval source and time. The receipt contains no credentials. Repeating a grant returns an empty `addedVerbs` array without another entry. A revoked, replaced or expired pairing cannot be extended.
 
