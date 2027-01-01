@@ -124,7 +124,6 @@ describe("Renderer settings localization", () => {
       "语音",
       "更新",
       "关于",
-      "赞助",
     ]);
   });
 });
