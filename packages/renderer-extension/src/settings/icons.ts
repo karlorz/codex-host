@@ -64,7 +64,6 @@ import X from "lucide/dist/esm/icons/x.mjs";
 import Users from "lucide/dist/esm/icons/users.mjs";
 import Workflow from "lucide/dist/esm/icons/workflow.mjs";
 import Plus from "lucide/dist/esm/icons/plus.mjs";
-import KeyRound from "lucide/dist/esm/icons/key-round.mjs";
 import Bot from "lucide/dist/esm/icons/bot.mjs";
 import Zap from "lucide/dist/esm/icons/zap.mjs";
 

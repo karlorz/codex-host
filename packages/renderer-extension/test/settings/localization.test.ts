@@ -34,6 +34,14 @@ describe("Renderer settings localization", () => {
 
     expect(english.title).toBe("Settings");
     expect(chinese.title).toBe("设置");
+    expect(english.connectionGoSignIn).toBe("Sign in");
+    expect(chinese.connectionGoSignIn).toBe("去登录");
+    expect(english.connectionGoConfigure).toBe("Set up");
+    expect(chinese.connectionGoConfigure).toBe("去配置");
+    expect(english.connectionGoAuthorize).toBe("Authorize");
+    expect(chinese.connectionGoAuthorize).toBe("去授权");
+    expect(english.networkProxy.sectionTitle).toBe("Network proxy");
+    expect(chinese.networkProxy.sectionTitle).toBe("网络代理");
     expect(english.hideCodexUsageBannerTitle).toBe("Hide Codex usage warning");
     expect(chinese.hideCodexUsageBannerTitle).toBe("隐藏 Codex 额度警告");
     expect(english.hideCodexUsageBannerDescription).toContain("On by default");

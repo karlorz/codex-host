@@ -30,6 +30,11 @@ import {
   type HarnessVersionMessages,
 } from "./harness-version-messages.js";
 import {
+  networkProxyChinese,
+  networkProxyEnglish,
+  type NetworkProxyMessages,
+} from "./network-proxy-messages.js";
+import {
   storageWorktreesEnglish,
   storageWorktreesChinese,
   type StorageWorktreesMessages,
@@ -332,6 +337,7 @@ export interface RendererSettingsMessages {
   readonly idleReleaseUnavailable: string;
   readonly idleReleaseFailed: string;
   readonly storageWorktrees: StorageWorktreesMessages;
+  readonly networkProxy: NetworkProxyMessages;
   readonly reasoningSoftWrapTitle: string;
   readonly reasoningSoftWrapDescription: string;
   readonly showGroupChatsInSidebarTitle: string;
@@ -411,6 +417,11 @@ export interface RendererSettingsMessages {
   readonly connectionRefreshing: string;
   readonly connectionViewError: string;
   readonly connectionViewDetails: string;
+  readonly connectionGoSignIn: string;
+  readonly connectionGoConfigure: string;
+  readonly connectionGoAuthorize: string;
+  readonly connectionRecheck: string;
+  readonly connectionGuidanceDetailsToggle: string;
   readonly connectionCopyDetails: string;
   readonly connectionCopied: string;
   readonly connectionCopyFailed: string;
@@ -419,9 +430,14 @@ export interface RendererSettingsMessages {
   readonly connectionStatusReady: string;
   readonly connectionStatusConnected: string;
   readonly connectionLoginRequired: string;
+  readonly connectionLoginTitle: string;
   readonly connectionConfigurationRequired: string;
+  readonly connectionConfigurationTitle: string;
+  readonly connectionCredentialAccessRequired: string;
+  readonly connectionCredentialAccessTitle: string;
   readonly connectionConfigurationDescription: string;
   readonly connectionLoginDescription: string;
+  readonly connectionCredentialAccessDescription: string;
   readonly connectionStatusChecking: string;
   readonly connectionStatusNotInstalled: string;
   readonly connectionStatusUnavailable: string;
@@ -856,8 +872,9 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   idleReleaseSection: "Resource management",
   resourcesTitle: "Resources",
   resourcesDescription:
-    "Manage idle background sessions, worktree storage locations, and local cache cleanup.",
+    "Manage idle background sessions, worktree storage locations, local cache cleanup, and the network proxy.",
   storageWorktrees: storageWorktreesEnglish,
+  networkProxy: networkProxyEnglish,
   idleReleaseTitle: "Release idle sessions",
   idleReleaseDescription:
     "Close background instances after the idle timeout; they resume on next use.",
@@ -959,6 +976,11 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionRefreshing: "Running diagnostics...",
   connectionViewError: "View error",
   connectionViewDetails: "View details",
+  connectionGoSignIn: "Sign in",
+  connectionGoConfigure: "Set up",
+  connectionGoAuthorize: "Authorize",
+  connectionRecheck: "Check again",
+  connectionGuidanceDetailsToggle: "Diagnostic details",
   connectionCopyDetails: "Copy diagnostics",
   connectionCopied: "Copied",
   connectionCopyFailed: "Copy failed",
@@ -967,11 +989,17 @@ const ENGLISH_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatusReady: "Ready",
   connectionStatusConnected: "Connected",
   connectionLoginRequired: "Login required",
+  connectionLoginTitle: "Not signed in",
   connectionConfigurationRequired: "Setup required",
+  connectionConfigurationTitle: "Setup required",
+  connectionCredentialAccessRequired: "Access needed",
+  connectionCredentialAccessTitle: "Credential access needed",
   connectionConfigurationDescription:
     "Configure a Provider and its required credentials in this Harness on the selected Host, then check the connection again.",
   connectionLoginDescription:
     "Complete login or authentication setup in this Harness on the selected Host, then check the connection again.",
+  connectionCredentialAccessDescription:
+    "Allow access to this Harness’s local credentials on the selected Host, then check the connection again.",
   connectionStatusChecking: "Checking",
   connectionStatusNotInstalled: "Not installed",
   connectionStatusUnavailable: "Unavailable",
@@ -1538,8 +1566,10 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   },
   idleReleaseSection: "资源管理",
   resourcesTitle: "资源管理",
-  resourcesDescription: "管理空闲后台会话释放策略、托管 Worktree 存储目录与本地安全缓存。",
+  resourcesDescription:
+    "管理空闲后台会话释放策略、托管 Worktree 存储目录、本地安全缓存与网络代理。",
   storageWorktrees: storageWorktreesChinese,
+  networkProxy: networkProxyChinese,
   idleReleaseTitle: "自动释放空闲会话",
   idleReleaseDescription: "空闲超时后关闭后台实例，再次使用时自动恢复。",
   idleReleaseHelpLabel: "自动释放空闲会话说明",
@@ -1636,6 +1666,11 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionRefreshing: "正在诊断...",
   connectionViewError: "查看错误",
   connectionViewDetails: "查看详情",
+  connectionGoSignIn: "去登录",
+  connectionGoConfigure: "去配置",
+  connectionGoAuthorize: "去授权",
+  connectionRecheck: "重新检测",
+  connectionGuidanceDetailsToggle: "诊断详情",
   connectionCopyDetails: "复制诊断信息",
   connectionCopied: "已复制",
   connectionCopyFailed: "复制失败",
@@ -1644,10 +1679,16 @@ const CHINESE_MESSAGES: RendererSettingsMessages = Object.freeze({
   connectionStatusReady: "正常",
   connectionStatusConnected: "已连接",
   connectionLoginRequired: "需要登录",
+  connectionLoginTitle: "尚未登录",
   connectionConfigurationRequired: "需要配置",
+  connectionConfigurationTitle: "尚未完成配置",
+  connectionCredentialAccessRequired: "待授权",
+  connectionCredentialAccessTitle: "需要授权访问凭证",
   connectionConfigurationDescription:
     "请在所选 Host 上配置该 Harness 的 Provider 及所需认证信息，然后重新检测连接。",
   connectionLoginDescription: "请在所选 Host 上完成该 Harness 的登录或认证配置，然后重新检测连接。",
+  connectionCredentialAccessDescription:
+    "请在所选 Host 上授权访问该 Harness 的本地凭证，然后点击「重新检测」。",
   connectionStatusChecking: "检查中",
   connectionStatusNotInstalled: "未安装",
   connectionStatusUnavailable: "不可用",
