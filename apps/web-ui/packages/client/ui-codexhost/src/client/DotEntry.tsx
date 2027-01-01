@@ -11,9 +11,9 @@ import {
   type ReactNode,
 } from "react";
 import type { Context as ClientContext } from "@deepseek-ai/cordis";
-import { Button, Input } from "@deepseek-ai/dsh-client-ui-primitives";
+import { SquareArrowRightUpIcon } from "@solar-icons/react/linear";
+import { Button, Input, UiIcon } from "@deepseek-ai/dsh-client-ui-primitives";
 import type { PropsLocale, PropsRuntime } from "@deepseek-ai/dsh-client-ui-slots";
-import { ExternalLink } from "lucide-react";
 import type {} from "@deepseek-ai/dsh-client-locale/client";
 import type {} from "@deepseek-ai/dsh-client-ui-renderer/client";
 import type {} from "@deepseek-ai/dsh-client-ui-settings/client";
@@ -65,7 +65,7 @@ export function DotAction({
       if (current === null) return;
       window.open(current, "_blank", "noopener,noreferrer");
     },
-    icon: <ExternalLink size={size} strokeWidth={1.75} aria-hidden="true" />,
+    icon: <UiIcon icon={SquareArrowRightUpIcon} size={size <= 16 ? 16 : 17} />,
   });
 }
 
