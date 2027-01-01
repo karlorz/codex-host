@@ -78,6 +78,11 @@ describe("github release notes template rendering", () => {
       expectedVersion: "0.49.0",
     },
     {
+      label: "numeric fork version",
+      inputVersion: "0.71.0-0",
+      expectedVersion: "0.71.0-0",
+    },
+    {
       label: "prerelease version with v prefix",
       inputVersion: "v0.49.0-rc.1",
       expectedVersion: "0.49.0-rc.1",
@@ -109,7 +114,9 @@ describe("github release notes template rendering", () => {
           "- **常用版本**（在下方 Assets 直接点击下载）：",
           `  - Windows 64位：\`codexhost-${expectedVersion}-windows-x64.exe\``,
           `  - macOS M芯片：\`codexhost-${expectedVersion}-macos-arm64.dmg\``,
-          `- **国内高速下载**：[前往官网下载 →](https://chost.dev/download?src=gh_release&v=${expectedVersion})`,
+          `  - Linux ARM64：\`codexhost-${expectedVersion}-linux-arm64.tar.gz\``,
+          `  - Android：\`codexhost-${expectedVersion}-android.apk\``,
+          `- [GitHub Release](https://github.com/karlorz/codex-host/releases/tag/v${expectedVersion})`,
           GITHUB_RELEASE_DOWNLOAD_END_MARKER,
         ].join("\n"),
       );
@@ -117,6 +124,8 @@ describe("github release notes template rendering", () => {
       expect(stripGitHubReleaseSections(rendered)).toBe(sampleReleaseNotes.trim());
 
       for (const forbidden of [
+        "chost.dev",
+        "国内高速下载",
         "Install & Upgrade",
         "npm install",
         "codexhost update",

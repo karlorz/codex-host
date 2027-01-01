@@ -44,6 +44,7 @@ import {
   npmPlatformPackageName,
   npmTarballFileName,
 } from "./npm-artifacts.mjs";
+import { npmPackageRepositoryFields } from "./npm-package-identity.mjs";
 import {
   stageAppFromPayload,
   stageDesktopShellAssets,
@@ -383,14 +384,7 @@ export function createNpmPackageManifest({ version, target }) {
     os: npmPackageOs(target),
     cpu: npmPackageCpu(target),
     keywords: ["codex", "codexhost", "pi", "claude-code", "agent", "harness"],
-    repository: {
-      type: "git",
-      url: "git+https://github.com/BytePioneer-AI/codex-host.git",
-    },
-    bugs: {
-      url: "https://github.com/BytePioneer-AI/codex-host/issues",
-    },
-    homepage: "https://github.com/BytePioneer-AI/codex-host#readme",
+    ...npmPackageRepositoryFields(),
     publishConfig: {
       access: "public",
     },

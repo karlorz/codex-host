@@ -9,12 +9,11 @@ import {
   NPM_PACKAGE_NAME,
   NPM_PLATFORM_PACKAGE_NAMES,
   createNpmBinLauncherSource,
-  npmPackageRepositoryFields,
   packNpmPackage,
   resolveNpmPackageVersion,
 } from "./prepare-npm.mjs";
 
-import { npmMetaTarballFileName } from "./npm-package-identity.mjs";
+import { npmMetaTarballFileName, npmPackageRepositoryFields } from "./npm-package-identity.mjs";
 export { npmMetaTarballFileName } from "./npm-package-identity.mjs";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
