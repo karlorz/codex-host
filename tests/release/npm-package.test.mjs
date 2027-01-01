@@ -641,6 +641,38 @@ describe("npm package release", () => {
     );
   });
 
+  it("imports the npm meta manifest with native Node ESM", () => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { createNpmMetaPackageManifest } from "./scripts/release/prepare-npm-meta.mjs";
+console.log(JSON.stringify(createNpmMetaPackageManifest({ version: "0.71.0-0" })));`,
+      ],
+      { cwd: path.resolve(import.meta.dirname, "../.."), encoding: "utf8", windowsHide: true },
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const manifest = JSON.parse(result.stdout);
+    expect(manifest.name).toBe("@karlorz/codexhost-cli");
+    expect(manifest.version).toBe("0.71.0-0");
+    expect(manifest.repository).toEqual({
+      type: "git",
+      url: "git+https://github.com/karlorz/codex-host.git",
+    });
+    expect(manifest.bugs).toEqual({ url: "https://github.com/karlorz/codex-host/issues" });
+    expect(manifest.homepage).toBe("https://github.com/karlorz/codex-host#readme");
+    expect(manifest.optionalDependencies).toEqual({
+      "@karlorz/codexhost-cli-darwin-arm64": "0.71.0-0",
+      "@karlorz/codexhost-cli-darwin-x64": "0.71.0-0",
+      "@karlorz/codexhost-cli-win32-x64": "0.71.0-0",
+      "@karlorz/codexhost-cli-win32-arm64": "0.71.0-0",
+      "@karlorz/codexhost-cli-linux-x64": "0.71.0-0",
+      "@karlorz/codexhost-cli-linux-arm64": "0.71.0-0",
+    });
+  });
+
   it("prints the star prompt before npm launch setup begins", () => {
     const source = createNpmBinLauncherSource({ version: "0.1.0" });
     const promptCall = source.indexOf("  printStarPrompt();");
