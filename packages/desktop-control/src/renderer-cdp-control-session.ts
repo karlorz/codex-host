@@ -27,8 +27,8 @@ import {
   type RendererVoiceHostOwner,
 } from "./renderer-voice-host-binding.js";
 import {
+  classifyRendererTargetUrl,
   isAvatarOverlayRendererUrl,
-  isPrimaryRendererUrl,
   parseCodexAppUrl,
 } from "./renderer-app-url.js";
 import type { RendererDesktopExtensions } from "./renderer-desktop-extensions.js";
@@ -212,10 +212,26 @@ export function selectPrimaryRendererTarget(
   targets: readonly CdpTarget[],
   preferredTargetId?: string,
 ): CdpTarget | null {
-  const candidates = targets.filter(
-    (target) => target.type === "page" && isPrimaryRendererUrl(target.url),
+  const primaryCandidates: CdpTarget[] = [];
+  const initialRouteCandidates: CdpTarget[] = [];
+  for (const target of targets) {
+    if (target.type !== "page") continue;
+    const kind = classifyRendererTargetUrl(target.url);
+    if (kind === "primary") primaryCandidates.push(target);
+    else if (kind === "initial-route") initialRouteCandidates.push(target);
+  }
+  if (primaryCandidates.length > 0) {
+    return (
+      primaryCandidates.find((target) => target.id === preferredTargetId) ??
+      primaryCandidates[0] ??
+      null
+    );
+  }
+  const preferredFallback = initialRouteCandidates.find(
+    (target) => target.id === preferredTargetId,
   );
-  return candidates.find((target) => target.id === preferredTargetId) ?? candidates.at(0) ?? null;
+  if (preferredFallback) return preferredFallback;
+  return initialRouteCandidates.length === 1 ? (initialRouteCandidates[0] ?? null) : null;
 }
 
 export function selectAvatarOverlayRendererTargets(targets: readonly CdpTarget[]): CdpTarget[] {

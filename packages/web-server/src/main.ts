@@ -53,12 +53,7 @@ import { compressResponse } from "./compression.ts";
 import { IMMUTABLE_CACHE, sendAsset as send, sendShellIndex } from "./static-response.ts";
 
 import { registerAccessTokenRpc } from "./access-token-rpc.ts";
-import {
-  createPeerPairingBridgeOptions,
-  createRelayDirectoryEntryGetters,
-  createWebAccountServices,
-  tryServeAccountConnectPair,
-} from "./account-rpc.ts";
+import { tryServeAccountConnectPair } from "./account-rpc.ts";
 import {
   autostartState,
   registerBackgroundControls,
@@ -633,6 +628,7 @@ if (!values["safe-mode"]) {
           "/icon-512.png",
           "/sw.js",
           "/codexhost-settings.js",
+          "/artifact-react-runtime.js",
           SIDEBAR_BROWSER_PATH,
         ].map((path) => ({ kind: "exact" as const, path })),
       ],
@@ -1197,6 +1193,7 @@ const server = createWebServer((request, response) => {
         localHostname: () => localComputerNameStore.get().localHostname,
         peerManager,
         accountTarget: trust.isRelay(request) ? undefined : peerAccountTarget,
+        peerQuotaTarget,
         peerUpdateController,
         peerPairingEnabled: peerPairingEnabled(),
         peerDelegationSupported: chHost.realtime?.peerDelegationSupported?.() === true,
@@ -1526,7 +1523,8 @@ const server = createWebServer((request, response) => {
         : undefined,
       pathname === "/sw.js" ||
         pathname === "/manifest.webmanifest" ||
-        pathname === "/codexhost-settings.js",
+        pathname === "/codexhost-settings.js" ||
+        pathname === "/artifact-react-runtime.js",
     );
   })().catch((error: unknown) => {
     console.error("[http] request failed", error);
@@ -1535,30 +1533,14 @@ const server = createWebServer((request, response) => {
   });
 });
 
-const accountServices = createWebAccountServices({
-  data,
-  displayDirectory,
-  events,
-  settings,
-  isOfficialRelayActive: () => relayRef.current?.isOfficialV2Active() === true,
-  devicePairing: {
-    localDeviceId: localPeerNodeId,
-    getLocalName: () => localComputerNameStore.get().localHostname,
-    platform: process.platform,
-    appVersion: SERVER_VERSION,
-    ...createRelayDirectoryEntryGetters(
-      () => relayRef.current,
-      () => (cachedRelayHostId ??= relayIdentity(data).id),
-      async () => (await networkAccess.readAccess()).networkUrls,
-    ),
-    onRelayProfileUpdated: (profile) => relayRef.current?.updateAccountProfile(profile),
-    resolveSelfShare: () => resolveSelfShare(),
-    ...createPeerPairingBridgeOptions(peerManager, events, REMOTE_PEERS_CHANGED_EVENT),
-  },
-});
-const { relay, peerAccountTarget } = initializeAccountRelay({
+const { accountServices, relay, peerAccountTarget, peerQuotaTarget } = initializeAccountRelay({
+  quota: { chHost, peerManager },
   rpc,
-  accountServices,
+  displayDirectory,
+  settings,
+  localHostname: () => localComputerNameStore.get().localHostname,
+  networkAccess,
+  resolveSelfShare: () => resolveSelfShare(),
   data,
   accessTokens,
   server,

@@ -6,6 +6,7 @@ export * from "./external-clients.js";
 export * from "./external-mcp-map.js";
 export * from "./grok-computer-use.js";
 export * from "./client-channel.js";
+export * from "./desktop-project-sync.js";
 export * from "./chrome-extension-browser.js";
 export * from "./state-vector.js";
 export * from "./native-codex-goal.js";
@@ -235,6 +236,7 @@ export {
   type LoadedSession,
 } from "./loaded-sessions.js";
 export * from "./worktree-storage.js";
+export * from "./network-proxy.js";
 export {
   SESSIONS_RECYCLE_METHOD,
   sessionRecycleHarnessOutcomeSchema,
@@ -266,6 +268,8 @@ export {
   harnessAccountInspectResultSchema,
   harnessAccountListParamsSchema,
   harnessAccountListResultSchema,
+  deviceQuotaSnapshotSchema,
+  deviceQuotaResultSchema,
   HARNESS_ACCOUNTS_CHANGED_METHOD,
   harnessAccountsChangedSchema,
 } from "./harness-accounts.js";
@@ -278,6 +282,8 @@ export type {
   HarnessAccountInspectResult,
   HarnessAccountListParams,
   HarnessAccountListResult,
+  DeviceQuotaRow,
+  DeviceQuotaResult,
   HarnessAccountsChanged,
 } from "./harness-accounts.js";
 

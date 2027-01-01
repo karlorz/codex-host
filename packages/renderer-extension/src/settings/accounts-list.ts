@@ -6,6 +6,7 @@ import {
   type CodexAccountSummary,
   type HarnessAuthParams,
   type HarnessAccountListResult,
+  type HarnessAccountSnapshot,
   type HarnessAuthStatus,
   type HarnessId,
   type HarnessPluginDescriptor,
@@ -17,6 +18,7 @@ import { accountDisplayText } from "./account-privacy.js";
 import { resolveCachedQuotaSummary } from "./harness-auth.js";
 import {
   accountUsageColumnLabel,
+  codexUsageFilter,
   renderAccountCreditBalanceBadge,
   renderAccountResetCredits,
   renderAccountUsageGrid,
@@ -24,12 +26,14 @@ import {
   type AccountUsageViewState,
 } from "./accounts-usage.js";
 import { createRendererSettingsIcon } from "./icons.js";
+import type { RowQuotaRefresh } from "./accounts-quota-refresh.js";
 import type { AccountGroupDisclosure } from "./accounts-group-disclosure.js";
 import type { RendererSettingsMessages } from "./localization.js";
 
 let resetDetailsSequence = 0;
 
-export type HarnessAccountRowData = HarnessAccountListResult["accounts"][number];
+export type HarnessAccountRowData = HarnessAccountListResult["accounts"][number] &
+  HarnessAccountSnapshot;
 
 export interface UnifiedExternalAccountRow {
   readonly key: string;
@@ -53,6 +57,48 @@ export interface UnifiedExternalAccountRow {
   readonly cachedBalance?: AccountBalanceSnapshot;
   readonly cachedQuotaUpdatedAt?: string;
   readonly importLookupLabel: string;
+}
+
+export function filterAccountRows(
+  query: string,
+  accounts: readonly CodexAccountSummary[],
+  standby: readonly UnifiedExternalAccountRow[],
+  external: readonly UnifiedExternalAccountRow[],
+  currentAccountId: string | null,
+  devices?: {
+    sources: string;
+    harnessSources?: ReadonlyMap<string, string>;
+    rows: UnifiedExternalAccountRow[];
+  },
+) {
+  const matches = (value: string) => !query || value.toLocaleLowerCase().includes(query);
+  const matchesExternal = (item: UnifiedExternalAccountRow) =>
+    matches(
+      `${item.harnessName} ${item.displayName} ${item.plan ?? ""} ${item.provider ?? ""} ${devices?.harnessSources?.get(item.key) ?? ""}`,
+    );
+  const visibleAccounts = accounts.filter((account) => {
+    const sources = account.accountId === currentAccountId ? devices?.sources : "";
+    return matches(
+      `Codex ${account.email ?? ""} ${account.label} ${accountPlanLabel(account.planType) ?? ""} ${sources ?? ""}`,
+    );
+  });
+  const visibleCodexStandbyRows = standby.filter((item) =>
+    matches(`Codex ${item.displayName} ${item.plan ?? ""}`),
+  );
+  const visibleExternalRows = external.filter(matchesExternal);
+  const remoteRows = devices?.rows.filter(matchesExternal) ?? [];
+  return {
+    visibleAccounts,
+    visibleCodexStandbyRows,
+    visibleExternalRows,
+    remoteRows,
+    empty:
+      !visibleAccounts.length &&
+      !visibleCodexStandbyRows.length &&
+      !visibleExternalRows.length &&
+      !remoteRows.length,
+    count: accounts.length + standby.length + external.length + (devices?.rows.length ?? 0),
+  };
 }
 
 function formatSnapshotTimestamp(iso: string): string | null {
@@ -238,6 +284,7 @@ function createAccountPerson(
     quotaPaused?: boolean;
     mark: HTMLElement | null;
     hideAgentLabel?: boolean;
+    deviceSources?: string | undefined;
     extras?: readonly (HTMLElement | null | undefined)[];
   },
 ): HTMLElement {
@@ -305,6 +352,12 @@ function createAccountPerson(
 
   identity.append(title);
   if (metadata.childElementCount > 0) identity.append(metadata);
+  if (input.deviceSources) {
+    const devices = document.createElement("div");
+    devices.className = "settings-account-devices";
+    devices.textContent = input.deviceSources;
+    identity.append(devices);
+  }
 
   const presentExtras = (input.extras ?? []).filter((item): item is HTMLElement => Boolean(item));
   if (presentExtras.length > 0) {
@@ -338,6 +391,55 @@ function renderBalanceReadout(
     : messages.accountBalanceRemaining;
   root.append(amount, caption);
   return root;
+}
+
+function appendQuotaRefresh(
+  actions: HTMLElement,
+  quota: HTMLElement,
+  shownName: string,
+  refresh: RowQuotaRefresh,
+  hasQuota: boolean,
+  hideEmails: boolean,
+  messages: RendererSettingsMessages["harnessAuth"],
+): void {
+  const document = actions.ownerDocument;
+  const { harnessId, accountId, feedback } = refresh;
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "settings-account-refresh-slot-btn";
+  button.dataset.accountsRefreshHarness = harnessId;
+  button.dataset.accountsRefreshSlot = accountId;
+  button.dataset.accountFocus = `refresh:${harnessId}:${accountId}`;
+  button.dataset.loading = String(feedback?.state === "loading");
+  button.title = messages.refreshQuota;
+  button.setAttribute("aria-label", `${messages.refreshQuota}: ${shownName}`);
+  button.disabled = refresh.disabled;
+  const icon = document.createElement("span");
+  icon.append(createRendererSettingsIcon("refresh", 14));
+  button.append(icon);
+  button.addEventListener("click", refresh.run);
+  actions.append(button);
+
+  if (!feedback) return;
+  const status = document.createElement("div");
+  status.className = "settings-account-refresh-result";
+  status.dataset.state = feedback.state;
+  status.setAttribute("role", "status");
+  if (feedback.state === "error") {
+    status.textContent = messages.quotaRefreshFailed.replace("{reason}", () =>
+      accountDisplayText(feedback.reason, hideEmails),
+    );
+    if (hasQuota) {
+      const previous = document.createElement("span");
+      previous.className = "settings-account-previous-result";
+      previous.textContent = messages.quotaPreviousResult;
+      status.append(" ", previous);
+    }
+  } else {
+    status.textContent =
+      feedback.state === "loading" ? messages.quotaRefreshing : messages.quotaRefreshed;
+  }
+  quota.append(status);
 }
 
 function buildProbeToggleButton(
@@ -402,6 +504,7 @@ export function renderCodexAccountRow(
   messages: RendererSettingsMessages,
   input: {
     current: boolean;
+    deviceSources?: string | undefined;
     usage: AccountUsageViewState | undefined;
     display: AccountUsageDisplay;
     resetExpanded: boolean;
@@ -412,6 +515,7 @@ export function renderCodexAccountRow(
     importAction?: HTMLElement | null;
     hideEmails?: boolean;
     quotaProbePaused?: boolean;
+    quotaRefresh?: RowQuotaRefresh | undefined;
     probeKey?: string;
     onToggleQuotaProbe?: () => void;
     grouped?: boolean;
@@ -501,6 +605,7 @@ export function renderCodexAccountRow(
     quotaPaused: Boolean(input.quotaProbePaused),
     mark,
     hideAgentLabel: Boolean(input.grouped),
+    deviceSources: input.deviceSources,
     extras: [creditBalanceBadge, reset?.summary, input.importAction, inlineResume],
   });
 
@@ -514,11 +619,22 @@ export function renderCodexAccountRow(
           messages,
           input.display,
           input.onRetry,
-          account.planType === "pro" ? "weekly-only" : "all",
+          codexUsageFilter(account),
         );
 
   const actions = document.createElement("div");
   actions.className = "settings-account-row__actions";
+  if (input.quotaRefresh) {
+    appendQuotaRefresh(
+      actions,
+      quota,
+      name,
+      input.quotaRefresh,
+      input.usage?.status === "ready",
+      Boolean(input.hideEmails),
+      messages.harnessAuth,
+    );
+  }
   if (hasOverflow && input.onOpenOverflow) {
     actions.append(
       buildOverflowButton(
@@ -543,7 +659,7 @@ export function renderCodexAccountRow(
         onToggle: input.onToggleQuotaProbe,
       }),
     );
-  } else {
+  } else if (!input.quotaRefresh) {
     actions.setAttribute("aria-hidden", "true");
   }
 
@@ -678,8 +794,6 @@ function buildSlotControls(
   messages: RendererSettingsMessages,
   input: {
     pendingAction: HarnessAuthParams | undefined;
-    quotaProbePaused?: boolean;
-    onRefreshAccount?: (accountId: string) => void;
     onSwitchAccount?: (accountId: string) => void;
     onRemoveAccount?: (accountId: string) => void;
   },
@@ -688,22 +802,13 @@ function buildSlotControls(
   const accountId = item.accountId;
   if (!authStatus || authStatus.mode === "external-app" || !accountId) return null;
 
-  const canRefreshCodexStandby =
-    item.harnessId !== "codex" || (item.authKind === "chatgpt" && !authStatus.error);
-  const showRefresh = Boolean(
-    !input.quotaProbePaused &&
-    canRefreshCodexStandby &&
-    item.isSecondarySlot &&
-    authStatus.mode === "single-slot" &&
-    input.onRefreshAccount,
-  );
   const showSwitch = Boolean(item.canSwitch && input.onSwitchAccount);
   const showRemove = Boolean(
     item.canRemove &&
     input.onRemoveAccount &&
     (item.isSecondarySlot || !item.isCurrent || authStatus.mode === "coexistence"),
   );
-  if (!showRefresh && !showSwitch && !showRemove) return null;
+  if (!showSwitch && !showRemove) return null;
 
   const controls = document.createElement("div");
   controls.className = "settings-account-slot__controls";
@@ -750,28 +855,6 @@ function buildSlotControls(
         input.onSwitchAccount?.(accountId);
       });
       controls.append(switchBtn);
-    }
-
-    if (showRefresh) {
-      const refreshBtn = document.createElement("button");
-      refreshBtn.type = "button";
-      refreshBtn.className = "settings-account-refresh-slot-btn";
-      refreshBtn.dataset.accountsRefreshHarness = item.harnessId;
-      refreshBtn.dataset.accountsRefreshSlot = accountId;
-      refreshBtn.dataset.accountFocus = `harness:${item.key}:refresh`;
-      refreshBtn.dataset.loading = String(
-        input.pendingAction?.action === "status" &&
-          input.pendingAction.refresh &&
-          input.pendingAction.accountId === accountId,
-      );
-      refreshBtn.title = messages.harnessAuth.refreshQuota;
-      refreshBtn.setAttribute("aria-label", `${messages.harnessAuth.refreshQuota}: ${shownName}`);
-      refreshBtn.disabled = Boolean(input.pendingAction);
-      refreshBtn.append(createRendererSettingsIcon("refresh", 13));
-      refreshBtn.addEventListener("click", () => {
-        input.onRefreshAccount?.(accountId);
-      });
-      controls.append(refreshBtn);
     }
 
     if (showRemove) {
@@ -862,9 +945,10 @@ export function renderExternalAccountRow(
     grouped?: boolean;
     quotaProbePaused?: boolean;
     probeKey?: string;
+    deviceSources?: string | undefined;
     scopeOrder?: ReadonlyMap<string, number>;
     importAction?: HTMLElement | null;
-    onRefreshAccount?: (accountId: string) => void;
+    quotaRefresh?: RowQuotaRefresh | undefined;
     onSwitchAccount?: (accountId: string) => void;
     onRemoveAccount?: (accountId: string) => void;
     onToggleQuotaProbe?: () => void;
@@ -949,6 +1033,7 @@ export function renderExternalAccountRow(
     quotaPaused: Boolean(input.quotaProbePaused),
     mark: logo,
     hideAgentLabel: Boolean(input.grouped),
+    deviceSources: input.deviceSources,
     extras: [
       creditBalanceBadge,
       standbyReset?.summary,
@@ -966,6 +1051,17 @@ export function renderExternalAccountRow(
 
   const actions = document.createElement("div");
   actions.className = "settings-account-row__actions";
+  if (input.quotaRefresh) {
+    appendQuotaRefresh(
+      actions,
+      quota,
+      shownName,
+      input.quotaRefresh,
+      hasQuotaReadout,
+      Boolean(input.hideEmails),
+      messages.harnessAuth,
+    );
+  }
   if (hasOverflow && input.onOpenOverflow) {
     actions.append(
       buildOverflowButton(
@@ -986,7 +1082,7 @@ export function renderExternalAccountRow(
         onToggle: input.onToggleQuotaProbe,
       }),
     );
-  } else {
+  } else if (!input.quotaRefresh) {
     actions.setAttribute("aria-hidden", "true");
   }
 
@@ -1054,8 +1150,9 @@ export function renderExternalAccountGroup(
     importActionFor?: (item: UnifiedExternalAccountRow, index: number) => HTMLElement | null;
     isQuotaProbePaused?: (item: UnifiedExternalAccountRow) => boolean;
     probeKeyFor?: (item: UnifiedExternalAccountRow) => string;
+    deviceSourcesFor?: (item: UnifiedExternalAccountRow) => string | undefined;
     onToggleQuotaProbe?: (item: UnifiedExternalAccountRow) => void;
-    onRefreshAccount?: (accountId: string) => void;
+    quotaRefreshFor?: (item: UnifiedExternalAccountRow) => RowQuotaRefresh | undefined;
     onSwitchAccount?: (accountId: string) => void;
     onRemoveAccount?: (accountId: string) => void;
     onOpenOverflow?: (anchor: HTMLButtonElement) => void;
@@ -1149,13 +1246,14 @@ export function renderExternalAccountGroup(
         isSibling: index > 0,
         grouped: true,
         quotaProbePaused: input.isQuotaProbePaused?.(item) ?? false,
+        deviceSources: input.deviceSourcesFor?.(item),
         ...(probeKey ? { probeKey } : {}),
         ...(scopeOrder ? { scopeOrder } : {}),
         ...(input.onToggleQuotaProbe
           ? { onToggleQuotaProbe: () => input.onToggleQuotaProbe?.(item) }
           : {}),
         importAction: input.importActionFor?.(item, index) ?? null,
-        ...(input.onRefreshAccount ? { onRefreshAccount: input.onRefreshAccount } : {}),
+        quotaRefresh: input.quotaRefreshFor?.(item),
         ...(input.onSwitchAccount ? { onSwitchAccount: input.onSwitchAccount } : {}),
         ...(input.onRemoveAccount ? { onRemoveAccount: input.onRemoveAccount } : {}),
       }),
@@ -1179,8 +1277,9 @@ export function renderCodexAccountGroup(
     hideEmails: boolean;
     isQuotaProbePaused?: (item: UnifiedExternalAccountRow) => boolean;
     probeKeyFor?: (item: UnifiedExternalAccountRow) => string;
+    deviceSourcesFor?: (item: UnifiedExternalAccountRow) => string | undefined;
     onToggleQuotaProbe?: (item: UnifiedExternalAccountRow) => void;
-    onRefreshAccount?: (accountId: string) => void;
+    quotaRefreshFor?: (item: UnifiedExternalAccountRow) => RowQuotaRefresh | undefined;
     onSwitchAccount?: (accountId: string) => void;
     onRemoveAccount?: (accountId: string) => void;
     onOpenOverflow?: (anchor: HTMLButtonElement) => void;
@@ -1269,11 +1368,12 @@ export function renderCodexAccountGroup(
         isSibling: input.activeRows.length > 0 || index > 0,
         grouped: true,
         quotaProbePaused: input.isQuotaProbePaused?.(item) ?? false,
+        deviceSources: input.deviceSourcesFor?.(item),
         ...(probeKey ? { probeKey } : {}),
         ...(input.onToggleQuotaProbe
           ? { onToggleQuotaProbe: () => input.onToggleQuotaProbe?.(item) }
           : {}),
-        ...(input.onRefreshAccount ? { onRefreshAccount: input.onRefreshAccount } : {}),
+        quotaRefresh: input.quotaRefreshFor?.(item),
         ...(input.onSwitchAccount ? { onSwitchAccount: input.onSwitchAccount } : {}),
         ...(input.onRemoveAccount ? { onRemoveAccount: input.onRemoveAccount } : {}),
       }),

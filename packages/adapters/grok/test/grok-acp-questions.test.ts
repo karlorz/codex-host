@@ -19,6 +19,7 @@ const scenario = process.env.QUESTION_SCENARIO;
 const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0', ...value})+'\\n');
 let operation;
 const ask = () => {
+ if(scenario==='plan') return send({id:'question',method:'_x.ai/exit_plan_mode',params:{sessionId:'fixture',toolCallId:'tool-1',planContent:'# Plan'}});
  const params = { sessionId: scenario==='foreign'?'foreign':'fixture', toolCallId:'tool-1', mode:'default',
    questions:[{question:'Choose', multiSelect:true, options:[{label:'A',description:'First'},{label:'B',description:'Second'}]}] };
  if(scenario==='malformed') params.questions = [];
