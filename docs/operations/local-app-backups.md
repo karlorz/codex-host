@@ -4,6 +4,8 @@ Full app copies made during operator-owned or non-production local build/install
 
 Store new app backups in `~/Library/Application Support/codexhost/app-backups/local-app-build-YYYYMMDDTHHMMSSZ/codexhost.app`. After the replacement is installed and its signature verifies, write the adjacent `install-receipt.json` with absolute `app` and `backup` paths and `full_local_build: true`. The target `app` must be `/Applications/codexhost.app`. Do not mark failed/unverified installations complete. Serialize local installations and their cleanup.
 
+A local rebuild can retain the existing display and distribution versions when no version bump or publication was requested. Record the source commit and tree, complete candidate manifest, packaged CLI and Host Runtime hashes, and installed/running identities in the operation evidence. A restart or unchanged version label does not establish which build is installed. Verify the CLI shipped inside the replacement app; a separate global npm CLI is a different installation and is not updated by replacing the app bundle.
+
 Finish each successful local app installation with:
 
 ```sh
