@@ -200,7 +200,8 @@ The allowlist defaults to empty besides the new Thread (read/watch/send/cancel).
 Enrollment defaults to machine pairing with a recorded expiry (ten years unless revoked sooner), like an SSH authorized key: a Host-authenticated session reuses the same client and allowlist without a new consent. Changing the allowlist is a new trust step. enroll revoke removes the key. --session issues a 24-hour token.
 Does not copy another process's Runtime environment, a Runtime descriptor, or a parent env file.`,
   "enroll append": `codexhost enroll append --client <id> --enrollment-id <id> --thread <local-thread-id> --verbs <read|send|read,send> [--format json|compact]
-Use the enrollment ID from enroll status --client <id> and a bare local Thread ID. Confirm in an interactive Host session.
+Use the enrollment ID from enroll status --client <id> and a bare local Thread ID.
+Run this from an interactive TTY of an authorized Host session. Host injects CODEXHOST_RUNTIME_ENDPOINT and CODEXHOST_RUNTIME_TOKEN into processes it started. A normal macOS Terminal, Orca PTY, or other unmanaged shell does not receive those Host session variables. Do not copy Runtime endpoint or token from another process. A piped or non-TTY Host session cannot confirm.
 Read includes wait. Send includes answers on the local API. Neither adds cancel or watch. Existing grants, enrollment credentials and relay connections are retained.`,
   "enroll status": `codexhost enroll status [--client <id>] [--enrolled-client <id>] [--format json|compact]
 Show the local enrollment store for this login without printing the token. Its allowlist is a snapshot from issuance. Check Host Settings or Console for current grants after append.

@@ -49,6 +49,31 @@ export interface CliRuntimeConnection {
   source: "env" | "enrollment";
 }
 
+function missingHostSessionForAppendError(
+  endpoint: string | undefined,
+  token: string | undefined,
+): DelegationControlError {
+  const missingEnvironmentVariables = [
+    ...(!endpoint ? [DELEGATION_RUNTIME_ENDPOINT_ENV] : []),
+    ...(!token ? [DELEGATION_RUNTIME_TOKEN_ENV] : []),
+  ];
+  return new DelegationControlError(
+    "RUNTIME_UNREACHABLE",
+    `${missingEnvironmentVariables.join(" and ")} ${missingEnvironmentVariables.length === 1 ? "is" : "are"} required. enroll append must run in an interactive TTY of an authorized Host session. Host injects CODEXHOST_RUNTIME_ENDPOINT and CODEXHOST_RUNTIME_TOKEN into processes it started. A normal macOS Terminal, Orca PTY, or other unmanaged shell does not receive those Host session variables. Do not copy Runtime endpoint or token from another process. After the Host session appends access, later thread commands from an unmanaged shell should pass --enrolled-client <id>. If this command is already inside native Codex and those variables are still missing, shell_environment_policy may have filtered the Host-provided CODEXHOST_* variables.`,
+    {
+      reason: "missing_runtime_environment",
+      missingEnvironmentVariables,
+      nativeCodexRecovery: {
+        recommendedPolicy: {
+          inherit: "all",
+          ignoreDefaultExcludes: true,
+          includeOnlyMustContain: [DELEGATION_RUNTIME_ENDPOINT_ENV, DELEGATION_RUNTIME_TOKEN_ENV],
+        },
+      },
+    },
+  );
+}
+
 export function missingRuntimeEnvironmentError(
   endpoint: string | undefined,
   token: string | undefined,
@@ -464,7 +489,7 @@ export async function runEnrollAppend(input: {
   }
   const endpoint = environment[DELEGATION_RUNTIME_ENDPOINT_ENV];
   const token = environment[DELEGATION_RUNTIME_TOKEN_ENV];
-  if (!endpoint || !token) throw missingRuntimeEnvironmentError(endpoint, token);
+  if (!endpoint || !token) throw missingHostSessionForAppendError(endpoint, token);
   assertLoopbackHttpUrl(endpoint);
   const grant = parseEnrollmentGrant({
     clientId: option(parsed, "--client"),
@@ -477,7 +502,7 @@ export async function runEnrollAppend(input: {
   if (!stdin.isTTY) {
     throw new DelegationControlError(
       "ENROLLMENT_DENIED",
-      "Enrollment append requires interactive Host confirmation",
+      "Enrollment append requires interactive Host confirmation in an authorized Host session TTY. A piped or non-TTY Host session cannot confirm. A normal macOS Terminal or Orca PTY is not an authorized Host session and does not receive Host Runtime variables.",
     );
   }
   const prompt = createInterface({ input: stdin, output: diagnosticOutput });

@@ -745,7 +745,96 @@ describe("client enrollment store and Runtime", () => {
           diagnosticOutput,
         }),
       ).toBe(1);
-      expect(JSON.parse(outputText(diagnosticOutput)).error.code).toBe(code);
+      const error = JSON.parse(outputText(diagnosticOutput)).error;
+      expect(error.code).toBe(code);
+      if (code === "ENROLLMENT_DENIED" && extra.length === 0) {
+        expect(error.message).toContain("authorized Host session TTY");
+        expect(error.message).toContain("Orca PTY");
+      }
+      if (code === "RUNTIME_UNREACHABLE") {
+        expect(error.message).toContain("macOS Terminal");
+        expect(error.message).toContain("Do not copy Runtime endpoint or token");
+        expect(error.message).not.toContain(PARENT_TOKEN);
+      }
+    }
+  });
+
+  it("confirms interactive Host TTY append and refuses a declined prompt", async () => {
+    const dataDirectory = await tempDataDir();
+    const enrollment = new EnrollmentAuthority({
+      hostToken: PARENT_TOKEN,
+      dataDirectory,
+      createThread: async (client) => `${client}-own`,
+    });
+    const server = await startDelegationControlServer({
+      token: PARENT_TOKEN,
+      api: controlApi(),
+      enrollment,
+      externalWorkspaceOf: async (id) => (id === "new-target" ? dataDirectory : undefined),
+    });
+    try {
+      await enrollment.publishBootstrap(server.endpoint);
+      const issued = await enrollment.enroll({
+        clientId: "muse",
+        executablePath: "/synthetic/client",
+        attendedHostApprove: true,
+      });
+      const args = [
+        "enroll",
+        "append",
+        "--client",
+        "muse",
+        "--enrollment-id",
+        issued.enrollmentId,
+        "--thread",
+        "new-target",
+        "--verbs",
+        "read,send",
+      ];
+      const environment = {
+        CODEXHOST_DATA_DIR: dataDirectory,
+        [DELEGATION_RUNTIME_ENDPOINT_ENV]: server.endpoint,
+        [DELEGATION_RUNTIME_TOKEN_ENV]: PARENT_TOKEN,
+      };
+      const denied = new PassThrough();
+      const stdinNo = Object.assign(new PassThrough(), { isTTY: true });
+      stdinNo.end("n\n");
+      expect(
+        await runDelegationCli({
+          arguments: args,
+          environment,
+          stdin: stdinNo,
+          diagnosticOutput: denied,
+        }),
+      ).toBe(1);
+      const deniedText = outputText(denied);
+      expect(deniedText).toContain("Add read (includes wait) and send (includes local answers)");
+      expect(JSON.parse(deniedText.slice(deniedText.indexOf("{"))).error.code).toBe(
+        "ENROLLMENT_DENIED",
+      );
+      expect(enrollment.status(`Bearer ${issued.token}`).allowlist).toEqual(issued.allowlist);
+      const output = new PassThrough();
+      const confirmed = new PassThrough();
+      const stdinYes = Object.assign(new PassThrough(), { isTTY: true });
+      stdinYes.end("y\n");
+      expect(
+        await runDelegationCli({
+          arguments: args,
+          environment,
+          stdin: stdinYes,
+          output,
+          diagnosticOutput: confirmed,
+        }),
+      ).toBe(0);
+      expect(outputText(confirmed)).toContain(
+        "Add read (includes wait) and send (includes local answers)",
+      );
+      expect(enrollment.status(`Bearer ${issued.token}`).allowlist).toEqual(
+        expect.arrayContaining([{ threadId: "new-target", verbs: ["read", "send"] }]),
+      );
+    } finally {
+      await server.close();
+      await enrollment.close();
     }
   });
 
@@ -1510,6 +1599,13 @@ describe("client enrollment store and Runtime", () => {
     expect(await runDelegationCli({ arguments: ["enroll", "--help"], output: enrollHelp })).toBe(0);
     const enrollHelpText = outputText(enrollHelp);
     expect(enrollHelpText).toContain("enroll append");
+    const appendHelp = new PassThrough();
+    expect(
+      await runDelegationCli({ arguments: ["enroll", "append", "--help"], output: appendHelp }),
+    ).toBe(0);
+    const appendHelpText = outputText(appendHelp);
+    expect(appendHelpText).toContain("Orca PTY");
+    expect(appendHelpText).toContain("Do not copy Runtime endpoint or token");
     expect(enrollHelpText).toContain("--machine");
     expect(enrollHelpText).toContain("--session");
     expect(enrollHelpText).toContain("consent_ui_unavailable");
