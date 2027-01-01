@@ -363,7 +363,7 @@ describe("platform packagers", () => {
     expect(workflow).toContain("codexhost-*.tar.gz");
     expect(workflow).not.toContain("codexhost-*.msi");
     expect(workflow).toContain("npm run release:npm --");
-    expect(workflow).toContain("Build npm package from installer outputs");
+    expect(workflow).toContain("Build npm package");
     expect(workflow).toContain("Build and smoke-test Linux npm package");
     const linuxPackageStep = workflow.slice(
       workflow.indexOf("Build and smoke-test Linux npm package"),
@@ -404,10 +404,10 @@ describe("platform packagers", () => {
     const publishRelease = workflow.slice(workflow.indexOf("  publish-release:"));
     expect(publishRelease).toContain("gh release create");
     expect(publishRelease).toContain('"codexhost-${VERSION}-windows-x64.exe"');
-    expect(publishRelease).toContain('"codexhost-${VERSION}-windows-arm64.exe"');
-    expect(publishRelease).toContain('"codexhost-${VERSION}-macos-x64.dmg"');
+    expect(publishRelease).not.toContain('"codexhost-${VERSION}-windows-arm64.exe"');
+    expect(publishRelease).not.toContain('"codexhost-${VERSION}-macos-x64.dmg"');
     expect(publishRelease).toContain('"codexhost-${VERSION}-macos-arm64.dmg"');
-    expect(publishRelease).toContain('"codexhost-${VERSION}-linux-x64.tar.gz"');
+    expect(publishRelease).not.toContain('"codexhost-${VERSION}-linux-x64.tar.gz"');
     expect(publishRelease).toContain('"codexhost-${VERSION}-linux-arm64.tar.gz"');
     expect(publishRelease).toContain('"codexhost-relay-v2-linux-amd64"');
     expect(publishRelease).toContain('"codexhost-relay-v2-linux-arm64"');

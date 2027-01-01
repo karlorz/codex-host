@@ -52,6 +52,7 @@ import {
 } from "./shared-js.mjs";
 import { existsSync } from "node:fs";
 import { hostReleaseTarget, npmReleaseUsage, releaseTargetForHost } from "./targets.mjs";
+import { VOICE_RELEASE_ARTIFACT_PATHS } from "./voice-release-artifacts.mjs";
 
 export { NPM_PACKAGE_NAME, NPM_PLATFORM_PACKAGE_NAMES, npmPlatformPackageName, npmTarballFileName };
 
@@ -333,6 +334,9 @@ export function expectedNpmPackagePaths(target) {
     "app/desktop-mcp-client.mjs",
     "app/host-runtime.mjs",
     "app/renderer-extension.js",
+    "app/cpa-live-voice-hook.js",
+    "app/overlay-voice-bootstrap.js",
+    ...VOICE_RELEASE_ARTIFACT_PATHS,
     ...preinstalledHarnessPluginPaths(),
     "licenses/Anthropic-SDK-LICENSE.txt",
     "licenses/Agent-Client-Protocol-SDK-LICENSE.txt",
