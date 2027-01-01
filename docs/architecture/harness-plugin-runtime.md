@@ -8,7 +8,7 @@
 
 预装 Adapter 通过同样的 `manifest.json` 和 `createHarnessAdapter` 工厂加载；`adapter-composition.ts` 已删除，Host 源码、包依赖和 TypeScript references 不再直接引用具体 Adapter 包。预装集合仅由发行清单 [`scripts/release/harness-plugins.json`](../../scripts/release/harness-plugins.json) 决定。原生构造参数、预取和 Claude Code 的直接/Broker 选择仍由相应插件负责。
 
-本地会话导入已使用公共 `sessionImport` 契约、Host 映射事务与动态设置页；Claude Code、Pi、Hermes 和 DSH 已提供实际实现。DSH 通过本机托管 Web 接入，只对接 V4；`0.1.7-rc.1` / `0.1.7-rc.2` / `0.2.0-rc.1` / `0.2.0-rc.2` / `0.2.1-rc.1` / `0.2.1-rc.2` / `0.2.1-rc.3` / `0.2.1-rc.4` / `0.2.1-rc.5` / `0.2.2-rc.1` / `0.2.2-rc.2` / `0.2.2-rc.3` / `0.2.2-rc.4` / `0.2.2-rc.5` / `0.3.0-rc.1` / `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` / `0.3.0-rc.5` / `0.4.0-rc.1` 已通过对应验证，低于 `0.1.7-rc.1` 的版本明确拒绝，其他 SemVer 版本可尝试连接，但仍须通过原生协议校验。Legacy 协议与 V0/V3 已移除。完整原生引用只在 Adapter 与 Host 间流转，详见[会话导入](harness-session-import.md)。普通 Agent Picker、Sidebar 和连接设置也读取同一 Host 的插件描述，不再内置外部 Harness 名单或图标。
+本地会话导入已使用公共 `sessionImport` 契约、Host 映射事务与动态设置页；Claude Code、Pi、Hermes 和 DSH 已提供实际实现。DSH 通过本机托管 Web 接入，只对接 V4；`0.1.7-rc.1` / `0.1.7-rc.2` / `0.2.0-rc.1` / `0.2.0-rc.2` / `0.2.1-rc.1` / `0.2.1-rc.2` / `0.2.1-rc.3` / `0.2.1-rc.4` / `0.2.1-rc.5` / `0.2.2-rc.1` / `0.2.2-rc.2` / `0.2.2-rc.3` / `0.2.2-rc.4` / `0.2.2-rc.5` / `0.3.0-rc.1` / `0.3.0-rc.2` / `0.3.0-rc.3` / `0.3.0-rc.4` / `0.3.0-rc.5` / `0.4.0-rc.1` / `0.4.0-rc.2` 已通过对应验证，低于 `0.1.7-rc.1` 的版本明确拒绝，其他 SemVer 版本可尝试连接，但仍须通过原生协议校验。Legacy 协议与 V0/V3 已移除。完整原生引用只在 Adapter 与 Host 间流转，详见[会话导入](harness-session-import.md)。普通 Agent Picker、Sidebar 和连接设置也读取同一 Host 的插件描述，不再内置外部 Harness 名单或图标。
 
 尚未实现的目标包括：
 
@@ -58,7 +58,7 @@ plugins/
 
 服务端装配的 owner 也可以通过公共 Loader 的 `enabledIds` 提供显式启用集合，替代读取这些根目录的 `enabled.json`；该集合不是浏览器参数，不写回 external 配置。此路径仍复用公共发现、校验、超时、工厂调用和 Registry 关闭机制。
 
-用户可在 Agents / Connections 中停用已获执行许可且 ID 唯一的外部 Session 插件。偏好以 `{ "version": 1, "disabledIds": [...] }` 原子写入 `${CODEXHOST_DATA_DIR}/harness-enablement.json`。用户设置只能否决插件根目录 `enabled.json` 中的执行许可。文件缺失时沿用根目录许可，文件无效时停止加载外部 Session 插件并显示设置错误。只读统计插件仍按根目录许可加载。
+用户可在 Agents / Connections 中停用已获执行许可且 ID 唯一的外部 Session 插件。偏好以 `{ "version": 1, "disabledIds": [...], "enabledIds": [...] }` 原子写入 `${CODEXHOST_DATA_DIR}/harness-enablement.json`。用户设置只能否决插件根目录 `enabled.json` 中的执行许可。文件缺失时沿用根目录许可，但 `grok-bot`、`muse`、`muse-app` 这三个云端 Harness 默认关闭，直到 Connections 开关把它们写入 `enabledIds`。该默认不影响 inbound enrollment / MCP client `grok-bot`。文件无效时停止加载外部 Session 插件并显示设置错误。只读统计插件仍按根目录许可加载。
 
 启动时，Host 从 Manifest 读取设置页需要的插件信息，并在导入、创建 Adapter、预热或探测前跳过已停用的插件。运行中停用会保存设置、立即从活动目录移除 Adapter 并清除可用性与安装检查缓存。已加载的模块保留到 Host 重启，已启动的工作可继续。重新启用时再次验证执行许可，复用已加载的 Adapter，或按需加载启动时跳过的插件。Host 在活动目录变化后通知客户端刷新。共享 Host 的 Session 所有者处理写入，Web 的无认证与安全模式仅提供读取。
 

@@ -1167,6 +1167,7 @@ export function renderComposerAgentControl(
     ownershipError,
     handoffAvailable,
     role,
+    locale,
   );
   reconcileComposerNativeControls(
     control,

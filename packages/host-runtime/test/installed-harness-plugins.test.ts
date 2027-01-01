@@ -21,6 +21,7 @@ const classes = {
   "deepseek-harness": "DeepSeekHarnessAdapter",
   opencode: "OpenCodeAdapter",
   grok: "GrokAdapter",
+  "grok-bot": "GrokBotAdapter",
   omp: "OmpAdapter",
   "qwen-code": "QwenCodeAdapter",
   antigravity: "AntigravityAdapter",
@@ -38,6 +39,8 @@ const classes = {
   qoder: "QoderAdapter",
   "qoder-cn": "QoderAdapter",
   zcode: "ZcodeAdapter",
+  muse: "MuseAdapter",
+  "muse-app": "MuseAppAdapter",
 };
 
 const unavailable: HarnessInspection = {
@@ -45,12 +48,21 @@ const unavailable: HarnessInspection = {
   error: { code: "notInstalled", message: "synthetic", retryable: false },
 };
 
-function load(environment: NodeJS.ProcessEnv = {}) {
+async function load(environment: NodeJS.ProcessEnv = {}) {
+  const data = await mkdtemp(path.join(os.tmpdir(), "installed-plugins-"));
+  await writeFile(
+    path.join(data, "harness-enablement.json"),
+    `${JSON.stringify({
+      version: 1,
+      disabledIds: [],
+      enabledIds: ["grok-bot", "muse", "muse-app"],
+    })}\n`,
+  );
   return loadHarnessPlugins({
     roots: [pluginRoot],
     sharedChunkRoots: [pluginRoot],
     context: {
-      environment: { PATH: "", ...environment },
+      environment: { PATH: "", CODEXHOST_DATA_DIR: data, ...environment },
       platform: process.platform,
       managedRemoteHost: false,
     },
@@ -162,6 +174,7 @@ describe("installed Harness composition", () => {
       ["hermes", "CODEXHOST_HERMES_COMMAND"],
       ["qoder", "CODEXHOST_QODER_COMMAND"],
       ["qoder-cn", "CODEXHOST_QODERCN_COMMAND"],
+      ["muse", "CODEXHOST_MUSE_COMMAND"],
     ];
     let registry: Awaited<ReturnType<typeof load>>;
     beforeAll(async () => {

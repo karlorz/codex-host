@@ -15,7 +15,7 @@ A selected option returns the native shape:
 }
 ```
 
-Unanswered questions are omitted from accepted replies, matching the native protocol. Every choice question permits Other. A typed answer returns `["Other"]` plus `annotations[question].notes`. Optionless questions use the same native notes shape. Selected option previews appear as text in the option description and return in `annotations[question].preview`; multiple selected previews are joined with a blank line. The plugin does not render the native interactive preview UI.
+Unanswered questions are omitted from accepted replies, matching the native protocol. Every choice question permits Other. A typed answer returns `["Other"]` plus `annotations[question].notes`. Optionless questions use the same native notes shape. Selected option previews appear as text in the option description and return in `annotations[question].preview`; multiple selected previews are joined with a blank line. The plugin does not render the native interactive preview UI. Plan-mode **exit / approve / implement** uses the separate `exit_plan_mode` review card; see [Grok plan mode](plan-mode.md).
 
 Desktop dismissal returns `{ "outcome": "cancelled" }`. MCP consent and tool approval responses retain their own wire shapes; an approval cannot answer a question.
 
