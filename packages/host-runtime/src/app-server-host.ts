@@ -6321,7 +6321,6 @@ export class AppServerHost {
     if (typeof externalCwd === "string" && externalCwd.trim()) return externalCwd;
     const stored = await this.#repository.findSummary(threadId).catch(() => undefined);
     if (typeof stored?.cwd === "string" && stored.cwd.trim()) return stored.cwd;
-    if (this.#options.externalOnly) return undefined;
     const official = await this.#readThreadMetadata(threadId).catch(() => null);
     return typeof official?.cwd === "string" && official.cwd.trim() ? official.cwd : undefined;
   }

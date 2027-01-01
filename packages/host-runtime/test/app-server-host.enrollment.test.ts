@@ -13,7 +13,10 @@ import { createStubEnrollmentConsent } from "../src/client-enrollment-consent.js
 import { DelegationControlRegistry } from "../src/delegation-control-registry.js";
 import { startDelegationControlServer } from "../src/delegation-control-server.js";
 import { runDelegationCli } from "../src/delegation-cli.js";
+import type { DelegationControlRegistration } from "../src/delegation-types.js";
 import { ExternalClientRegistry } from "../src/external-clients.js";
+import { sharedDelegationRegistration } from "../src/shared-delegation.js";
+import type { SharedThreadBridge } from "../src/shared-thread-bridge.js";
 import { createFixture, requestId, stopFixture, writeRequest } from "./app-server-host-fixture.js";
 
 it("lists and revokes enrollments on Desktop and console without returning tokens", async () => {
@@ -337,5 +340,130 @@ it("appends a native Codex Thread from official workspace metadata and fails clo
     await stopFixture(fixture);
     await rm(directory, { recursive: true, force: true });
     await rm(allowed, { recursive: true, force: true });
+  }
+});
+
+it("appends a native Codex Thread through the shared-host catalog and Desktop ownership split", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "enrollment-native-shared-"));
+  const registry = new DelegationControlRegistry();
+  const enrollment = new EnrollmentAuthority({
+    hostToken: "host-token",
+    dataDirectory: directory,
+    createThread: async () => "enroll-own",
+  });
+  let catalogApi: DelegationControlRegistration | undefined;
+  const catalog = createFixture({
+    externalOnly: true,
+    environment: { CODEXHOST_DATA_DIR: directory },
+    enrollment,
+    onDelegationApi: (api, extras) => {
+      catalogApi = api;
+      return registry.register(api, { ...extras, harnessCatalog: true });
+    },
+  });
+  const nativeCwdId = "01fixture-shared-native-cwd";
+  const nativeMissingId = "01fixture-shared-native-missing";
+  let buffer = "";
+  catalog.official.stdin.on("data", (chunk) => {
+    buffer += String(chunk);
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const request = JSON.parse(buffer.slice(0, newline));
+      buffer = buffer.slice(newline + 1);
+      if (request.id === undefined) continue;
+      const reply = (result: unknown, error?: unknown) =>
+        writeRequest(catalog.official.stdout, {
+          id: request.id,
+          ...(error ? { error } : { result }),
+        });
+      if (request.method === "thread/read" && request.params.threadId === nativeCwdId) {
+        reply({
+          thread: { id: nativeCwdId, cwd: directory, status: { type: "running" }, turns: [] },
+        });
+        continue;
+      }
+      if (request.method === "thread/read") {
+        reply(undefined, { code: -32602, message: "Thread not found" });
+        continue;
+      }
+      reply({ userAgent: "fixture" });
+    }
+  });
+  registry.register(
+    sharedDelegationRegistration(
+      {
+        ownsThread: async (threadId) => threadId === nativeCwdId,
+        canHandleStart: () => false,
+        threadWorkspace: async () => "/desktop-must-not-win",
+      } as unknown as DelegationControlRegistration,
+      {
+        options: { delegateCreates: true },
+        ownership: async () => new Map(),
+      } as unknown as SharedThreadBridge,
+    ),
+  );
+  const server = await startDelegationControlServer({
+    token: "host-token",
+    api: registry,
+    enrollment,
+    externalWorkspaceOf: (threadId) => registry.threadWorkspace(threadId),
+  });
+  try {
+    writeRequest(catalog.desktopInput, {
+      id: "ready-check",
+      method: "codexhost/thread/ownership/list",
+      params: { threadIds: [] },
+    });
+    await catalog.collector.waitFor((message) => message.id === "ready-check");
+    expect(catalogApi).toBeDefined();
+    const catalogOwns = catalogApi!.ownsThread.bind(catalogApi);
+    catalogApi!.ownsThread = async (threadId) =>
+      threadId === nativeCwdId || (await catalogOwns(threadId));
+    expect(await catalogApi!.ownsThread(nativeCwdId)).toBe(true);
+    expect(await registry.threadWorkspace(nativeCwdId)).toBe(directory);
+    expect(await registry.threadWorkspace(nativeMissingId)).toBeUndefined();
+    await enrollment.publishBootstrap(server.endpoint);
+    const issued = await enrollment.enroll({
+      clientId: "muse",
+      executablePath: "/synthetic/muse",
+      pairing: "machine",
+      attendedHostApprove: true,
+    });
+    const response = await fetch(`${server.endpoint}/v1/enroll/append`, {
+      method: "POST",
+      headers: { authorization: "Bearer host-token" },
+      body: JSON.stringify({
+        clientId: "muse",
+        enrollmentId: issued.enrollmentId,
+        threadId: nativeCwdId,
+        verbs: ["read", "send"],
+        approved: true,
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(enrollment.status(`Bearer ${issued.token}`).allowlist).toEqual(
+      expect.arrayContaining([{ threadId: nativeCwdId, verbs: ["read", "send"] }]),
+    );
+    const missing = await fetch(`${server.endpoint}/v1/enroll/append`, {
+      method: "POST",
+      headers: { authorization: "Bearer host-token" },
+      body: JSON.stringify({
+        clientId: "muse",
+        enrollmentId: issued.enrollmentId,
+        threadId: nativeMissingId,
+        verbs: ["read"],
+        approved: true,
+      }),
+    });
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toMatchObject({
+      error: { code: "THREAD_NOT_FOUND", message: "No matching local Thread" },
+    });
+  } finally {
+    await server.close();
+    registry.close();
+    await enrollment.close();
+    await stopFixture(catalog);
+    await rm(directory, { recursive: true, force: true });
   }
 });
