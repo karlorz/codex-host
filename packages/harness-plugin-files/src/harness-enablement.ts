@@ -12,7 +12,24 @@ import { renameWithWindowsRetry } from "./rename-with-windows-retry.js";
 const schema = z.looseObject({
   version: z.literal(1),
   disabledIds: z.array(harnessPluginIdSchema),
+  enabledIds: z.array(harnessPluginIdSchema).optional(),
 });
+
+/** Cloud Harnesses that stay off until Connections/CLI enablement persists them. */
+export const DEFAULT_OPT_IN_HARNESS_IDS = Object.freeze(["grok-bot", "muse", "muse-app"]);
+
+export type HarnessEnablementSettings = z.infer<typeof schema>;
+
+export function isHarnessPersistedEnabled(
+  settings: Pick<HarnessEnablementSettings, "disabledIds" | "enabledIds">,
+  id: string,
+): boolean {
+  if (settings.disabledIds.some((disabled) => disabled === id)) return false;
+  if ((DEFAULT_OPT_IN_HARNESS_IDS as readonly string[]).includes(id)) {
+    return (settings.enabledIds ?? []).some((enabled) => enabled === id);
+  }
+  return true;
+}
 
 export class HarnessEnablementStore {
   readonly #file: string;
@@ -32,7 +49,7 @@ export class HarnessEnablementStore {
       text = await readFile(this.#file, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
-        return { version: 1, disabledIds: [] };
+        return { version: 1, disabledIds: [], enabledIds: [] };
       throw new Error("Could not read Harness enablement settings.", { cause: error });
     }
     try {
@@ -57,11 +74,25 @@ export class HarnessEnablementStore {
     try {
       const previous = await this.read();
       const disabledIds = new Set(previous.disabledIds);
-      if (enabled ? !disabledIds.delete(pluginId) : disabledIds.has(pluginId)) return;
-      if (!enabled) disabledIds.add(pluginId);
+      const enabledIds = new Set(previous.enabledIds ?? []);
+      const optIn = (DEFAULT_OPT_IN_HARNESS_IDS as readonly string[]).includes(pluginId);
+      if (enabled) {
+        const wasDisabled = disabledIds.delete(pluginId);
+        const needsOptIn = optIn && !enabledIds.has(pluginId);
+        if (!wasDisabled && !needsOptIn) return;
+        if (optIn) enabledIds.add(pluginId);
+      } else {
+        if (disabledIds.has(pluginId) && !enabledIds.has(pluginId)) return;
+        disabledIds.add(pluginId);
+        enabledIds.delete(pluginId);
+      }
       const temporary = `${this.#file}.${randomUUID()}.tmp`;
       try {
-        const value = { ...previous, disabledIds: [...disabledIds].sort() };
+        const value = {
+          ...previous,
+          disabledIds: [...disabledIds].sort(),
+          enabledIds: [...enabledIds].sort(),
+        };
         await writeFile(temporary, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
         await renameWithWindowsRetry(temporary, this.#file);
       } finally {

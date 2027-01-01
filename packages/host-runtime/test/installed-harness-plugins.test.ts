@@ -48,12 +48,21 @@ const unavailable: HarnessInspection = {
   error: { code: "notInstalled", message: "synthetic", retryable: false },
 };
 
-function load(environment: NodeJS.ProcessEnv = {}) {
+async function load(environment: NodeJS.ProcessEnv = {}) {
+  const data = await mkdtemp(path.join(os.tmpdir(), "installed-plugins-"));
+  await writeFile(
+    path.join(data, "harness-enablement.json"),
+    `${JSON.stringify({
+      version: 1,
+      disabledIds: [],
+      enabledIds: ["grok-bot", "muse", "muse-app"],
+    })}\n`,
+  );
   return loadHarnessPlugins({
     roots: [pluginRoot],
     sharedChunkRoots: [pluginRoot],
     context: {
-      environment: { PATH: "", ...environment },
+      environment: { PATH: "", CODEXHOST_DATA_DIR: data, ...environment },
       platform: process.platform,
       managedRemoteHost: false,
     },

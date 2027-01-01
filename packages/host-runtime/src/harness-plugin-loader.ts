@@ -24,6 +24,7 @@ import {
   HarnessEnablementStore,
   discoverHarnessPlugins,
   inspectSharedChunkDirectory,
+  isHarnessPersistedEnabled,
   pluginResourcePath,
   readPluginIcon,
   type InstalledHarnessPlugin,
@@ -460,11 +461,11 @@ export async function loadHarnessPlugins(
   const existing = new Set(registry.list().map(({ id }) => id));
   const store = new HarnessEnablementStore(options.context.environment);
   const preferences = await store.read().catch(() => null);
-  const disabled = new Set(preferences?.disabledIds);
   const pending = candidates.filter(
     ({ manifest }) =>
       !existing.has(manifest.id) &&
-      (manifest.kind === "usage" || (preferences !== null && !disabled.has(manifest.id))),
+      (manifest.kind === "usage" ||
+        (preferences !== null && isHarnessPersistedEnabled(preferences, manifest.id))),
   );
   // Each plugin gets a full import/factory budget. Four workers overlap a slow
   // neighbor without shrinking later plugins to whatever time remains.

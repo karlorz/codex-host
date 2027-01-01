@@ -21,6 +21,7 @@ import {
   HarnessLaunchSettingsStore,
   HarnessPreferencesStore,
   getGrokComputerUseSettings,
+  isHarnessPersistedEnabled,
   setGrokComputerUse,
 } from "@codexhost/harness-plugin-files";
 import {
@@ -3054,8 +3055,8 @@ export class AppServerHost {
   async #sharedHarnessDisabled(id: ExternalHarnessId): Promise<boolean> {
     if (!this.#options.sharedHarnessEnablement) return false;
     try {
-      const { disabledIds } = await this.#options.sharedHarnessEnablement.read();
-      return disabledIds.some((disabled) => disabled === id);
+      const settings = await this.#options.sharedHarnessEnablement.read();
+      return !isHarnessPersistedEnabled(settings, id);
     } catch (error) {
       this.#diagnose(error);
       return true;

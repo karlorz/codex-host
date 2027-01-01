@@ -90,7 +90,12 @@ export {
   readPluginIcon,
 } from "./plugin-files.js";
 
-export { HarnessEnablementStore } from "./harness-enablement.js";
+export {
+  DEFAULT_OPT_IN_HARNESS_IDS,
+  HarnessEnablementStore,
+  isHarnessPersistedEnabled,
+} from "./harness-enablement.js";
+export type { HarnessEnablementSettings } from "./harness-enablement.js";
 export {
   raceVersionedCatalog,
   type VersionedCatalogRaceOptions,

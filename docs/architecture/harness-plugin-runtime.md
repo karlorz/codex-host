@@ -58,7 +58,7 @@ plugins/
 
 服务端装配的 owner 也可以通过公共 Loader 的 `enabledIds` 提供显式启用集合，替代读取这些根目录的 `enabled.json`；该集合不是浏览器参数，不写回 external 配置。此路径仍复用公共发现、校验、超时、工厂调用和 Registry 关闭机制。
 
-用户可在 Agents / Connections 中停用已获执行许可且 ID 唯一的外部 Session 插件。偏好以 `{ "version": 1, "disabledIds": [...] }` 原子写入 `${CODEXHOST_DATA_DIR}/harness-enablement.json`。用户设置只能否决插件根目录 `enabled.json` 中的执行许可。文件缺失时沿用根目录许可，文件无效时停止加载外部 Session 插件并显示设置错误。只读统计插件仍按根目录许可加载。
+用户可在 Agents / Connections 中停用已获执行许可且 ID 唯一的外部 Session 插件。偏好以 `{ "version": 1, "disabledIds": [...], "enabledIds": [...] }` 原子写入 `${CODEXHOST_DATA_DIR}/harness-enablement.json`。用户设置只能否决插件根目录 `enabled.json` 中的执行许可。文件缺失时沿用根目录许可，但 `grok-bot`、`muse`、`muse-app` 这三个云端 Harness 默认关闭，直到 Connections 开关把它们写入 `enabledIds`。该默认不影响 inbound enrollment / MCP client `grok-bot`。文件无效时停止加载外部 Session 插件并显示设置错误。只读统计插件仍按根目录许可加载。
 
 启动时，Host 从 Manifest 读取设置页需要的插件信息，并在导入、创建 Adapter、预热或探测前跳过已停用的插件。运行中停用会保存设置、立即从活动目录移除 Adapter 并清除可用性与安装检查缓存。已加载的模块保留到 Host 重启，已启动的工作可继续。重新启用时再次验证执行许可，复用已加载的 Adapter，或按需加载启动时跳过的插件。Host 在活动目录变化后通知客户端刷新。共享 Host 的 Session 所有者处理写入，Web 的无认证与安全模式仅提供读取。
 

@@ -1,4 +1,8 @@
-import { readPluginIcon, type HarnessEnablementStore } from "@codexhost/harness-plugin-files";
+import {
+  isHarnessPersistedEnabled,
+  readPluginIcon,
+  type HarnessEnablementStore,
+} from "@codexhost/harness-plugin-files";
 import type {
   HarnessEnablementGetResult,
   HarnessEnablementSetResult,
@@ -46,12 +50,14 @@ export class HarnessEnablement {
     const [candidates, settings] = await Promise.all([
       this.#candidates(),
       this.store.read().then(
-        ({ disabledIds }) => ({ disabledIds, error: undefined }),
-        (error: Error) => ({ disabledIds: [], error: error.message }),
+        (value) => ({ value, error: undefined as string | undefined }),
+        (error: Error) => ({
+          value: { version: 1 as const, disabledIds: [], enabledIds: [] },
+          error: error.message,
+        }),
       ),
     ]);
-    const { disabledIds, error } = settings;
-    const disabled = new Set(disabledIds);
+    const { value, error } = settings;
     const harnesses = await Promise.all(
       candidates.map(async (candidate) => {
         const { root, manifest } = candidate;
@@ -59,7 +65,7 @@ export class HarnessEnablement {
         const icon = manifest.icon
           ? await readPluginIcon(root, manifest.icon).catch(() => undefined)
           : undefined;
-        const enabled = !error && !disabled.has(id);
+        const enabled = !error && isHarnessPersistedEnabled(value, id);
         return {
           plugin: {
             id,
