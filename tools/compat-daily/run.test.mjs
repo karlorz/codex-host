@@ -23,6 +23,7 @@ import {
   parseAppcast,
   readPins,
   recoveredPinIssues,
+  trackerMarker,
 } from "./run.mjs";
 import { describe, it } from "node:test";
 
@@ -68,62 +69,36 @@ describe("compat-daily pins", () => {
     );
   });
 
-  it("supersedes previous same-pin issues when Sparkle moves and the pin is unchanged", () => {
+  it("matches legacy trackers and ignores pull requests and unrelated bugs", () => {
     const pins = readPins(files);
-    const finding = evaluate(pins, { version: "26.1016.62342", build: "21477" }).findings[0];
-    const exact = { number: 9, title: finding.title };
-    assert.deepEqual(livePinIssue(finding, [exact], pins), {
-      number: 9,
-      title: finding.title,
-      kind: "exact",
+    const latest = { version: "26.1016.62342", build: "21477" };
+    const finding = evaluate(pins, latest).findings[0];
+    const legacy = {
+      number: 84,
+      title: `compat-daily/work-voice: pin ${pins.workVersion} behind desktop 26.1016.61520`,
+      labels: ["compat-broken", "bug", "triage"],
+    };
+    assert.deepEqual(livePinIssue(finding, [legacy], latest), {
+      number: 84,
+      title: legacy.title,
+      labels: ["triage"],
+      kind: "refresh",
       previous: [],
     });
-    const olderSparkle = {
-      number: 25,
-      title: `compat-daily/work-voice: pin ${pins.workVersion} behind desktop 26.1016.61520`,
-    };
-    assert.deepEqual(livePinIssue(finding, [olderSparkle], pins), {
-      kind: "supersede",
-      previous: [{ number: 25, title: olderSparkle.title }],
-    });
-    assert.deepEqual(
-      livePinIssue(finding, [
-        { number: 1, title: "compat-daily/work-voice: pin 26.9.1 behind desktop 26.1016.62342" },
-      ]),
-      {
-        number: 1,
-        title: "compat-daily/work-voice: pin 26.9.1 behind desktop 26.1016.62342",
-        kind: "refresh",
-        previous: [],
-      },
-    );
+    assert.equal(livePinIssue(finding, [{ ...legacy, pull_request: {} }], latest), undefined);
+    assert.equal(livePinIssue(finding, [{ ...legacy, labels: ["bug"] }], latest), undefined);
     assert.equal(
-      livePinIssue(finding, [{ number: 2, title: olderSparkle.title, pull_request: {} }], pins),
+      livePinIssue(finding, [{ number: 4, title: "Work voice fails", labels: ["bug"] }], latest),
       undefined,
     );
-    assert.deepEqual(
-      livePinIssue(
-        finding,
-        [
-          { number: 40, title: olderSparkle.title },
-          { number: 25, title: olderSparkle.title },
-        ],
-        pins,
-      ),
-      {
-        kind: "supersede",
-        previous: [
-          { number: 25, title: olderSparkle.title },
-          { number: 40, title: olderSparkle.title },
-        ],
-      },
-    );
-    assert.deepEqual(livePinIssue(finding, [exact, olderSparkle], pins), {
-      number: 9,
+    const migrated = {
+      number: 84,
       title: finding.title,
-      kind: "exact",
-      previous: [{ number: 25, title: olderSparkle.title }],
-    });
+      body: trackerMarker(finding, latest),
+      labels: ["qualification-needed", "triage"],
+    };
+    assert.equal(livePinIssue(finding, [migrated], latest).kind, "unchanged");
+    assert.equal(livePinIssue(finding, [migrated], { ...latest, build: "21478" }).kind, "refresh");
   });
 
   it("reads Renderer voice pins from source", () => {
@@ -154,7 +129,9 @@ describe("compat-daily pins", () => {
 
   it("reports Chat and Work when Sparkle is ahead of both pins", () => {
     const report = evaluate(readPins(files), { version: "26.1016.61520", build: "21421" });
+    assert.equal(report.status, "QUALIFICATION_NEEDED");
     assert.equal(report.findings.length, 2);
+    assert.equal(report.findings[0]?.classification, "qualification-needed");
     assert.equal(report.findings[0]?.surface, "work-voice");
     assert.equal(report.findings[1]?.surface, "chat-voice");
     assert.match(report.findings[1]?.title ?? "", /chat-voice/);
@@ -219,6 +196,7 @@ describe("compat-daily pins", () => {
       nativeChat: files.nativeChat.replace("26.1013.40934", "26.1016.51333"),
     };
     const report = evaluate(readPins(matched), { version: "26.1016.51333", build: "21161" });
+    assert.equal(report.status, "NO_DRIFT");
     assert.equal(report.findings.length, 0);
   });
 
@@ -282,16 +260,24 @@ async function workflowFixture(report, issues = []) {
     rest: {
       issues: {
         getLabel: async () => ({}),
-        listForRepo: async () => ({ data: issues }),
-        listComments: async () => ({ data: comments }),
+        listForRepo: async () => ({ data: issues.filter((issue) => issue.state !== "closed") }),
+        listComments: async (args) => ({
+          data: comments.filter((comment) => comment.issue_number === args.issue_number),
+        }),
         create: async (args) => {
           const number = nextIssueNumber;
           nextIssueNumber += 1;
-          created.push({ ...args, number });
+          const issue = { ...args, number, state: "open" };
+          created.push(issue);
+          issues.push(issue);
           return { data: { number } };
         },
         createComment: async (args) => comments.push({ ...args, user: { type: "Bot" } }),
-        update: async (args) => updated.push(args),
+        update: async (args) => {
+          updated.push(args);
+          const issue = issues.find((candidate) => candidate.number === args.issue_number);
+          if (issue) Object.assign(issue, args);
+        },
       },
     },
     paginate: async (method, args) => (await method(args)).data,
@@ -300,7 +286,7 @@ async function workflowFixture(report, issues = []) {
     name,
     eventName = "push",
     ref = "refs/heads/stable",
-    compareOutcome = "failure",
+    compareOutcome = "success",
   ) => {
     const step = steps.find((step) => step.startsWith(name + "\n"));
     assert.ok(step, name);
@@ -346,113 +332,172 @@ async function workflowFixture(report, issues = []) {
       { env: { GITHUB_WORKSPACE: new URL("../..", import.meta.url).href } },
     );
   };
-  return { run, created, comments, updated };
+  const summaries = [];
+  const runSummary = async (compareOutcome = "success") => {
+    const step = steps.find((item) => item.startsWith("Summarize macOS voice monitoring\n"));
+    assert.ok(step);
+    const script = step
+      .split("          script: |\n")[1]
+      .split(/\n(?=\S| {1,10}\S)/u)[0]
+      .split("\n")
+      .map((line) => line.slice(12))
+      .join("\n");
+    const core = {
+      summary: {
+        addRaw: (text) => {
+          summaries.push(text);
+          return { write: async () => {} };
+        },
+      },
+    };
+    await new AsyncFunction("require", "core", "process", script)(
+      () => ({ readFileSync: () => JSON.stringify(report) }),
+      core,
+      { env: { COMPARE_OUTCOME: compareOutcome } },
+    );
+  };
+  return { run, runSummary, summaries, created, comments, updated };
 }
 
-it("runs drift and recovery workflow steps in separate scopes", async () => {
-  const issue = {
-    number: 4,
-    title: "compat-daily/chat-voice: pin 26.1013.40934 behind desktop 26.1016.61520",
-  };
-  const report = evaluate(
-    { ...readPins(files), chatVersion: "26.1016.61520" },
-    {
-      version: "26.1016.62342",
-      build: "21477",
-      publishedAt: "release date",
-      architecture: "arm64",
-      minimumSystemVersion: "13.0",
-      phasedRolloutInterval: "86400",
-    },
+it("summarizes advisory and unknown outcomes without a live voice claim", async () => {
+  const advisory = await workflowFixture(
+    evaluate(readPins(files), { version: "26.1215.41732", build: "45005" }),
   );
-  const { run, created, comments } = await workflowFixture(report, [issue]);
-  await run("Open or update issues on pin drift");
-  assert.equal(created.length, 2);
-  assert.match(created[0].body, /macOS/u);
-  assert.match(created[0].body, /Public macOS feed release/u);
-  assert.match(created[0].body, /Published: release date/u);
-  assert.match(created[0].body, /Architecture: arm64; minimum macOS: 13.0/u);
-  assert.match(created[0].body, /Phased rollout interval: 86400/u);
-  assert.match(
-    created[0].body,
-    /Installation-specific availability and live voice behavior: not checked/u,
-  );
-  assert.match(created[0].body, /checked-sha/u);
-  assert.match(created[0].body, /refs\/heads\/stable/u);
-  const recovery = await workflowFixture(report, [issue]);
-  await recovery.run(
-    "Comment on matching voice pins",
-    "workflow_dispatch",
-    "refs/heads/stable",
-    "success",
-  );
-  assert.equal(recovery.comments.length, 1);
-  assert.equal(recovery.comments[0].issue_number, 4);
-  assert.match(recovery.comments[0].body, /does not verify microphone/);
-  assert.match(recovery.comments[0].body, /checked-sha/u);
-  assert.match(recovery.comments[0].body, /refs\/heads\/stable/u);
-  await recovery.run("Comment on matching voice pins");
-  assert.equal(recovery.comments.length, 1);
-  assert.equal(comments.length, 1); // Supersession comment from the drift step.
-
-  const duplicate = await workflowFixture(report, [{ title: report.findings[0].title, number: 9 }]);
-  await duplicate.run("Open or update issues on pin drift");
-  assert.match(duplicate.comments[0].body, /checked-sha/u);
-  assert.match(duplicate.comments[0].body, /refs\/heads\/stable/u);
+  await advisory.runSummary();
+  assert.match(advisory.summaries[0], /QUALIFICATION_NEEDED/u);
+  assert.match(advisory.summaries[0], /live voice are not checked/u);
+  const unknown = await workflowFixture({
+    status: "UNKNOWN",
+    error: "Appcast HTTP 503",
+    findings: [],
+  });
+  await unknown.runSummary("failure");
+  assert.match(unknown.summaries[0], /UNKNOWN/u);
+  assert.match(unknown.summaries[0], /Appcast HTTP 503/u);
+  await advisory.runSummary("skipped");
+  assert.match(advisory.summaries[1], /UNKNOWN/u);
+  assert.match(advisory.summaries[1], /Comparison did not run/u);
 });
 
-it("opens a new issue and closes the previous same-pin tracker as superseded", async () => {
-  const report = evaluate(readPins(files), { version: "26.1016.62342", build: "21477" });
+it("migrates legacy trackers in place and leaves unchanged daily runs alone", async () => {
+  const report = evaluate(readPins(files), {
+    version: "26.1016.62342",
+    build: "21477",
+    publishedAt: "release date",
+    architecture: "arm64",
+    minimumSystemVersion: "13.0",
+    phasedRolloutInterval: "86400",
+  });
   const issues = [
     {
-      number: 25,
-      title: `compat-daily/work-voice: pin ${report.pins.workVersion} behind desktop 26.1016.61520`,
+      number: 84,
+      title: "compat-daily/work-voice: pin 26.1016.51333 behind desktop 26.1016.61520",
+      labels: ["compat-broken", "bug", "triage"],
     },
     {
-      number: 26,
-      title: `compat-daily/chat-voice: pin ${report.pins.chatVersion} behind desktop 26.1016.61520`,
+      number: 83,
+      title: "compat-daily/chat-voice: pin 26.1013.40934 behind desktop 26.1016.61520",
+      labels: [{ name: "compat-broken" }, { name: "bug" }],
+    },
+    {
+      number: 4,
+      title: "compat-daily/chat-voice: pin 26.1013.40934 behind desktop 26.1016.61520",
+      labels: ["compat-broken", "bug"],
+      body: "Functional acceptance tracker",
     },
   ];
-  const { run, created, comments, updated } = await workflowFixture(report, issues);
-  await run("Open or update issues on pin drift");
-  assert.equal(created.length, 2);
-  assert.equal(created[0].title, report.findings[0].title);
-  assert.equal(created[1].title, report.findings[1].title);
-  assert.equal(updated.length, 2);
-  assert.equal(updated[0].issue_number, 25);
-  assert.equal(updated[0].state, "closed");
-  assert.equal(updated[1].issue_number, 26);
-  assert.equal(updated[1].state, "closed");
-  assert.equal(comments.length, 2);
-  assert.match(comments[0].body, /Superseded by #100/u);
-  assert.match(comments[0].body, /26\.1016\.62342/u);
-  assert.match(comments[0].body, /checked-sha/u);
-  assert.match(comments[1].body, /Superseded by #101/u);
+  const fixture = await workflowFixture(report, issues);
+  await fixture.run("Open or update issues on pin drift");
+  assert.equal(fixture.created.length, 0);
+  assert.deepEqual(
+    fixture.updated.map((update) => update.issue_number),
+    [84, 83],
+  );
+  assert.deepEqual(issues[0].labels, ["triage", "qualification-needed"]);
+  assert.deepEqual(issues[1].labels, ["qualification-needed"]);
+  assert.match(issues[0].body, /Public macOS feed release/u);
+  assert.match(
+    issues[0].body,
+    /Installation-specific availability and live voice behavior: not checked/u,
+  );
+  assert.match(issues[0].body, /checked-sha/u);
+  assert.match(issues[0].body, /refs\/heads\/stable/u);
+  assert.equal(issues[0].body.includes(trackerMarker(report.findings[0], report.latest)), true);
+  assert.equal(issues[2].body, "Functional acceptance tracker");
+  assert.deepEqual(issues[2].labels, ["compat-broken", "bug"]);
+  await fixture.run("Open or update issues on pin drift");
+  assert.equal(fixture.updated.length, 2);
+  assert.equal(fixture.comments.length, 2);
+  assert.match(fixture.comments[0].body, /Previous monitoring tracker state/u);
 });
 
-it("closes leftover same-pin issues when the exact tracker already exists", async () => {
+it("retains one tracker per surface and records duplicate supersession without a fixed claim", async () => {
   const report = evaluate(readPins(files), { version: "26.1016.62342", build: "21477" });
+  const finding = report.findings[0];
   const issues = [
-    { number: 9, title: report.findings[0].title },
     {
-      number: 25,
+      number: 84,
       title: `compat-daily/work-voice: pin ${report.pins.workVersion} behind desktop 26.1016.61520`,
+      labels: ["compat-broken", "bug"],
     },
-    { number: 10, title: report.findings[1].title },
+    {
+      number: 85,
+      title: finding.title,
+      labels: ["qualification-needed"],
+      body: trackerMarker(finding, report.latest),
+    },
+    {
+      number: 83,
+      title: `compat-daily/chat-voice: pin ${report.pins.chatVersion} behind desktop 26.1016.61520`,
+      labels: ["compat-broken", "bug"],
+    },
   ];
   const { run, created, comments, updated } = await workflowFixture(report, issues);
   await run("Open or update issues on pin drift");
   assert.equal(created.length, 0);
-  assert.equal(updated.length, 3);
-  assert.equal(updated[0].issue_number, 9);
-  assert.equal(updated[0].title, report.findings[0].title);
-  assert.equal(updated[1].issue_number, 25);
-  assert.equal(updated[1].state, "closed");
-  assert.equal(updated[2].issue_number, 10);
-  assert.equal(comments.length, 3);
-  assert.match(comments[0].body, /pin drift re-failed/u);
-  assert.match(comments[1].body, /Superseded by #9/u);
-  assert.match(comments[2].body, /pin drift re-failed/u);
+  assert.equal(issues[0].state, "closed");
+  assert.equal(issues[0].state_reason, "not_planned");
+  assert.match(comments[0].body, /Superseded by #85/u);
+  assert.match(comments[0].body, /without a live-voice acceptance claim/u);
+  assert.ok(updated.some((update) => update.issue_number === 83));
+  await run("Open or update issues on pin drift");
+  assert.equal(comments.length, 2);
+  assert.equal(updated.length, 2);
+});
+
+it("creates new qualification trackers only when the surface has no tracker", async () => {
+  const report = evaluate(readPins(files), { version: "26.1016.62342", build: "21477" });
+  const fixture = await workflowFixture(report, [
+    { number: 4, title: "Chat and Work voice functional acceptance", labels: ["bug"] },
+  ]);
+  await fixture.run("Open or update issues on pin drift");
+  assert.equal(fixture.created.length, 2);
+  for (const issue of fixture.created) {
+    assert.deepEqual(issue.labels, ["qualification-needed"]);
+    assert.match(issue.title, /qualification needed/u);
+  }
+  await fixture.run("Open or update issues on pin drift");
+  assert.equal(fixture.created.length, 2);
+  assert.equal(fixture.updated.length, 0);
+  assert.equal(fixture.comments.length, 0);
+});
+
+it("comments once when a legacy tracker baseline matches without claiming acceptance", async () => {
+  const pins = { ...readPins(files), chatVersion: "26.1016.61520" };
+  const report = evaluate(pins, { version: "26.1016.61520", build: "21421" });
+  const issue = {
+    number: 83,
+    title: "compat-daily/chat-voice: pin 26.1013.40934 behind desktop 26.1016.61520",
+    labels: ["compat-broken", "bug"],
+  };
+  const fixture = await workflowFixture(report, [issue]);
+  await fixture.run("Comment on matching voice pins");
+  await fixture.run("Comment on matching voice pins");
+  assert.equal(fixture.comments.length, 1);
+  assert.equal(fixture.comments[0].issue_number, 83);
+  assert.match(fixture.comments[0].body, /does not verify microphone/u);
+  assert.match(fixture.comments[0].body, /remains open for acceptance review/u);
+  assert.equal(fixture.updated.length, 0);
 });
 
 it("does not publish drift or recovery from PRs or non-default branches", async () => {
@@ -468,19 +513,44 @@ it("does not publish drift or recovery from PRs or non-default branches", async 
     ["workflow_dispatch", "refs/tags/stable"],
     ["push", "refs/heads/main"],
   ]) {
-    const { run, created, comments } = await workflowFixture(report, [issue]);
+    const { run, created, comments, updated } = await workflowFixture(report, [issue]);
     await run("Open or update issues on pin drift", event, ref);
     await run("Comment on matching voice pins", event, ref);
-    assert.deepEqual({ created, comments }, { created: [], comments: [] }, `${event}: ${ref}`);
+    assert.deepEqual(
+      { created, comments, updated },
+      { created: [], comments: [], updated: [] },
+      `${event}: ${ref}`,
+    );
   }
 });
 
 it("skips both issue steps for structured operational errors", async () => {
-  const report = { error: "Appcast HTTP 503", findings: [] };
-  const { run, created, comments } = await workflowFixture(report);
-  await run("Open or update issues on pin drift", "workflow_dispatch");
-  await run("Comment on matching voice pins", "workflow_dispatch");
-  assert.deepEqual({ created, comments }, { created: [], comments: [] });
+  const report = { status: "UNKNOWN", error: "Appcast HTTP 503", findings: [] };
+  const { run, created, comments, updated } = await workflowFixture(report);
+  await run(
+    "Open or update issues on pin drift",
+    "workflow_dispatch",
+    "refs/heads/stable",
+    "failure",
+  );
+  await run("Comment on matching voice pins", "workflow_dispatch", "refs/heads/stable", "failure");
+  assert.deepEqual({ created, comments, updated }, { created: [], comments: [], updated: [] });
+});
+
+it("exits successfully with advisory JSON for newer public feed versions", () => {
+  const entry = fileURLToPath(new URL("./run.mjs", import.meta.url));
+  const xml = `<item><sparkle:shortVersionString>26.1215.41732</sparkle:shortVersionString><sparkle:version>45005</sparkle:version></item>`;
+  const preload = `data:text/javascript,${encodeURIComponent(`globalThis.fetch = async () => ({ok:true,text:async()=>${JSON.stringify(xml)}});`)}`;
+  const result = spawnSync(process.execPath, ["--import", preload, entry], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.status, "QUALIFICATION_NEEDED");
+  assert.deepEqual(
+    report.findings.map((finding) => finding.surface),
+    ["work-voice", "chat-voice"],
+  );
+  assert.equal(report.latest.build, "45005");
+  assert.equal(report.feed.installationAvailability, "not-checked");
 });
 
 it("prints structured JSON and fails for fetch, parse and pin-loading errors", () => {
@@ -489,6 +559,7 @@ it("prints structured JSON and fails for fetch, parse and pin-loading errors", (
     const result = spawnSync(process.execPath, args, { encoding: "utf8" });
     assert.equal(result.status, 1, result.stderr);
     const report = JSON.parse(result.stdout);
+    assert.equal(report.status, "UNKNOWN");
     assert.match(report.error, message);
     assert.deepEqual(report.findings, []);
     assert.match(result.stderr, message);
@@ -501,6 +572,10 @@ it("prints structured JSON and fails for fetch, parse and pin-loading errors", (
     [
       'return {ok:true,text:async()=>"<item><sparkle:shortVersionString>invalid</sparkle:shortVersionString><sparkle:version>1</sparkle:version></item>"}',
       /Invalid.*version/u,
+    ],
+    [
+      'return {ok:true,text:async()=>"<item><sparkle:shortVersionString>26.1215.41732</sparkle:shortVersionString><sparkle:version>bad</sparkle:version></item>"}',
+      /Invalid Desktop build/u,
     ],
   ]) {
     const preload = `data:text/javascript,${encodeURIComponent(`globalThis.fetch = async () => {${mock}};`)}`;
@@ -637,6 +712,8 @@ it("refreshes same-feed trackers after acceptance advances without opening dupli
   const issues = old.findings.map((finding, index) => ({
     number: 43 + index,
     title: finding.title,
+    labels: ["qualification-needed"],
+    body: trackerMarker(finding, latest),
   }));
   const { run, created, updated } = await workflowFixture(report, issues);
   await run("Open or update issues on pin drift");
@@ -669,10 +746,12 @@ it("rejects stale reviewed evidence and an unreviewed source graph instead of fa
   try {
     const relative = "packages/renderer-extension";
     mkdirSync(path.join(root, "scripts/release"), { recursive: true });
-    copyFileSync(
-      path.join(repository, "scripts/release/voice-release-artifacts.mjs"),
-      path.join(root, "scripts/release/voice-release-artifacts.mjs"),
-    );
+    for (const name of ["voice-release-artifacts.mjs", "voice-acceptance.mjs"]) {
+      copyFileSync(
+        path.join(repository, "scripts/release", name),
+        path.join(root, "scripts/release", name),
+      );
+    }
     for (const name of ["src", "scripts", "voice-reviewed-evidence.json"]) {
       cpSync(path.join(repository, relative, name), path.join(root, relative, name), {
         recursive: true,
@@ -688,6 +767,15 @@ it("rejects stale reviewed evidence and an unreviewed source graph instead of fa
       loadMonitoringBaselines(root),
       /matching scoped compatibility review|not qualified/u,
     );
+    const entry = path.join(root, "tools/compat-daily/run.mjs");
+    mkdirSync(path.dirname(entry), { recursive: true });
+    copyFileSync(fileURLToPath(new URL("./run.mjs", import.meta.url)), entry);
+    const result = spawnSync(process.execPath, [entry], { encoding: "utf8" });
+    assert.equal(result.status, 1, result.stderr);
+    const errorReport = JSON.parse(result.stdout);
+    assert.equal(errorReport.status, "UNKNOWN");
+    assert.match(errorReport.error, /matching scoped compatibility review|not qualified/u);
+    assert.deepEqual(errorReport.findings, []);
     writeFileSync(evidencePath, original);
     const source = path.join(root, relative, "src/renderer-native-chat-voice.ts");
     writeFileSync(source, readFileSync(source, "utf8") + "\n// simulated source change\n");

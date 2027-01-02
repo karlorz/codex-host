@@ -2,8 +2,8 @@ name: Compat Daily
 
 # Compare the public macOS release feed to validated voice monitoring baselines.
 # This does not check installation-specific update offers or live voice behavior.
-# Opens one GitHub issue per surface when a baseline is behind. A newer Sparkle
-# version opens a new issue and closes the previous tracker as superseded.
+# Reconciles one qualification-needed tracker per surface when a baseline is behind.
+# A newer public release is an advisory, not a live-voice regression.
 # Does not download the .app.
 
 on:
@@ -79,67 +79,69 @@ jobs:
           set -o pipefail
           node tools/compat-daily/run.mjs | tee compat-daily.json
 
+      - name: Summarize macOS voice monitoring
+        if: always()
+        uses: actions/github-script@v7
+        env:
+          COMPARE_OUTCOME: ${{ steps.compare.outcome }}
+        with:
+          script: |
+            const fs = require('fs');
+            let report;
+            if (!['success', 'failure'].includes(process.env.COMPARE_OUTCOME)) {
+              report = { status: 'UNKNOWN', error: 'Comparison did not run; inspect earlier steps' };
+            } else {
+              try {
+                report = JSON.parse(fs.readFileSync('compat-daily.json', 'utf8'));
+              } catch {
+                report = { status: 'UNKNOWN', error: 'Report missing or unreadable' };
+              }
+            }
+            if (process.env.COMPARE_OUTCOME === 'failure' && !report.error) {
+              report.error = 'Comparison failed; inspect its step log';
+            }
+            if (report.error) report.status = 'UNKNOWN';
+            const lines = [`### macOS voice monitoring: ${report.status ?? 'UNKNOWN'}`];
+            if (report.error) lines.push(`Error: ${report.error}`);
+            for (const finding of report.findings ?? []) lines.push(`- ${finding.surface}: ${finding.detail}`);
+            lines.push('Public macOS feed only; installation-specific availability and live voice are not checked.');
+            await core.summary.addRaw(lines.join('\n') + '\n').write();
+
       - name: Open or update issues on pin drift
-        if: failure() && steps.compare.outcome == 'failure' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: always() && steps.compare.outcome == 'success' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            const { livePinIssue } = await import(`${process.env.GITHUB_WORKSPACE}/tools/compat-daily/run.mjs`);
+            const { livePinIssue, trackerMarker } = await import(`${process.env.GITHUB_WORKSPACE}/tools/compat-daily/run.mjs`);
             const report = JSON.parse(fs.readFileSync('compat-daily.json', 'utf8'));
-            if (report.error) return;
+            if (report.error || report.status !== 'QUALIFICATION_NEEDED') return;
             const findings = Array.isArray(report.findings) ? report.findings : [];
             if (findings.length === 0) return;
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-            for (const name of ['compat-broken', 'bug']) {
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 100,
+            });
+            const monitoringIssues = open.filter(issue => issue.number !== 4);
+            const plans = findings.map(finding => ({ finding, live: livePinIssue(finding, monitoringIssues, report.latest) }));
+            if (plans.some(({ live }) => !live || live.kind === 'refresh')) {
               try {
-                await github.rest.issues.getLabel({ owner, repo, name });
+                await github.rest.issues.getLabel({ owner, repo, name: 'qualification-needed' });
               } catch (error) {
                 if (error.status !== 404) throw error;
                 await github.rest.issues.createLabel({
-                  owner,
-                  repo,
-                  name,
-                  color: name === 'bug' ? 'd73a4a' : 'e4e669',
-                  description: name === 'bug' ? 'Something is broken' : 'compat-daily Desktop pin drift',
+                  owner, repo, name: 'qualification-needed', color: 'e4e669',
+                  description: 'Public Desktop release requires voice qualification',
                 });
               }
             }
-
-            const { data: open } = await github.rest.issues.listForRepo({
-              owner,
-              repo,
-              state: 'open',
-              labels: 'compat-broken',
-              per_page: 100,
-            });
-            const closeSuperseded = async (previous, successorNumber, surface) => {
-              for (const issue of previous) {
-                await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  body: [
-                    `Superseded by #${successorNumber}. macOS Sparkle latest is now \`${report.latest?.version ?? 'unknown'}\` (this issue tracked \`${issue.title}\`). The ${surface} tracker is replaced by the current monitoring baseline and public release target. A newer public Desktop opens a new issue; one remains open per surface.`,
-                    '',
-                    `- Checked commit: \`${context.sha}\` (\`${context.ref}\`)`,
-                    `- Run: ${runUrl}`,
-                  ].join('\n'),
-                });
-                await github.rest.issues.update({
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  state: 'closed',
-                });
-              }
-            };
-            for (const finding of findings) {
-              const live = livePinIssue(finding, open);
-              const previous = Array.isArray(live?.previous) ? live.previous : [];
+            for (const { finding, live } of plans) {
+              const marker = trackerMarker(finding, report.latest);
+              const previous = live ? open.find(issue => issue.number === live.number) : null;
               const body = [
+                marker,
                 finding.detail,
                 '',
                 `- Public macOS feed release: \`${report.latest?.version ?? 'unknown'}\` build \`${report.latest?.build ?? 'unknown'}\``,
@@ -152,49 +154,38 @@ jobs:
                 `- Checked commit: \`${context.sha}\` (\`${context.ref}\`)`,
                 `- Run: ${runUrl}`,
                 '',
-                'Auto-opened by `.github/workflows/compat-daily.yml` on this repository.',
+                'Maintained by `.github/workflows/compat-daily.yml` on this repository.',
               ].join('\n');
+              let number = live?.number;
               if (!live) {
-                await github.rest.issues.create({
-                  owner,
-                  repo,
-                  title: finding.title,
-                  labels: ['compat-broken', 'bug'],
-                  body,
+                const created = await github.rest.issues.create({
+                  owner, repo, title: finding.title, labels: ['qualification-needed'], body,
                 });
-              } else if (live.kind === 'exact' || live.kind === 'refresh') {
-                await github.rest.issues.update({
-                  owner,
-                  repo,
-                  issue_number: live.number,
-                  title: finding.title,
-                  body,
-                });
+                number = created.data.number;
+                if (!number) throw new Error(`compat-daily created ${finding.surface} issue without a number`);
+              } else if (live.kind === 'refresh') {
                 await github.rest.issues.createComment({
-                  owner,
-                  repo,
-                  issue_number: live.number,
-                  body: `macOS pin drift re-failed ${new Date().toISOString().slice(0, 10)} — ${runUrl}\n\nChecked commit: \`${context.sha}\` (\`${context.ref}\`)`,
+                  owner, repo, issue_number: number,
+                  body: `Previous monitoring tracker state before qualification update:\n\nTitle: ${previous.title}\n\n${previous.body ?? '(empty body)'}\n\nUpdated in ${runUrl}`,
                 });
-                await closeSuperseded(previous, live.number, finding.surface);
-              } else {
-                const createdIssue = await github.rest.issues.create({
-                  owner,
-                  repo,
-                  title: finding.title,
-                  labels: ['compat-broken', 'bug'],
-                  body,
+                await github.rest.issues.update({
+                  owner, repo, issue_number: number, title: finding.title, body,
+                  labels: [...new Set([...live.labels, 'qualification-needed'])],
                 });
-                const successorNumber = createdIssue.data.number;
-                if (!successorNumber) {
-                  throw new Error(`compat-daily created ${finding.surface} issue without a number`);
-                }
-                await closeSuperseded(previous, successorNumber, finding.surface);
+              }
+              for (const issue of live?.previous ?? []) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issue.number,
+                  body: `Superseded by #${number} for ${finding.surface}. This duplicate monitoring tracker is closed without a live-voice acceptance claim. Previous title: \`${issue.title}\`.\n\nChecked commit: \`${context.sha}\` (\`${context.ref}\`)\nRun: ${runUrl}`,
+                });
+                await github.rest.issues.update({
+                  owner, repo, issue_number: issue.number, state: 'closed', state_reason: 'not_planned',
+                });
               }
             }
 
       - name: Comment on matching voice pins
-        if: always() && (steps.compare.outcome == 'success' || steps.compare.outcome == 'failure') && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        if: always() && steps.compare.outcome == 'success' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/github-script@v7
         with:
           script: |
@@ -205,9 +196,9 @@ jobs:
             const owner = context.repo.owner;
             const repo = context.repo.repo;
             const issues = await github.paginate(github.rest.issues.listForRepo, {
-              owner, repo, state: 'open', labels: 'compat-broken', per_page: 100,
+              owner, repo, state: 'open', per_page: 100,
             });
-            for (const issue of recoveredPinIssues(report, issues)) {
+            for (const issue of recoveredPinIssues(report, issues.filter(issue => issue.number !== 4))) {
               const marker = `<!-- compat-daily:matched:${issue.surface}:${issue.version} -->`;
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner, repo, issue_number: issue.number, per_page: 100,
@@ -215,7 +206,7 @@ jobs:
               if (comments.some(comment => comment.user?.type === 'Bot' && comment.body?.includes(marker))) continue;
               await github.rest.issues.createComment({
                 owner, repo, issue_number: issue.number,
-                body: `${marker}\nThe macOS ${issue.surface} monitoring baseline is now ${issue.version}, matching this issue's tracked Desktop target or the current macOS Sparkle release. Current macOS Sparkle: ${report.latest.version}. A newer Sparkle version opens a new issue and closes this one as superseded. This check does not verify microphone capture, connected audio or conversation lifecycle; the issue remains open for acceptance review.\n\nChecked commit: \`${context.sha}\` (\`${context.ref}\`)\nRun: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
+                body: `${marker}\nThe macOS ${issue.surface} monitoring baseline is now ${issue.version}; the public macOS Sparkle release is ${report.latest.version}. This check does not verify microphone capture, connected audio or conversation lifecycle; the issue remains open for acceptance review.\n\nChecked commit: \`${context.sha}\` (\`${context.ref}\`)\nRun: ${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`,
               });
             }
 
