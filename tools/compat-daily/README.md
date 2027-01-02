@@ -7,7 +7,7 @@ npm run compat:daily:test
 npm run compat:daily
 ```
 
-GitHub: `.github/workflows/compat-daily.yml` (daily 07:17 UTC, `workflow_dispatch`, and path-filtered push/PR). Path filters include Renderer sources, reviewed evidence, qualification/source-identity helpers and `tools/voice-discovery/**`. The macOS job installs dependencies to validate current source evidence with the packaging loader. macOS pin drift keeps one open `compat-broken` issue per surface (work-voice, chat-voice). A newer Sparkle version opens a new issue and closes the previous tracker as superseded. With the same Sparkle target, newly accepted evidence refreshes the existing issue title and body; unchanged baselines add a comment and refresh the body. The Windows job adds runtime/profile/discovery/evidence contract tests; it still does not claim an attended call.
+GitHub: `.github/workflows/compat-daily.yml` (daily 07:17 UTC, `workflow_dispatch`, and path-filtered push/PR). Path filters include Renderer sources, reviewed evidence, qualification/source-identity helpers and `tools/voice-discovery/**`. The macOS job installs dependencies to validate current source evidence with the packaging loader. A newer public feed release is an advisory requiring qualification, not an observed voice regression. The workflow keeps one `qualification-needed` issue per surface (`work-voice`, `chat-voice`), migrates legacy `compat-broken` trackers in place, and preserves a previous tracker state when the target or baseline changes. Duplicate monitoring trackers are closed as superseded, without a fixed claim. An unchanged target, baseline and classification causes no issue update or comment. The Windows job adds runtime/profile/discovery/evidence contract tests; it still does not claim an attended call.
 
 The macOS feed is the static public release feed at
 `https://persistent.oaistatic.com/codex-app-prod/appcast.xml`. Desktop's production
@@ -17,12 +17,12 @@ therefore be newer than the update offered to a particular Mac. This job does no
 query that installation-specific offer, download or install an application, or
 verify native voice behavior. Issue bodies label that scope explicitly.
 
-The local command prints JSON containing `feed`, `latest`, `pins`, `baselines` and `findings`.
+The local command prints JSON containing `status`, `feed`, `latest`, `pins`, `baselines` and `findings`.
 `feed.installationAvailability` is `not-checked`; optional release metadata includes
-publication date, architecture, minimum OS and phased-rollout interval. It exits
-with status 1 when macOS Sparkle latest is numerically newer than either surface's
-monitoring baseline. Equal or older feed versions produce no drift findings. Version comparison
-uses three numeric components; malformed versions are operational errors. `pins` preserves the retained named-profile versions and asset identities.
+publication date, architecture, minimum OS and phased-rollout interval. A numerically newer
+public macOS release produces `QUALIFICATION_NEEDED` findings and exits successfully;
+equal or older feed versions produce `NO_DRIFT`. Version comparison uses three numeric
+components; malformed versions or builds are operational errors. `pins` preserves the retained named-profile versions and asset identities.
 `baselines` selects the newest reviewed macOS Chat evidence and the newest exact
 Desktop version/build shared by reviewed Work/Codex and Work/Grok evidence, with
 named-profile fallback. The reviewed registry is validated against the current
@@ -31,16 +31,16 @@ evidence is an operational error, never a silent fallback. Evidence records keep
 their original attended speech and compatibility-review provenance. The baseline
 includes its source, build, paths and implementation revision.
 This release alert does not change runtime eligibility or accepted activation.
-Fetch, parse and pin-loading errors also fail the command, printing JSON with
-`error` and an empty `findings` array plus the diagnostic on stderr. Successful
-reports retain `feed`, `latest`, `pins`, `baselines` and `findings`. Running locally does not create issues.
-The workflow creates or comments on issues only on non-PR runs of the repository's
+Fetch, parse, pin-loading and source-evidence errors fail the command, printing JSON with
+`status: "UNKNOWN"`, `error` and an empty `findings` array plus the diagnostic on stderr.
+Running locally does not create issues. The workflow summary shows the classification and
+its scope. The workflow creates or comments on issues only on non-PR runs of the repository's
 default branch, and skips all issue updates for operational errors. Reports include
 the checked commit and ref. Other branches still run checks without publishing issue
 status. A separate recovery step adds one deduplicated bot comment when a
 voice monitoring baseline matches an open issue’s tracked Desktop target or Sparkle latest. It
-leaves the issue open for live acceptance. A newer Sparkle version opens a new
-issue and closes the previous tracker as superseded.
+leaves the issue open for live acceptance. A newer Sparkle target updates the same
+tracker and records its previous state.
 No command here updates pins or enables a Desktop build.
 
 When a pin is behind Sparkle, keep the qualified `/Applications/ChatGPT.app` and
