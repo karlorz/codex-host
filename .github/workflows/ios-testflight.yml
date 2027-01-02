@@ -7,11 +7,9 @@ on:
       - ".github/workflows/ios-testflight.yml"
       - "scripts/release/ios-testflight.mjs"
       - "tests/release/ios-testflight.test.mjs"
-  # v* tags never start this workflow. Schedule and workflow_dispatch remain
-  # the TestFlight routes; the planner also refuses tag/push uploads if a
-  # previously published copy of this file still starts a tag run.
-  schedule:
-    - cron: "0 3 * * 1"
+  # This fork excludes automatic iOS publication: no tag, push, or schedule route.
+  # Manual TestFlight dispatch remains a separate owner-authorized operation.
+  # The planner also refuses tag/push uploads from previously published workflows.
   workflow_dispatch:
     inputs:
       upload_testflight:
